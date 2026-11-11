@@ -308,8 +308,12 @@ const SCENES: &[Scene] = &[
 ];
 
 fn main() {
-    rune::set_app_id("com.zain.runola");
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("runola {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    rune::set_app_id("com.zain.runola");
     let headless =
         args.iter().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--script" | "--list-scenes" | "--strip"));
     HEADLESS.store(headless, Ordering::Relaxed);

@@ -28,26 +28,42 @@ cargo test
 
 ## Install
 
-**Linux**
+From a checkout, on Linux or macOS (14.6 or later, for system audio):
 
 ```sh
-scripts/install-linux.sh    # release build into ~/.local, with a desktop entry and icon
+scripts/install.sh    # builds what this checkout holds and installs it
 ```
 
-**macOS** (14.6 or later, for system audio)
+That is a release build of whatever is checked out, so `git pull` first for the latest. On
+Linux it puts the app, `runola-cli`, a desktop entry and an icon into `~/.local`; on macOS it
+builds `Runola.app`, signs it ad hoc and puts it in `~/Applications`. macOS needs CMake first
+(`brew install cmake`, or `mise install`).
 
-```sh
-brew install cmake           # or `mise install`
-scripts/install-macos.sh     # builds Runola.app, signs it ad hoc, installs into ~/Applications
-```
-
-The first recording asks for the microphone and for system audio recording. Runola has to run
-as the app bundle for macOS to ask at all, so use the script rather than `cargo run`. On macOS
-there is no call detection and no menu-bar icon yet: start recordings from the window or with
-`Runola.app/Contents/MacOS/Runola --toggle`.
+On a Mac the first recording asks for the microphone and for system audio recording. Runola
+has to run as the app bundle for macOS to ask at all, so use the script rather than `cargo run`.
+There is no call detection and no menu-bar icon on macOS yet: start recordings from the window
+or with `Runola.app/Contents/MacOS/Runola --toggle`.
 
 The macOS build is type-checked from Linux (`scripts/check-macos.sh`) but has not been built
 or run on a Mac.
+
+### Without building
+
+`scripts/get.sh` installs the latest published release instead, checked against its SHA-256.
+It is the script a website points at:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ZainW/runola/master/scripts/get.sh | bash
+```
+
+It needs a release to exist and the repository to be public; neither is true yet.
+
+## Releasing
+
+`scripts/release.sh` starts the Release workflow on GitHub Actions (`patch` by default, or
+`minor`, `major`, or an exact version). It builds macOS (Apple silicon) and Linux (x86_64) with
+`scripts/package.sh`, and only if both pass does it bump the version, tag, and publish the
+archives with the `latest.json` that `get.sh` reads. Nothing runs on push or merge.
 
 ## What is recorded
 

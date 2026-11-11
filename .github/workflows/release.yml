@@ -1,0 +1,193 @@
+# A release, run by hand (Actions → Release → Run workflow, or scripts/release.sh).
+# Nothing here runs on push or merge.
+#
+#   plan     picks the version and checks there's something to release
+#   build    macOS (Apple silicon) and Linux (x86_64) archives, from the planned commit
+#   publish  only once every build passed: bumps the version, tags, and publishes the GitHub
+#            release with the latest.json that scripts/get.sh installs from
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version to raise
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: Or an exact version (major.minor.patch); overrides the bump
+        type: string
+        required: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - name: Releases come from master
+        if: github.ref != 'refs/heads/master'
+        run: |
+          echo "::error::Run the release from master, not ${GITHUB_REF}."
+          exit 1
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Pick the version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+          EXACT: ${{ inputs.version }}
+        run: |
+          last="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+          if [[ -n "$EXACT" ]]; then
+            next="${EXACT#v}"
+          elif [[ -z "$last" ]]; then
+            # The first release ships the version already in Cargo.toml.
+            next="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          else
+            IFS=. read -r major minor patch <<<"${last#v}"
+            case "$BUMP" in
+              major) next="$((major + 1)).0.0" ;;
+              minor) next="$major.$((minor + 1)).0" ;;
+              *) next="$major.$minor.$((patch + 1))" ;;
+            esac
+          fi
+          if [[ ! "$next" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Not a major.minor.patch version: $next"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$next" >/dev/null; then
+            echo "::error::v$next is already tagged."
+            exit 1
+          fi
+          if [[ -n "$last" && -z "$(git log --oneline "$last..HEAD")" ]]; then
+            echo "::error::Nothing has changed since $last."
+            exit 1
+          fi
+          echo "version=$next" >>"$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+          echo "Releasing $next (after ${last:-nothing}) from $(git rev-parse --short HEAD)"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - key: macos-aarch64
+            os: macos-26
+          - key: linux-x86_64
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+      - name: Linux build packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake clang libclang-dev pkg-config \
+            libpipewire-0.3-dev libopus-dev libxkbcommon-dev libwayland-dev
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+      - run: scripts/set-version.sh "$VERSION"
+      - name: Package
+        run: |
+          scripts/package.sh
+          test -f "dist/runola-${{ matrix.key }}.tar.gz"
+      - name: It is the version being released (macOS)
+        if: runner.os == 'macOS'
+        run: test "$(dist/Runola.app/Contents/MacOS/Runola --version)" = "runola $VERSION"
+      - name: It is the version being released (Linux)
+        if: runner.os == 'Linux'
+        run: test "$(dist/runola-${{ matrix.key }}/bin/runola --version)" = "runola $VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.key }}
+          path: dist/runola-${{ matrix.key }}.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+      - name: Master hasn't moved since the build
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "${{ needs.plan.outputs.sha }}" ]]; then
+            echo "::error::master moved while this release built. Run the release again."
+            exit 1
+          fi
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Version commit and tag
+        run: |
+          scripts/set-version.sh "$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          # The first release ships the version Cargo.toml already has, so there is nothing to commit.
+          git diff --cached --quiet || git commit -q -m "chore(release): v$VERSION"
+          git tag -a "v$VERSION" -m "Runola $VERSION"
+      - name: Manifest
+        run: |
+          assets='{}'
+          for file in dist/runola-*.tar.gz; do
+            name="$(basename "$file")"
+            key="${name#runola-}"
+            key="${key%.tar.gz}"
+            sum="$(sha256sum "$file" | cut -d' ' -f1)"
+            url="https://github.com/$REPO/releases/download/v$VERSION/$name"
+            assets="$(jq -c --arg k "$key" --arg u "$url" --arg s "$sum" '. + {($k): {url: $u, sha256: $s}}' <<<"$assets")"
+          done
+          for key in macos-aarch64 linux-x86_64; do
+            jq -e --arg k "$key" 'has($k)' <<<"$assets" >/dev/null || { echo "::error::No $key archive"; exit 1; }
+          done
+          jq -n --arg v "$VERSION" --arg n "https://github.com/$REPO/releases/tag/v$VERSION" --argjson a "$assets" \
+            '{version: $v, notes_url: $n, assets: $a}' >dist/latest.json
+          cat dist/latest.json
+      - name: Push the commit and tag
+        run: git push --atomic origin HEAD:master "v$VERSION"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" dist/* \
+            --repo "$REPO" \
+            --title "Runola $VERSION" \
+            --generate-notes \
+            --verify-tag \
+            --latest
