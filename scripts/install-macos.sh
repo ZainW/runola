@@ -2,6 +2,7 @@
 # Builds "Runola.app", signs it ad hoc and puts it in ~/Applications (DEST=… to change),
 # replacing any Runola.app there. Nothing is uploaded anywhere.
 #   PROFILE=dev scripts/install-macos.sh    # faster, unoptimised build
+#   scripts/install-macos.sh --no-default-features    # without the on-device engine, if it won't build
 #
 # Needs the Xcode command-line tools, a Rust toolchain (rustup picks the version from
 # rust-toolchain.toml) and CMake (`brew install cmake`, or `mise install`).
@@ -22,7 +23,7 @@ PROFILE="${PROFILE:-release}"
 DEST="${DEST:-$HOME/Applications}"
 APP="dist/Runola.app"
 
-cargo build --locked --profile "$PROFILE" -p runola
+cargo build --locked --profile "$PROFILE" -p runola "$@"
 DIR="$PROFILE"
 [[ "$PROFILE" == "dev" ]] && DIR="debug"
 
