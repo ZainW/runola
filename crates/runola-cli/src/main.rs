@@ -1,0 +1,242 @@
+//! Drives runola-core from a terminal: everything the app does, without the app.
+
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use runola_core::capture::Capture;
+use runola_core::config::{Config, SttEngine};
+use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
+use runola_core::notes::render_transcript;
+use runola_core::pipeline::{self, Step};
+use runola_core::store::{DEFAULT_TITLE, Library, Meeting, Status};
+use runola_core::stt::{self, Tracks};
+
+#[derive(Parser)]
+#[command(name = "runola-cli", version, about = "Record meetings, transcribe them and write up the notes.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Record the microphone and system audio until Ctrl-C.
+    Record {
+        /// Name for the meeting.
+        #[arg(default_value = DEFAULT_TITLE)]
+        title: String,
+        /// Stop by itself after this many seconds.
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
+    /// List meetings, newest first.
+    List,
+    /// Transcribe a recorded meeting.
+    Transcribe { meeting: String },
+    /// Write finished notes from a meeting's notes and transcript.
+    Enhance { meeting: String },
+    /// Do whatever is left: recover an interrupted recording, transcribe, write the notes.
+    WriteUp { meeting: String },
+    /// Print a meeting's transcript, and its notes if it has any.
+    Show { meeting: String },
+    /// Rename a speaker, for example `s1 Priya`. An empty name resets it.
+    Speaker { meeting: String, id: String, name: String },
+    /// Report apps opening the microphone, and when that looks like a meeting.
+    Watch,
+}
+
+fn main() -> Result<()> {
+    log::set_logger(&StderrLog).expect("no logger is set yet");
+    log::set_max_level(log::LevelFilter::Warn);
+
+    let cli = Cli::parse();
+    let config = Config::load()?;
+    let library = Library::open(config.library_dir()?)?;
+    match cli.command {
+        Command::Record { title, seconds } => record(&library, &title, seconds),
+        Command::List => list(&library),
+        Command::Transcribe { meeting } => transcribe(&config, library.find(&meeting)?),
+        Command::Enhance { meeting } => enhance(&config, library.find(&meeting)?),
+        Command::WriteUp { meeting } => write_up(&config, library.find(&meeting)?),
+        Command::Show { meeting } => show(&library.find(&meeting)?),
+        Command::Speaker { meeting, id, name } => {
+            let mut meeting = library.find(&meeting)?;
+            meeting.rename_speaker(&id, &name)?;
+            println!("{id} is now {}", meeting.speaker_name(&id));
+            Ok(())
+        }
+        Command::Watch => watch(),
+    }
+}
+
+struct StderrLog;
+
+impl log::Log for StderrLog {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        eprintln!("{}: {}", record.level().as_str().to_lowercase(), record.args());
+    }
+
+    fn flush(&self) {}
+}
+
+fn stop_flag() -> Result<Arc<AtomicBool>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed)).context("listening for Ctrl-C")?;
+    Ok(stop)
+}
+
+fn record(library: &Library, title: &str, seconds: Option<u64>) -> Result<()> {
+    let stop = stop_flag()?;
+    let mut meeting = library.create(title, jiff::Zoned::now())?;
+    let capture = Capture::start(meeting.dir())?;
+    eprintln!("Recording into {}", meeting.dir().display());
+    eprintln!("Press Ctrl-C to stop.");
+
+    let limit = seconds.map(Duration::from_secs);
+    while !stop.load(Ordering::Relaxed) && limit.is_none_or(|limit| capture.elapsed() < limit) {
+        let (elapsed, levels) = (capture.elapsed().as_secs(), capture.levels());
+        eprint!(
+            "\r{:02}:{:02}  mic {}  system {} ",
+            elapsed / 60,
+            elapsed % 60,
+            meter(levels.mic),
+            meter(levels.system)
+        );
+        std::io::stderr().flush().ok();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!();
+
+    let recording = capture.stop()?;
+    meeting.meta.duration_ms = recording.duration.as_millis() as u64;
+    meeting.meta.mic = recording.mic;
+    meeting.meta.system = recording.system;
+    meeting.meta.status = Status::Recorded;
+    meeting.save()?;
+
+    for problem in &recording.problems {
+        eprintln!("warning: {problem}");
+    }
+    if !recording.mic.has_audio() && !recording.system.has_audio() {
+        eprintln!("warning: both tracks are silent");
+    }
+    println!("{}", meeting.id());
+    Ok(())
+}
+
+fn meter(level: f32) -> String {
+    const WIDTH: usize = 12;
+    // -48 dB to 0 dB across the bar.
+    let db = 20.0 * level.max(1e-6).log10();
+    let filled = (((db + 48.0) / 48.0).clamp(0.0, 1.0) * WIDTH as f32).round() as usize;
+    format!("[{}{}]", "#".repeat(filled), " ".repeat(WIDTH - filled))
+}
+
+fn list(library: &Library) -> Result<()> {
+    let meetings = library.meetings()?;
+    if meetings.is_empty() {
+        println!("No meetings in {} yet. Start one with `runola-cli record`.", library.root().display());
+    }
+    for meeting in meetings {
+        let seconds = meeting.meta.duration_ms / 1000;
+        let status = match meeting.meta.status {
+            Status::Recording => "recording (or interrupted)",
+            Status::Recorded => "recorded",
+            Status::Transcribed => "transcribed",
+            Status::Enhanced => "enhanced",
+        };
+        println!("{}  {:>3}:{:02}  {status}", meeting.id(), seconds / 60, seconds % 60);
+    }
+    Ok(())
+}
+
+fn transcribe(config: &Config, mut meeting: Meeting) -> Result<()> {
+    if meeting.meta.status == Status::Recording {
+        bail!("{} is still recording, or its recording was interrupted", meeting.id());
+    }
+    let engine = match config.stt.engine {
+        SttEngine::Soniox => config.soniox()?,
+        SttEngine::Local => bail!("the local engine isn't built yet; set [stt] engine = \"soniox\""),
+    };
+    let (mic, system) = (meeting.mic_track(), meeting.system_track());
+    let tracks = Tracks {
+        mic: meeting.meta.mic.has_audio().then_some(mic.as_path()),
+        system: meeting.meta.system.has_audio().then_some(system.as_path()),
+    };
+    eprintln!("Transcribing {}…", meeting.id());
+    let started = Instant::now();
+    let transcript = stt::transcribe(&engine, &tracks)?;
+    meeting.set_transcript(&transcript)?;
+    eprintln!("{} segments in {:.0}s", transcript.segments.len(), started.elapsed().as_secs_f32());
+    print!("{}", render_transcript(&meeting, &transcript));
+    Ok(())
+}
+
+fn enhance(config: &Config, mut meeting: Meeting) -> Result<()> {
+    let writer = config.notes_writer()?;
+    eprintln!("Writing notes with {}…", writer.model());
+    let notes = writer.enhance(&meeting)?;
+    meeting.set_enhanced(&notes, writer.model())?;
+    print!("{notes}");
+    Ok(())
+}
+
+fn write_up(config: &Config, mut meeting: Meeting) -> Result<()> {
+    pipeline::write_up(config, &mut meeting, &mut |step| match step {
+        Step::Transcribing => eprintln!("Transcribing…"),
+        Step::Writing => eprintln!("Writing notes…"),
+    })?;
+    show(&meeting)
+}
+
+fn show(meeting: &Meeting) -> Result<()> {
+    println!("# {}\n", meeting.meta.title);
+    if let Some(enhanced) = meeting.enhanced()? {
+        println!("{}", enhanced.trim_end());
+        println!();
+    }
+    match meeting.transcript()? {
+        Some(transcript) => print!("{}", render_transcript(meeting, &transcript)),
+        None => println!("Not transcribed yet. Run `runola-cli transcribe \"{}\"`.", meeting.id()),
+    }
+    Ok(())
+}
+
+fn watch() -> Result<()> {
+    let stop = stop_flag()?;
+    let (tx, rx) = mpsc::channel();
+    let watcher = Watcher::start(move |event| {
+        let _ = tx.send(event);
+    })?;
+    eprintln!("Watching for apps using the microphone. Press Ctrl-C to stop.");
+
+    let mut detector = MeetingDetector::default();
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(event) = rx.recv_timeout(Duration::from_millis(250)) {
+            match &event {
+                MicEvent::Opened(user) => println!("opened  {}", user.app),
+                MicEvent::Closed(user) => println!("closed  {}", user.app),
+            }
+            let was_in_meeting = detector.in_meeting();
+            detector.handle(event, Instant::now());
+            if was_in_meeting && !detector.in_meeting() {
+                println!("meeting over");
+            }
+        }
+        if let Some(user) = detector.poll(Instant::now()) {
+            println!("meeting detected in {}", user.app);
+        }
+    }
+    watcher.stop();
+    Ok(())
+}
