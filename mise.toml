@@ -1,0 +1,4 @@
+# Build tools this repo needs beyond a Rust toolchain. `mise install` fetches them.
+[tools]
+# The local transcription engine (transcribe.cpp) is built from source with CMake.
+cmake = "3"

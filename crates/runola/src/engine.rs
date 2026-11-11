@@ -1,0 +1,462 @@
+//! The real thing behind the window: the library on disk, recording, writing meetings up in
+//! the background, and noticing when a call starts. Everything here goes through `runola-core`.
+
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use jiff::Zoned;
+use rune::Waker;
+use runola_core::capture::Capture;
+use runola_core::config::Config;
+use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
+use runola_core::pipeline::{self, Step};
+use runola_core::playback::Player;
+use runola_core::store::{self, DEFAULT_TITLE, Library, Status};
+use runola_core::stt::{Transcript, YOU};
+
+use crate::app::{Meeting, Stage, Turn, Voice};
+use crate::doc;
+
+/// News from a write-up running in the background.
+pub enum Update {
+    Step(String, Step),
+    Finished(String, Result<(), String>),
+}
+
+/// A recording in progress.
+pub struct Recording {
+    pub seconds: f64,
+    /// The microphone's and the system audio's levels, as meter positions from 0 to 1.
+    pub mic: f32,
+    pub system: f32,
+    /// Things that have gone wrong without ending it.
+    pub problems: Vec<String>,
+}
+
+/// What call detection noticed.
+pub struct Detected {
+    /// The app that has just started a call. Reported once per call.
+    pub started: Option<String>,
+    /// A call is still settling: look again in a few seconds.
+    pub settling: bool,
+    /// Some meeting app holds the microphone right now.
+    pub on_call: bool,
+}
+
+/// How a recording ended.
+pub struct Stopped {
+    /// Things that went wrong without ending it, such as a microphone that wasn't there.
+    pub problems: Vec<String>,
+    /// Neither track heard anything, so there is nothing to write up.
+    pub silent: bool,
+}
+
+pub struct Engine {
+    library: Library,
+    /// The recording in progress, and the meeting it belongs to.
+    capture: Option<(String, Capture)>,
+    /// The meeting being played back.
+    player: Option<(String, Player)>,
+    updates_tx: Sender<Update>,
+    updates_rx: Receiver<Update>,
+    waker: Waker,
+    mic_events: Receiver<MicEvent>,
+    /// Kept alive so detection keeps running. `None` where it isn't available.
+    _watcher: Option<Watcher>,
+    detector: MeetingDetector,
+}
+
+impl Engine {
+    pub fn open(waker: Waker) -> Result<Engine> {
+        let config = Config::load()?;
+        let library = Library::open(config.library_dir()?)?;
+        let (updates_tx, updates_rx) = channel();
+        let (mic_tx, mic_events) = channel();
+        let wake = waker.clone();
+        // Detection is a convenience: without it you start recordings yourself.
+        let watcher = Watcher::start(move |event| {
+            let _ = mic_tx.send(event);
+            wake();
+        })
+        .ok();
+        Ok(Engine {
+            library,
+            capture: None,
+            player: None,
+            updates_tx,
+            updates_rx,
+            waker,
+            mic_events,
+            _watcher: watcher,
+            detector: MeetingDetector::default(),
+        })
+    }
+
+    /// Every meeting, newest first, without its notes or transcript.
+    pub fn meetings(&self) -> Result<Vec<Meeting>> {
+        let now = Zoned::now();
+        Ok(self.library.meetings()?.iter().map(|m| summary(m, &now)).collect())
+    }
+
+    fn find(&self, id: &str) -> Result<store::Meeting> {
+        store::Meeting::load(self.library.root().join(id))
+    }
+
+    /// Reads a meeting's notes and transcript from disk.
+    pub fn load(&self, m: &mut Meeting) {
+        m.loaded = true;
+        let mut read = || -> Result<()> {
+            let on_disk = self.find(&m.id)?;
+            m.notes = on_disk.notes()?;
+            m.markdown = on_disk.enhanced()?.unwrap_or_default();
+            m.doc = doc::parse(&m.markdown);
+            match on_disk.transcript()? {
+                Some(transcript) => place_voices(m, &on_disk, &transcript),
+                None => m.transcript.clear(),
+            }
+            Ok(())
+        };
+        if let Err(e) = read() {
+            m.problem = Some(format!("This meeting couldn’t be read: {e:#}"));
+        }
+    }
+
+    /// A meeting as it now is on disk, read in full.
+    pub fn reload(&self, id: &str) -> Result<Meeting> {
+        let mut m = summary(&self.find(id)?, &Zoned::now());
+        self.load(&mut m);
+        Ok(m)
+    }
+
+    /// Creates a meeting and starts recording into it.
+    pub fn start(&mut self) -> Result<Meeting> {
+        let now = Zoned::now();
+        let on_disk = self.library.create(DEFAULT_TITLE, now.clone())?;
+        // Read afresh each time, so a microphone just chosen in Settings is the one used.
+        let microphone = Config::load().ok().and_then(|config| config.capture.microphone);
+        let capture = match Capture::start(on_disk.dir(), microphone.as_deref()) {
+            Ok(capture) => capture,
+            Err(e) => {
+                // Nothing was recorded, so the folder made a moment ago would only be clutter.
+                let _ = std::fs::remove_dir_all(on_disk.dir());
+                return Err(e);
+            }
+        };
+        let mut m = summary(&on_disk, &now);
+        m.stage = Stage::Recording;
+        m.interrupted = false;
+        m.when = "now".into();
+        m.loaded = true;
+        self.capture = Some((m.id.clone(), capture));
+        Ok(m)
+    }
+
+    /// How the recording in progress is going.
+    pub fn recording(&self) -> Option<Recording> {
+        let (_, capture) = self.capture.as_ref()?;
+        let levels = capture.levels();
+        Some(Recording {
+            seconds: capture.elapsed().as_secs_f64(),
+            mic: meter(levels.mic),
+            system: meter(levels.system),
+            problems: capture.problems(),
+        })
+    }
+
+    /// Stops recording, saves what is known about it, and starts writing it up.
+    pub fn stop(&mut self, id: &str, notes: &str) -> Result<Stopped> {
+        let (_, capture) = self.capture.take().context("nothing is being recorded")?;
+        // Stopped before anything else can fail: a capture that is only dropped keeps recording.
+        let recording = capture.stop()?;
+        let mut on_disk = self.find(id)?;
+        on_disk.set_notes(notes)?;
+        on_disk.meta.duration_ms = recording.duration.as_millis() as u64;
+        on_disk.meta.mic = recording.mic;
+        on_disk.meta.system = recording.system;
+        on_disk.meta.status = Status::Recorded;
+        on_disk.save()?;
+        let silent = !recording.mic.has_audio() && !recording.system.has_audio();
+        if !silent {
+            self.write_up(id);
+        }
+        Ok(Stopped { problems: recording.problems, silent })
+    }
+
+    /// Writes a meeting up on another thread. Progress and the outcome arrive as [`Update`]s.
+    pub fn write_up(&self, id: &str) {
+        let dir = self.library.root().join(id);
+        let (tx, waker, id) = (self.updates_tx.clone(), self.waker.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let (steps, wake, step_id) = (tx.clone(), waker.clone(), id.clone());
+            let run = || -> Result<()> {
+                // Read afresh each time, so a key just added in Settings is used.
+                let config = Config::load()?;
+                let mut meeting = store::Meeting::load(&dir)?;
+                pipeline::write_up(&config, &mut meeting, &mut |step| {
+                    let _ = steps.send(Update::Step(step_id.clone(), step));
+                    wake();
+                })
+            };
+            let outcome = run().map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Update::Finished(id, outcome));
+            waker();
+        });
+    }
+
+    /// Whether the settings say to transcribe on this machine.
+    pub fn transcribes_here() -> bool {
+        Config::load().is_ok_and(|config| config.stt.engine == runola_core::config::SttEngine::Local)
+    }
+
+    /// Plays a meeting's recording from `at` seconds.
+    pub fn play(&mut self, id: &str, at: f64) -> Result<()> {
+        if self.player.as_ref().is_none_or(|(playing, _)| playing != id) {
+            let on_disk = self.find(id)?;
+            self.player = Some((id.to_string(), Player::open(&on_disk.mic_track(), &on_disk.system_track())?));
+        }
+        let (_, player) = self.player.as_ref().expect("a player was just ensured");
+        player.seek(at);
+        player.play();
+        Ok(())
+    }
+
+    pub fn pause(&self) {
+        if let Some((_, player)) = &self.player {
+            player.pause();
+        }
+    }
+
+    pub fn close_player(&mut self) {
+        self.player = None;
+    }
+
+    /// Where playback is, in seconds, and whether it is still going.
+    pub fn playback(&self) -> Option<(f64, bool)> {
+        self.player.as_ref().map(|(_, player)| (player.position(), player.is_playing()))
+    }
+
+    pub fn updates(&self) -> Vec<Update> {
+        self.updates_rx.try_iter().collect()
+    }
+
+    /// What call detection has to say since it was last asked.
+    pub fn detect(&mut self) -> Detected {
+        let now = Instant::now();
+        let mut settling = false;
+        for event in self.mic_events.try_iter() {
+            settling |= matches!(&event, MicEvent::Opened(user) if user.is_meeting_app());
+            self.detector.handle(event, now);
+        }
+        Detected {
+            started: self.detector.poll(now).map(|user| app_name(&user.app)),
+            settling,
+            on_call: self.detector.in_meeting(),
+        }
+    }
+
+    pub fn save_notes(&self, id: &str, notes: &str) -> Result<()> {
+        self.find(id)?.set_notes(notes)
+    }
+
+    /// Renames a meeting, which moves its folder. Returns its new id and cleaned-up title.
+    pub fn rename(&mut self, id: &str, title: &str) -> Result<(String, String)> {
+        let mut on_disk = self.find(id)?;
+        on_disk.set_title(title)?;
+        let renamed = (on_disk.id(), on_disk.meta.title.clone());
+        if let Some((recording, _)) = self.capture.as_mut().filter(|(recording, _)| recording == id) {
+            *recording = renamed.0.clone();
+        }
+        Ok(renamed)
+    }
+
+    pub fn rename_speaker(&self, id: &str, index: usize, name: &str) -> Result<()> {
+        self.find(id)?.rename_speaker(&format!("s{}", index + 1), name)
+    }
+
+    /// Throws away a meeting's transcript and finished notes, so it can be written up again.
+    pub fn forget_write_up(&self, id: &str) -> Result<()> {
+        self.find(id)?.forget_write_up()
+    }
+
+    /// Moves a meeting's folder to the trash, where it can still be recovered.
+    pub fn trash(&mut self, id: &str) -> Result<()> {
+        if self.player.as_ref().is_some_and(|(playing, _)| playing == id) {
+            self.player = None;
+        }
+        trash::delete(self.library.root().join(id)).context("moving the meeting to the trash")
+    }
+}
+
+/// A linear level as a meter position: -48 dB to 0 dB across the bar.
+fn meter(level: f32) -> f32 {
+    ((20.0 * level.max(1e-6).log10() + 48.0) / 48.0).clamp(0.0, 1.0)
+}
+
+/// "Google Chrome input" and "ZOOM VoiceEngine" as people would say them.
+fn app_name(reported: &str) -> String {
+    let name = reported.trim_end_matches(" input").trim_end_matches(" VoiceEngine").trim();
+    if name.chars().all(|c| !c.is_lowercase()) && name.len() > 1 {
+        // An all-caps name such as ZOOM reads as shouting.
+        let mut chars = name.chars();
+        return chars.next().into_iter().chain(chars.flat_map(char::to_lowercase)).collect();
+    }
+    name.to_string()
+}
+
+fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
+    let started = &m.meta.started_at;
+    let days_ago = (now.date() - started.date()).get_days();
+    let (day, when) = match days_ago {
+        i32::MIN..=0 => ("Today", started.strftime("%H:%M").to_string()),
+        1 => ("Yesterday", started.strftime("%H:%M").to_string()),
+        2..=6 => ("This week", started.strftime("%a").to_string()),
+        7..=30 => ("This month", started.strftime("%-d %b").to_string()),
+        _ => ("Older", started.strftime("%-d %b").to_string()),
+    };
+    let (stage, interrupted) = match m.meta.status {
+        // Marked recording but found on disk: it was cut short.
+        Status::Recording => (Stage::Unfinished, true),
+        Status::Recorded | Status::Transcribed => (Stage::Unfinished, false),
+        Status::Enhanced => (Stage::Done, false),
+    };
+    Meeting {
+        id: m.id(),
+        title: m.meta.title.clone(),
+        day,
+        when,
+        date: started.strftime("%a %-d %b · %H:%M").to_string(),
+        minutes: m.meta.duration_ms.div_ceil(60_000) as u32,
+        seconds: (m.meta.duration_ms / 1000) as u32,
+        stage,
+        interrupted,
+        others: Vec::new(),
+        has_you: false,
+        notes: String::new(),
+        doc: doc::Doc::default(),
+        markdown: String::new(),
+        transcript: Vec::new(),
+        heard_by: m.meta.transcribed_with.as_deref().map(engine_name),
+        written_by: m.meta.enhanced_with.clone(),
+        unread: false,
+        problem: None,
+        downloading: None,
+        dir: Some(m.dir().to_path_buf()),
+        loaded: false,
+    }
+}
+
+/// What the chips call transcription done on this machine.
+pub const HERE: &str = "this machine";
+
+/// "soniox:stt-async-v6" names the service and its model; the chip shows the service.
+fn engine_name(recorded: &str) -> String {
+    let service = recorded.split(':').next().unwrap_or(recorded);
+    if service == "local" {
+        return HERE.to_string();
+    }
+    let mut chars = service.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// Turns the transcript's speaker ids into the window's voices, with the names people gave them.
+fn place_voices(m: &mut Meeting, on_disk: &store::Meeting, transcript: &Transcript) {
+    let index = |speaker: &str| {
+        speaker.strip_prefix('s').and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).map(|n| n - 1)
+    };
+    let count = transcript.segments.iter().filter_map(|s| index(&s.speaker)).max().map_or(0, |max| max + 1);
+    m.others =
+        (0..count).map(|i| on_disk.meta.speakers.get(&format!("s{}", i + 1)).cloned().unwrap_or_default()).collect();
+    m.has_you = transcript.segments.iter().any(|s| s.speaker == YOU);
+    m.transcript = transcript
+        .segments
+        .iter()
+        .map(|s| Turn {
+            at: (s.start_ms / 1000) as u32,
+            voice: index(&s.speaker).map_or(Voice::You, Voice::Other),
+            text: s.text.clone(),
+        })
+        .collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runola_core::stt::Segment;
+
+    fn at(text: &str) -> Zoned {
+        text.parse().unwrap()
+    }
+
+    fn library() -> (tempfile::TempDir, Library) {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        (tmp, library)
+    }
+
+    #[test]
+    fn meetings_are_grouped_by_how_long_ago_they_were() {
+        let (_tmp, library) = library();
+        let now = at("2026-11-10T15:00:00[UTC]");
+        let group = |started: &str| {
+            let m = summary(&library.create("M", at(started)).unwrap(), &now);
+            (m.day, m.when)
+        };
+        assert_eq!(group("2026-11-10T14:05:00[UTC]"), ("Today", "14:05".into()));
+        assert_eq!(group("2026-11-09T23:59:00[UTC]"), ("Yesterday", "23:59".into()));
+        assert_eq!(group("2026-11-05T09:00:00[UTC]"), ("This week", "Thu".into()));
+        assert_eq!(group("2026-10-20T09:00:00[UTC]"), ("This month", "20 Oct".into()));
+        assert_eq!(group("2026-03-02T09:00:00[UTC]"), ("Older", "2 Mar".into()));
+    }
+
+    #[test]
+    fn a_meeting_on_disk_becomes_what_the_window_shows() {
+        let (_tmp, library) = library();
+        let mut on_disk = library.create("Pricing call", at("2026-11-10T14:00:00[UTC]")).unwrap();
+        on_disk.set_notes("- $12?").unwrap();
+        let said = |speaker: &str, start_ms, text: &str| Segment {
+            speaker: speaker.into(),
+            start_ms,
+            end_ms: start_ms + 900,
+            text: text.into(),
+        };
+        let transcript = Transcript {
+            engine: "soniox:stt-async-v6".into(),
+            segments: vec![said("s2", 1_000, "Twelve."), said(YOU, 62_000, "Agreed.")],
+        };
+        on_disk.set_transcript(&transcript).unwrap();
+        on_disk.rename_speaker("s2", "Priya").unwrap();
+        on_disk.set_enhanced("## Pricing\n- **$12** agreed\n", "glm-5.3").unwrap();
+        on_disk.meta.duration_ms = 61_000;
+        on_disk.save().unwrap();
+
+        let mut m = summary(&store::Meeting::load(on_disk.dir()).unwrap(), &at("2026-11-10T15:00:00[UTC]"));
+        assert_eq!((m.stage, m.minutes, m.date.as_str()), (Stage::Done, 2, "Tue 10 Nov · 14:00"));
+        assert_eq!((m.heard_by.as_deref(), m.written_by.as_deref()), (Some("Soniox"), Some("glm-5.3")));
+
+        place_voices(&mut m, &on_disk, &transcript);
+        // s1 never spoke but keeps its slot, so s2 stays the second voice.
+        assert_eq!(m.others, ["", "Priya"]);
+        assert!(m.has_you);
+        assert_eq!(m.voice_name(m.transcript[0].voice), "Priya");
+        assert_eq!((m.transcript[1].voice, m.transcript[1].at), (Voice::You, 62));
+    }
+
+    #[test]
+    fn an_abandoned_recording_reads_as_interrupted() {
+        let (_tmp, library) = library();
+        let on_disk = library.create("Standup", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        let m = summary(&on_disk, &at("2026-11-10T15:00:00[UTC]"));
+        assert_eq!((m.stage, m.interrupted), (Stage::Unfinished, true));
+    }
+
+    #[test]
+    fn levels_and_app_names_are_made_readable() {
+        assert_eq!(meter(1.0), 1.0);
+        assert_eq!(meter(0.0), 0.0);
+        assert!((meter(0.063) - 0.5).abs() < 0.01, "-24 dB sits mid-bar");
+        assert_eq!(app_name("Google Chrome input"), "Google Chrome");
+        assert_eq!(app_name("ZOOM VoiceEngine"), "Zoom");
+        assert_eq!(app_name("Firefox"), "Firefox");
+    }
+}

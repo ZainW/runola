@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Runs the tests that need real audio: playback, then the app's end-to-end path (real PipeWire
+# capture into a throwaway library, written up against local stand-ins for Soniox and the
+# notes model). Nothing is audible: the tone plays
+# into a temporary null sink, and that sink is what gets recorded.
+#   scripts/real-test.sh --release    # flags go to cargo; this tests the build that ships
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+work="$PWD/target/runola-real-test"
+rm -rf "$work"
+mkdir -p "$work"
+ffmpeg -v error -y -f lavfi -i "sine=frequency=440:duration=30" -af volume=4 -ac 2 -ar 48000 "$work/tone.wav"
+
+sink=runola-real-test
+module=$(pactl load-module module-null-sink sink_name="$sink" sink_properties=device.description="$sink")
+player=""
+cleanup() {
+    [ -n "$player" ] && kill "$player" 2>/dev/null || true
+    pactl unload-module "$module" || true
+}
+trap cleanup EXIT
+
+sleep 0.5
+# Playback first, while the sink is otherwise silent: what the recorder hears is the player.
+PIPEWIRE_NODE="$sink" cargo test "$@" -p runola-core -- --ignored --nocapture a_recording_plays
+
+# The same player through cpal, which is the path macOS takes (here it reaches PipeWire by
+# way of ALSA, and still lands in the silent sink).
+PIPEWIRE_NODE="$sink" cargo test "$@" -p runola-core --features cpal-backend -- --ignored --nocapture a_recording_plays
+
+# The target is a sink, so this cannot fall through to the speakers.
+pw-play --target "$sink" "$work/tone.wav" &
+player=$!
+sleep 0.5
+
+XDG_CONFIG_HOME="$work/runola-real-test-config" \
+XDG_DATA_HOME="$work/runola-real-test-data" \
+RUNOLA_LIBRARY="$work/library" \
+PIPEWIRE_NODE="$sink" \
+    cargo test "$@" -p runola -- --ignored --nocapture a_real_meeting
+
+# The local engine on real speech. Needs its models (690 MB, fetched once into target/models)
+# and transcribe.cpp's sample clips, converted to the format Runola records in.
+samples="$PWD/target/samples"
+checkout=$(ls -d "$HOME"/.cargo/git/checkouts/transcribe.cpp-*/* 2>/dev/null | head -1)
+if [ -n "$checkout" ]; then
+    mkdir -p "$samples"
+    for clip in jfk multitalker-2spk-mix dots-full; do
+        [ -f "$samples/$clip.ogg" ] || ffmpeg -v error -y -i "$checkout/samples/$clip.wav" -ar 48000 -ac 1 -c:a libopus -b:a 32k "$samples/$clip.ogg"
+    done
+    RUNOLA_MODELS="$PWD/target/models" RUNOLA_SAMPLES="$samples" \
+        cargo test "$@" -p runola-core -- --ignored --nocapture real_speech a_call_is_written_up
+else
+    echo "transcribe.cpp's samples aren't checked out: skipping the local engine tests"
+fi
+
+# The tray icon, where this desktop has a tray. It appears for about a second.
+if busctl --user status org.kde.StatusNotifierWatcher >/dev/null 2>&1; then
+    cargo test "$@" -p runola -- --ignored --nocapture the_desktop_tray
+else
+    echo "no tray on this desktop: skipping the tray test"
+fi

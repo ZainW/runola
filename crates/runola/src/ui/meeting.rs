@@ -1,0 +1,462 @@
+//! The meeting on its card: what it was, who was there, and the notes. While it records the
+//! notes are a notepad; afterwards they are the finished notes beside your own.
+
+use rune::text::Span;
+use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
+use rune_kit::{Kit, Spinner, TextInput};
+
+use crate::app::{App, Meeting, NotesTab, Stage, Voice};
+use crate::doc::{Block, Doc};
+use crate::ui::actions;
+use crate::ui::components::{
+    Chrome, ChromeButton, action_button, chip, clock, keys, length, level_bar, message, rule, voice_disc,
+};
+use crate::ui::icons as I;
+use crate::ui::theme::LineHeight as _;
+use crate::ui::theme::{BOLD, MEDIUM, Pal, READING_WIDTH, SEMIBOLD, mono, serif, ui};
+
+pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
+    let body = match m.stage {
+        Stage::Recording => pad(s, p, k),
+        Stage::Transcribing | Stage::Writing => {
+            col().w_full().gap(22.0).child(writing_up(s, p, k, m)).child(own_notes(p, &m.notes, false))
+        }
+        Stage::Unfinished => col().w_full().gap(22.0).child(unfinished(p, m)).child(own_notes(p, &m.notes, false)),
+        Stage::Done => match s.tab {
+            NotesTab::Enhanced if !m.doc.is_empty() => enhanced(p, &m.doc),
+            NotesTab::Enhanced => el().w_full().pt(24.0).center().child(message(
+                p,
+                Some(&I::PEN),
+                &["The notes came back empty. Your own notes and the transcript are still here."],
+            )),
+            NotesTab::Mine => own_notes(p, &m.notes, true),
+        },
+    };
+    let page = col()
+        .key("page-rows")
+        .w_full()
+        .px(36.0)
+        .pt(30.0)
+        .pb(48.0)
+        .child(header(s, p, k, m))
+        .child(tab_bar(s, p, m))
+        .child(el().w_full().pt(22.0).child(body));
+    col()
+        .key(format!("page-{}", m.id))
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(page)
+        .scroll(ScrollSpec { stick_bottom: false })
+}
+
+fn header(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
+    let mut top =
+        row().gap(8.0).center_y().child(text(m.date.clone()).font(mono(11.5, 400.0)).color(p.tertiary).single_line());
+    match m.stage {
+        Stage::Recording => top = top.child(chip(p, Some(&I::DISC), "Recording", p.red, None, false)),
+        Stage::Unfinished if m.interrupted => {
+            top = top.child(chip(p, Some(&I::WARNING), "Recording interrupted", p.amber, None, false))
+        }
+        Stage::Unfinished => top = top.child(chip(p, None, "Not written up", p.secondary, None, false)),
+        _ => {}
+    }
+    let mut head = col().w_full().gap(14.0).child(top).child(title(s, p, k, m));
+    if !m.voices().is_empty() {
+        head = head.child(people(s, p, k, m));
+    }
+    head.child(facts(s, p, m)).child(action_bar(s, p, m).pt(4.0))
+}
+
+/// The title is always a field: a meeting starts untitled and gets its name during the call.
+fn title(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
+    let style = serif(27.0, BOLD).lines(1.3);
+    // Renaming moves the folder, which a write-up in progress is reading from.
+    if m.working() {
+        return text(m.title.clone()).font(style).color(p.text).wrap().w_full().max_w(READING_WIDTH);
+    }
+    text_input(&s.title, style)
+        .key("title")
+        .label("Meeting title")
+        .w_full()
+        .max_w(READING_WIDTH)
+        .color(p.text)
+        .placeholder("Untitled meeting", p.tertiary)
+        .caret(p.text, k.selection())
+        .on_edit(|s: &mut App| &mut s.title)
+        .on_submit(|s: &mut App, tx: &mut Tx| {
+            s.commit_title();
+            tx.blur();
+        })
+}
+
+/// Everyone who spoke. A voice nobody has named yet is an invitation to name it.
+fn people(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
+    let mut r = row().key("people").w_full().gap(6.0).flex_wrap();
+    for voice in m.voices() {
+        let index = match voice {
+            Voice::You => None,
+            Voice::Other(i) => Some(i),
+        };
+        let named = m.is_named(voice);
+        let slot = index.map_or(0, |i| i + 1);
+        let mut c = row()
+            .key(format!("voice-{slot}"))
+            .h(24.0)
+            .pl(3.0)
+            .pr(9.0)
+            .gap(6.0)
+            .center_y()
+            .radius(12.0)
+            .fill(p.hover)
+            .child(voice_disc(p, &m.voice_initials(voice), p.voice(index), 18.0));
+        match (&s.renaming, index) {
+            (Some((renaming, edit)), Some(i)) if *renaming == i => {
+                let field = TextInput::new(edit)
+                    .plain()
+                    .width(Some(150.0))
+                    .height(22.0)
+                    .text_style(ui(12.0, MEDIUM))
+                    .placeholder("Who is this?")
+                    .on_edit(|s: &mut App| &mut s.renaming.as_mut().expect("a voice is being renamed").1)
+                    .on_submit(|s: &mut App, _: &mut Tx| s.commit_rename())
+                    .on_key(|s: &mut App, ev: &rune::KeyEvent, _: &mut Tx| {
+                        let cancel = ev.key == rune::Key::Escape;
+                        if cancel {
+                            s.renaming = None;
+                        }
+                        cancel
+                    })
+                    .build(k);
+                c = c.child(field);
+            }
+            _ => {
+                c = c.child(
+                    text(m.voice_name(voice))
+                        .font(ui(12.0, MEDIUM))
+                        .color(if named { p.text } else { p.secondary })
+                        .single_line()
+                        .truncate()
+                        .max_w(220.0),
+                );
+                if !named {
+                    // A pen says this voice is waiting for a name.
+                    c = c.child(icon(&I::PEN, 11.0).color(p.tertiary));
+                }
+                // Not while it is being written up: that saves the meeting as it read it, names and all.
+                if let Some(i) = index.filter(|_| !m.working()) {
+                    let current = m.others.get(i).cloned().unwrap_or_default();
+                    c = c
+                        .role("button")
+                        .label(format!("Rename {}", m.voice_name(voice)))
+                        .hover(p.selected)
+                        .help(if named { "Click to rename" } else { "Click to say who this is" })
+                        .on_press(move |s: &mut App| {
+                            let mut edit = TextEdit::new(current.clone());
+                            edit.focused = true;
+                            s.renaming = Some((i, edit));
+                        });
+                }
+            }
+        }
+        r = r.child(c);
+    }
+    r
+}
+
+/// How long, and what heard and wrote it: whether audio or text left this machine is on the page.
+fn facts(s: &App, p: &Pal, m: &Meeting) -> El {
+    let mut r = row().w_full().gap(6.0).flex_wrap();
+    if s.is_recording(&m.id) {
+        // Say what is really being captured, not what was hoped for. Only a track that is not
+        // being recorded counts: other problems mention the microphone too, such as falling
+        // back to the default one.
+        let lost = |track: &str| {
+            let problem = format!("{track} is not being recorded");
+            s.live.as_ref().is_some_and(|l| l.problems.iter().any(|said| said.starts_with(&problem)))
+        };
+        let captured = match (lost("The microphone"), lost("System audio")) {
+            (false, false) => "Microphone and system audio",
+            (true, false) => "System audio only",
+            (false, true) => "Microphone only",
+            (true, true) => "Nothing is being recorded",
+        };
+        r = r.child(chip(p, Some(&I::MIC), captured, p.secondary, None, false));
+        if let Some(source) = s.live.as_ref().and_then(|l| l.source.clone()) {
+            r = r.child(chip(p, None, &format!("{source} is on a call"), p.secondary, None, false));
+        }
+        for problem in s.live.iter().flat_map(|l| &l.problems) {
+            // Said while there is still time to plug a microphone in.
+            let short = problem.split(':').next().unwrap_or(problem);
+            r = r.child(chip(p, Some(&I::WARNING), short, p.amber, None, false).help(problem.clone()));
+        }
+        return r;
+    }
+    r = r.child(chip(p, Some(&I::CLOCK), &length(m.minutes), p.secondary, None, true));
+    if let Some(heard) = &m.heard_by {
+        let here = heard == crate::engine::HERE;
+        let how = if here {
+            "Nothing was uploaded."
+        } else {
+            "The audio was uploaded for transcription, then deleted there."
+        };
+        let label = if here { format!("Transcribed on {heard}") } else { format!("Transcribed by {heard}") };
+        r = r.child(chip(p, Some(&I::TRANSCRIPT), &label, p.secondary, None, false).help(how));
+    }
+    if let Some(wrote) = &m.written_by {
+        r = r.child(
+            chip(p, Some(&I::PEN), &format!("Notes by {wrote}"), p.secondary, None, false)
+                .help("Only your notes and the transcript were sent."),
+        );
+    }
+    r
+}
+
+fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
+    let mut r = row().key("actions").gap(8.0).center_y().flex_wrap();
+    let folder = || {
+        action_button(p, "folder", Some(&I::FOLDER), "Show in folder", false, true).on_press_tx(actions::show_in_folder)
+    };
+    match m.stage {
+        Stage::Recording => {
+            r = r.child(
+                action_button(p, "stop", Some(&I::STOP), "Stop and write notes", true, true)
+                    .help(keys("Stop and write notes  ⇧⌘R"))
+                    .on_press_tx(actions::stop),
+            );
+            if s.transcript_visible {
+                r = r.child(text(keys("⇧⌘R")).font(mono(11.0, 400.0)).color(p.tertiary).single_line().pl(4.0));
+            } else {
+                // With the panel hidden, the clock and levels move here so they are never out of sight.
+                let (mic, system) = s.live.as_ref().map_or((0.0, 0.0), |l| (l.mic, l.system));
+                let meter = |label: &str, key: &str, level: f32| {
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(label.to_string()).font(ui(11.0, MEDIUM)).color(p.tertiary).w(40.0))
+                        .child(level_bar(p, key, level, 96.0))
+                };
+                r = r
+                    .child(
+                        text(clock(s.elapsed()))
+                            .font(ui(13.0, SEMIBOLD).features("'tnum' 1"))
+                            .color(p.text)
+                            .single_line()
+                            .pl(6.0),
+                    )
+                    .child(
+                        col().gap(5.0).pl(8.0).child(meter("You", "mic", mic)).child(meter("Others", "system", system)),
+                    );
+            }
+        }
+        Stage::Transcribing | Stage::Writing => {
+            r = r.child(action_button(p, "copy", Some(&I::COPY), "Copy notes", true, false)).child(folder());
+        }
+        Stage::Unfinished => {
+            let title = match (&m.problem, m.interrupted) {
+                (Some(_), _) => "Try again",
+                (None, true) => "Write up what was recorded",
+                (None, false) => "Write up",
+            };
+            r = r
+                .child(action_button(p, "write-up", Some(&I::PEN), title, true, true).on_press_tx(actions::write_up))
+                .child(folder());
+        }
+        Stage::Done => {
+            r = r
+                .child(
+                    action_button(p, "copy", Some(&I::COPY), "Copy notes", true, !m.doc.is_empty())
+                        .help(keys("Copy notes  ⇧⌘C"))
+                        .on_press_tx(actions::copy_notes),
+                )
+                .child(folder());
+        }
+    }
+    if m.stage != Stage::Recording {
+        r = r.child(ChromeButton::new("more", "More").icon(&I::ELLIPSIS, 15.0).build(p).on_press_tx(actions::more));
+    }
+    r
+}
+
+fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
+    let mut r = row().key("notes-tabs").w_full().gap(2.0).pb(8.0).center_y();
+    let done = m.stage == Stage::Done;
+    let tabs: &[(NotesTab, &str, &str)] = if done {
+        &[(NotesTab::Enhanced, "Enhanced", "⌘1"), (NotesTab::Mine, "My notes", "⌘2")]
+    } else {
+        &[(NotesTab::Mine, "My notes", "⌘2")]
+    };
+    for (index, (tab, title, key)) in tabs.iter().enumerate() {
+        let tab = *tab;
+        r = r.child(
+            ChromeButton::new(format!("tab-{index}"), *title)
+                .style(Chrome::Text)
+                .on(!done || s.tab == tab)
+                .build(p)
+                .help(keys(&format!("{title}  {key}")))
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| actions::set_tab(s, tx, tab)),
+        );
+    }
+    col().w_full().pt(26.0).child(r).child(rule(p))
+}
+
+/// The notepad. Whatever you type is the backbone of the notes that get written.
+fn pad(s: &App, p: &Pal, k: &Kit) -> El {
+    text_input(&s.pad, serif(16.0, 400.0).lines(1.6))
+        .key("pad")
+        .label("Your notes")
+        .w_full()
+        .max_w(READING_WIDTH)
+        .min_h(240.0)
+        .color(p.text)
+        .placeholder("Write as much or as little as you like. Runola fills in the rest when the call ends.", p.tertiary)
+        .caret(p.text, k.selection())
+        .on_edit(|s: &mut App| &mut s.pad)
+        // In a notepad, Return starts a new line; Rune's fields submit on it by default.
+        .on_submit(|s: &mut App, _: &mut Tx| s.pad.insert("\n"))
+}
+
+/// A line of the finished notes. Your own words stay in full ink; what the transcript added
+/// sits a step back. Notes with nothing marked as yours are all in full ink.
+fn line(p: &Pal, doc: &Doc, block: &Block) -> El {
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    for run in block.runs() {
+        let start = content.len();
+        content.push_str(&run.text);
+        if run.yours {
+            spans.push(Span::new(start, content.len()).color(p.text));
+        }
+    }
+    let ink = if doc.marked { p.secondary } else { p.text };
+    rich(content, spans).font(serif(16.0, 400.0).lines(1.6)).color(ink).wrap().selectable(true)
+}
+
+fn enhanced(p: &Pal, doc: &Doc) -> El {
+    let mut c = col().key("enhanced").w_full().max_w(READING_WIDTH);
+    let mut first = true;
+    for section in &doc.sections {
+        if !section.heading.is_empty() {
+            c = c.child(
+                text(section.heading.clone())
+                    .font(serif(19.0, BOLD).lines(1.3))
+                    .color(p.text)
+                    .wrap()
+                    .selectable(true)
+                    .pt(if first { 0.0 } else { 24.0 })
+                    .pb(8.0),
+            );
+        }
+        first = false;
+        for block in &section.blocks {
+            c = c.child(match block {
+                Block::Bullet(_) => row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_start()
+                    .pb(7.0)
+                    .child(el().size(5.0, 5.0).radius(2.5).mt(10.5).ml(2.0).fill(p.tertiary))
+                    .child(line(p, doc, block).grow(1.0).shrink().min_w(0.0)),
+                Block::Paragraph(_) => line(p, doc, block).w_full().pb(10.0),
+            });
+        }
+    }
+    if doc.marked {
+        c = c.child(
+            rich(
+                "Darker text came from your notes. The rest was added from the transcript.",
+                vec![Span::new(0, 11).color(p.secondary)],
+            )
+            .font(ui(12.0, 400.0))
+            .color(p.tertiary)
+            .wrap()
+            .pt(18.0),
+        );
+    }
+    c
+}
+
+fn own_notes(p: &Pal, notes: &str, alone: bool) -> El {
+    let lines: Vec<&str> = notes.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        let line = if alone {
+            "You didn’t take notes in this meeting. The enhanced notes were written from the transcript alone."
+        } else {
+            "No notes taken. The notes will be written from the transcript alone."
+        };
+        return text(line).font(ui(13.0, 400.0)).color(p.secondary).wrap().max_w(420.0);
+    }
+    let mut c = col().key("own-notes").w_full().max_w(READING_WIDTH).gap(2.0);
+    for line in lines {
+        c = c.child(text(line.to_string()).font(serif(16.0, 400.0).lines(1.6)).color(p.text).wrap().selectable(true));
+    }
+    c
+}
+
+/// A boxed status line with an explanation under it.
+fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String) -> El {
+    row()
+        .key(key.to_string())
+        .role("status")
+        .w_full()
+        .max_w(READING_WIDTH)
+        .gap(12.0)
+        .items_start()
+        .padding(14.0)
+        .radius(10.0)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .child(el().pt(1.0).child(lead))
+        .child(
+            col()
+                .gap(3.0)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(text(title).font(ui(13.0, MEDIUM)).color(p.text).wrap())
+                .child(text(detail).font(ui(12.0, 400.0)).color(p.secondary).wrap()),
+        )
+}
+
+fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
+    let (doing, where_to) = match (m.stage, m.downloading) {
+        (Stage::Transcribing, Some(percent)) => (
+            format!("Getting the transcription models… {percent}%"),
+            "About 880 MB, once. After this, transcription happens on this machine and nothing is uploaded.",
+        ),
+        (Stage::Transcribing, None) if s.transcribes_here => (
+            format!("Transcribing {} of audio on this machine…", length(m.minutes.max(1))),
+            "Nothing is uploaded. On a slow computer a long meeting takes a few minutes.",
+        ),
+        (Stage::Transcribing, None) => (
+            format!("Transcribing {} of audio…", length(m.minutes.max(1))),
+            "The audio goes to Soniox and is deleted there when the transcript is back.",
+        ),
+        _ => ("Writing your notes…".to_string(), "Only your notes and the transcript are sent to the notes model."),
+    };
+    status_box(p, "writing-up", Spinner::new().size(16.0).build(k), doing, where_to.to_string())
+}
+
+/// Why there are no notes yet, and that nothing recorded has been lost.
+fn unfinished(p: &Pal, m: &Meeting) -> El {
+    let (title, detail) = match (&m.problem, m.interrupted) {
+        (Some(problem), _) => {
+            ("This meeting wasn’t written up.".to_string(), format!("{problem} The recording is safe."))
+        }
+        (None, true) => (
+            "The recording stopped before the meeting ended.".to_string(),
+            "What was captured is still here and can be written up.".to_string(),
+        ),
+        (None, false) => {
+            ("This meeting hasn’t been written up yet.".to_string(), "The recording is on disk, waiting.".to_string())
+        }
+    };
+    let mut b = status_box(p, "unfinished", icon(&I::WARNING, 15.0).color(p.amber), title, detail);
+    if m.problem.as_deref().is_some_and(|problem| problem.contains("Settings")) {
+        b = b.child(
+            action_button(p, "open-settings", Some(&I::GEAR), "Settings", false, true)
+                .on_press_tx(actions::open_settings),
+        );
+    }
+    b
+}

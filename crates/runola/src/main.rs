@@ -1,0 +1,397 @@
+//! Runola: a meeting notepad that records the call and writes it up, drawn with Rune.
+//!
+//! `runola` opens the window on your library and records for real. Rune's own flags render
+//! headlessly from made-up meetings, touching nothing on disk:
+//! `runola --scene after --size 1240x820 --theme light --snap out.png` (`--list-scenes` names them).
+
+mod app;
+mod desktop;
+mod doc;
+mod engine;
+mod fixtures;
+mod ui;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use rune::{AppSpec, Chrome, TextEdit, Tx, Waker};
+
+use app::{App, Live, NotesTab, Stage};
+use engine::Engine;
+
+/// Set for headless runs (snapshots, trees, scripts), which use made-up meetings and record nothing.
+static HEADLESS: AtomicBool = AtomicBool::new(false);
+/// Set when launched by `runola --toggle` or `--start`: record as soon as the window is up.
+static START_RECORDING: AtomicBool = AtomicBool::new(false);
+
+fn setup(s: &mut App, waker: Waker) {
+    if HEADLESS.load(Ordering::Relaxed) {
+        return;
+    }
+    match Engine::open(waker).and_then(|engine| Ok((engine.meetings()?, engine))) {
+        Ok((meetings, engine)) => {
+            s.meetings = meetings;
+            s.engine = Some(engine);
+            s.transcribes_here = Engine::transcribes_here();
+            #[cfg(target_os = "linux")]
+            {
+                s.tray = desktop::Tray::start();
+            }
+            if START_RECORDING.swap(false, Ordering::Relaxed) {
+                s.start();
+            }
+        }
+        Err(e) => {
+            let why = format!("Couldn’t open your meetings: {e:#}");
+            s.unavailable = Some(why.clone());
+            s.say(why);
+        }
+    }
+}
+
+fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    s.now = clock;
+    let mut changed = false;
+    if matches!(&s.toast, Some((_, until)) if *until <= clock) {
+        s.toast = None;
+        changed = true;
+    } else if let Some((_, until)) = &s.toast {
+        tx.wake_at(*until);
+    }
+    changed |= s.refilter();
+    // The tray shows whether a recording is on.
+    #[cfg(target_os = "linux")]
+    if s.tray_recording != s.live.is_some() {
+        s.tray_recording = s.live.is_some();
+        if let Some(tray) = &s.tray {
+            tray.set_recording(s.tray_recording);
+        }
+    }
+    if !s.title.focused {
+        let before = s.selected.clone();
+        s.commit_title();
+        changed |= before != s.selected;
+    }
+    if s.engine.is_some() { changed | poll_engine(s, clock, tx) } else { changed | poll_made_up(s, clock, tx) }
+}
+
+/// The real library: read the recorder, save the notepad, and land background news.
+fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    let Some(engine) = &mut s.engine else { return false };
+    if let (Some(recording), Some(live)) = (engine.recording(), &mut s.live) {
+        (live.base, live.since, live.mic, live.system) = (recording.seconds, clock, recording.mic, recording.system);
+        live.problems = recording.problems;
+        tx.wake_after(Duration::from_millis(100));
+        changed = true;
+    }
+    if let (Some((position, playing)), Some(playback)) = (engine.playback(), &mut s.playback) {
+        changed |= playing || playback.playing;
+        (playback.position, playback.playing) = (position, playing);
+        if playing {
+            tx.wake_after(Duration::from_millis(100));
+        }
+    }
+    let updates = engine.updates();
+    let detected = engine.detect();
+    if detected.settling {
+        // A call has to stay open for a few seconds before it counts; look again then.
+        tx.wake_after(Duration::from_millis(4200));
+    }
+    if let Some(app) = detected.started.filter(|_| s.live.is_none()) {
+        desktop::notify(
+            &format!("{app} is on a call"),
+            "Record it with Runola?",
+            Some(("Record", desktop::Command::Start)),
+        );
+        s.offer = Some(app);
+        changed = true;
+    }
+    // A recording started for a call offers to stop when that call ends.
+    if s.on_call && !detected.on_call {
+        if let Some(live) = s.live.as_mut().filter(|live| live.source.is_some() && !live.call_ended) {
+            live.call_ended = true;
+            desktop::notify(
+                "The call has ended",
+                "Stop recording and write the notes?",
+                Some(("Stop", desktop::Command::Stop)),
+            );
+            changed = true;
+        }
+        s.offer = None;
+    }
+    s.on_call = detected.on_call;
+    // Typing is saved about once a second, so a crash loses almost nothing.
+    if s.live.is_some() && s.pad.text != s.pad_saved && clock.fract() < 0.12 {
+        s.save_pad();
+    }
+    for update in updates {
+        changed = true;
+        s.apply(update);
+    }
+    changed
+}
+
+/// Made-up meetings: stand-in levels, and a write-up that takes a few seconds.
+fn poll_made_up(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if let Some(live) = &mut s.live {
+        // You speak in short bursts, they in long ones.
+        let wave = |rate: f64, duty: f64| {
+            ((clock * rate).sin() > duty) as u8 as f64 * (0.45 + 0.35 * (clock * 9.0).sin().abs())
+        };
+        live.mic = (0.04 + wave(0.9, 0.55)) as f32;
+        live.system = (0.05 + wave(0.5, -0.2)) as f32;
+        tx.wake_after(Duration::from_millis(120));
+        changed = true;
+    }
+    if let Some(ends) = s.stage_ends {
+        changed |= s.advance();
+        tx.wake_at(s.stage_ends.unwrap_or(ends));
+    }
+    // Pretend playback: the position moves with the clock and stops at the end.
+    let length = s.playback.as_ref().and_then(|p| s.meeting(&p.id)).map_or(0.0, |m| m.seconds as f64);
+    if let Some(playback) = s.playback.as_mut().filter(|p| p.playing) {
+        playback.position = (playback.position + (clock - s.played_at).clamp(0.0, 0.5)).min(length);
+        playback.playing = playback.position < length;
+        tx.wake_after(Duration::from_millis(100));
+        changed = true;
+    }
+    s.played_at = clock;
+    changed
+}
+
+// MARK: Scenes
+
+fn library(s: &mut App) {
+    s.meetings = fixtures::library();
+}
+
+fn scene_home(s: &mut App) {
+    library(s);
+}
+
+fn scene_after(s: &mut App) {
+    library(s);
+    s.select("roadmap");
+}
+
+fn scene_mine(s: &mut App) {
+    scene_after(s);
+    s.tab = NotesTab::Mine;
+}
+
+fn scene_find(s: &mut App) {
+    scene_after(s);
+    s.find = TextEdit::new("discount");
+}
+
+fn scene_search(s: &mut App) {
+    library(s);
+    s.filter = TextEdit::new("discount");
+    s.refilter();
+}
+
+fn scene_playing(s: &mut App) {
+    scene_after(s);
+    s.playback = Some(app::Playback { id: "roadmap".into(), position: 760.0, playing: true });
+}
+
+fn scene_no_transcript(s: &mut App) {
+    scene_after(s);
+    s.transcript_visible = false;
+}
+
+fn scene_renaming(s: &mut App) {
+    scene_after(s);
+    s.renaming = Some((2, TextEdit::new("Jonas")));
+}
+
+fn scene_during(s: &mut App) {
+    library(s);
+    let m = s.meeting_mut("roadmap").expect("the roadmap meeting is in the library");
+    m.stage = Stage::Recording;
+    m.when = "now".into();
+    m.others.clear();
+    m.has_you = false;
+    m.transcript.clear();
+    m.doc = Default::default();
+    m.markdown.clear();
+    (m.heard_by, m.written_by) = (None, None);
+    let notes: Vec<&str> = m.notes.lines().take(4).collect();
+    s.pad = TextEdit::new(notes.join("\n"));
+    s.live = Some(Live {
+        id: "roadmap".into(),
+        base: 812.0,
+        since: 0.0,
+        mic: 0.0,
+        system: 0.0,
+        source: Some("Firefox".into()),
+        problems: Vec::new(),
+        call_ended: false,
+    });
+    s.select("roadmap");
+}
+
+fn scene_no_mic(s: &mut App) {
+    scene_during(s);
+    let live = s.live.as_mut().expect("the scene is recording");
+    live.problems = vec!["The microphone is not being recorded: no target node available".into()];
+    live.call_ended = true;
+}
+
+fn scene_working(s: &mut App) {
+    scene_during(s);
+    s.live = None;
+    let m = s.meeting_mut("roadmap").expect("the roadmap meeting is in the library");
+    m.stage = Stage::Transcribing;
+    m.notes = m.notes.lines().take(4).collect::<Vec<_>>().join("\n");
+}
+
+fn scene_interrupted(s: &mut App) {
+    library(s);
+    s.select("standup");
+}
+
+fn scene_failed(s: &mut App) {
+    library(s);
+    s.select("retro");
+}
+
+fn scene_downloading(s: &mut App) {
+    scene_working(s);
+    s.transcribes_here = true;
+    s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").downloading = Some(42);
+}
+
+fn scene_settings_local(s: &mut App) {
+    scene_settings(s);
+    s.settings.as_mut().expect("the scene opened settings").local = true;
+}
+
+fn scene_offer(s: &mut App) {
+    scene_after(s);
+    s.offer = Some("Firefox".into());
+}
+
+fn scene_settings(s: &mut App) {
+    scene_after(s);
+    s.settings = Some(app::SettingsDraft {
+        soniox_key: TextEdit::new("soniox-key-goes-here"),
+        notes_url: TextEdit::new(runola_core::notes::ZEN_BASE_URL),
+        notes_model: TextEdit::new(runola_core::notes::DEFAULT_MODEL),
+        notes_key: TextEdit::new(""),
+        local: false,
+        microphone: Some("airpods".into()),
+        microphones: fixtures::microphones(),
+        problem: None,
+    });
+}
+
+/// A named starting state for headless renders.
+type Scene = (&'static str, fn(&mut App));
+
+const SCENES: &[Scene] = &[
+    ("home", scene_home),
+    ("during", scene_during),
+    ("no-mic", scene_no_mic),
+    ("working", scene_working),
+    ("after", scene_after),
+    ("mine", scene_mine),
+    ("find", scene_find),
+    ("search", scene_search),
+    ("playing", scene_playing),
+    ("renaming", scene_renaming),
+    ("no-transcript", scene_no_transcript),
+    ("interrupted", scene_interrupted),
+    ("failed", scene_failed),
+    ("offer", scene_offer),
+    ("settings", scene_settings),
+    ("settings-local", scene_settings_local),
+    ("downloading", scene_downloading),
+];
+
+struct StderrLog;
+
+impl log::Log for StderrLog {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        eprintln!("runola: {}: {}", record.level().as_str().to_lowercase(), record.args());
+    }
+
+    fn flush(&self) {}
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("runola {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    // Warnings from the core (a meeting that couldn't be read, an upload that couldn't be
+    // deleted) go to the terminal or the journal; the window has nowhere to keep them.
+    if log::set_logger(&StderrLog).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
+    rune::set_app_id("com.zain.runola");
+    let headless =
+        args.iter().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--script" | "--list-scenes" | "--strip"));
+    HEADLESS.store(headless, Ordering::Relaxed);
+
+    // `runola --toggle` and friends talk to the Runola that is already running. That is what a
+    // compositor hotkey runs.
+    let command = args.iter().find_map(|a| desktop::Command::from_flag(a));
+    if !headless {
+        match (command, desktop::send(command.unwrap_or(desktop::Command::Show))) {
+            // Someone answered: a second window would only fight over the microphone.
+            (_, Ok(())) => return,
+            (Some(desktop::Command::Toggle | desktop::Command::Start), Err(_)) => {
+                START_RECORDING.store(true, Ordering::Relaxed)
+            }
+            (Some(command), Err(_)) => {
+                eprintln!("Runola isn't running, so there is nothing to {}.", command.name());
+                std::process::exit(1);
+            }
+            (None, Err(_)) => {}
+        }
+    }
+
+    let spec = AppSpec {
+        min_size: Some((760.0, 460.0)),
+        scenes: SCENES,
+        fonts: ui::theme::FONTS,
+        families: ui::theme::FAMILIES,
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(ui::actions::on_key),
+        ..AppSpec::new("Runola", (1240.0, 820.0), App::default, ui::view)
+    };
+    let mut app = rune::App::new(spec)
+        .chrome(Chrome { full_size_content: true, traffic_lights: Some((13.0, 13.0)), drag_regions: true })
+        .standard_menus()
+        // Closing the window mid-call must not lose the recording.
+        .on_quit(|s: &mut App, _: &mut Tx| {
+            s.save_pad();
+            s.stop();
+        });
+    if !headless {
+        // With a tray icon, or while there is work in hand, closing the window only hides it.
+        app = app.keep_running().on_close(|s: &mut App, tx: &mut Tx| {
+            if !s.outlives_its_window() {
+                tx.quit();
+            }
+        });
+        if command.is_some() {
+            // Our own flag is not one of Rune's.
+            app = app.args(Vec::new());
+        }
+        desktop::install(app.handle());
+        if let Err(e) = desktop::listen() {
+            eprintln!("warning: the hotkey commands won't work: {e}");
+        }
+    }
+    app.run();
+}

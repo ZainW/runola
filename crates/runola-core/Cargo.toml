@@ -1,0 +1,48 @@
+[package]
+name = "runola-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Capture, storage, transcription and notes for Runola. No UI."
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs = "7"
+jiff = { version = "0.2", features = ["serde"] }
+ogg = "0.9"
+toml = "1"
+ureq = { version = "3", features = ["json"] }
+log = "0.4"
+
+[features]
+default = ["local"]
+# Transcription on this machine, through transcribe.cpp.
+local = ["dep:transcribe-cpp"]
+# Use cpal instead of PipeWire on Linux. For testing the path macOS takes.
+cpal-backend = ["dep:cpal"]
+
+# macOS builds libopus from source (CMake is needed for the on-device engine anyway), so nothing
+# has to be installed first, and runs the on-device engine on the GPU through Metal.
+[target.'cfg(target_os = "macos")'.dependencies]
+opusic-sys = { version = "0.7", default-features = false, features = ["bundled"] }
+transcribe-cpp = { version = "=0.4.1", default-features = false, features = ["metal"], optional = true }
+
+# Elsewhere libopus comes from the system, and the on-device engine runs on the processor.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+opusic-sys = { version = "0.7", default-features = false }
+transcribe-cpp = { version = "=0.4.1", default-features = false, optional = true }
+
+# Everywhere but Linux, audio goes through cpal (Core Audio on macOS). On Linux it is PipeWire;
+# the `cpal-backend` feature swaps cpal in there too, which is how that code is tested.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = "0.18"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18", optional = true }
+pipewire = { version = "0.10", features = ["v0_3_49"] }
+
+[dev-dependencies]
+tempfile = "3"
+tiny_http = "0.12"
