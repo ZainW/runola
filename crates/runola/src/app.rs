@@ -152,13 +152,21 @@ impl Snippet {
     fn around(text: &str, needle: &str, who: Option<&str>) -> Option<Snippet> {
         let lower = text.to_lowercase();
         let at = lower.find(needle)?;
-        // Lowercasing can change byte lengths, so the match is located by counting characters.
-        let start = lower[..at].chars().count();
-        let length = needle.chars().count();
         let chars: Vec<char> = text.chars().collect();
+        // Lowercasing can change how many bytes a letter takes, and even how many letters it is
+        // ("İ" becomes two), so the match is located by where each character ends once lowered.
+        let mut lowered = 0;
+        let ends: Vec<usize> = chars
+            .iter()
+            .map(|c| {
+                lowered += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+                lowered
+            })
+            .collect();
+        let start = ends.partition_point(|end| *end <= at);
+        let end = (ends.partition_point(|end| *end < at + needle.len()) + 1).min(chars.len());
         // The words shown stay on the line the match is on.
         let line_start = chars[..start].iter().rposition(|c| *c == '\n').map_or(0, |newline| newline + 1);
-        let end = (start + length).min(chars.len());
         let line_end = chars[end..].iter().position(|c| *c == '\n').map_or(chars.len(), |newline| end + newline);
         let from = match start.saturating_sub(Self::LEAD) {
             cut if cut <= line_start => line_start,
@@ -232,6 +240,9 @@ pub struct SettingsDraft {
 
 pub struct App {
     pub engine: Option<Engine>,
+    /// Why there is no engine although this is not a headless run: the settings or the library
+    /// couldn't be opened. Recording is then refused, never pretended.
+    pub unavailable: Option<String>,
     /// Whether meetings are transcribed on this machine, as last read from the settings.
     pub transcribes_here: bool,
     pub meetings: Vec<Meeting>,
@@ -282,6 +293,7 @@ impl Default for App {
     fn default() -> Self {
         App {
             engine: None,
+            unavailable: None,
             transcribes_here: false,
             meetings: Vec::new(),
             selected: None,
@@ -433,6 +445,11 @@ impl App {
     pub fn start(&mut self) {
         if self.live.is_some() {
             return;
+        }
+        if let Some(why) = self.unavailable.clone() {
+            // Made-up meetings are for headless scenes. Here they would look like a recording
+            // while nothing was being recorded.
+            return self.say(why);
         }
         self.close_player();
         let source = self.offer.take();
@@ -649,16 +666,23 @@ impl App {
         if title == m.title || m.working() {
             return;
         }
+        let current = m.title.clone();
         if title.is_empty() {
-            self.title = TextEdit::new(m.title.clone());
+            self.title = TextEdit::new(current);
             return;
         }
         let renamed = match &mut self.engine {
             Some(engine) => engine.rename(&id, &title),
             None => Ok((id.clone(), title)),
         };
+        // Whatever happens, the field ends up showing the saved title. Left showing something
+        // else (a title saved without its colon, or one that couldn't be saved) it would count
+        // as an unsaved edit and be committed again on every poll.
         match renamed {
             Ok((new_id, title)) => {
+                if self.title.text.trim() != title {
+                    self.title = TextEdit::new(title.clone());
+                }
                 if let Some(m) = self.meeting_mut(&id) {
                     m.title = title;
                     m.id = new_id.clone();
@@ -672,7 +696,10 @@ impl App {
                 self.selected = Some(new_id);
                 self.filtered_for = None;
             }
-            Err(e) => self.say(format!("Couldn’t rename the meeting: {e:#}")),
+            Err(e) => {
+                self.title = TextEdit::new(current);
+                self.say(format!("Couldn’t rename the meeting: {e:#}"));
+            }
         }
     }
 
@@ -680,6 +707,10 @@ impl App {
     pub fn commit_rename(&mut self) {
         let Some((index, edit)) = self.renaming.take() else { return };
         let Some(id) = self.selected.clone() else { return };
+        if self.meeting(&id).is_some_and(Meeting::working) {
+            // The write-up saves the meeting's details as it read them, which would undo this.
+            return self.say("Names can be changed once the notes are written.");
+        }
         let name = edit.text.trim().to_string();
         if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.rename_speaker(&id, index, &name)) {
             return self.say(format!("Couldn’t save the name: {e:#}"));
@@ -815,6 +846,9 @@ mod tests {
         assert_eq!(&found.text[found.hit.0..found.hit.1], "Müller");
         assert_eq!(found.text, "…per seat für Müller, ANNUAL only");
         assert_eq!(Snippet::around("nothing here", "absent", None), None);
+        // "İ" is two characters once lowercased, which must not push the match off the end.
+        let found = Snippet::around("İşte bu İstanbul", "l", None).unwrap();
+        assert_eq!((found.text.as_str(), &found.text[found.hit.0..found.hit.1]), ("İşte bu İstanbul", "l"));
     }
 
     /// The whole real path, minus the window: record through PipeWire, stop, and let the

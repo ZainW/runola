@@ -111,13 +111,17 @@ impl Library {
         Ok(meeting)
     }
 
-    /// Every meeting, newest first. Folders that aren't meetings are skipped.
+    /// Every meeting, newest first. Folders that aren't meetings are skipped, and so is a
+    /// meeting whose `meeting.json` can't be read: one damaged folder must not hide the rest.
     pub fn meetings(&self) -> Result<Vec<Meeting>> {
         let mut meetings = Vec::new();
         for entry in fs::read_dir(&self.root).with_context(|| format!("reading {}", self.root.display()))? {
             let dir = entry?.path();
             if dir.join(META).is_file() {
-                meetings.push(Meeting::load(dir)?);
+                match Meeting::load(&dir) {
+                    Ok(meeting) => meetings.push(meeting),
+                    Err(e) => log::warn!("skipping {}: {e:#}", dir.display()),
+                }
             }
         }
         meetings.sort_by_key(|m| std::cmp::Reverse(m.meta.started_at.timestamp()));
@@ -385,6 +389,9 @@ mod tests {
         library.create("Old", at("2026-11-01T09:00:00[UTC]")).unwrap();
         library.create("New", at("2026-11-09T09:00:00[UTC]")).unwrap();
         fs::create_dir(library.root().join("not a meeting")).unwrap();
+        // A meeting whose file was damaged is left out, not a reason to show nothing at all.
+        fs::create_dir(library.root().join("damaged")).unwrap();
+        fs::write(library.root().join("damaged").join(META), "{").unwrap();
         let titles: Vec<_> = library.meetings().unwrap().into_iter().map(|m| m.meta.title).collect();
         assert_eq!(titles, ["New", "Old"]);
     }

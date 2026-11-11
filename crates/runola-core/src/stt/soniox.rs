@@ -19,6 +19,14 @@ pub const DEFAULT_MODEL: &str = "stt-async-v6";
 
 /// Soniox caps a file at 300 minutes; a transcription never takes this long.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(60 * 60);
+/// How many checks in a row may go unanswered before the transcription is given up on. Each
+/// waits twice as long as the last, which is about two minutes in all.
+const CHECKS_TO_REPEAT: u32 = 5;
+
+enum Check {
+    Answered(Status),
+    Unreachable(anyhow::Error),
+}
 /// A transcript runs to megabytes of tokens for a long meeting.
 const MAX_TRANSCRIPT_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -128,14 +136,21 @@ impl Soniox {
 
     fn wait(&self, id: &str) -> Result<()> {
         let started = Instant::now();
+        let mut failed = 0;
         loop {
-            let response = self
-                .agent
-                .get(self.url(&format!("transcriptions/{id}")))
-                .header("Authorization", self.auth())
-                .call()
-                .context("checking Soniox transcription")?;
-            let status: Status = read_json(response, "checking Soniox transcription")?;
+            let status = match self.check(id)? {
+                Check::Answered(status) => status,
+                // The transcription carries on at Soniox whether or not it can be reached, and
+                // giving up deletes it, so a check that fails in passing is made again.
+                Check::Unreachable(why) if failed < CHECKS_TO_REPEAT => {
+                    failed += 1;
+                    log::warn!("{why:#}; checking again");
+                    sleep(self.poll_every * (1 << failed));
+                    continue;
+                }
+                Check::Unreachable(why) => return Err(why),
+            };
+            failed = 0;
             match status.status.as_str() {
                 "completed" => return Ok(()),
                 // The API reference says `error`; one of its error texts says `failed`.
@@ -147,6 +162,22 @@ impl Soniox {
                 _ => sleep(self.poll_every),
             }
         }
+    }
+
+    /// Asks how a transcription is doing. Not getting an answer (the network dropped, Soniox is
+    /// busy) says nothing about the transcription itself, so it is not an error here.
+    fn check(&self, id: &str) -> Result<Check> {
+        let doing = "checking Soniox transcription";
+        let request = self.agent.get(self.url(&format!("transcriptions/{id}"))).header("Authorization", self.auth());
+        let response = match request.call() {
+            Ok(response) => response,
+            Err(e) => return Ok(Check::Unreachable(anyhow::Error::new(e).context(doing))),
+        };
+        let status = response.status();
+        if status.is_server_error() || status.as_u16() == 429 {
+            return Ok(Check::Unreachable(anyhow::anyhow!("{doing}: HTTP {status}")));
+        }
+        Ok(Check::Answered(read_json(response, doing)?))
     }
 
     fn fetch(&self, id: &str) -> Result<Vec<Token>> {
@@ -318,6 +349,7 @@ mod tests {
                         "error" => {
                             (200, json!({"id": "tr-1", "status": "error", "error_message": "Audio is corrupt."}))
                         }
+                        "busy" => (503, json!({"message": "try again"})),
                         status => (200, json!({"id": "tr-1", "status": status})),
                     },
                     "GET /v1/transcriptions/tr-1/transcript" => (
@@ -377,6 +409,23 @@ mod tests {
             request,
             json!({"model": "stt-async-v6", "file_id": "file-1", "enable_speaker_diarization": true, "language_hints": ["en"]})
         );
+    }
+
+    #[test]
+    fn a_check_that_goes_unanswered_is_made_again() {
+        let (base, _) = fake_soniox(vec!["processing", "busy", "busy", "completed"]);
+        let engine = Soniox::new("secret").base_url(base).poll_every(Duration::ZERO);
+        let got = engine.transcribe_track(audio_file().path(), false).unwrap();
+        assert_eq!(got[0].text, "Hi there.");
+    }
+
+    #[test]
+    fn soniox_staying_unreachable_is_an_error_in_the_end() {
+        let (base, seen) = fake_soniox(vec!["busy"; 6]);
+        let engine = Soniox::new("secret").base_url(base).poll_every(Duration::ZERO);
+        let error = engine.transcribe_track(audio_file().path(), false).unwrap_err();
+        assert!(format!("{error:#}").contains("503"), "{error:#}");
+        assert!(seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE /v1/files/file-1")), "still cleaned up");
     }
 
     #[test]

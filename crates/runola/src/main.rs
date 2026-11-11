@@ -41,7 +41,11 @@ fn setup(s: &mut App, waker: Waker) {
                 s.start();
             }
         }
-        Err(e) => s.say(format!("Couldn’t open your meetings: {e:#}")),
+        Err(e) => {
+            let why = format!("Couldn’t open your meetings: {e:#}");
+            s.unavailable = Some(why.clone());
+            s.say(why);
+        }
     }
 }
 
@@ -307,11 +311,30 @@ const SCENES: &[Scene] = &[
     ("downloading", scene_downloading),
 ];
 
+struct StderrLog;
+
+impl log::Log for StderrLog {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        eprintln!("runola: {}: {}", record.level().as_str().to_lowercase(), record.args());
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
         println!("runola {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    // Warnings from the core (a meeting that couldn't be read, an upload that couldn't be
+    // deleted) go to the terminal or the journal; the window has nowhere to keep them.
+    if log::set_logger(&StderrLog).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
     }
     rune::set_app_id("com.zain.runola");
     let headless =

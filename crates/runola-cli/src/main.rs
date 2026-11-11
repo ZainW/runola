@@ -9,12 +9,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use runola_core::capture::Capture;
-use runola_core::config::{Config, SttEngine};
+use runola_core::config::Config;
 use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
 use runola_core::notes::render_transcript;
 use runola_core::pipeline::{self, Step};
 use runola_core::store::{DEFAULT_TITLE, Library, Meeting, Status};
-use runola_core::stt::{self, Tracks};
 
 #[derive(Parser)]
 #[command(name = "runola-cli", version, about = "Record meetings, transcribe them and write up the notes.")]
@@ -181,18 +180,13 @@ fn transcribe(config: &Config, mut meeting: Meeting) -> Result<()> {
     if meeting.meta.status == Status::Recording {
         bail!("{} is still recording, or its recording was interrupted", meeting.id());
     }
-    let engine = match config.stt.engine {
-        SttEngine::Soniox => config.soniox()?,
-        SttEngine::Local => bail!("the local engine isn't built yet; set [stt] engine = \"soniox\""),
-    };
-    let (mic, system) = (meeting.mic_track(), meeting.system_track());
-    let tracks = Tracks {
-        mic: meeting.meta.mic.has_audio().then_some(mic.as_path()),
-        system: meeting.meta.system.has_audio().then_some(system.as_path()),
-    };
     eprintln!("Transcribing {}…", meeting.id());
     let started = Instant::now();
-    let transcript = stt::transcribe(&engine, &tracks)?;
+    let transcript = pipeline::transcribe(config, &meeting, &mut |step| {
+        if let Step::Downloading(percent) = step {
+            eprint!("\rDownloading the transcription models… {percent}% ");
+        }
+    })?;
     meeting.set_transcript(&transcript)?;
     eprintln!("{} segments in {:.0}s", transcript.segments.len(), started.elapsed().as_secs_f32());
     print!("{}", render_transcript(&meeting, &transcript));

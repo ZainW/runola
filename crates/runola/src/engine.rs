@@ -167,9 +167,10 @@ impl Engine {
     /// Stops recording, saves what is known about it, and starts writing it up.
     pub fn stop(&mut self, id: &str, notes: &str) -> Result<Stopped> {
         let (_, capture) = self.capture.take().context("nothing is being recorded")?;
+        // Stopped before anything else can fail: a capture that is only dropped keeps recording.
+        let recording = capture.stop()?;
         let mut on_disk = self.find(id)?;
         on_disk.set_notes(notes)?;
-        let recording = capture.stop()?;
         on_disk.meta.duration_ms = recording.duration.as_millis() as u64;
         on_disk.meta.mic = recording.mic;
         on_disk.meta.system = recording.system;

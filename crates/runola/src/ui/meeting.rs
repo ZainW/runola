@@ -143,7 +143,8 @@ fn people(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                     // A pen says this voice is waiting for a name.
                     c = c.child(icon(&I::PEN, 11.0).color(p.tertiary));
                 }
-                if let Some(i) = index {
+                // Not while it is being written up: that saves the meeting as it read it, names and all.
+                if let Some(i) = index.filter(|_| !m.working()) {
                     let current = m.others.get(i).cloned().unwrap_or_default();
                     c = c
                         .role("button")
@@ -167,16 +168,20 @@ fn people(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
 fn facts(s: &App, p: &Pal, m: &Meeting) -> El {
     let mut r = row().w_full().gap(6.0).flex_wrap();
     if s.is_recording(&m.id) {
-        // Say what is really being captured, not what was hoped for.
-        let no_mic = s.live.as_ref().is_some_and(|l| l.problems.iter().any(|problem| problem.contains("microphone")));
-        r = r.child(chip(
-            p,
-            Some(&I::MIC),
-            if no_mic { "System audio only" } else { "Microphone and system audio" },
-            p.secondary,
-            None,
-            false,
-        ));
+        // Say what is really being captured, not what was hoped for. Only a track that is not
+        // being recorded counts: other problems mention the microphone too, such as falling
+        // back to the default one.
+        let lost = |track: &str| {
+            let problem = format!("{track} is not being recorded");
+            s.live.as_ref().is_some_and(|l| l.problems.iter().any(|said| said.starts_with(&problem)))
+        };
+        let captured = match (lost("The microphone"), lost("System audio")) {
+            (false, false) => "Microphone and system audio",
+            (true, false) => "System audio only",
+            (false, true) => "Microphone only",
+            (true, true) => "Nothing is being recorded",
+        };
+        r = r.child(chip(p, Some(&I::MIC), captured, p.secondary, None, false));
         if let Some(source) = s.live.as_ref().and_then(|l| l.source.clone()) {
             r = r.child(chip(p, None, &format!("{source} is on a call"), p.secondary, None, false));
         }

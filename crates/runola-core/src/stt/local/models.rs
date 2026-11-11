@@ -11,6 +11,8 @@ pub struct ModelFile {
     pub name: &'static str,
     pub file: &'static str,
     pub url: &'static str,
+    /// Its size, for showing progress across both downloads before either has answered.
+    pub bytes: u64,
 }
 
 /// NVIDIA Parakeet TDT 0.6b v3: 25 European languages, with word timings. 740 MB. Q8_0 is
@@ -19,6 +21,7 @@ pub const RECOGNISER: ModelFile = ModelFile {
     name: "parakeet-tdt-0.6b-v3",
     file: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
     url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+    bytes: 739_508_576,
 };
 
 /// NVIDIA Streaming Sortformer: tells up to four speakers apart. 139 MB.
@@ -26,6 +29,7 @@ pub const DIARIZER: ModelFile = ModelFile {
     name: "diar_streaming_sortformer_4spk-v2.1",
     file: "diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf",
     url: "https://huggingface.co/handy-computer/diar_streaming_sortformer_4spk-v2.1-gguf/resolve/main/diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf",
+    bytes: 139_310_336,
 };
 
 /// Roughly what the first use downloads, for telling people before they wait.
@@ -53,14 +57,17 @@ pub fn present(dir: &Path) -> bool {
 /// bytes received and expected across everything being downloaded.
 pub fn ensure(dir: &Path, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Paths> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let missing: Vec<ModelFile> =
+        [RECOGNISER, DIARIZER].into_iter().filter(|model| !dir.join(model.file).is_file()).collect();
+    // Measured against everything there is to fetch, so the figure never falls back when the
+    // second download starts.
+    let expected: u64 = missing.iter().map(|model| model.bytes).sum();
     let mut done = 0;
-    for model in [RECOGNISER, DIARIZER] {
-        let path = dir.join(model.file);
-        if !path.is_file() {
-            done +=
-                download(model.url, &path, STALL, &mut |received, total| on_progress(done + received, done + total))
-                    .with_context(|| format!("downloading the {} model", model.name))?;
-        }
+    for model in missing {
+        done += download(model.url, &dir.join(model.file), STALL, &mut |received, _| {
+            on_progress((done + received).min(expected), expected)
+        })
+        .with_context(|| format!("downloading the {} model", model.name))?;
     }
     Ok(Paths { recogniser: dir.join(RECOGNISER.file), diarizer: dir.join(DIARIZER.file) })
 }
@@ -73,8 +80,9 @@ fn download(url: &str, path: &Path, stall: Duration, on_progress: &mut dyn FnMut
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .user_agent(concat!("runola/", env!("CARGO_PKG_VERSION")))
         .timeout_connect(Some(Duration::from_secs(20)))
-        // No overall limit: this is hundreds of megabytes. A stall still ends it.
-        .timeout_recv_body(Some(stall))
+        // No overall limit: this is hundreds of megabytes. A stall still ends it, because this
+        // clock restarts with every read (`timeout_recv_body` would time the whole download).
+        .timeout_per_read(Some(stall))
         .build()
         .into();
     let mut response = agent.get(url).call().context("connecting")?;

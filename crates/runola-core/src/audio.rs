@@ -114,6 +114,7 @@ impl<W: Write> OggOpusWriter<W> {
         tags.extend_from_slice(vendor.as_bytes());
         tags.extend_from_slice(&0u32.to_le_bytes()); // no user comments
         ogg.write_packet(tags, serial, PacketWriteEndInfo::EndPage, 0)?;
+        ogg.inner_mut().flush()?;
 
         Ok(Self {
             ogg,
@@ -163,13 +164,14 @@ impl<W: Write> OggOpusWriter<W> {
         self.encoded += FRAME as u64;
         if let Some((prev, granule)) = self.held.replace((packet, self.encoded)) {
             self.packets_on_page += 1;
-            let end = if self.packets_on_page >= PACKETS_PER_PAGE {
-                self.packets_on_page = 0;
-                PacketWriteEndInfo::EndPage
-            } else {
-                PacketWriteEndInfo::NormalPacket
-            };
+            let page_done = self.packets_on_page >= PACKETS_PER_PAGE;
+            let end = if page_done { PacketWriteEndInfo::EndPage } else { PacketWriteEndInfo::NormalPacket };
             self.ogg.write_packet(prev, self.serial, end, granule)?;
+            if page_done {
+                self.packets_on_page = 0;
+                // A buffered sink would otherwise hold the page back, and cut one in half on a crash.
+                self.ogg.inner_mut().flush()?;
+            }
         }
         Ok(())
     }
@@ -227,6 +229,15 @@ impl Drop for Decoder {
     }
 }
 
+/// The next packet, or `None` at the end of the stream. A recording cut off by a crash can end
+/// part-way through a page; every page before it is whole, so that counts as the end too.
+fn next_packet<R: Read + Seek>(reader: &mut PacketReader<R>) -> Result<Option<ogg::Packet>> {
+    match reader.read_packet() {
+        Err(ogg::OggReadError::ReadError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        other => Ok(other?),
+    }
+}
+
 /// Decodes a mono Ogg Opus stream to 48 kHz samples.
 pub fn decode_ogg_opus<R: Read + Seek>(input: R) -> Result<Vec<f32>> {
     let mut reader = PacketReader::new(input);
@@ -240,7 +251,7 @@ pub fn decode_ogg_opus<R: Read + Seek>(input: R) -> Result<Vec<f32>> {
     let mut samples = Vec::new();
     let mut frame = vec![0f32; MAX_FRAME];
     let mut last_granule = 0;
-    while let Some(packet) = reader.read_packet()? {
+    while let Some(packet) = next_packet(&mut reader)? {
         let n = decoder.decode(&packet.data, &mut frame)?;
         samples.extend_from_slice(&frame[..n]);
         last_granule = packet.absgp_page();
@@ -386,7 +397,7 @@ impl TrackReader {
         // Positions in the stream count the pre-skip samples too.
         let target = sample + pre_skip;
         let mut at = 0u64;
-        while let Some(packet) = self.reader.read_packet()? {
+        while let Some(packet) = next_packet(&mut self.reader)? {
             let length = unsafe {
                 sys::opus_packet_get_nb_samples(packet.data.as_ptr(), packet.data.len() as i32, SAMPLE_RATE as i32)
             };
@@ -415,7 +426,7 @@ impl TrackReader {
     /// Fills `out` with the next samples. Returns fewer than asked only at the end of the track.
     pub fn read(&mut self, out: &mut [f32]) -> Result<usize> {
         while self.ready.len() < out.len() {
-            let Some(packet) = self.reader.read_packet()? else { break };
+            let Some(packet) = next_packet(&mut self.reader)? else { break };
             self.decode(&packet.data)?;
         }
         let n = out.len().min(self.ready.len());
@@ -450,6 +461,17 @@ mod tests {
         for len in [1, 959, 960, 961, 48_000, 48_000 + 317] {
             assert_eq!(roundtrip(&tone(len), 1024).len(), len, "length {len}");
         }
+    }
+
+    #[test]
+    fn a_recording_cut_off_mid_page_keeps_every_page_before_it() {
+        let mut writer = OggOpusWriter::new(Cursor::new(Vec::new()), 32_000).unwrap();
+        writer.push(&tone(3 * 48_000)).unwrap();
+        // As a crash leaves it: never finished, and the last page only partly on disk.
+        let mut bytes = writer.ogg.into_inner().into_inner();
+        bytes.truncate(bytes.len() - 100);
+        let audio = decode_ogg_opus(Cursor::new(bytes)).unwrap();
+        assert!((40_000..3 * 48_000).contains(&audio.len()), "the first second survives: {}", audio.len());
     }
 
     #[test]

@@ -139,10 +139,9 @@ impl Capture {
 /// A crash or power cut leaves the tracks on disk (they are flushed every second) but
 /// nothing recorded about them. A track that is missing or unreadable counts as silent.
 pub fn recover(dir: &Path) -> Result<Recording> {
-    let read = |name: &str| crate::audio::read_ogg_opus(&dir.join(name));
-    let (mic, system) = (read(MIC_TRACK), read(SYSTEM_TRACK));
     let mut problems = Vec::new();
-    let mut measure = |track: Result<Vec<f32>>, what: &str| match track {
+    // One track at a time: an hour of audio is hundreds of megabytes once decoded.
+    let mut measure = |name: &str, what: &str| match crate::audio::read_ogg_opus(&dir.join(name)) {
         Ok(samples) => {
             (samples.len(), TrackStats { peak: samples.iter().fold(0.0f32, |max, s| max.max(s.abs())).min(1.0) })
         }
@@ -151,8 +150,8 @@ pub fn recover(dir: &Path) -> Result<Recording> {
             (0, TrackStats::default())
         }
     };
-    let (mic_len, mic) = measure(mic, "The microphone track");
-    let (system_len, system) = measure(system, "The system audio track");
+    let (mic_len, mic) = measure(MIC_TRACK, "The microphone track");
+    let (system_len, system) = measure(SYSTEM_TRACK, "The system audio track");
     let duration = Duration::from_secs_f64(mic_len.max(system_len) as f64 / SAMPLE_RATE as f64);
     Ok(Recording { duration, mic, system, problems })
 }

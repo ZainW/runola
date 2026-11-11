@@ -29,18 +29,7 @@ pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(
         meeting.save()?;
     }
     if meeting.transcript()?.is_none() {
-        let (mic, system) = (meeting.mic_track(), meeting.system_track());
-        let tracks = Tracks {
-            mic: meeting.meta.mic.has_audio().then_some(mic.as_path()),
-            system: meeting.meta.system.has_audio().then_some(system.as_path()),
-        };
-        let transcript = match config.stt.engine {
-            SttEngine::Soniox => {
-                on_step(Step::Transcribing);
-                stt::transcribe(&config.soniox()?, &tracks)?
-            }
-            SttEngine::Local => transcribe_here(&tracks, on_step)?,
-        };
+        let transcript = transcribe(config, meeting, on_step)?;
         meeting.set_transcript(&transcript)?;
     }
     if meeting.enhanced()?.is_none() {
@@ -50,6 +39,23 @@ pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(
         meeting.set_enhanced(&notes, writer.model())?;
     }
     Ok(())
+}
+
+/// Transcribes a recorded meeting with the engine the settings choose, leaving out a track
+/// that stayed silent. Nothing is saved.
+pub fn transcribe(config: &Config, meeting: &Meeting, on_step: &mut dyn FnMut(Step)) -> Result<stt::Transcript> {
+    let (mic, system) = (meeting.mic_track(), meeting.system_track());
+    let tracks = Tracks {
+        mic: meeting.meta.mic.has_audio().then_some(mic.as_path()),
+        system: meeting.meta.system.has_audio().then_some(system.as_path()),
+    };
+    match config.stt.engine {
+        SttEngine::Soniox => {
+            on_step(Step::Transcribing);
+            stt::transcribe(&config.soniox()?, &tracks)
+        }
+        SttEngine::Local => transcribe_here(&tracks, on_step),
+    }
 }
 
 /// Transcribes on this machine, fetching the models first if this is the first time.
