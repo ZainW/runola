@@ -1,0 +1,90 @@
+//! Runola's icons: small SVG bodies on a 16 pt grid with round 1.3 to 1.4 pt strokes, the same
+//! hand as Mrow's (several are Mrow's), so they rasterise into Rune's glyph atlas everywhere.
+
+use rune::Icon;
+
+macro_rules! icon {
+    ($name:ident, $id:literal, $body:literal) => {
+        pub static $name: Icon = Icon { name: concat!("runola-", $id), view: 16.0, body: $body };
+    };
+}
+
+icon!(
+    SIDEBAR,
+    "sidebar",
+    r#"<rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M6 3v10" stroke="currentColor" stroke-width="1.3"/><path d="M3.6 5.4h1M3.6 7.2h1" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>"#
+);
+icon!(
+    SEARCH,
+    "search",
+    r#"<circle cx="7" cy="7" r="4.3" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M10.2 10.2L13.5 13.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#
+);
+icon!(
+    CLOSE,
+    "close",
+    r#"<path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#
+);
+icon!(DISC, "disc", r#"<circle cx="8" cy="8" r="6.2" fill="currentColor"/>"#);
+icon!(
+    SMALL_X,
+    "small-x",
+    r#"<path d="M6 6l4 4M10 6l-4 4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#
+);
+icon!(
+    GEAR,
+    "gear",
+    r#"<circle cx="8" cy="8" r="2.1" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 1.8l1 1.6 1.8-.4.5 1.8 1.8.5-.4 1.8 1.6 1-1.6 1 .4 1.8-1.8.5-.5 1.8-1.8-.4-1 1.6-1-1.6-1.8.4-.5-1.8-1.8-.5.4-1.8-1.6-1 1.6-1-.4-1.8 1.8-.5.5-1.8 1.8.4z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#
+);
+icon!(
+    APPEARANCE,
+    "appearance",
+    r#"<circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 2.4a5.6 5.6 0 0 0 0 11.2z" fill="currentColor"/>"#
+);
+icon!(
+    FILTER,
+    "filter",
+    r#"<path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#
+);
+icon!(
+    COPY,
+    "copy",
+    r#"<rect x="5.2" y="5.2" width="8.3" height="8.3" rx="1.8" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M10.6 3.4c-.2-.6-.8-.9-1.4-.9H4c-.8 0-1.5.7-1.5 1.5v5.2c0 .7.4 1.2.9 1.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#
+);
+icon!(
+    WARNING,
+    "warning",
+    r#"<path d="M8 2.6l5.8 10.2H2.2z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M8 6.6v3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="11.3" r=".8" fill="currentColor"/>"#
+);
+icon!(
+    FOLDER,
+    "folder",
+    r#"<path d="M2.4 4.4c0-.7.6-1.2 1.2-1.2h2.8l1.4 1.5h4.6c.7 0 1.2.5 1.2 1.2v5.9c0 .7-.5 1.2-1.2 1.2H3.6c-.7 0-1.2-.5-1.2-1.2z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#
+);
+// The transcript: lines of speech, each led by who said it.
+icon!(
+    TRANSCRIPT,
+    "transcript",
+    r#"<circle cx="3.6" cy="4.6" r="1.1" fill="currentColor"/><circle cx="3.6" cy="8" r="1.1" fill="currentColor"/><circle cx="3.6" cy="11.4" r="1.1" fill="currentColor"/><path d="M6.6 4.6h7M6.6 8h5M6.6 11.4h6.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#
+);
+icon!(STOP, "stop", r#"<rect x="4" y="4" width="8" height="8" rx="1.8" fill="currentColor"/>"#);
+icon!(
+    MIC,
+    "mic",
+    r#"<rect x="6" y="2.2" width="4" height="7" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M3.8 7.6a4.2 4.2 0 0 0 8.4 0M8 11.8v2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#
+);
+icon!(
+    CLOCK,
+    "clock",
+    r#"<circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 4.9V8l2.1 1.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);
+// A pen on a line: notes you write yourself.
+icon!(
+    PEN,
+    "pen",
+    r#"<path d="M3 13l.7-3 6.6-6.6a1.4 1.4 0 0 1 2 0l.3.3a1.4 1.4 0 0 1 0 2L6 12.3z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M9.3 4.4l2.3 2.3" stroke="currentColor" stroke-width="1.3"/>"#
+);
+icon!(
+    PLUS,
+    "plus",
+    r#"<path d="M8 3.4v9.2M3.4 8h9.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#
+);

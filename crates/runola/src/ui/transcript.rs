@@ -1,0 +1,224 @@
+//! The transcript, on its own card beside the meeting: who said what, and when. While the call
+//! is still on, the same card shows that Runola is listening.
+
+use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::{Kit, Spinner, TextInput};
+
+use crate::app::{App, Meeting, Stage, Turn, Voice};
+use crate::ui::actions;
+use crate::ui::components::{ChromeButton, clock, level_bar, message, rule, voice_disc};
+use crate::ui::icons as I;
+use crate::ui::theme::LineHeight as _;
+use crate::ui::theme::{CARD_RADIUS, MEDIUM, Pal, SEMIBOLD, mono, ui};
+
+pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
+    let needle = s.find.text.trim().to_lowercase();
+    let turns: Vec<&Turn> = m
+        .transcript
+        .iter()
+        .filter(|t| {
+            needle.is_empty()
+                || t.text.to_lowercase().contains(&needle)
+                || m.voice_name(t.voice).to_lowercase().contains(&needle)
+        })
+        .collect();
+    let count = match (m.transcript.len(), needle.is_empty()) {
+        (0, _) => String::new(),
+        (n, true) => format!("{n} turns"),
+        (n, false) => format!("{} of {n}", turns.len()),
+    };
+    let head = row()
+        .key("transcript-head")
+        .w_full()
+        .h(44.0)
+        .pl(16.0)
+        .pr(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(&I::TRANSCRIPT, 14.0).color(p.accent))
+        .child(text("Transcript").font(ui(13.0, SEMIBOLD)).color(p.text).single_line())
+        .child(text(count).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
+        .child(el().grow(1.0))
+        .child(
+            ChromeButton::new("transcript-close", "Hide Transcript")
+                .icon(&I::CLOSE, 13.0)
+                .build(p)
+                .on_press_tx(actions::toggle_transcript),
+        );
+    let body = match m.stage {
+        Stage::Recording => listening(s, p),
+        Stage::Transcribing | Stage::Writing => waiting(p, k, m),
+        _ if m.transcript.is_empty() => el().w_full().grow(1.0).center().child(message(
+            p,
+            Some(&I::TRANSCRIPT),
+            &["There is no transcript for this meeting."],
+        )),
+        _ if turns.is_empty() => el().w_full().grow(1.0).center().child(message(
+            p,
+            None,
+            &[&format!("Nothing in the transcript matches “{}”", s.find.text.trim())],
+        )),
+        _ => {
+            let mut rows = col().key("turns").w_full().px(16.0).pt(14.0).pb(16.0).gap(16.0);
+            for t in turns {
+                rows = rows.child(turn(p, m, t));
+            }
+            col()
+                .key(format!("transcript-scroll-{}", m.id))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(rows)
+                .scroll(ScrollSpec { stick_bottom: false })
+        }
+    };
+    let mut card = col()
+        .key("transcript")
+        .instant_changes()
+        .w(s.transcript_width)
+        .h_full()
+        .min_h(0.0)
+        .radius(CARD_RADIUS)
+        .fill(p.paper)
+        .border(1.0, p.line)
+        .clip_rounded(CARD_RADIUS)
+        .child(head)
+        .child(rule(p))
+        .child(body);
+    if !m.transcript.is_empty() {
+        card = card.child(find_box(s, p, k));
+    }
+    card
+}
+
+fn turn(p: &Pal, m: &Meeting, t: &Turn) -> El {
+    let index = match t.voice {
+        Voice::You => None,
+        Voice::Other(i) => Some(i),
+    };
+    let named = m.is_named(t.voice);
+    let who = row()
+        .gap(7.0)
+        .center_y()
+        .child(voice_disc(p, &m.voice_initials(t.voice), p.voice(index), 20.0))
+        .child(
+            text(m.voice_name(t.voice))
+                .font(ui(12.5, if named { SEMIBOLD } else { MEDIUM }))
+                .color(if named { p.text } else { p.secondary })
+                .single_line()
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(text(clock(t.at)).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+    col()
+        .key(format!("turn-{}", t.at))
+        .w_full()
+        .gap(4.0)
+        .child(who)
+        .child(text(t.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.text).wrap().selectable(true).pl(27.0))
+}
+
+/// The call is still on: the clock, and proof that both sides are being heard.
+fn listening(s: &App, p: &Pal) -> El {
+    let live = s.live.as_ref();
+    let (mic, system) = live.map_or((0.0, 0.0), |l| (l.mic, l.system));
+    let bars_width = s.transcript_width - 2.0 * 24.0 - 56.0;
+    let meter = |label: &str, key: &str, level: f32| {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(text(label.to_string()).font(ui(12.0, MEDIUM)).color(p.secondary).w(48.0))
+            .child(level_bar(p, key, level, bars_width))
+    };
+    let mut c = col()
+        .key("listening")
+        .w_full()
+        .grow(1.0)
+        .padding(24.0)
+        .gap(18.0)
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    row()
+                        .gap(7.0)
+                        .center_y()
+                        .child(el().size(7.0, 7.0).radius(3.5).fill(p.red))
+                        .child(text("Recording").font(ui(12.0, SEMIBOLD)).color(p.red).single_line()),
+                )
+                .child(
+                    text(clock(s.elapsed()))
+                        .font(ui(34.0, SEMIBOLD).features("'tnum' 1").tracking(-0.6))
+                        .color(p.text)
+                        .single_line(),
+                ),
+        )
+        .child(col().gap(10.0).child(meter("You", "mic", mic)).child(meter("Others", "system", system)))
+        .child(
+            text("The transcript appears here when the call ends. Until then, nothing leaves this machine.")
+                .font(ui(12.5, 400.0).lines(1.5))
+                .color(p.secondary)
+                .wrap(),
+        );
+    if let Some(source) = live.and_then(|l| l.source.clone()) {
+        c = c.child(
+            text(format!("Started because {source} opened the microphone."))
+                .font(ui(12.0, 400.0))
+                .color(p.tertiary)
+                .wrap(),
+        );
+    }
+    c
+}
+
+fn waiting(p: &Pal, k: &Kit, m: &Meeting) -> El {
+    let (line, detail) = if m.stage == Stage::Transcribing {
+        ("Transcribing…", "Usually under a minute.")
+    } else {
+        ("The transcript is back.", "Writing your notes…")
+    };
+    col()
+        .key("waiting")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(6.0)
+        .child(el().pb(6.0).child(Spinner::new().size(16.0).build(k)))
+        .child(text(line).font(ui(12.5, MEDIUM)).color(p.text).single_line())
+        .child(text(detail).font(ui(12.5, 400.0)).color(p.secondary).single_line())
+}
+
+fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
+    let input = TextInput::new(&s.find)
+        .plain()
+        .width(None)
+        .height(30.0)
+        .text_style(ui(13.0, 400.0))
+        .placeholder("Find in transcript")
+        .on_edit(|s: &mut App| &mut s.find)
+        .on_key(|s: &mut App, ev: &rune::KeyEvent, _: &mut Tx| match ev.key {
+            rune::Key::Escape => {
+                s.find.clear();
+                true
+            }
+            _ => false,
+        })
+        .build(k);
+    el().w_full().padding(12.0).child(
+        row()
+            .key("find")
+            .w_full()
+            .h(38.0)
+            .pl(12.0)
+            .pr(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(10.0)
+            .fill(p.elevated)
+            .border(1.0, p.line)
+            .child(icon(&I::SEARCH, 12.0).color(p.tertiary))
+            .child(input.grow(1.0).shrink().min_w(0.0)),
+    )
+}

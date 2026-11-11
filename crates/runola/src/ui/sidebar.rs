@@ -1,0 +1,301 @@
+//! The library: start a meeting, filter, and the meetings grouped by day.
+
+use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::{Kit, TextInput};
+
+use crate::app::{App, Meeting, Stage};
+use crate::ui::actions;
+use crate::ui::components::{Chrome, ChromeButton, clock, keys, length, level_bar, message};
+use crate::ui::icons as I;
+use crate::ui::theme::LineHeight as _;
+use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, ui};
+
+pub fn sidebar(s: &App, p: &Pal, k: &Kit, dark: bool) -> El {
+    let mut c = col().key("sidebar").w(s.sidebar_width).h_full().min_h(0.0).fill(p.chrome);
+    c = c.child(el().px(8.0).pt(2.0).pb(6.0).child(if s.live.is_some() { recording(s, p) } else { new_meeting(p) }));
+    c = c.child(row().key("filter-row").pl(10.0).pr(10.0).pt(4.0).center_y().child(filter_box(s, p, k)));
+    c = c.child(list(s, p));
+    c.child(footer(p, dark))
+}
+
+/// The one thing to do from here: start recording.
+fn new_meeting(p: &Pal) -> El {
+    row()
+        .key("new-meeting")
+        .w_full()
+        .role("button")
+        .label("New meeting")
+        .h(38.0)
+        .px(10.0)
+        .gap(9.0)
+        .center_y()
+        .radius(8.0)
+        .hover(p.hover)
+        .press(p.hover)
+        .help(format!("Start recording  {}", keys("⌘N")))
+        .child(el().size(20.0, 20.0).radius(10.0).fill(p.accent).center().child(icon(&I::PLUS, 11.0).color(p.paper)))
+        .child(text("New meeting").font(ui(13.0, SEMIBOLD)).color(p.text).single_line())
+        .child(el().grow(1.0))
+        .child(text(keys("⌘N")).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
+        .on_press_tx(actions::new_meeting)
+}
+
+/// What is being recorded, wherever you are in the library.
+fn recording(s: &App, p: &Pal) -> El {
+    let live = s.live.as_ref();
+    let (mic, system) = live.map_or((0.0, 0.0), |l| (l.mic, l.system));
+    let id = live.map(|l| l.id.clone()).unwrap_or_default();
+    let stop = el()
+        .key("stop-small")
+        .role("button")
+        .label("Stop recording")
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .hover(p.hover)
+        .press(p.hover)
+        .help("Stop recording")
+        .child(icon(&I::STOP, 12.0).color(p.red))
+        .on_press_tx(actions::stop);
+    row()
+        .key("recording")
+        .w_full()
+        .role("button")
+        .label("Recording")
+        .h(38.0)
+        .pl(10.0)
+        .pr(7.0)
+        .gap(9.0)
+        .center_y()
+        .radius(8.0)
+        .fill(p.hover)
+        .help("Show the meeting being recorded")
+        .child(el().size(20.0, 20.0).center().child(el().key("pulse").size(8.0, 8.0).radius(4.0).fill(p.red)))
+        .child(
+            col()
+                .gap(3.0)
+                .child(
+                    text(clock(s.elapsed())).font(ui(13.0, SEMIBOLD).features("'tnum' 1")).color(p.text).single_line(),
+                )
+                .child(
+                    row().gap(4.0).child(level_bar(p, "mic", mic, 34.0)).child(level_bar(p, "system", system, 34.0)),
+                ),
+        )
+        .child(el().grow(1.0))
+        .child(stop)
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            tx.instant();
+            s.select(&id);
+        })
+}
+
+fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
+    let input = TextInput::new(&s.filter)
+        .plain()
+        .width(None)
+        .height(28.0)
+        .text_style(ui(12.5, 400.0))
+        .placeholder("Filter meetings")
+        .on_edit(|s: &mut App| &mut s.filter)
+        .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
+            rune::Key::Escape => {
+                s.filter.clear();
+                tx.focus("library", false);
+                true
+            }
+            rune::Key::Down => {
+                actions::select_offset(s, 1);
+                tx.focus("library", false);
+                true
+            }
+            _ => false,
+        })
+        .on_submit(|_: &mut App, tx: &mut Tx| tx.focus("library", false))
+        .build(k);
+    let mut b = row()
+        .key("filter")
+        .h(28.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .pl(9.0)
+        .pr(4.0)
+        .gap(3.0)
+        .center_y()
+        .radius(7.0)
+        .fill(p.hover)
+        .child(icon(&I::FILTER, 12.0).color(p.tertiary))
+        .child(input.grow(1.0).shrink().min_w(0.0));
+    if !s.filter.text.is_empty() {
+        b = b.child(
+            el().key("clear")
+                .role("button")
+                .label("Clear the filter")
+                .size(20.0, 28.0)
+                .center()
+                .help("Clear the filter")
+                .child(icon(&I::SMALL_X, 12.0).color(p.tertiary))
+                .on_press(|s: &mut App| s.filter.clear()),
+        );
+    }
+    b
+}
+
+fn list(s: &App, p: &Pal) -> El {
+    let meetings = s.visible();
+    if meetings.is_empty() {
+        let line = if s.filter.text.trim().is_empty() {
+            "No meetings yet. Start one, or join a call and Runola will offer to record it.".to_string()
+        } else {
+            format!("Nothing matches “{}”", s.filter.text.trim())
+        };
+        return el().key("library").grow(1.0).min_h(0.0).w_full().center().focusable(true).child(message(
+            p,
+            None,
+            &[&line],
+        ));
+    }
+    let mut rows = col().key("rows").w_full().pb(8.0);
+    let mut day = "";
+    for m in meetings {
+        if m.day != day {
+            day = m.day;
+            rows = rows.child(section_header(p, day));
+        }
+        rows = rows.child(library_row(s, p, m));
+    }
+    col()
+        .key("library")
+        // Filtering and new meetings change the list in place, without rows growing or fading.
+        .instant_changes()
+        .role("list")
+        .label("Meetings")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .focusable(true)
+        .no_focus_ring()
+        .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+                return false;
+            }
+            match &ev.key {
+                rune::Key::Up => actions::select_offset(s, -1),
+                rune::Key::Down => actions::select_offset(s, 1),
+                rune::Key::Text(t) if t == "k" => actions::select_offset(s, -1),
+                rune::Key::Text(t) if t == "j" => actions::select_offset(s, 1),
+                _ => return false,
+            }
+            if let Some(id) = &s.selected {
+                tx.scroll_into_view(format!("rows/{id}"));
+            }
+            true
+        })
+        .child(rows)
+        .scroll(ScrollSpec { stick_bottom: false })
+}
+
+fn section_header(p: &Pal, title: &str) -> El {
+    el().key(format!("h-{title}"))
+        .w_full()
+        .px(18.0)
+        .pt(14.0)
+        .pb(4.0)
+        .child(text(title.to_string()).font(ui(11.5, MEDIUM)).color(p.tertiary).single_line())
+}
+
+fn library_row(s: &App, p: &Pal, m: &Meeting) -> El {
+    let selected = s.selected.as_deref() == Some(m.id.as_str());
+    let live = s.is_recording(&m.id);
+    let title_row = row()
+        .gap(6.0)
+        .items_start()
+        .child(
+            text(m.title.clone())
+                .font(ui(13.0, MEDIUM).lines(1.3))
+                .color(p.text)
+                .wrap()
+                .max_lines(2)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(m.when.clone()).font(ui(11.0, MEDIUM).features("'tnum' 1")).color(p.tertiary).single_line().pt(1.5),
+        );
+    let length_text = if live { clock(s.elapsed()) } else { length(m.minutes) };
+    let mut meta =
+        row().gap(6.0).center_y().child(text(length_text).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+    let (note, tint) = match m.stage {
+        Stage::Recording => ("Recording", p.red),
+        Stage::Transcribing => ("Transcribing…", p.secondary),
+        Stage::Writing => ("Writing notes…", p.secondary),
+        Stage::Unfinished if m.interrupted => ("Recording interrupted", p.amber),
+        Stage::Unfinished => ("Not written up", p.amber),
+        Stage::Done => ("", p.secondary),
+    };
+    let people = match m.voices().len() {
+        0 | 1 => String::new(),
+        2 if m.has_you && m.is_named(crate::app::Voice::Other(0)) => m.voice_name(crate::app::Voice::Other(0)),
+        n => format!("{n} people"),
+    };
+    let detail = if note.is_empty() { people } else { note.to_string() };
+    if !detail.is_empty() {
+        meta = meta
+            .child(text("·").font(ui(11.5, 400.0)).color(p.tertiary))
+            .child(text(detail).font(ui(11.5, 400.0)).color(tint).single_line().truncate().shrink().min_w(0.0));
+    }
+    meta = meta.child(el().grow(1.0).min_w(4.0));
+    if m.stage == Stage::Unfinished {
+        let why = if m.interrupted {
+            "The recording stopped early. What was captured is kept."
+        } else {
+            "The recording is safe, but it has no notes yet."
+        };
+        meta = meta.child(icon(&I::WARNING, 11.0).color(p.amber).help(why));
+    }
+    let body = col().gap(4.0).grow(1.0).shrink().min_w(0.0).child(title_row).child(meta);
+    // The dot marks notes you haven't read, or the meeting on air.
+    let dot_color = if live {
+        p.red
+    } else if m.unread {
+        p.accent
+    } else {
+        p.accent.alpha(0.0)
+    };
+    let dot = el().size(6.0, 6.0).mt(6.0).radius(3.0).fill(dot_color);
+    let card =
+        row().key("card").w_full().items_start().gap(8.0).pl(10.0).pr(12.0).py(8.0).radius(7.0).child(dot).child(body);
+    let card = if selected { card.fill(p.selected) } else { card.hover(p.hover) };
+    let id = m.id.clone();
+    el().key(m.id.clone()).role("listitem").label(m.title.clone()).w_full().px(8.0).pb(1.0).child(card).on_press_tx(
+        move |s: &mut App, tx: &mut Tx| {
+            tx.instant();
+            s.select(&id);
+            tx.focus("library", false);
+        },
+    )
+}
+
+fn footer(p: &Pal, dark: bool) -> El {
+    row()
+        .key("footer")
+        .padding(8.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            ChromeButton::new("settings", "Settings")
+                .icon(&I::GEAR, 13.0)
+                .style(Chrome::Text)
+                .hint(keys("⌘,"))
+                .build(p)
+                .on_press_tx(actions::open_settings),
+        )
+        .child(el().grow(1.0))
+        .child(
+            ChromeButton::new("appearance", "Switch Appearance")
+                .icon(&I::APPEARANCE, 14.0)
+                .build(p)
+                .on_press(move |s: &mut App| s.dark = Some(!dark)),
+        )
+}

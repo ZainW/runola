@@ -1,0 +1,136 @@
+//! Made-up meetings for headless scenes, where nothing real is recorded or read from disk.
+//! Names are long, short, missing and accented on purpose.
+
+use crate::app::{Meeting, Stage, Turn, Voice};
+use crate::doc;
+
+const TITLE: &str = "Q1 roadmap review and pricing follow-up with Priya, Marcus and the Hamburg team";
+
+const NOTES: &str = "pricing — $12/seat? annual only\npriya → finance, thursday\nhamburg: SSO before pilot!! (SAML)\ndiscount for pilot — NO for now\nlaunch → dec 9";
+
+/// What the notes model would write: your own words in bold.
+const ENHANCED: &str = "\
+## Pricing
+- **$12 per seat, annual only** at launch. Monthly billing comes later if churn looks fine.
+- **Priya checks with finance by Thursday** that the margin holds once SSO support costs are added.
+
+## Hamburg pilot
+- **SSO before the pilot (SAML)** is a hard requirement. Hamburg’s security team will block the pilot without it.
+- **No pilot discount for now.** A discounted 20-seat start was asked for; revisit after the pilot numbers.
+
+## Launch date
+- **Launch moves to 9 December** from the 2nd, to fit SAML and a staging dry run of the migration script.
+
+## Action items
+- Priya: confirm the $12 margin with finance by Thursday
+- Marcus: dry-run the migration script on staging
+- You: send Hamburg the SSO timeline tomorrow
+";
+
+fn turn(at: u32, voice: Voice, text: &str) -> Turn {
+    Turn { at, voice, text: text.to_string() }
+}
+
+fn others() -> Vec<String> {
+    ["Priya Raman", "Marcus Feld", "", "Aleksandra Wiśniewska-Okonkwo"].map(str::to_string).to_vec()
+}
+
+fn transcript() -> Vec<Turn> {
+    use Voice::{Other, You};
+    vec![
+        turn(42, Other(0), "Okay, let’s start with pricing, because Hamburg is waiting on a number from us."),
+        turn(65, You, "Where did we land after the finance review?"),
+        turn(
+            72,
+            Other(0),
+            "Twelve dollars per seat per month, annual billing only at launch. Monthly comes later if churn looks fine.",
+        ),
+        turn(
+            150,
+            Other(1),
+            "Twelve works for me. I’d want finance to confirm the margin holds once we add SSO support costs.",
+        ),
+        turn(171, Other(0), "I’ll get that confirmed by Thursday."),
+        turn(
+            708,
+            Other(3),
+            "From the Hamburg side, SSO is not optional. Our security team will block the pilot without SAML.",
+        ),
+        turn(740, You, "Understood. If we commit to SAML before the pilot, what does that do to the launch date?"),
+        turn(754, Other(1), "It pushes us about a week. The migration script also needs a dry run on staging first."),
+        turn(782, Other(2), "Could the pilot start with twenty seats at a discount while SSO is being finished?"),
+        turn(795, Other(0), "We can’t agree to a discount today. Let’s revisit after the pilot numbers."),
+        turn(1900, Other(1), "So the new date is the ninth of December instead of the second."),
+        turn(1925, You, "Ninth works. I’ll send Hamburg the SSO timeline tomorrow."),
+        turn(2772, Other(3), "Thank you. We will prepare the pilot group on our side."),
+    ]
+}
+
+fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, stage: Stage) -> Meeting {
+    Meeting {
+        id: id.to_string(),
+        title: title.to_string(),
+        day,
+        when: when.to_string(),
+        date: format!("{day} · {when}"),
+        minutes,
+        stage,
+        interrupted: false,
+        others: Vec::new(),
+        has_you: false,
+        notes: String::new(),
+        doc: doc::Doc::default(),
+        markdown: String::new(),
+        transcript: Vec::new(),
+        heard_by: None,
+        written_by: None,
+        unread: false,
+        problem: None,
+        dir: None,
+        loaded: true,
+    }
+}
+
+/// A meeting that has just started.
+pub fn blank(id: String) -> Meeting {
+    brief(&id, "Untitled meeting", "Today", "now", 0, Stage::Recording)
+}
+
+/// Fills a meeting that has just been written up, standing in for the real engines.
+pub fn write_up(m: &mut Meeting) {
+    m.others = others();
+    m.has_you = true;
+    m.transcript = transcript();
+    m.markdown = ENHANCED.to_string();
+    m.doc = doc::parse(ENHANCED);
+    m.heard_by = Some("Soniox".into());
+    m.written_by = Some("glm-5.3".into());
+}
+
+/// The roadmap meeting, written up.
+pub fn roadmap() -> Meeting {
+    let mut m = brief("roadmap", TITLE, "Today", "14:00", 47, Stage::Done);
+    m.date = "Tue 10 Nov · 14:00".into();
+    m.notes = NOTES.to_string();
+    write_up(&mut m);
+    m
+}
+
+pub fn library() -> Vec<Meeting> {
+    let mut dana = brief("dana", "1:1 Dana", "Today", "11:30", 26, Stage::Done);
+    dana.unread = true;
+    let mut standup = brief("standup", "Standup", "This week", "Wed", 11, Stage::Unfinished);
+    standup.interrupted = true;
+    let mut retro = brief("retro", "Retro: checkout incident", "This week", "Tue", 38, Stage::Unfinished);
+    retro.problem = Some("Soniox needs an API key. Add one in Settings, or set SONIOX_API_KEY.".into());
+    vec![
+        roadmap(),
+        dana,
+        brief("crit", "Design crit: onboarding empty states", "Yesterday", "16:00", 52, Stage::Done),
+        brief("untitled", "Untitled meeting", "Yesterday", "09:12", 3, Stage::Done),
+        brief("kickoff", "Hamburg pilot kickoff", "This week", "Thu", 64, Stage::Done),
+        brief("interview", "Interview: staff engineer (loop 2 of 4)", "This week", "Wed", 58, Stage::Done),
+        standup,
+        retro,
+    ]
+}

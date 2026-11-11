@@ -1,0 +1,585 @@
+//! The window's state: the meetings, which one is open, and what is being recorded.
+//!
+//! With an [`Engine`] the meetings are the real library and recording is real. Without one
+//! (headless scenes) the same state runs on made-up meetings and a stand-in for the engines.
+
+use std::path::PathBuf;
+
+use rune::TextEdit;
+
+use crate::doc::Doc;
+use runola_core::pipeline::Step;
+
+use crate::engine::{Engine, Update};
+
+/// Who said a line: you (the microphone), or one of the voices on the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Voice {
+    You,
+    Other(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct Turn {
+    /// Seconds into the meeting.
+    pub at: u32,
+    pub voice: Voice,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Recording,
+    /// Audio is being turned into a transcript.
+    Transcribing,
+    /// The transcript is being turned into notes.
+    Writing,
+    Done,
+    /// There is audio but no notes yet, and nothing is working on it: the recording was cut
+    /// short, or writing it up failed.
+    Unfinished,
+}
+
+#[derive(Clone, Debug)]
+pub struct Meeting {
+    /// The meeting's folder name.
+    pub id: String,
+    pub title: String,
+    /// The sidebar section it falls under: "Today", "Yesterday", …
+    pub day: &'static str,
+    /// When it started, as the sidebar shows it: "14:00", "Thu".
+    pub when: String,
+    /// The full date for the card: "Tue 10 Nov · 14:00".
+    pub date: String,
+    pub minutes: u32,
+    pub stage: Stage,
+    /// The recording stopped without being told to.
+    pub interrupted: bool,
+    /// The voices on the call besides you, in the order they first spoke. Empty until named.
+    pub others: Vec<String>,
+    /// Whether the microphone track is its own speaker, as on a call.
+    pub has_you: bool,
+    pub notes: String,
+    /// The finished notes, and the Markdown they were read from.
+    pub doc: Doc,
+    pub markdown: String,
+    pub transcript: Vec<Turn>,
+    /// What transcribed it and wrote the notes, for the provenance chips.
+    pub heard_by: Option<String>,
+    pub written_by: Option<String>,
+    /// The finished notes haven't been opened yet.
+    pub unread: bool,
+    /// Why writing it up last failed.
+    pub problem: Option<String>,
+    /// Where it lives on disk. `None` for made-up meetings.
+    pub dir: Option<PathBuf>,
+    /// Whether notes and transcript have been read from disk yet.
+    pub loaded: bool,
+}
+
+impl Meeting {
+    pub fn voice_name(&self, voice: Voice) -> String {
+        match voice {
+            Voice::You => "You".to_string(),
+            Voice::Other(i) => match self.others.get(i) {
+                Some(name) if !name.is_empty() => name.clone(),
+                _ => format!("Speaker {}", i + 1),
+            },
+        }
+    }
+
+    /// "PR" for Priya Raman, "S3" for a voice nobody has named yet.
+    pub fn voice_initials(&self, voice: Voice) -> String {
+        match voice {
+            Voice::You => "Y".to_string(),
+            Voice::Other(i) => match self.others.get(i) {
+                Some(name) if !name.is_empty() => {
+                    let mut words = name.split_whitespace();
+                    let first = words.next().and_then(|w| w.chars().next());
+                    let last = words.last().and_then(|w| w.chars().next());
+                    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
+                }
+                _ => format!("S{}", i + 1),
+            },
+        }
+    }
+
+    pub fn is_named(&self, voice: Voice) -> bool {
+        match voice {
+            Voice::You => true,
+            Voice::Other(i) => self.others.get(i).is_some_and(|name| !name.is_empty()),
+        }
+    }
+
+    /// Everyone who spoke, you first.
+    pub fn voices(&self) -> Vec<Voice> {
+        self.has_you.then_some(Voice::You).into_iter().chain((0..self.others.len()).map(Voice::Other)).collect()
+    }
+
+    pub fn working(&self) -> bool {
+        matches!(self.stage, Stage::Transcribing | Stage::Writing)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NotesTab {
+    #[default]
+    Enhanced,
+    Mine,
+}
+
+/// A recording in progress.
+pub struct Live {
+    /// The meeting being recorded.
+    pub id: String,
+    /// Seconds already recorded when the clock was last read, and the frame clock then.
+    pub base: f64,
+    pub since: f64,
+    /// Input levels, 0 to 1: your microphone, and everyone else.
+    pub mic: f32,
+    pub system: f32,
+    /// The app whose call this is, when detection found one.
+    pub source: Option<String>,
+}
+
+/// The settings sheet's fields. Keys are kept as typed; nothing is saved until Done.
+pub struct SettingsDraft {
+    pub soniox_key: TextEdit,
+    pub notes_url: TextEdit,
+    pub notes_model: TextEdit,
+    pub notes_key: TextEdit,
+    /// Why saving failed, if it did.
+    pub problem: Option<String>,
+}
+
+pub struct App {
+    pub engine: Option<Engine>,
+    pub meetings: Vec<Meeting>,
+    pub selected: Option<String>,
+    pub live: Option<Live>,
+    /// Without an engine: when the current stage of writing up ends, on the frame clock.
+    pub stage_ends: Option<f64>,
+    pub tab: NotesTab,
+    pub sidebar_visible: bool,
+    pub sidebar_width: f32,
+    pub transcript_visible: bool,
+    pub transcript_width: f32,
+    /// The width when a resize drag started.
+    pub drag_from: f32,
+    pub filter: TextEdit,
+    pub find: TextEdit,
+    /// The notepad of the meeting being recorded, and the text last saved from it.
+    pub pad: TextEdit,
+    pub pad_saved: String,
+    /// The open meeting's title, as being edited.
+    pub title: TextEdit,
+    /// The voice being renamed, and its name so far.
+    pub renaming: Option<(usize, TextEdit)>,
+    /// An app that has just started a call, which Runola is offering to record.
+    pub offer: Option<String>,
+    /// A passing message, and when it goes away on the frame clock.
+    pub toast: Option<(String, f64)>,
+    pub settings: Option<SettingsDraft>,
+    /// `Some` once you pick an appearance; otherwise the system's.
+    pub dark: Option<bool>,
+    pub now: f64,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        App {
+            engine: None,
+            meetings: Vec::new(),
+            selected: None,
+            live: None,
+            stage_ends: None,
+            tab: NotesTab::default(),
+            sidebar_visible: true,
+            sidebar_width: 300.0,
+            transcript_visible: true,
+            transcript_width: 380.0,
+            drag_from: 0.0,
+            filter: TextEdit::new(""),
+            find: TextEdit::new(""),
+            pad: TextEdit::new(""),
+            pad_saved: String::new(),
+            title: TextEdit::new(""),
+            renaming: None,
+            offer: None,
+            toast: None,
+            settings: None,
+            dark: None,
+            now: 0.0,
+        }
+    }
+}
+
+impl App {
+    pub fn meeting(&self, id: &str) -> Option<&Meeting> {
+        self.meetings.iter().find(|m| m.id == id)
+    }
+
+    pub fn meeting_mut(&mut self, id: &str) -> Option<&mut Meeting> {
+        self.meetings.iter_mut().find(|m| m.id == id)
+    }
+
+    pub fn open(&self) -> Option<&Meeting> {
+        self.selected.as_deref().and_then(|id| self.meeting(id))
+    }
+
+    pub fn select(&mut self, id: &str) {
+        self.commit_title();
+        self.selected = Some(id.to_string());
+        self.find.clear();
+        self.renaming = None;
+        let engine = self.engine.as_ref();
+        if let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) {
+            m.unread = false;
+            if let (Some(engine), false) = (engine, m.loaded) {
+                engine.load(m);
+            }
+            self.title = TextEdit::new(m.title.clone());
+        }
+    }
+
+    /// Meetings whose title matches the sidebar's filter, newest first.
+    pub fn visible(&self) -> Vec<&Meeting> {
+        let needle = self.filter.text.trim().to_lowercase();
+        self.meetings.iter().filter(|m| needle.is_empty() || m.title.to_lowercase().contains(&needle)).collect()
+    }
+
+    /// Seconds recorded so far.
+    pub fn elapsed(&self) -> u32 {
+        self.live.as_ref().map_or(0, |l| (l.base + (self.now - l.since).max(0.0)) as u32)
+    }
+
+    pub fn is_recording(&self, id: &str) -> bool {
+        self.live.as_ref().is_some_and(|l| l.id == id)
+    }
+
+    pub fn say(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), self.now + 3.5));
+    }
+
+    /// Starts a new meeting and opens its notepad.
+    pub fn start(&mut self) {
+        if self.live.is_some() {
+            return;
+        }
+        let source = self.offer.take();
+        let meeting = match &mut self.engine {
+            Some(engine) => match engine.start() {
+                Ok(meeting) => meeting,
+                Err(e) => return self.say(format!("Couldn’t start recording: {e:#}")),
+            },
+            None => crate::fixtures::blank(format!("new-{}", self.meetings.len())),
+        };
+        let id = meeting.id.clone();
+        self.meetings.insert(0, meeting);
+        self.pad = TextEdit::new("");
+        self.pad.focused = true;
+        self.pad_saved.clear();
+        self.live = Some(Live { id: id.clone(), base: 0.0, since: self.now, mic: 0.0, system: 0.0, source });
+        self.select(&id);
+    }
+
+    /// Stops recording and begins writing up.
+    pub fn stop(&mut self) {
+        let Some(live) = self.live.take() else { return };
+        let seconds = (live.base + (self.now - live.since).max(0.0)) as u32;
+        let notes = self.pad.text.clone();
+        let outcome = self.engine.as_mut().map(|engine| engine.stop(&live.id, &notes));
+        let now = self.now;
+        let mut warnings = Vec::new();
+        let Some(m) = self.meeting_mut(&live.id) else { return };
+        m.minutes = seconds.div_ceil(60);
+        m.notes = notes;
+        match outcome {
+            // Made-up meetings write themselves up on a timer.
+            None => {
+                m.stage = Stage::Transcribing;
+                self.stage_ends = Some(now + 1.6);
+            }
+            Some(Ok(stopped)) => {
+                warnings = stopped.problems;
+                if stopped.silent {
+                    m.stage = Stage::Unfinished;
+                    m.problem =
+                        Some("Nothing was recorded: the microphone and the system audio were both silent.".into());
+                } else {
+                    m.stage = Stage::Transcribing;
+                }
+            }
+            Some(Err(e)) => {
+                m.stage = Stage::Unfinished;
+                m.interrupted = true;
+                m.problem = Some(format!("The recording didn’t finish cleanly: {e:#}"));
+            }
+        }
+        if let Some(warning) = warnings.into_iter().next() {
+            self.say(warning);
+        }
+    }
+
+    /// Starts (or retries) writing up a meeting that has audio but no notes.
+    pub fn write_up(&mut self, id: &str) {
+        let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
+        m.problem = None;
+        m.stage = Stage::Transcribing;
+        match &self.engine {
+            Some(engine) => engine.write_up(id),
+            None => self.stage_ends = Some(self.now + 1.6),
+        }
+    }
+
+    /// Lands news from a write-up running in the background.
+    pub fn apply(&mut self, update: Update) {
+        match update {
+            Update::Step(id, step) => {
+                if let Some(m) = self.meeting_mut(&id) {
+                    m.stage = if step == Step::Transcribing { Stage::Transcribing } else { Stage::Writing };
+                }
+            }
+            Update::Finished(id, outcome) => {
+                let Some(engine) = &self.engine else { return };
+                let open = self.selected.as_deref() == Some(id.as_str());
+                let fresh = engine.reload(&id);
+                let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
+                match fresh {
+                    Ok(fresh) => {
+                        // The sidebar keeps saying "now" until the next launch regroups the list.
+                        let (day, when) = (m.day, m.when.clone());
+                        *m = Meeting { day, when, unread: !open && fresh.stage == Stage::Done, ..fresh };
+                    }
+                    Err(e) => m.problem = Some(format!("{e:#}")),
+                }
+                if let Err(problem) = outcome {
+                    m.stage = Stage::Unfinished;
+                    m.problem = Some(problem);
+                } else if open {
+                    self.tab = NotesTab::Enhanced;
+                }
+            }
+        }
+    }
+
+    /// Without an engine: moves a meeting being written up to its next stage once its time is up.
+    pub fn advance(&mut self) -> bool {
+        let Some(ends) = self.stage_ends else { return false };
+        if self.now < ends {
+            return false;
+        }
+        let now = self.now;
+        let mut next = None;
+        for m in &mut self.meetings {
+            match m.stage {
+                Stage::Transcribing => {
+                    m.stage = Stage::Writing;
+                    next = Some(now + 1.6);
+                }
+                Stage::Writing => {
+                    m.stage = Stage::Done;
+                    crate::fixtures::write_up(m);
+                }
+                _ => {}
+            }
+        }
+        self.stage_ends = next;
+        if next.is_none() {
+            self.tab = NotesTab::Enhanced;
+        }
+        true
+    }
+
+    /// Saves the open meeting's title if it was edited. Renaming moves its folder, so it waits
+    /// until the meeting is not being written up.
+    pub fn commit_title(&mut self) {
+        let Some(id) = self.selected.clone() else { return };
+        let title = self.title.text.trim().to_string();
+        let Some(m) = self.meetings.iter().find(|m| m.id == id) else { return };
+        if title == m.title || m.working() {
+            return;
+        }
+        if title.is_empty() {
+            self.title = TextEdit::new(m.title.clone());
+            return;
+        }
+        let renamed = match &mut self.engine {
+            Some(engine) => engine.rename(&id, &title),
+            None => Ok((id.clone(), title)),
+        };
+        match renamed {
+            Ok((new_id, title)) => {
+                if let Some(m) = self.meeting_mut(&id) {
+                    m.title = title;
+                    m.id = new_id.clone();
+                    if let Some(dir) = &mut m.dir {
+                        dir.set_file_name(&new_id);
+                    }
+                }
+                if let Some(live) = self.live.as_mut().filter(|l| l.id == id) {
+                    live.id = new_id.clone();
+                }
+                self.selected = Some(new_id);
+            }
+            Err(e) => self.say(format!("Couldn’t rename the meeting: {e:#}")),
+        }
+    }
+
+    /// Gives the voice being renamed its new name.
+    pub fn commit_rename(&mut self) {
+        let Some((index, edit)) = self.renaming.take() else { return };
+        let Some(id) = self.selected.clone() else { return };
+        let name = edit.text.trim().to_string();
+        if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.rename_speaker(&id, index, &name)) {
+            return self.say(format!("Couldn’t save the name: {e:#}"));
+        }
+        if let Some(slot) = self.meeting_mut(&id).and_then(|m| m.others.get_mut(index)) {
+            *slot = name;
+        }
+    }
+
+    /// Saves the notepad if it changed since it was last saved.
+    pub fn save_pad(&mut self) {
+        let Some(id) = self.live.as_ref().map(|l| l.id.clone()) else { return };
+        if self.pad.text == self.pad_saved {
+            return;
+        }
+        if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.save_notes(&id, &self.pad.text)) {
+            return self.say(format!("Couldn’t save your notes: {e:#}"));
+        }
+        self.pad_saved = self.pad.text.clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// Stands in for Soniox and the notes model, on one local port.
+    fn services() -> String {
+        use serde_json::json;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", server.server_addr());
+        std::thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                let mut body = Vec::new();
+                let _ = request.as_reader().read_to_end(&mut body);
+                let line = format!("{} {}", request.method(), request.url());
+                let (code, reply) = match line.as_str() {
+                    "POST /v1/files" => {
+                        assert!(body.len() > 2_000, "real audio is uploaded, not an empty file");
+                        (201, json!({"id": "f"}))
+                    }
+                    "POST /v1/transcriptions" => (201, json!({"id": "t", "status": "queued"})),
+                    "GET /v1/transcriptions/t" => (200, json!({"id": "t", "status": "completed"})),
+                    "GET /v1/transcriptions/t/transcript" => (
+                        200,
+                        json!({"id": "t", "text": "", "tokens": [
+                            {"text": "We", "start_ms": 200, "end_ms": 300, "confidence": 0.9, "speaker": "1"},
+                            {"text": " ship", "start_ms": 310, "end_ms": 500, "confidence": 0.9, "speaker": "1"},
+                            {"text": " Friday.", "start_ms": 510, "end_ms": 900, "confidence": 0.9, "speaker": "1"},
+                            {"text": " Agreed.", "start_ms": 1500, "end_ms": 1900, "confidence": 0.9, "speaker": "2"},
+                        ]}),
+                    ),
+                    "POST /v1/chat/completions" => {
+                        let sent = String::from_utf8_lossy(&body);
+                        assert!(
+                            sent.contains("ship friday") && sent.contains("We ship Friday."),
+                            "notes and transcript are both sent"
+                        );
+                        (
+                            200,
+                            json!({"choices": [{"message": {"content": "## Decision\n- **Ship Friday**, as everyone agreed."}}]}),
+                        )
+                    }
+                    _ if line.starts_with("DELETE ") => (204, json!(null)),
+                    _ => (404, json!({"message": line})),
+                };
+                let text = if code == 204 { String::new() } else { reply.to_string() };
+                let _ = request.respond(tiny_http::Response::from_string(text).with_status_code(code));
+            }
+        });
+        base
+    }
+
+    /// The whole real path, minus the window: record through PipeWire, stop, and let the
+    /// background write-up run. `scripts/real-test.sh` sets up a silent sink to record from
+    /// and a private config folder, then runs this.
+    #[test]
+    #[ignore = "records real audio; run scripts/real-test.sh"]
+    fn a_real_meeting_goes_from_recording_to_written_up() {
+        let config_home = std::env::var("XDG_CONFIG_HOME").unwrap_or_default();
+        assert!(
+            config_home.contains("runola-real-test"),
+            "refusing to touch a real config folder: run scripts/real-test.sh"
+        );
+        let base = services();
+        let mut config = runola_core::config::Config::default();
+        config.stt.soniox.api_key = "s".into();
+        config.stt.soniox.base_url = base.clone();
+        config.notes.api_key = "n".into();
+        config.notes.base_url = base;
+        config.save().unwrap();
+
+        let engine = Engine::open(Arc::new(|| {})).unwrap();
+        let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        assert!(app.meetings.is_empty(), "the test library starts empty");
+
+        app.start();
+        assert!(app.live.is_some(), "recording started: {:?}", app.toast);
+        // Name the meeting and take a note while it records.
+        app.title = TextEdit::new("Planning sync");
+        app.commit_title();
+        app.pad = TextEdit::new("ship friday");
+        app.save_pad();
+        std::thread::sleep(Duration::from_millis(2500));
+        let (seconds, _mic, system) = app.engine.as_ref().unwrap().recording().unwrap();
+        assert!(seconds >= 2.4 && system > 0.1, "the system track hears the tone: {seconds}s at level {system}");
+
+        let id = app.selected.clone().unwrap();
+        assert!(id.ends_with("Planning sync"), "renaming mid-recording moved the folder: {id}");
+        app.now = seconds;
+        app.stop();
+        assert_eq!(app.open().unwrap().stage, Stage::Transcribing, "{:?}", app.open().unwrap().problem);
+
+        let started = Instant::now();
+        while app.open().unwrap().working() && started.elapsed() < Duration::from_secs(30) {
+            for update in app.engine.as_ref().unwrap().updates() {
+                app.apply(update);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let m = app.open().unwrap().clone();
+        assert_eq!(m.stage, Stage::Done, "{:?}", m.problem);
+        assert!(m.doc.marked && m.markdown.contains("**Ship Friday**"));
+        assert_eq!(m.transcript.len(), 2);
+        assert_eq!(
+            (m.others.len(), m.has_you),
+            (2, false),
+            "only the system track had sound, so it was diarized on its own"
+        );
+        assert_eq!(m.notes, "ship friday");
+        assert_eq!((m.heard_by.as_deref(), m.written_by.as_deref()), (Some("Soniox"), Some("glm-5.3")));
+        let dir = m.dir.clone().unwrap();
+        for file in ["meeting.json", "notes.md", "enhanced.md", "transcript.json", "mic.ogg", "system.ogg"] {
+            assert!(dir.join(file).is_file(), "{file} is on disk");
+        }
+
+        // Naming a voice is saved, and a fresh start reads everything back.
+        app.renaming = Some((1, TextEdit::new("Priya")));
+        app.commit_rename();
+        let engine = Engine::open(Arc::new(|| {})).unwrap();
+        let mut reopened = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        assert_eq!(reopened.meetings.len(), 1);
+        reopened.select(&id);
+        let m = reopened.open().unwrap();
+        assert_eq!(
+            (m.title.as_str(), m.stage, m.voice_name(Voice::Other(1))),
+            ("Planning sync", Stage::Done, "Priya".to_string())
+        );
+        assert_eq!(m.transcript[0].text, "We ship Friday.");
+    }
+}
