@@ -133,7 +133,9 @@ impl Engine {
     pub fn start(&mut self) -> Result<Meeting> {
         let now = Zoned::now();
         let on_disk = self.library.create(DEFAULT_TITLE, now.clone())?;
-        let capture = match Capture::start(on_disk.dir()) {
+        // Read afresh each time, so a microphone just chosen in Settings is the one used.
+        let microphone = Config::load().ok().and_then(|config| config.capture.microphone);
+        let capture = match Capture::start(on_disk.dir(), microphone.as_deref()) {
             Ok(capture) => capture,
             Err(e) => {
                 // Nothing was recorded, so the folder made a moment ago would only be clutter.

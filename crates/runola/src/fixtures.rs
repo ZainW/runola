@@ -136,3 +136,10 @@ pub fn library() -> Vec<Meeting> {
         retro,
     ]
 }
+
+/// Microphones for the settings sheet, as (id, name).
+pub fn microphones() -> Vec<(String, String)> {
+    [("airpods", "AirPods Pro"), ("builtin", "MacBook Pro Microphone"), ("display", "Studio Display Microphone")]
+        .map(|(id, name)| (id.to_string(), name.to_string()))
+        .to_vec()
+}

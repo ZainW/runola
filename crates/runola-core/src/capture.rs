@@ -29,6 +29,20 @@ pub enum Track {
     System,
 }
 
+/// A microphone that can be recorded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Microphone {
+    /// What settings remember it by. Stays the same across restarts.
+    pub id: String,
+    /// What people call it: "MacBook Pro Microphone", "AirPods Pro".
+    pub name: String,
+}
+
+/// The microphones connected right now.
+pub fn microphones() -> Result<Vec<Microphone>> {
+    platform::microphones()
+}
+
 /// What a backend sends: audio as it arrives, or word that a track broke.
 pub(crate) enum Event {
     Audio { track: Track, at: Instant, samples: Vec<f32> },
@@ -73,8 +87,10 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Starts recording `mic.ogg` and `system.ogg` into `dir`.
-    pub fn start(dir: &Path) -> Result<Self> {
+    /// Starts recording `mic.ogg` and `system.ogg` into `dir`, from the microphone with id
+    /// `microphone`, or from the system's default one. A chosen microphone that is not
+    /// connected falls back to the default, and says so in the recording's problems.
+    pub fn start(dir: &Path, microphone: Option<&str>) -> Result<Self> {
         let open = |name: &str| -> Result<TrackWriter<BufWriter<File>>> {
             let path = dir.join(name);
             let file = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
@@ -83,7 +99,7 @@ impl Capture {
         let (mic, system) = (open(MIC_TRACK)?, open(SYSTEM_TRACK)?);
         let (tx, rx) = mpsc::channel();
         let started = Instant::now();
-        let backend = platform::start(tx)?;
+        let backend = platform::start(tx, microphone)?;
         let meters = Arc::new(Meters::default());
         let problems = Arc::new(Mutex::new(Vec::new()));
         let writer = {
@@ -224,19 +240,13 @@ fn position(at: Duration) -> u64 {
     (at.as_secs_f64() * SAMPLE_RATE as f64) as u64
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "cpal-backend")))]
 #[path = "capture/pipewire.rs"]
 mod platform;
 
-#[cfg(not(target_os = "linux"))]
-mod platform {
-    use super::*;
-    use std::sync::mpsc::Sender;
-
-    pub(super) fn start(_events: Sender<Event>) -> Result<Box<dyn Backend>> {
-        anyhow::bail!("recording is only implemented on Linux so far")
-    }
-}
+#[cfg(any(not(target_os = "linux"), feature = "cpal-backend"))]
+#[path = "capture/cpal.rs"]
+mod platform;
 
 #[cfg(test)]
 mod tests {

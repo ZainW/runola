@@ -222,6 +222,10 @@ pub struct SettingsDraft {
     pub notes_key: TextEdit,
     /// Transcribe on this machine instead of with Soniox.
     pub local: bool,
+    /// The microphone to record from, by id. `None` is the system's default.
+    pub microphone: Option<String>,
+    /// The microphones connected when the sheet opened, as (id, name).
+    pub microphones: Vec<(String, String)>,
     /// Why saving failed, if it did.
     pub problem: Option<String>,
 }
@@ -270,6 +274,7 @@ pub struct App {
     /// The tray icon, where the desktop has a tray, and what it last showed.
     #[cfg(target_os = "linux")]
     pub tray: Option<crate::desktop::Tray>,
+    #[cfg(target_os = "linux")]
     pub tray_recording: bool,
 }
 
@@ -306,6 +311,7 @@ impl Default for App {
             played_at: 0.0,
             #[cfg(target_os = "linux")]
             tray: None,
+            #[cfg(target_os = "linux")]
             tray_recording: false,
         }
     }
@@ -828,7 +834,10 @@ mod tests {
         config.stt.soniox.base_url = base.clone();
         config.notes.api_key = "n".into();
         config.notes.base_url = base;
+        // A microphone that was chosen once and has since been unplugged.
+        config.capture.microphone = Some("a-microphone-that-is-gone".into());
         config.save().unwrap();
+        assert!(runola_core::capture::microphones().is_ok(), "the microphones can be listed");
 
         let engine = Engine::open(Arc::new(|| {})).unwrap();
         let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
@@ -845,8 +854,8 @@ mod tests {
         let crate::engine::Recording { seconds, system, problems, .. } =
             app.engine.as_ref().unwrap().recording().unwrap();
         assert!(
-            problems.iter().any(|p| p.contains("microphone")),
-            "the missing microphone is reported while recording: {problems:?}"
+            problems.iter().any(|p| p.contains("isn't connected")),
+            "an unplugged microphone falls back to the default, and says so: {problems:?}"
         );
         assert!(seconds >= 2.4 && system > 0.1, "the system track hears the tone: {seconds}s at level {system}");
 

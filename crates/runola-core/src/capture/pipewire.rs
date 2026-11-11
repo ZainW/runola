@@ -12,7 +12,10 @@ use pw::properties::properties;
 use pw::spa;
 use pw::stream::{StreamBox, StreamFlags, StreamListener, StreamState};
 
-use super::{Backend, Event, Track};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::{Backend, Event, Microphone, Track};
 use crate::audio::SAMPLE_RATE;
 
 struct PipeWire {
@@ -28,13 +31,14 @@ impl Backend for PipeWire {
     }
 }
 
-pub(super) fn start(events: Sender<Event>) -> Result<Box<dyn Backend>> {
+pub(super) fn start(events: Sender<Event>, microphone: Option<&str>) -> Result<Box<dyn Backend>> {
+    let microphone = microphone.map(str::to_owned);
     let (quit, quit_rx) = pw::channel::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
     let thread = std::thread::Builder::new()
         .name("runola-pipewire".into())
         .spawn(move || {
-            if let Err(e) = run(events, quit_rx, &ready_tx) {
+            if let Err(e) = run(events, microphone, quit_rx, &ready_tx) {
                 let _ = ready_tx.send(Err(e));
             }
         })
@@ -43,15 +47,29 @@ pub(super) fn start(events: Sender<Event>) -> Result<Box<dyn Backend>> {
     Ok(Box::new(PipeWire { quit, thread }))
 }
 
-fn run(events: Sender<Event>, quit: pw::channel::Receiver<()>, ready: &Sender<Result<()>>) -> Result<()> {
+fn run(
+    events: Sender<Event>,
+    microphone: Option<String>,
+    quit: pw::channel::Receiver<()>,
+    ready: &Sender<Result<()>>,
+) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("creating a PipeWire loop")?;
     let context = pw::context::ContextRc::new(&mainloop, None).context("creating a PipeWire context")?;
     let core = context.connect_rc(None).context("connecting to PipeWire (is it running?)")?;
 
     // The streams and their listeners must outlive the loop.
-    let _mic = open(&core, Track::Mic, events.clone())?;
-    let _system = open(&core, Track::System, events)?;
+    let target = match microphone {
+        // A microphone that has been unplugged would leave its stream waiting for ever.
+        Some(wanted) if !list(&mainloop, &core)?.iter().any(|m| m.id == wanted) => {
+            let _ = events
+                .send(Event::Problem("The chosen microphone isn't connected, so the default one is being used".into()));
+            None
+        }
+        chosen => chosen,
+    };
+    let _mic = open(&core, Track::Mic, target.as_deref(), events.clone())?;
+    let _system = open(&core, Track::System, None, events)?;
 
     let _quit = quit.attach(mainloop.loop_(), {
         let mainloop = mainloop.clone();
@@ -62,7 +80,12 @@ fn run(events: Sender<Event>, quit: pw::channel::Receiver<()>, ready: &Sender<Re
     Ok(())
 }
 
-fn open(core: &pw::core::CoreRc, track: Track, events: Sender<Event>) -> Result<(StreamBox<'_>, StreamListener<()>)> {
+fn open<'c>(
+    core: &'c pw::core::CoreRc,
+    track: Track,
+    target: Option<&str>,
+    events: Sender<Event>,
+) -> Result<(StreamBox<'c>, StreamListener<()>)> {
     let (name, what) = match track {
         Track::Mic => ("runola-mic", "The microphone"),
         Track::System => ("runola-system", "System audio"),
@@ -77,6 +100,9 @@ fn open(core: &pw::core::CoreRc, track: Track, events: Sender<Event>) -> Result<
     if track == Track::System {
         // Record what the default output plays instead of a microphone.
         props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
+    }
+    if let Some(node) = target {
+        props.insert(*pw::keys::TARGET_OBJECT, node);
     }
     let stream = StreamBox::new(core, name, props).with_context(|| format!("creating a stream for {name}"))?;
 
@@ -126,4 +152,52 @@ fn open(core: &pw::core::CoreRc, track: Track, events: Sender<Event>) -> Result<
         .connect(spa::utils::Direction::Input, None, StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS, &mut params)
         .with_context(|| format!("connecting {name}"))?;
     Ok((stream, listener))
+}
+
+pub(super) fn microphones() -> Result<Vec<Microphone>> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None).context("creating a PipeWire loop")?;
+    let context = pw::context::ContextRc::new(&mainloop, None).context("creating a PipeWire context")?;
+    let core = context.connect_rc(None).context("connecting to PipeWire (is it running?)")?;
+    list(&mainloop, &core)
+}
+
+/// Asks PipeWire for its audio sources and waits for the whole answer.
+fn list(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> Result<Vec<Microphone>> {
+    let found: Rc<RefCell<Vec<Microphone>>> = Rc::default();
+    let registry = core.get_registry_rc().context("reading the PipeWire registry")?;
+    let _registry = registry
+        .add_listener_local()
+        .global({
+            let found = found.clone();
+            move |object| {
+                let Some(props) = object.props else { return };
+                // Real and virtual inputs, but not the monitors of outputs.
+                if !props.get(*pw::keys::MEDIA_CLASS).is_some_and(|class| class.starts_with("Audio/Source")) {
+                    return;
+                }
+                let Some(id) = props.get(*pw::keys::NODE_NAME) else { return };
+                let name =
+                    props.get(*pw::keys::NODE_DESCRIPTION).or_else(|| props.get(*pw::keys::NODE_NICK)).unwrap_or(id);
+                found.borrow_mut().push(Microphone { id: id.to_owned(), name: name.to_owned() });
+            }
+        })
+        .register();
+    // The server answers a sync only after it has sent everything that came before it.
+    let pending = core.sync(0).context("asking PipeWire for its devices")?;
+    let _core = core
+        .add_listener_local()
+        .done({
+            let mainloop = mainloop.clone();
+            move |id, seq| {
+                if id == pw::core::PW_ID_CORE && seq == pending {
+                    mainloop.quit();
+                }
+            }
+        })
+        .register();
+    mainloop.run();
+    let mut found = found.take();
+    found.sort_by_key(|microphone| microphone.name.to_lowercase());
+    Ok(found)
 }

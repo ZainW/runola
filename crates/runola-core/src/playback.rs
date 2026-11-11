@@ -115,24 +115,13 @@ impl Player {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "cpal-backend")))]
 #[path = "playback/pipewire.rs"]
 mod platform;
 
-#[cfg(not(target_os = "linux"))]
-mod platform {
-    use super::*;
-
-    pub(super) struct Handle;
-
-    impl Handle {
-        pub(super) fn send(&self, _: Command) {}
-    }
-
-    pub(super) fn start(_: Mixer, _: Arc<Shared>) -> Result<Handle> {
-        anyhow::bail!("playback is only implemented on Linux so far")
-    }
-}
+#[cfg(any(not(target_os = "linux"), feature = "cpal-backend"))]
+#[path = "playback/cpal.rs"]
+mod platform;
 
 #[cfg(test)]
 mod tests {
@@ -186,7 +175,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mic, system) = (track(dir.path(), "mic.ogg", 3, 0.3), track(dir.path(), "system.ogg", 3, 0.3));
         let heard_in = tempfile::tempdir().unwrap();
-        let listener = crate::capture::Capture::start(heard_in.path()).unwrap();
+        // With cpal on Linux there is no loopback to listen through, so the player is checked alone.
+        let listener =
+            (!cfg!(feature = "cpal-backend")).then(|| crate::capture::Capture::start(heard_in.path(), None).unwrap());
 
         let player = Player::open(&mic, &system).unwrap();
         assert!(!player.is_playing() && player.position() == 0.0, "it starts paused");
@@ -213,7 +204,9 @@ mod tests {
         sleep(Duration::from_millis(400));
         assert!(player.is_playing() && player.position() < 1.0, "{}", player.position());
         drop(player);
-        assert!(listener.stop().unwrap().system.has_audio(), "the sink really received sound");
+        if let Some(listener) = listener {
+            assert!(listener.stop().unwrap().system.has_audio(), "the sink really received sound");
+        }
     }
 
     #[test]

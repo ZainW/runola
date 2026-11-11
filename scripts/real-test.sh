@@ -24,6 +24,10 @@ sleep 0.5
 # Playback first, while the sink is otherwise silent: what the recorder hears is the player.
 PIPEWIRE_NODE="$sink" cargo test -p runola-core -- --ignored --nocapture a_recording_plays
 
+# The same player through cpal, which is the path macOS takes (here it reaches PipeWire by
+# way of ALSA, and still lands in the silent sink).
+PIPEWIRE_NODE="$sink" cargo test -p runola-core --features cpal-backend -- --ignored --nocapture a_recording_plays
+
 # The target is a sink, so this cannot fall through to the speakers.
 pw-play --target "$sink" "$work/tone.wav" &
 player=$!

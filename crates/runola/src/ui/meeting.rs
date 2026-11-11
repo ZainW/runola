@@ -417,7 +417,7 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let (doing, where_to) = match (m.stage, m.downloading) {
         (Stage::Transcribing, Some(percent)) => (
             format!("Getting the transcription models… {percent}%"),
-            "About 690 MB, once. After this, transcription happens on this machine and nothing is uploaded.",
+            "About 880 MB, once. After this, transcription happens on this machine and nothing is uploaded.",
         ),
         (Stage::Transcribing, None) if s.transcribes_here => (
             format!("Transcribing {} of audio on this machine…", length(m.minutes.max(1))),

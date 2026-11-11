@@ -113,13 +113,41 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         },
         None => (Config::default(), None),
     };
+    let microphones = match &s.engine {
+        Some(_) => {
+            runola_core::capture::microphones().unwrap_or_default().into_iter().map(|m| (m.id, m.name)).collect()
+        }
+        None => crate::fixtures::microphones(),
+    };
     s.settings = Some(SettingsDraft {
         soniox_key: TextEdit::new(config.stt.soniox.api_key),
         notes_url: TextEdit::new(config.notes.base_url),
         notes_model: TextEdit::new(config.notes.model),
         notes_key: TextEdit::new(config.notes.api_key),
         local: config.stt.engine == SttEngine::Local,
+        microphone: config.capture.microphone,
+        microphones,
         problem,
+    });
+}
+
+/// The menu id that stands for "whatever the system's default microphone is". Menu ids can't
+/// be empty, and no real device id looks like this.
+const SYSTEM_DEFAULT: &str = "runola:system-default";
+
+/// Offers the microphones to choose from.
+pub fn pick_microphone(s: &mut App, tx: &mut Tx) {
+    let Some(draft) = &s.settings else { return };
+    let chosen = draft.microphone.clone();
+    let mut menu =
+        PopupMenu::new().item(PopupItem::new(SYSTEM_DEFAULT, "System default").checked(chosen.is_none())).separator();
+    for (id, name) in &draft.microphones {
+        menu = menu.item(PopupItem::new(id.clone(), name.clone()).checked(chosen.as_deref() == Some(id.as_str())));
+    }
+    tx.popup_menu(menu, "microphone", |s: &mut App, picked, _| {
+        if let (Some(id), Some(draft)) = (picked, &mut s.settings) {
+            draft.microphone = (id != SYSTEM_DEFAULT).then(|| id.to_string());
+        }
     });
 }
 
@@ -128,6 +156,7 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
     let Some(draft) = &mut s.settings else { return };
     if s.engine.is_some() {
         let mut config = Config::load_file().unwrap_or_default();
+        config.capture.microphone = draft.microphone.clone();
         config.stt.engine = if draft.local { SttEngine::Local } else { SttEngine::Soniox };
         config.stt.soniox.api_key = draft.soniox_key.text.trim().to_string();
         config.notes.base_url = draft.notes_url.text.trim().to_string();

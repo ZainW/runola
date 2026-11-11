@@ -119,7 +119,23 @@ pub fn window_showing() -> bool {
 /// the notification itself) runs the command. Does nothing where `notify-send` is missing.
 pub fn notify(summary: &str, body: &str, action: Option<(&str, Command)>) {
     // Only a running app posts notifications; tests and headless renders have no handle.
-    if !cfg!(target_os = "linux") || HANDLE.get().is_none() {
+    if HANDLE.get().is_none() {
+        return;
+    }
+    if cfg!(target_os = "macos") {
+        // No button here: the words reach AppleScript as arguments, never as script text.
+        let script = [
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+        ];
+        let _ = std::process::Command::new("osascript").args(script).arg(summary).arg(body).spawn();
+        return;
+    }
+    if !cfg!(target_os = "linux") {
         return;
     }
     let (summary, body) = (summary.to_string(), body.to_string());

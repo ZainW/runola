@@ -1,6 +1,6 @@
 //! The settings sheet: the two services Runola talks to, and what each one is sent.
 
-use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::app::{App, SettingsDraft};
@@ -15,6 +15,41 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
     let from_env = "A key set in the environment is being used instead of this one.";
+
+    // The microphone is yours to choose. Everyone else needs no choosing: they come from
+    // whatever the computer plays.
+    let chosen = match &draft.microphone {
+        None => "System default".to_string(),
+        Some(id) => draft
+            .microphones
+            .iter()
+            .find(|(known, _)| known == id)
+            .map_or_else(|| "A microphone that isn’t connected".to_string(), |(_, name)| name.clone()),
+    };
+    let picker = row()
+        .key("microphone")
+        .role("button")
+        .label(format!("Microphone: {chosen}"))
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(7.0)
+        .fill(p.paper)
+        .border(1.0, p.line)
+        .hover(p.hover)
+        .press(p.hover)
+        .child(icon(&I::MIC, 13.0).color(p.secondary))
+        .child(text(chosen).font(ui(13.0, 400.0)).color(p.text).single_line().truncate().grow(1.0).shrink().min_w(0.0))
+        .child(icon(&I::CHEVRON_UP_DOWN, 11.0).color(p.tertiary))
+        .on_press_tx(crate::ui::actions::pick_microphone);
+    let system_audio = if cfg!(target_os = "macos") {
+        "You are recorded from this microphone. Everyone else is recorded from what the Mac plays, which needs macOS 14.6 or later and your permission the first time."
+    } else {
+        "You are recorded from this microphone. Everyone else is recorded from what the computer plays, whichever output that is."
+    };
+    let recording = section(p, "Recording", system_audio, vec![picker]);
 
     let engine = |key: &str, title: &str, local: bool| {
         ChromeButton::new(key, title).style(Chrome::Text).on(draft.local == local).build(p).on_press(
@@ -34,7 +69,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         section(
             p,
             "Transcription",
-            "Recordings never leave this computer. The first meeting downloads about 690 MB of models. It tells at most four voices apart, and on a slow computer a long meeting takes a few minutes.",
+            "Recordings never leave this computer. The first meeting downloads about 880 MB of models. It tells at most four voices apart, and on a slow computer a long meeting takes a few minutes.",
             vec![choice],
         )
     } else {
@@ -134,6 +169,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
                 .shrink()
                 .min_h(0.0)
                 .gap(22.0)
+                .child(recording)
                 .child(transcription)
                 .child(notes)
                 .scroll(ScrollSpec { stick_bottom: false }),

@@ -14,8 +14,16 @@ use crate::stt::soniox::{self, Soniox};
 pub struct Config {
     /// Where meetings are kept. Defaults to `Runola` in the documents folder.
     pub library: Option<PathBuf>,
+    pub capture: CaptureConfig,
     pub stt: Stt,
     pub notes: Notes,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CaptureConfig {
+    /// The id of the microphone to record from. Unset means the system's default.
+    pub microphone: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,11 +226,13 @@ mod tests {
         let mut config = Config::default();
         config.stt.soniox.api_key = "s-key".into();
         config.notes.model = "kimi-k3".into();
+        config.capture.microphone = Some("alsa_input.usb-mic".into());
         config.save_to(&path).unwrap();
 
         let read = Config::load_from(&path, |_| None).unwrap();
         assert_eq!(read.stt.soniox.api_key, "s-key");
         assert_eq!(read.notes.model, "kimi-k3");
+        assert_eq!(read.capture.microphone.as_deref(), Some("alsa_input.usb-mic"));
         assert_eq!(read.stt.soniox.base_url, soniox::DEFAULT_BASE_URL);
         #[cfg(unix)]
         {

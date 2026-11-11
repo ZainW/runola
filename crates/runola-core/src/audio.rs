@@ -256,6 +256,32 @@ pub fn read_ogg_opus(path: &Path) -> Result<Vec<f32>> {
     decode_ogg_opus(std::io::BufReader::new(file)).with_context(|| format!("decoding {}", path.display()))
 }
 
+/// Changes a stream's sample rate as it arrives, by drawing straight lines between samples.
+/// Plain, but speech survives it well, and devices rarely differ from 48 kHz by much.
+pub struct Resampler {
+    /// Input samples per output sample.
+    step: f64,
+    /// When the next output falls, between the previous input sample (0) and the next (1).
+    next: f64,
+    previous: f32,
+}
+
+impl Resampler {
+    pub fn new(from: u32, to: u32) -> Self {
+        Self { step: from.max(1) as f64 / to.max(1) as f64, next: 1.0, previous: 0.0 }
+    }
+
+    /// Takes one input sample and appends whatever output it completes.
+    pub fn push(&mut self, sample: f32, out: &mut Vec<f32>) {
+        while self.next <= 1.0 {
+            out.push(self.previous + (sample - self.previous) * self.next as f32);
+            self.next += self.step;
+        }
+        self.next -= 1.0;
+        self.previous = sample;
+    }
+}
+
 /// The rate speech models listen at.
 pub const SPEECH_RATE: u32 = 16_000;
 
@@ -496,6 +522,34 @@ mod tests {
         assert!(rms(&half_second) < 0.01);
         reader.seek(10_000_000).unwrap();
         assert_eq!(reader.read(&mut half_second).unwrap(), 0);
+    }
+
+    #[test]
+    fn resampling_keeps_length_pitch_and_level() {
+        let convert = |from: u32, to: u32| {
+            let mut resampler = Resampler::new(from, to);
+            let mut out = Vec::new();
+            for i in 0..from {
+                resampler.push((i as f32 * 440.0 * std::f32::consts::TAU / from as f32).sin() * 0.5, &mut out);
+            }
+            out
+        };
+        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (96_000, 48_000), (16_000, 48_000)] {
+            let out = convert(from, to);
+            // The last input sample has no successor to draw a line to, so a few outputs are owed.
+            let owed = (to / from).max(1) as i64;
+            assert!(
+                (out.len() as i64 - to as i64).abs() <= owed,
+                "{from} to {to}: one second stays one second, got {}",
+                out.len()
+            );
+            assert!((rms(&out) - 0.3536).abs() < 0.01, "{from} to {to}: the level is kept: {}", rms(&out));
+            // A 440 Hz tone crosses zero 880 times a second at any rate.
+            let crossings = out.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+            assert!((878..=882).contains(&crossings), "{from} to {to}: the pitch is kept: {crossings} crossings");
+        }
+        let same = convert(48_000, 48_000);
+        assert_eq!(same.len(), 48_000);
     }
 
     #[test]

@@ -13,11 +13,12 @@ pub struct ModelFile {
     pub url: &'static str,
 }
 
-/// NVIDIA Parakeet TDT 0.6b v3: 25 European languages, with word timings. 549 MB.
+/// NVIDIA Parakeet TDT 0.6b v3: 25 European languages, with word timings. 740 MB. Q8_0 is
+/// the quantization transcribe.cpp tests on every backend, Metal included.
 pub const RECOGNISER: ModelFile = ModelFile {
     name: "parakeet-tdt-0.6b-v3",
-    file: "parakeet-tdt-0.6b-v3-Q5_K_M.gguf",
-    url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q5_K_M.gguf",
+    file: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf",
 };
 
 /// NVIDIA Streaming Sortformer: tells up to four speakers apart. 139 MB.
@@ -28,7 +29,7 @@ pub const DIARIZER: ModelFile = ModelFile {
 };
 
 /// Roughly what the first use downloads, for telling people before they wait.
-pub const DOWNLOAD_SIZE: &str = "690 MB";
+pub const DOWNLOAD_SIZE: &str = "880 MB";
 
 pub struct Paths {
     pub recogniser: PathBuf,

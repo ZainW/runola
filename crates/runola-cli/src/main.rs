@@ -34,6 +34,8 @@ enum Command {
         #[arg(long)]
         seconds: Option<u64>,
     },
+    /// List the microphones that can be recorded from.
+    Microphones,
     /// List meetings, newest first.
     List,
     /// Transcribe a recorded meeting.
@@ -58,7 +60,8 @@ fn main() -> Result<()> {
     let config = Config::load()?;
     let library = Library::open(config.library_dir()?)?;
     match cli.command {
-        Command::Record { title, seconds } => record(&library, &title, seconds),
+        Command::Record { title, seconds } => record(&config, &library, &title, seconds),
+        Command::Microphones => microphones(&config),
         Command::List => list(&library),
         Command::Transcribe { meeting } => transcribe(&config, library.find(&meeting)?),
         Command::Enhance { meeting } => enhance(&config, library.find(&meeting)?),
@@ -95,10 +98,10 @@ fn stop_flag() -> Result<Arc<AtomicBool>> {
     Ok(stop)
 }
 
-fn record(library: &Library, title: &str, seconds: Option<u64>) -> Result<()> {
+fn record(config: &Config, library: &Library, title: &str, seconds: Option<u64>) -> Result<()> {
     let stop = stop_flag()?;
     let mut meeting = library.create(title, jiff::Zoned::now())?;
-    let capture = Capture::start(meeting.dir())?;
+    let capture = Capture::start(meeting.dir(), config.capture.microphone.as_deref())?;
     eprintln!("Recording into {}", meeting.dir().display());
     eprintln!("Press Ctrl-C to stop.");
 
@@ -131,6 +134,20 @@ fn record(library: &Library, title: &str, seconds: Option<u64>) -> Result<()> {
         eprintln!("warning: both tracks are silent");
     }
     println!("{}", meeting.id());
+    Ok(())
+}
+
+fn microphones(config: &Config) -> Result<()> {
+    let chosen = config.capture.microphone.as_deref();
+    println!("{} System default", if chosen.is_none() { "*" } else { " " });
+    for microphone in runola_core::capture::microphones()? {
+        println!(
+            "{} {}    {}",
+            if chosen == Some(microphone.id.as_str()) { "*" } else { " " },
+            microphone.name,
+            microphone.id
+        );
+    }
     Ok(())
 }
 

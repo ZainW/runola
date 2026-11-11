@@ -28,9 +28,37 @@ cargo test
 
 ## Install
 
+**Linux**
+
 ```sh
 scripts/install-linux.sh    # release build into ~/.local, with a desktop entry and icon
 ```
+
+**macOS** (14.6 or later, for system audio)
+
+```sh
+brew install cmake           # or `mise install`
+scripts/install-macos.sh     # builds Runola.app, signs it ad hoc, installs into ~/Applications
+```
+
+The first recording asks for the microphone and for system audio recording. Runola has to run
+as the app bundle for macOS to ask at all, so use the script rather than `cargo run`. On macOS
+there is no call detection and no menu-bar icon yet: start recordings from the window or with
+`Runola.app/Contents/MacOS/Runola --toggle`.
+
+The macOS build is type-checked from Linux (`scripts/check-macos.sh`) but has not been built
+or run on a Mac.
+
+## What is recorded
+
+Two tracks, kept apart so Runola knows you from everyone else:
+
+- **You**: one microphone, chosen in Settings (or the system's default). If the chosen one is
+  unplugged, the default is used and the meeting says so.
+- **Everyone else**: whatever the computer plays, on any output. On Linux that is the default
+  output's monitor in PipeWire; on macOS it is a system audio tap.
+
+`runola-cli microphones` lists the microphones and their ids.
 
 ## Where your audio goes
 
@@ -39,8 +67,9 @@ Transcription has two engines, chosen in Settings:
 - **Soniox** (the default): each recording is uploaded when the call ends, transcribed, and
   deleted there. Fast, and it tells many speakers apart.
 - **On this machine**: Parakeet for the words and Sortformer for the speakers, through
-  transcribe.cpp. Nothing is uploaded. The first meeting downloads about 690 MB of models into
-  `~/.local/share/runola/models`; after that a meeting transcribes many times faster than it
+  transcribe.cpp. Nothing is uploaded. The first meeting downloads about 880 MB of models into
+  your data folder (`~/.local/share/runola/models`, or `~/Library/Application Support/runola/models`
+  on macOS); after that a meeting transcribes many times faster than it
   ran. It tells at most four voices apart.
 
 Either way your microphone is "You" and everyone else comes from the system audio. Notes are
@@ -79,6 +108,8 @@ Headless renders use made-up meetings and touch nothing on disk:
 target/debug/runola --list-scenes
 target/debug/runola --scene after --size 1240x820 --theme light --snap out.png
 ```
+
+`scripts/check-macos.sh` type-checks the macOS build from Linux.
 
 `scripts/real-test.sh` runs what unit tests can't: playback and capture through real PipeWire
 (into a temporary null sink, so nothing is audible), the whole recording-to-notes path against

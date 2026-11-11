@@ -278,6 +278,8 @@ fn scene_settings(s: &mut App) {
         notes_model: TextEdit::new(runola_core::notes::DEFAULT_MODEL),
         notes_key: TextEdit::new(""),
         local: false,
+        microphone: Some("airpods".into()),
+        microphones: fixtures::microphones(),
         problem: None,
     });
 }
