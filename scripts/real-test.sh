@@ -34,6 +34,21 @@ RUNOLA_LIBRARY="$work/library" \
 PIPEWIRE_NODE="$sink" \
     cargo test -p runola -- --ignored --nocapture a_real_meeting
 
+# The local engine on real speech. Needs its models (690 MB, fetched once into target/models)
+# and transcribe.cpp's sample clips, converted to the format Runola records in.
+samples="$PWD/target/samples"
+checkout=$(ls -d "$HOME"/.cargo/git/checkouts/transcribe.cpp-*/* 2>/dev/null | head -1)
+if [ -n "$checkout" ]; then
+    mkdir -p "$samples"
+    for clip in jfk multitalker-2spk-mix dots-full; do
+        [ -f "$samples/$clip.ogg" ] || ffmpeg -v error -y -i "$checkout/samples/$clip.wav" -ar 48000 -ac 1 -c:a libopus -b:a 32k "$samples/$clip.ogg"
+    done
+    RUNOLA_MODELS="$PWD/target/models" RUNOLA_SAMPLES="$samples" \
+        cargo test -p runola-core -- --ignored --nocapture real_speech a_call_is_written_up
+else
+    echo "transcribe.cpp's samples aren't checked out: skipping the local engine tests"
+fi
+
 # The tray icon, where this desktop has a tray. It appears for about a second.
 if busctl --user status org.kde.StatusNotifierWatcher >/dev/null 2>&1; then
     cargo test -p runola -- --ignored --nocapture the_desktop_tray

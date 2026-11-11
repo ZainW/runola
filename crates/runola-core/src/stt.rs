@@ -1,6 +1,8 @@
 //! Speech to text. An engine turns one audio track into speaker-labelled
 //! segments; this module decides which tracks to send and merges the results.
 
+#[cfg(feature = "local")]
+pub mod local;
 pub mod soniox;
 
 use std::collections::BTreeMap;
@@ -41,6 +43,12 @@ pub struct Utterance {
 pub trait Engine: Sync {
     fn name(&self) -> String;
 
+    /// Whether both tracks of a call can be transcribed at once. A cloud engine can; one
+    /// running on this machine would only fight itself for memory and cores.
+    fn parallel(&self) -> bool {
+        true
+    }
+
     /// Transcribes one mono track, separating speakers when `diarize` is set.
     fn transcribe_track(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>>;
 }
@@ -61,6 +69,10 @@ pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>) -> Result<Transcript
     let segments = match (tracks.mic, tracks.system) {
         (None, None) => bail!("both tracks are silent, so there is nothing to transcribe"),
         (Some(room), None) | (None, Some(room)) => number_speakers(engine.transcribe_track(room, true)?),
+        (Some(mic), Some(system)) if !engine.parallel() => {
+            let others = engine.transcribe_track(system, true)?;
+            merge_call(engine.transcribe_track(mic, false)?, others)
+        }
         (Some(mic), Some(system)) => {
             let (others, you) = std::thread::scope(|scope| {
                 let others = scope.spawn(|| engine.transcribe_track(system, true));
@@ -71,6 +83,52 @@ pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>) -> Result<Transcript
         }
     };
     Ok(Transcript { engine: engine.name(), segments })
+}
+
+/// A word, or a piece of one, as an engine reports it. `text` carries its own leading space,
+/// so pieces concatenate into text.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Piece {
+    pub text: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub speaker: String,
+}
+
+/// A pause this long starts a new utterance even if the speaker is the same.
+const PAUSE_MS: u64 = 1200;
+/// Past this length an utterance ends at the next sentence boundary.
+const LONG_UTTERANCE_CHARS: usize = 320;
+
+/// Joins pieces into utterances: a new one whenever the speaker changes, after a long pause,
+/// or at the end of a sentence once the utterance has run long.
+pub(crate) fn group(pieces: impl IntoIterator<Item = Piece>) -> Vec<Utterance> {
+    let mut out: Vec<Utterance> = Vec::new();
+    for piece in pieces {
+        let continues = out.last().is_some_and(|current| {
+            let sentence_done = current.text.trim_end().ends_with(['.', '?', '!']);
+            current.speaker == piece.speaker
+                && piece.start_ms.saturating_sub(current.end_ms) < PAUSE_MS
+                && !(sentence_done && current.text.len() > LONG_UTTERANCE_CHARS)
+        });
+        if continues {
+            let current = out.last_mut().expect("checked above");
+            current.text.push_str(&piece.text);
+            current.end_ms = piece.end_ms;
+        } else {
+            out.push(Utterance {
+                speaker: piece.speaker,
+                start_ms: piece.start_ms,
+                end_ms: piece.end_ms,
+                text: piece.text,
+            });
+        }
+    }
+    for utterance in &mut out {
+        utterance.text = utterance.text.trim().to_owned();
+    }
+    out.retain(|u| !u.text.is_empty());
+    out
 }
 
 /// Renames an engine's speaker labels to `s1`, `s2`, … by first appearance.

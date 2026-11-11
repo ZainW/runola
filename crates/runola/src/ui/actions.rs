@@ -1,7 +1,7 @@
 //! What the window can do, and the keys for it. On Linux, Ctrl stands in for ⌘.
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
-use runola_core::config::Config;
+use runola_core::config::{Config, SttEngine};
 
 use crate::app::{App, NotesTab, SettingsDraft};
 
@@ -95,6 +95,7 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         notes_url: TextEdit::new(config.notes.base_url),
         notes_model: TextEdit::new(config.notes.model),
         notes_key: TextEdit::new(config.notes.api_key),
+        local: config.stt.engine == SttEngine::Local,
         problem,
     });
 }
@@ -104,6 +105,7 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
     let Some(draft) = &mut s.settings else { return };
     if s.engine.is_some() {
         let mut config = Config::load_file().unwrap_or_default();
+        config.stt.engine = if draft.local { SttEngine::Local } else { SttEngine::Soniox };
         config.stt.soniox.api_key = draft.soniox_key.text.trim().to_string();
         config.notes.base_url = draft.notes_url.text.trim().to_string();
         config.notes.model = draft.notes_model.text.trim().to_string();
@@ -113,6 +115,7 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
             return;
         }
     }
+    s.transcribes_here = s.engine.is_some() && crate::engine::Engine::transcribes_here();
     s.settings = None;
 }
 

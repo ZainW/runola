@@ -4,7 +4,7 @@ use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::app::{App, SettingsDraft};
-use crate::ui::components::{ChromeButton, action_button};
+use crate::ui::components::{Chrome, ChromeButton, action_button};
 use crate::ui::icons as I;
 use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, serif, shade, ui};
 
@@ -16,18 +16,49 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
     let from_env = "A key set in the environment is being used instead of this one.";
 
-    let transcription = section(
-        p,
-        "Transcription",
-        "Recordings are uploaded to Soniox to be transcribed, then deleted there. Nothing is uploaded until a call ends.",
-        vec![field(
+    let engine = |key: &str, title: &str, local: bool| {
+        ChromeButton::new(key, title).style(Chrome::Text).on(draft.local == local).build(p).on_press(
+            move |s: &mut App| {
+                if let Some(draft) = &mut s.settings {
+                    draft.local = local;
+                }
+            },
+        )
+    };
+    let choice = row().key("engine").gap(2.0).child(engine("engine-soniox", "Soniox", false)).child(engine(
+        "engine-local",
+        "On this machine",
+        true,
+    ));
+    let transcription = if draft.local {
+        section(
             p,
-            k,
-            Field { label: "Soniox API key", key: "soniox-key", secret: true, note: soniox_env.then_some(from_env) },
-            &draft.soniox_key,
-            |s| &mut s.soniox_key,
-        )],
-    );
+            "Transcription",
+            "Recordings never leave this computer. The first meeting downloads about 690 MB of models. It tells at most four voices apart, and on a slow computer a long meeting takes a few minutes.",
+            vec![choice],
+        )
+    } else {
+        section(
+            p,
+            "Transcription",
+            "Recordings are uploaded to Soniox to be transcribed, then deleted there. Nothing is uploaded until a call ends.",
+            vec![
+                choice,
+                field(
+                    p,
+                    k,
+                    Field {
+                        label: "Soniox API key",
+                        key: "soniox-key",
+                        secret: true,
+                        note: soniox_env.then_some(from_env),
+                    },
+                    &draft.soniox_key,
+                    |s| &mut s.soniox_key,
+                ),
+            ],
+        )
+    };
     let notes = section(
         p,
         "Notes",

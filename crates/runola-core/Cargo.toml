@@ -17,6 +17,14 @@ toml = "1"
 ureq = { version = "3", features = ["json"] }
 log = "0.4"
 
+# The on-device engine. Building it needs CMake and a C++ compiler.
+transcribe-cpp = { version = "=0.4.1", default-features = false, optional = true }
+
+[features]
+default = ["local"]
+# Transcription on this machine, through transcribe.cpp.
+local = ["dep:transcribe-cpp"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = { version = "0.10", features = ["v0_3_49"] }
 

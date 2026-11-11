@@ -256,6 +256,44 @@ pub fn read_ogg_opus(path: &Path) -> Result<Vec<f32>> {
     decode_ogg_opus(std::io::BufReader::new(file)).with_context(|| format!("decoding {}", path.display()))
 }
 
+/// The rate speech models listen at.
+pub const SPEECH_RATE: u32 = 16_000;
+
+/// Brings 48 kHz audio down to 16 kHz for transcription. Everything above 8 kHz would fold
+/// back as noise, so it is filtered out first.
+pub fn to_speech_rate(samples: &[f32]) -> Vec<f32> {
+    // A windowed-sinc low-pass at 7.2 kHz: 63 taps, Blackman window.
+    const TAPS: usize = 63;
+    let cutoff = 7_200.0 / SAMPLE_RATE as f32;
+    let middle = (TAPS - 1) as f32 / 2.0;
+    let mut kernel: Vec<f32> = (0..TAPS)
+        .map(|i| {
+            let x = i as f32 - middle;
+            let sinc = if x == 0.0 {
+                2.0 * cutoff
+            } else {
+                (std::f32::consts::TAU * cutoff * x).sin() / (std::f32::consts::PI * x)
+            };
+            let phase = std::f32::consts::TAU * i as f32 / (TAPS - 1) as f32;
+            sinc * (0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos())
+        })
+        .collect();
+    let gain: f32 = kernel.iter().sum();
+    kernel.iter_mut().for_each(|k| *k /= gain);
+
+    let half = TAPS / 2;
+    (0..samples.len() / 3)
+        .map(|n| {
+            let centre = n * 3;
+            let from = centre.saturating_sub(half);
+            let to = (centre + half + 1).min(samples.len());
+            // Where the kernel hangs off either end, the missing audio counts as silence.
+            let skipped = half.saturating_sub(centre);
+            samples[from..to].iter().zip(&kernel[skipped..]).map(|(s, k)| s * k).sum()
+        })
+        .collect()
+}
+
 // The decoder is only ever used from the thread that owns its reader.
 unsafe impl Send for Decoder {}
 
@@ -458,6 +496,24 @@ mod tests {
         assert!(rms(&half_second) < 0.01);
         reader.seek(10_000_000).unwrap();
         assert_eq!(reader.read(&mut half_second).unwrap(), 0);
+    }
+
+    #[test]
+    fn speech_rate_audio_keeps_voices_and_drops_what_would_alias() {
+        let sine = |hz: f32| -> Vec<f32> {
+            (0..48_000).map(|i| (i as f32 * hz * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect()
+        };
+        let voice = to_speech_rate(&sine(1_000.0));
+        assert_eq!(voice.len(), 16_000);
+        assert!(
+            (rms(&voice[100..15_900]) - 0.3536).abs() < 0.01,
+            "a 1 kHz tone passes untouched: {}",
+            rms(&voice[100..15_900])
+        );
+        // 12 kHz would land on 4 kHz at the new rate if it got through.
+        let hiss = to_speech_rate(&sine(12_000.0));
+        assert!(rms(&hiss[100..15_900]) < 0.003, "12 kHz is gone: {}", rms(&hiss[100..15_900]));
+        assert!(to_speech_rate(&[]).is_empty());
     }
 
     #[test]

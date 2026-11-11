@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 use ureq::Agent;
 
-use super::{Engine, Utterance};
+use super::{Engine, Piece, Utterance, group};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.soniox.com/v1";
 pub const DEFAULT_MODEL: &str = "stt-async-v6";
@@ -21,10 +21,6 @@ pub const DEFAULT_MODEL: &str = "stt-async-v6";
 const GIVE_UP_AFTER: Duration = Duration::from_secs(60 * 60);
 /// A transcript runs to megabytes of tokens for a long meeting.
 const MAX_TRANSCRIPT_BYTES: u64 = 256 * 1024 * 1024;
-/// A pause this long starts a new utterance even if the speaker is the same.
-const PAUSE_MS: u64 = 1200;
-/// Past this length an utterance ends at the next sentence boundary.
-const LONG_UTTERANCE_CHARS: usize = 320;
 
 pub struct Soniox {
     agent: Agent,
@@ -240,36 +236,14 @@ fn read_json<T: serde::de::DeserializeOwned>(mut response: ureq::http::Response<
 }
 
 fn utterances(tokens: &[Token]) -> Vec<Utterance> {
-    let mut out: Vec<Utterance> = Vec::new();
-    for token in tokens {
-        if token.is_audio_event == Some(true) {
-            continue;
-        }
-        let speaker = token.speaker.as_deref().unwrap_or("1");
-        let continues = out.last().is_some_and(|current| {
-            let sentence_done = current.text.trim_end().ends_with(['.', '?', '!']);
-            current.speaker == speaker
-                && token.start_ms.saturating_sub(current.end_ms) < PAUSE_MS
-                && !(sentence_done && current.text.len() > LONG_UTTERANCE_CHARS)
-        });
-        if continues {
-            let current = out.last_mut().unwrap();
-            current.text.push_str(&token.text);
-            current.end_ms = token.end_ms;
-        } else {
-            out.push(Utterance {
-                speaker: speaker.to_owned(),
-                start_ms: token.start_ms,
-                end_ms: token.end_ms,
-                text: token.text.clone(),
-            });
-        }
-    }
-    for utterance in &mut out {
-        utterance.text = utterance.text.trim().to_owned();
-    }
-    out.retain(|u| !u.text.is_empty());
-    out
+    // Sounds such as laughter are reported as tokens too; they are not speech.
+    let spoken = tokens.iter().filter(|token| token.is_audio_event != Some(true));
+    group(spoken.map(|token| Piece {
+        text: token.text.clone(),
+        start_ms: token.start_ms,
+        end_ms: token.end_ms,
+        speaker: token.speaker.clone().unwrap_or_else(|| "1".to_owned()),
+    }))
 }
 
 #[cfg(test)]

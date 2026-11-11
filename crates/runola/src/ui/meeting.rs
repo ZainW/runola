@@ -19,7 +19,7 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let body = match m.stage {
         Stage::Recording => pad(s, p, k),
         Stage::Transcribing | Stage::Writing => {
-            col().w_full().gap(22.0).child(writing_up(p, k, m)).child(own_notes(p, &m.notes, false))
+            col().w_full().gap(22.0).child(writing_up(s, p, k, m)).child(own_notes(p, &m.notes, false))
         }
         Stage::Unfinished => col().w_full().gap(22.0).child(unfinished(p, m)).child(own_notes(p, &m.notes, false)),
         Stage::Done => match s.tab {
@@ -175,14 +175,14 @@ fn facts(s: &App, p: &Pal, m: &Meeting) -> El {
     }
     r = r.child(chip(p, Some(&I::CLOCK), &length(m.minutes), p.secondary, None, true));
     if let Some(heard) = &m.heard_by {
-        let how = if heard == "Soniox" {
-            "The audio was uploaded for transcription, then deleted there."
+        let here = heard == crate::engine::HERE;
+        let how = if here {
+            "Nothing was uploaded."
         } else {
-            "Transcribed on this machine."
+            "The audio was uploaded for transcription, then deleted there."
         };
-        r = r.child(
-            chip(p, Some(&I::TRANSCRIPT), &format!("Transcribed by {heard}"), p.secondary, None, false).help(how),
-        );
+        let label = if here { format!("Transcribed on {heard}") } else { format!("Transcribed by {heard}") };
+        r = r.child(chip(p, Some(&I::TRANSCRIPT), &label, p.secondary, None, false).help(how));
     }
     if let Some(wrote) = &m.written_by {
         r = r.child(
@@ -396,9 +396,17 @@ fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String) -> El
         )
 }
 
-fn writing_up(p: &Pal, k: &Kit, m: &Meeting) -> El {
-    let (doing, where_to) = match m.stage {
-        Stage::Transcribing => (
+fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
+    let (doing, where_to) = match (m.stage, m.downloading) {
+        (Stage::Transcribing, Some(percent)) => (
+            format!("Getting the transcription models… {percent}%"),
+            "About 690 MB, once. After this, transcription happens on this machine and nothing is uploaded.",
+        ),
+        (Stage::Transcribing, None) if s.transcribes_here => (
+            format!("Transcribing {} of audio on this machine…", length(m.minutes.max(1))),
+            "Nothing is uploaded. On a slow computer a long meeting takes a few minutes.",
+        ),
+        (Stage::Transcribing, None) => (
             format!("Transcribing {} of audio…", length(m.minutes.max(1))),
             "The audio goes to Soniox and is deleted there when the transcript is back.",
         ),

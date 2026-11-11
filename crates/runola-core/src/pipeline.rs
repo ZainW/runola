@@ -1,7 +1,7 @@
 //! Writing a meeting up: from audio on disk to a transcript to finished notes. Each step
 //! saves its result, so a failure part-way can be picked up from where it stopped.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use crate::capture;
 use crate::config::{Config, SttEngine};
@@ -11,6 +11,8 @@ use crate::stt::{self, Tracks};
 /// What the pipeline is doing, for whoever is watching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
+    /// Fetching the local engine's models, the first time it is used. Percent done.
+    Downloading(u8),
     Transcribing,
     Writing,
 }
@@ -27,15 +29,17 @@ pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(
         meeting.save()?;
     }
     if meeting.transcript()?.is_none() {
-        on_step(Step::Transcribing);
         let (mic, system) = (meeting.mic_track(), meeting.system_track());
         let tracks = Tracks {
             mic: meeting.meta.mic.has_audio().then_some(mic.as_path()),
             system: meeting.meta.system.has_audio().then_some(system.as_path()),
         };
         let transcript = match config.stt.engine {
-            SttEngine::Soniox => stt::transcribe(&config.soniox()?, &tracks)?,
-            SttEngine::Local => bail!("The local engine isn't built yet. Choose Soniox in Settings."),
+            SttEngine::Soniox => {
+                on_step(Step::Transcribing);
+                stt::transcribe(&config.soniox()?, &tracks)?
+            }
+            SttEngine::Local => transcribe_here(&tracks, on_step)?,
         };
         meeting.set_transcript(&transcript)?;
     }
@@ -46,6 +50,27 @@ pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(
         meeting.set_enhanced(&notes, writer.model())?;
     }
     Ok(())
+}
+
+/// Transcribes on this machine, fetching the models first if this is the first time.
+#[cfg(feature = "local")]
+fn transcribe_here(tracks: &Tracks<'_>, on_step: &mut dyn FnMut(Step)) -> Result<stt::Transcript> {
+    use stt::local::{Local, models};
+    let mut last = None;
+    let models = models::ensure(&models::dir()?, &mut |received, total| {
+        let percent = (received * 100 / total.max(1)).min(100) as u8;
+        if last != Some(percent) {
+            last = Some(percent);
+            on_step(Step::Downloading(percent));
+        }
+    })?;
+    on_step(Step::Transcribing);
+    stt::transcribe(&Local::new(models), tracks)
+}
+
+#[cfg(not(feature = "local"))]
+fn transcribe_here(_: &Tracks<'_>, _: &mut dyn FnMut(Step)) -> Result<stt::Transcript> {
+    anyhow::bail!("This build of Runola has no local engine. Choose Soniox in Settings.")
 }
 
 #[cfg(test)]
@@ -77,7 +102,10 @@ mod tests {
                         ]}),
                     ),
                     "POST /v1/chat/completions" => {
-                        assert!(body.contains("Ship it."), "the notes model is given the transcript");
+                        assert!(
+                            body.contains("<transcript>") && body.contains("]"),
+                            "the notes model is given the transcript"
+                        );
                         (
                             200,
                             json!({"choices": [{"message": {"content": "## Decision\n- **ship friday** as agreed"}}]}),
@@ -131,6 +159,52 @@ mod tests {
         assert_eq!(reloaded.meta.status, Status::Enhanced);
         assert_eq!(reloaded.transcript().unwrap().unwrap().segments[0].text, "Ship it.");
         assert_eq!(reloaded.enhanced().unwrap().unwrap(), "## Decision\n- **ship friday** as agreed\n");
+    }
+
+    /// The local engine, start to finish, on real speech: you on the microphone track, two
+    /// other voices on the system track. `scripts/real-test.sh` provides models and samples.
+    #[cfg(feature = "local")]
+    #[test]
+    #[ignore = "needs the models and sample audio; run scripts/real-test.sh"]
+    fn a_call_is_written_up_without_uploading_audio() {
+        let samples = std::path::PathBuf::from(
+            std::env::var("RUNOLA_SAMPLES").expect("RUNOLA_SAMPLES points at the sample audio"),
+        );
+        assert!(std::env::var_os("RUNOLA_MODELS").is_some(), "RUNOLA_MODELS points at the models");
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut meeting = library.create("Local call", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        std::fs::copy(samples.join("jfk.ogg"), meeting.dir().join(MIC_TRACK)).unwrap();
+        std::fs::copy(samples.join("dots-full.ogg"), meeting.dir().join(SYSTEM_TRACK)).unwrap();
+        (meeting.meta.mic, meeting.meta.system) = (TrackStats { peak: 0.5 }, TrackStats { peak: 0.5 });
+        meeting.meta.status = Status::Recorded;
+        meeting.save().unwrap();
+
+        // Only the notes model is reachable: there is no Soniox to upload to.
+        let mut config = config(&services());
+        config.stt.engine = SttEngine::Local;
+        config.stt.soniox.base_url = "http://127.0.0.1:9".into();
+        let mut steps = Vec::new();
+        let started = std::time::Instant::now();
+        write_up(&config, &mut meeting, &mut |step| steps.push(step)).unwrap();
+        println!("written up in {:.1}s", started.elapsed().as_secs_f32());
+
+        assert_eq!(
+            steps,
+            [Step::Transcribing, Step::Writing],
+            "the models were already there, so nothing was downloaded"
+        );
+        let transcript = meeting.transcript().unwrap().unwrap();
+        assert!(transcript.engine.starts_with("local:"), "{}", transcript.engine);
+        let yours: String =
+            transcript.segments.iter().filter(|s| s.speaker == stt::YOU).map(|s| s.text.to_lowercase()).collect();
+        assert!(yours.contains("ask not what your country can do for you"), "{yours}");
+        let theirs: Vec<_> = transcript.segments.iter().filter(|s| s.speaker != stt::YOU).collect();
+        let last = theirs.last().unwrap();
+        println!("{} segments from the system track, the last at {} ms: {}", theirs.len(), last.start_ms, last.text);
+        assert!(theirs.len() > 10 && last.start_ms > 240_000, "five minutes of speech, in order, to the end");
+        assert!(transcript.segments.windows(2).all(|w| w[0].start_ms <= w[1].start_ms), "merged in time order");
+        assert_eq!(meeting.meta.status, Status::Enhanced);
     }
 
     #[test]

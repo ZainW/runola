@@ -32,6 +32,7 @@ fn setup(s: &mut App, waker: Waker) {
         Ok((meetings, engine)) => {
             s.meetings = meetings;
             s.engine = Some(engine);
+            s.transcribes_here = Engine::transcribes_here();
             #[cfg(target_os = "linux")]
             {
                 s.tray = desktop::Tray::start();
@@ -229,6 +230,17 @@ fn scene_failed(s: &mut App) {
     s.select("retro");
 }
 
+fn scene_downloading(s: &mut App) {
+    scene_working(s);
+    s.transcribes_here = true;
+    s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").downloading = Some(42);
+}
+
+fn scene_settings_local(s: &mut App) {
+    scene_settings(s);
+    s.settings.as_mut().expect("the scene opened settings").local = true;
+}
+
 fn scene_offer(s: &mut App) {
     scene_after(s);
     s.offer = Some("Firefox".into());
@@ -241,6 +253,7 @@ fn scene_settings(s: &mut App) {
         notes_url: TextEdit::new(runola_core::notes::ZEN_BASE_URL),
         notes_model: TextEdit::new(runola_core::notes::DEFAULT_MODEL),
         notes_key: TextEdit::new(""),
+        local: false,
         problem: None,
     });
 }
@@ -263,6 +276,8 @@ const SCENES: &[Scene] = &[
     ("failed", scene_failed),
     ("offer", scene_offer),
     ("settings", scene_settings),
+    ("settings-local", scene_settings_local),
+    ("downloading", scene_downloading),
 ];
 
 fn main() {

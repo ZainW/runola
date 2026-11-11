@@ -87,6 +87,7 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         written_by: None,
         unread: false,
         problem: None,
+        downloading: None,
         dir: None,
         loaded: true,
     }

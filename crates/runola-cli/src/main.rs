@@ -193,7 +193,8 @@ fn enhance(config: &Config, mut meeting: Meeting) -> Result<()> {
 
 fn write_up(config: &Config, mut meeting: Meeting) -> Result<()> {
     pipeline::write_up(config, &mut meeting, &mut |step| match step {
-        Step::Transcribing => eprintln!("Transcribing…"),
+        Step::Downloading(percent) => eprint!("\rDownloading the transcription models… {percent}% "),
+        Step::Transcribing => eprintln!("\nTranscribing…"),
         Step::Writing => eprintln!("Writing notes…"),
     })?;
     show(&meeting)

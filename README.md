@@ -17,12 +17,28 @@ A local-first meeting recorder: jot notes during a call, get finished notes afte
 
 ## Build
 
-Linux needs the PipeWire and Opus development packages (`pipewire`, `opus` and `clang` on Arch).
+Linux needs the PipeWire and Opus development packages (`pipewire`, `opus` and `clang` on Arch),
+and CMake with a C++ compiler for the on-device engine. `mise install` fetches CMake; to build
+without that engine, pass `--no-default-features` for `runola-core`.
 
 ```sh
 cargo build
 cargo test
 ```
+
+## Where your audio goes
+
+Transcription has two engines, chosen in Settings:
+
+- **Soniox** (the default): each recording is uploaded when the call ends, transcribed, and
+  deleted there. Fast, and it tells many speakers apart.
+- **On this machine**: Parakeet for the words and Sortformer for the speakers, through
+  transcribe.cpp. Nothing is uploaded. The first meeting downloads about 690 MB of models into
+  `~/.local/share/runola/models`; after that a meeting transcribes many times faster than it
+  ran. It tells at most four voices apart.
+
+Either way your microphone is "You" and everyone else comes from the system audio. Notes are
+written by a model of your choosing from text only: your notes and the transcript.
 
 ## The app
 
@@ -58,9 +74,10 @@ target/debug/runola --list-scenes
 target/debug/runola --scene after --size 1240x820 --theme light --snap out.png
 ```
 
-`scripts/real-test.sh` runs the end-to-end test: real PipeWire capture into a throwaway library,
-written up against local stand-ins for Soniox and the notes model. It plays into a temporary
-null sink, so nothing is audible.
+`scripts/real-test.sh` runs what unit tests can't: playback and capture through real PipeWire
+(into a temporary null sink, so nothing is audible), the whole recording-to-notes path against
+local stand-ins for Soniox and the notes model, the on-device engine on real speech, and the
+tray icon.
 
 ## From a terminal
 

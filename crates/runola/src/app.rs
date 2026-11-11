@@ -73,6 +73,8 @@ pub struct Meeting {
     pub unread: bool,
     /// Why writing it up last failed.
     pub problem: Option<String>,
+    /// How far the local engine's models have downloaded, in percent, while they are being fetched.
+    pub downloading: Option<u8>,
     /// Where it lives on disk. `None` for made-up meetings.
     pub dir: Option<PathBuf>,
     /// Whether notes and transcript have been read from disk yet.
@@ -214,12 +216,16 @@ pub struct SettingsDraft {
     pub notes_url: TextEdit,
     pub notes_model: TextEdit,
     pub notes_key: TextEdit,
+    /// Transcribe on this machine instead of with Soniox.
+    pub local: bool,
     /// Why saving failed, if it did.
     pub problem: Option<String>,
 }
 
 pub struct App {
     pub engine: Option<Engine>,
+    /// Whether meetings are transcribed on this machine, as last read from the settings.
+    pub transcribes_here: bool,
     pub meetings: Vec<Meeting>,
     pub selected: Option<String>,
     pub live: Option<Live>,
@@ -265,6 +271,7 @@ impl Default for App {
     fn default() -> Self {
         App {
             engine: None,
+            transcribes_here: false,
             meetings: Vec::new(),
             selected: None,
             live: None,
@@ -496,7 +503,11 @@ impl App {
         match update {
             Update::Step(id, step) => {
                 if let Some(m) = self.meeting_mut(&id) {
-                    m.stage = if step == Step::Transcribing { Stage::Transcribing } else { Stage::Writing };
+                    (m.stage, m.downloading) = match step {
+                        Step::Downloading(percent) => (Stage::Transcribing, Some(percent)),
+                        Step::Transcribing => (Stage::Transcribing, None),
+                        Step::Writing => (Stage::Writing, None),
+                    };
                 }
             }
             Update::Finished(id, outcome) => {

@@ -1,0 +1,5 @@
+# The local engine's native build (transcribe.cpp) links whatever system BLAS it finds, and a
+# plain reference BLAS without the CBLAS interface then fails at link time. Build without one,
+# as transcribe.cpp's own release artifacts do: its bundled tinyBLAS does the heavy lifting.
+[env]
+TRANSCRIBE_CMAKE_ARGS = "-DTRANSCRIBE_USE_SYSTEM_BLAS=OFF"

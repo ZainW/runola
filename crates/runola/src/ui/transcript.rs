@@ -53,7 +53,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .and_then(|playback| m.transcript.iter().rev().find(|t| t.at as f64 <= playback.position).map(|t| t.at));
     let body = match m.stage {
         Stage::Recording => listening(s, p),
-        Stage::Transcribing | Stage::Writing => waiting(p, k, m),
+        Stage::Transcribing | Stage::Writing => waiting(s, p, k, m),
         _ if m.transcript.is_empty() => el().w_full().grow(1.0).center().child(message(
             p,
             Some(&I::TRANSCRIPT),
@@ -253,11 +253,14 @@ fn listening(s: &App, p: &Pal) -> El {
     c
 }
 
-fn waiting(p: &Pal, k: &Kit, m: &Meeting) -> El {
-    let (line, detail) = if m.stage == Stage::Transcribing {
-        ("Transcribing…", "Usually under a minute.")
-    } else {
-        ("The transcript is back.", "Writing your notes…")
+fn waiting(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
+    let (line, detail) = match (m.stage, m.downloading) {
+        (Stage::Transcribing, Some(_)) => ("Getting the models…", "Once, then it all happens here."),
+        (Stage::Transcribing, None) if s.transcribes_here => {
+            ("Transcribing on this machine…", "A few minutes for a long meeting.")
+        }
+        (Stage::Transcribing, None) => ("Transcribing…", "Usually under a minute."),
+        _ => ("The transcript is back.", "Writing your notes…"),
     };
     col()
         .key("waiting")

@@ -14,3 +14,8 @@ serde_json = "1"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The local engine builds transcribe.cpp from Anomaly's fork, at the revision Hex ships with.
+[patch.crates-io]
+transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "bcb639faa4c74a2300ba19e30360cb2355b1663a" }
+transcribe-cpp-sys = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "bcb639faa4c74a2300ba19e30360cb2355b1663a" }

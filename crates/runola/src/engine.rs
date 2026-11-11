@@ -176,6 +176,11 @@ impl Engine {
         });
     }
 
+    /// Whether the settings say to transcribe on this machine.
+    pub fn transcribes_here() -> bool {
+        Config::load().is_ok_and(|config| config.stt.engine == runola_core::config::SttEngine::Local)
+    }
+
     /// Plays a meeting's recording from `at` seconds.
     pub fn play(&mut self, id: &str, at: f64) -> Result<()> {
         if self.player.as_ref().is_none_or(|(playing, _)| playing != id) {
@@ -291,14 +296,21 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         written_by: m.meta.enhanced_with.clone(),
         unread: false,
         problem: None,
+        downloading: None,
         dir: Some(m.dir().to_path_buf()),
         loaded: false,
     }
 }
 
+/// What the chips call transcription done on this machine.
+pub const HERE: &str = "this machine";
+
 /// "soniox:stt-async-v6" names the service and its model; the chip shows the service.
 fn engine_name(recorded: &str) -> String {
     let service = recorded.split(':').next().unwrap_or(recorded);
+    if service == "local" {
+        return HERE.to_string();
+    }
     let mut chars = service.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }

@@ -24,7 +24,7 @@ pub enum SttEngine {
     /// Cloud: audio is uploaded to Soniox and deleted after transcription.
     #[default]
     Soniox,
-    /// On this machine. Not built yet.
+    /// On this machine, with Parakeet and Sortformer. Nothing is uploaded.
     Local,
 }
 
