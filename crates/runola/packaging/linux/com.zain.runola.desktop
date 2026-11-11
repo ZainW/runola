@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Runola
+Comment=Record meetings and get the notes written up
+Exec=runola
+Icon=com.zain.runola
+Terminal=false
+Categories=Office;AudioVideo;Recorder;
+StartupWMClass=com.zain.runola
+Actions=toggle;
+
+[Desktop Action toggle]
+Name=Start or Stop Recording
+Exec=runola --toggle

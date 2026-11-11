@@ -242,6 +242,19 @@ impl Engine {
     pub fn rename_speaker(&self, id: &str, index: usize, name: &str) -> Result<()> {
         self.find(id)?.rename_speaker(&format!("s{}", index + 1), name)
     }
+
+    /// Throws away a meeting's transcript and finished notes, so it can be written up again.
+    pub fn forget_write_up(&self, id: &str) -> Result<()> {
+        self.find(id)?.forget_write_up()
+    }
+
+    /// Moves a meeting's folder to the trash, where it can still be recovered.
+    pub fn trash(&mut self, id: &str) -> Result<()> {
+        if self.player.as_ref().is_some_and(|(playing, _)| playing == id) {
+            self.player = None;
+        }
+        trash::delete(self.library.root().join(id)).context("moving the meeting to the trash")
+    }
 }
 
 /// A linear level as a meter position: -48 dB to 0 dB across the bar.

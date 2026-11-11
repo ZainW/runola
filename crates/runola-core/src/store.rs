@@ -253,6 +253,25 @@ impl Meeting {
         }
         self.save()
     }
+
+    /// Throws away the transcript and the finished notes, leaving the recording and your own
+    /// notes, so the meeting can be written up afresh (with another engine, say). Speaker
+    /// names go too: a new transcript numbers its voices anew.
+    pub fn forget_write_up(&mut self) -> Result<()> {
+        for name in [TRANSCRIPT, ENHANCED] {
+            match fs::remove_file(self.dir.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("removing {name}")),
+            }
+        }
+        self.meta.speakers.clear();
+        (self.meta.transcribed_with, self.meta.enhanced_with) = (None, None);
+        if self.meta.status != Status::Recording {
+            self.meta.status = Status::Recorded;
+        }
+        self.save()
+    }
 }
 
 /// Titles become folder names, so path separators and control characters go.
@@ -388,6 +407,28 @@ mod tests {
         assert_eq!(reloaded.speaker_name("s1"), "Priya");
         assert_eq!(reloaded.speaker_name("s2"), "Speaker 2");
         assert_eq!(reloaded.speaker_name(YOU), "You");
+    }
+
+    #[test]
+    fn forgetting_a_write_up_keeps_the_recording_and_your_notes() {
+        let (_tmp, library) = library();
+        let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        meeting.set_notes("- mine").unwrap();
+        fs::write(meeting.mic_track(), b"audio").unwrap();
+        let said = Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hello".into() };
+        meeting.set_transcript(&Transcript { engine: "test".into(), segments: vec![said] }).unwrap();
+        meeting.rename_speaker("s1", "Priya").unwrap();
+        meeting.set_enhanced("## Notes", "model").unwrap();
+
+        meeting.forget_write_up().unwrap();
+        let reloaded = library.find("Call").unwrap();
+        assert_eq!(reloaded.meta.status, Status::Recorded);
+        assert!(reloaded.transcript().unwrap().is_none() && reloaded.enhanced().unwrap().is_none());
+        assert!(reloaded.meta.speakers.is_empty() && reloaded.meta.transcribed_with.is_none());
+        assert_eq!(reloaded.notes().unwrap(), "- mine");
+        assert!(reloaded.mic_track().is_file(), "the recording is untouched");
+        // Doing it twice is harmless.
+        meeting.forget_write_up().unwrap();
     }
 
     #[test]

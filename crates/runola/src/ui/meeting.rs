@@ -253,6 +253,9 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                 .child(folder());
         }
     }
+    if m.stage != Stage::Recording {
+        r = r.child(ChromeButton::new("more", "More").icon(&I::ELLIPSIS, 15.0).build(p).on_press_tx(actions::more));
+    }
     r
 }
 

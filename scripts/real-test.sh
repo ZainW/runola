@@ -30,6 +30,7 @@ player=$!
 sleep 0.5
 
 XDG_CONFIG_HOME="$work/runola-real-test-config" \
+XDG_DATA_HOME="$work/runola-real-test-data" \
 RUNOLA_LIBRARY="$work/library" \
 PIPEWIRE_NODE="$sink" \
     cargo test -p runola -- --ignored --nocapture a_real_meeting

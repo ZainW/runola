@@ -546,6 +546,50 @@ impl App {
         }
     }
 
+    /// Writes a finished meeting up from scratch: a new transcript, then new notes.
+    pub fn write_up_again(&mut self, id: &str) {
+        if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.forget_write_up(id)) {
+            return self.say(format!("Couldn’t start over: {e:#}"));
+        }
+        if let Some(m) = self.meeting_mut(id) {
+            m.transcript.clear();
+            m.others.clear();
+            m.has_you = false;
+            m.doc = Doc::default();
+            m.markdown.clear();
+            (m.heard_by, m.written_by) = (None, None);
+        }
+        self.filtered_for = None;
+        self.write_up(id);
+    }
+
+    /// Moves a meeting to the trash. Not while it is being recorded or written up.
+    pub fn trash(&mut self, id: &str) {
+        let Some(m) = self.meeting(id) else { return };
+        if self.is_recording(id) || m.working() {
+            return self.say("Wait until this meeting has finished recording and writing up.");
+        }
+        if self.playback.as_ref().is_some_and(|p| p.id == id) {
+            self.close_player();
+        }
+        if let Some(Err(e)) = self.engine.as_mut().map(|engine| engine.trash(id)) {
+            return self.say(format!("Couldn’t delete the meeting: {e:#}"));
+        }
+        self.meetings.retain(|m| m.id != id);
+        if self.selected.as_deref() == Some(id) {
+            self.selected = None;
+        }
+        self.filtered_for = None;
+        self.say("Moved to the trash");
+    }
+
+    /// The open meeting's transcript as text: `[12:34] Priya: We ship on Friday.`
+    pub fn transcript_text(&self) -> Option<String> {
+        let m = self.open().filter(|m| !m.transcript.is_empty())?;
+        let line = |t: &Turn| format!("[{:02}:{:02}] {}: {}\n", t.at / 60, t.at % 60, m.voice_name(t.voice), t.text);
+        Some(m.transcript.iter().map(line).collect())
+    }
+
     /// Without an engine: moves a meeting being written up to its next stage once its time is up.
     pub fn advance(&mut self) -> bool {
         let Some(ends) = self.stage_ends else { return false };
@@ -690,6 +734,32 @@ mod tests {
     }
 
     #[test]
+    fn a_meeting_can_be_written_up_again_or_thrown_away() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        let text = app.transcript_text().unwrap();
+        assert!(text.starts_with("[00:42] Priya Raman: Okay, let’s start with pricing"), "{text}");
+        assert!(text.contains("[13:02] Speaker 3: Could the pilot start"));
+
+        app.write_up_again("roadmap");
+        let m = app.open().unwrap();
+        assert_eq!(m.stage, Stage::Transcribing);
+        assert!(m.transcript.is_empty() && m.doc.is_empty() && m.heard_by.is_none(), "the old write-up is gone");
+        assert_eq!(m.notes.lines().count(), 5, "your own notes are not");
+
+        // Not while it is being worked on.
+        app.trash("roadmap");
+        assert!(app.meeting("roadmap").is_some());
+        assert!(app.toast.as_ref().unwrap().0.starts_with("Wait"));
+
+        let before = app.meetings.len();
+        app.select("dana");
+        app.trash("dana");
+        assert_eq!(app.meetings.len(), before - 1);
+        assert!(app.meeting("dana").is_none() && app.selected.is_none());
+    }
+
+    #[test]
     fn search_reaches_into_notes_and_what_was_said() {
         let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
         app.filter = TextEdit::new("  Discount ");
@@ -810,5 +880,26 @@ mod tests {
             ("Planning sync", Stage::Done, "Priya".to_string())
         );
         assert_eq!(m.transcript[0].text, "We ship Friday.");
+
+        // Written up again from scratch, then moved to the trash (a throwaway one).
+        reopened.write_up_again(&id);
+        assert!(!dir.join("transcript.json").exists(), "the old transcript was removed");
+        let started = Instant::now();
+        while reopened.open().unwrap().working() && started.elapsed() < Duration::from_secs(30) {
+            for update in reopened.engine.as_ref().unwrap().updates() {
+                reopened.apply(update);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let again = reopened.open().unwrap();
+        assert_eq!((again.stage, again.transcript.len()), (Stage::Done, 2), "{:?}", again.problem);
+        assert_eq!(again.voice_name(Voice::Other(1)), "Speaker 2", "a new transcript starts with unnamed voices");
+
+        assert!(
+            std::env::var("XDG_DATA_HOME").is_ok_and(|home| home.contains("runola-real-test")),
+            "the trash must be the throwaway one"
+        );
+        reopened.trash(&id);
+        assert!(!dir.exists() && reopened.meetings.is_empty(), "{:?}", reopened.toast);
     }
 }

@@ -1,9 +1,9 @@
 //! What the window can do, and the keys for it. On Linux, Ctrl stands in for ⌘.
 
-use rune::{Key, KeyEvent, TextEdit, Tx};
+use rune::{Key, KeyEvent, PopupItem, PopupMenu, TextEdit, Tx};
 use runola_core::config::{Config, SttEngine};
 
-use crate::app::{App, NotesTab, SettingsDraft};
+use crate::app::{App, NotesTab, SettingsDraft, Stage};
 
 pub fn toggle_sidebar(s: &mut App, tx: &mut Tx) {
     tx.instant();
@@ -67,6 +67,29 @@ pub fn show_in_folder(s: &mut App, _: &mut Tx) {
     if let Err(e) = std::process::Command::new(opener).arg(&dir).spawn() {
         s.say(format!("Couldn’t open {}: {e}", dir.display()));
     }
+}
+
+/// The rarer things to do with the open meeting.
+pub fn more(s: &mut App, tx: &mut Tx) {
+    let Some(m) = s.open() else { return };
+    let id = m.id.clone();
+    let idle = !m.working() && !s.is_recording(&id);
+    let menu = PopupMenu::new()
+        .item(PopupItem::new("copy-transcript", "Copy Transcript").enabled(!m.transcript.is_empty()))
+        .item(PopupItem::new("again", "Write Up Again").enabled(idle && m.stage == Stage::Done))
+        .separator()
+        .item(PopupItem::new("trash", "Move to Trash").enabled(idle));
+    tx.popup_menu(menu, "more", move |s: &mut App, picked, tx| match picked {
+        Some("copy-transcript") => {
+            if let Some(text) = s.transcript_text() {
+                tx.copy(text);
+                s.say("Transcript copied");
+            }
+        }
+        Some("again") => s.write_up_again(&id),
+        Some("trash") => s.trash(&id),
+        _ => {}
+    });
 }
 
 /// Records the call Runola just noticed.

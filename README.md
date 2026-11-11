@@ -26,6 +26,12 @@ cargo build
 cargo test
 ```
 
+## Install
+
+```sh
+scripts/install-linux.sh    # release build into ~/.local, with a desktop entry and icon
+```
+
 ## Where your audio goes
 
 Transcription has two engines, chosen in Settings:
