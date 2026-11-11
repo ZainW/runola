@@ -7,5 +7,6 @@ pub mod config;
 pub mod detect;
 pub mod notes;
 pub mod pipeline;
+pub mod playback;
 pub mod store;
 pub mod stt;

@@ -256,6 +256,113 @@ pub fn read_ogg_opus(path: &Path) -> Result<Vec<f32>> {
     decode_ogg_opus(std::io::BufReader::new(file)).with_context(|| format!("decoding {}", path.display()))
 }
 
+// The decoder is only ever used from the thread that owns its reader.
+unsafe impl Send for Decoder {}
+
+/// How much audio is decoded and thrown away after a seek, so the decoder has settled by the
+/// time its output is heard.
+const PRE_ROLL: u64 = 3840;
+
+/// Reads a track a little at a time, from any point in it, for playback.
+pub struct TrackReader {
+    path: std::path::PathBuf,
+    reader: PacketReader<std::io::BufReader<std::fs::File>>,
+    decoder: Decoder,
+    pre_skip: u64,
+    /// Decoded samples still to throw away before the next one that counts.
+    discard: u64,
+    ready: std::collections::VecDeque<f32>,
+    /// The index of the next sample `read` will hand out.
+    position: u64,
+    frame: Vec<f32>,
+}
+
+impl TrackReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let (reader, pre_skip) = Self::start(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            reader,
+            decoder: Decoder::new()?,
+            pre_skip,
+            discard: pre_skip,
+            ready: Default::default(),
+            position: 0,
+            frame: vec![0.0; MAX_FRAME],
+        })
+    }
+
+    /// Opens the file and reads past its two header packets.
+    fn start(path: &Path) -> Result<(PacketReader<std::io::BufReader<std::fs::File>>, u64)> {
+        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut reader = PacketReader::new(std::io::BufReader::new(file));
+        let head = reader.read_packet()?.with_context(|| format!("{} is empty", path.display()))?;
+        ensure!(
+            head.data.starts_with(b"OpusHead") && head.data.len() >= 19,
+            "{} is not an Ogg Opus file",
+            path.display()
+        );
+        ensure!(head.data[9] == 1, "{} is not a mono track", path.display());
+        reader.read_packet()?.with_context(|| format!("{} has no OpusTags packet", path.display()))?;
+        Ok((reader, u16::from_le_bytes([head.data[10], head.data[11]]) as u64))
+    }
+
+    /// The index of the next sample `read` will hand out.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// Moves to `sample`. Packets before it are counted, not decoded, so this is quick anywhere
+    /// in a long recording.
+    pub fn seek(&mut self, sample: u64) -> Result<()> {
+        let (reader, pre_skip) = Self::start(&self.path)?;
+        (self.reader, self.pre_skip, self.decoder) = (reader, pre_skip, Decoder::new()?);
+        self.ready.clear();
+        self.position = sample;
+        // Positions in the stream count the pre-skip samples too.
+        let target = sample + pre_skip;
+        let mut at = 0u64;
+        while let Some(packet) = self.reader.read_packet()? {
+            let length = unsafe {
+                sys::opus_packet_get_nb_samples(packet.data.as_ptr(), packet.data.len() as i32, SAMPLE_RATE as i32)
+            };
+            check(length, "reading an Opus packet's length")?;
+            if at + length as u64 + PRE_ROLL <= target {
+                at += length as u64;
+                continue;
+            }
+            self.discard = target.saturating_sub(at);
+            self.decode(&packet.data)?;
+            return Ok(());
+        }
+        // Past the end: there is nothing left to read.
+        self.discard = 0;
+        Ok(())
+    }
+
+    fn decode(&mut self, packet: &[u8]) -> Result<()> {
+        let n = self.decoder.decode(packet, &mut self.frame)?;
+        let skip = (self.discard as usize).min(n);
+        self.discard -= skip as u64;
+        self.ready.extend(&self.frame[skip..n]);
+        Ok(())
+    }
+
+    /// Fills `out` with the next samples. Returns fewer than asked only at the end of the track.
+    pub fn read(&mut self, out: &mut [f32]) -> Result<usize> {
+        while self.ready.len() < out.len() {
+            let Some(packet) = self.reader.read_packet()? else { break };
+            self.decode(&packet.data)?;
+        }
+        let n = out.len().min(self.ready.len());
+        for (slot, sample) in out.iter_mut().zip(self.ready.drain(..n)) {
+            *slot = sample;
+        }
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +401,63 @@ mod tests {
         // Skip the codec's attack at the very start.
         let (a, b) = (energy(&input[4800..]), energy(&output[4800..]));
         assert!((a - b).abs() / a < 0.1, "rms in {a}, out {b}");
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    /// Two seconds of silence, then two of tone, on disk.
+    fn quiet_then_loud() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.ogg");
+        let mut writer = OggOpusWriter::new(std::fs::File::create(&path).unwrap(), 32_000).unwrap();
+        writer.push_silence(96_000).unwrap();
+        writer.push(&tone(96_000)).unwrap();
+        writer.finish().unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_track_reads_back_in_pieces_the_same_as_all_at_once() {
+        let (_dir, path) = quiet_then_loud();
+        let whole = read_ogg_opus(&path).unwrap();
+        let mut reader = TrackReader::open(&path).unwrap();
+        let mut pieces = Vec::new();
+        let mut chunk = [0f32; 1000];
+        loop {
+            let n = reader.read(&mut chunk).unwrap();
+            pieces.extend_from_slice(&chunk[..n]);
+            if n < chunk.len() {
+                break;
+            }
+        }
+        // The streaming reader does not trim the encoder's padding at the very end.
+        assert!(pieces.len() >= whole.len() && pieces.len() - whole.len() < 960, "{} vs {}", pieces.len(), whole.len());
+        assert_eq!(pieces[..whole.len()], whole[..]);
+        assert_eq!(reader.position(), pieces.len() as u64);
+    }
+
+    #[test]
+    fn seeking_lands_on_the_right_moment() {
+        let (_dir, path) = quiet_then_loud();
+        let mut reader = TrackReader::open(&path).unwrap();
+        let mut half_second = vec![0f32; 24_000];
+
+        // Just before the tone starts there is silence, and the tone begins on time.
+        reader.seek(96_000 - 24_000).unwrap();
+        reader.read(&mut half_second).unwrap();
+        assert!(rms(&half_second) < 0.01, "still silent: {}", rms(&half_second));
+        reader.read(&mut half_second).unwrap();
+        assert!(rms(&half_second) > 0.2, "the tone has begun: {}", rms(&half_second));
+        assert_eq!(reader.position(), 96_000 + 24_000);
+
+        // Backwards works too, and so does asking for a moment past the end.
+        reader.seek(1000).unwrap();
+        reader.read(&mut half_second).unwrap();
+        assert!(rms(&half_second) < 0.01);
+        reader.seek(10_000_000).unwrap();
+        assert_eq!(reader.read(&mut half_second).unwrap(), 0);
     }
 
     #[test]

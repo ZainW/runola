@@ -48,6 +48,10 @@ pub fn set_tab(s: &mut App, tx: &mut Tx, tab: NotesTab) {
     s.tab = tab;
 }
 
+pub fn toggle_play(s: &mut App, _: &mut Tx) {
+    s.toggle_play();
+}
+
 pub fn copy_notes(s: &mut App, tx: &mut Tx) {
     let Some(markdown) = s.open().map(|m| m.markdown.clone()).filter(|text| !text.trim().is_empty()) else { return };
     tx.copy(markdown);
@@ -129,6 +133,15 @@ pub fn select_offset(s: &mut App, by: isize) {
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.settings.is_some() {
         close_settings(s, tx);
+        return true;
+    }
+    // Space plays and pauses. It only gets here when no field has the keyboard.
+    if matches!(&ev.key, Key::Text(t) if t == " ")
+        && !ev.mods.ctrl
+        && !ev.mods.cmd
+        && s.open().is_some_and(|m| m.seconds > 0)
+    {
+        toggle_play(s, tx);
         return true;
     }
     // ⌘ with a character arrives as `Command`; Ctrl with one as `Text` carrying the modifier.

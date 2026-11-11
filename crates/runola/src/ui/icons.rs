@@ -66,6 +66,16 @@ icon!(
     "transcript",
     r#"<circle cx="3.6" cy="4.6" r="1.1" fill="currentColor"/><circle cx="3.6" cy="8" r="1.1" fill="currentColor"/><circle cx="3.6" cy="11.4" r="1.1" fill="currentColor"/><path d="M6.6 4.6h7M6.6 8h5M6.6 11.4h6.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#
 );
+icon!(
+    PLAY,
+    "play",
+    r#"<path d="M5.4 3.6v8.8l7.2-4.4z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>"#
+);
+icon!(
+    PAUSE,
+    "pause",
+    r#"<path d="M5.6 3.8v8.4M10.4 3.8v8.4" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#
+);
 icon!(STOP, "stop", r#"<rect x="4" y="4" width="8" height="8" rx="1.8" fill="currentColor"/>"#);
 icon!(
     MIC,

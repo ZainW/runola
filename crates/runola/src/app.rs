@@ -52,6 +52,8 @@ pub struct Meeting {
     /// The full date for the card: "Tue 10 Nov · 14:00".
     pub date: String,
     pub minutes: u32,
+    /// How long the recording runs, for the player.
+    pub seconds: u32,
     pub stage: Stage,
     /// The recording stopped without being told to.
     pub interrupted: bool,
@@ -197,6 +199,15 @@ pub struct Live {
     pub source: Option<String>,
 }
 
+/// A recording being played back.
+pub struct Playback {
+    /// The meeting being played.
+    pub id: String,
+    /// Seconds in.
+    pub position: f64,
+    pub playing: bool,
+}
+
 /// The settings sheet's fields. Keys are kept as typed; nothing is saved until Done.
 pub struct SettingsDraft {
     pub soniox_key: TextEdit,
@@ -212,6 +223,7 @@ pub struct App {
     pub meetings: Vec<Meeting>,
     pub selected: Option<String>,
     pub live: Option<Live>,
+    pub playback: Option<Playback>,
     /// Without an engine: when the current stage of writing up ends, on the frame clock.
     pub stage_ends: Option<f64>,
     pub tab: NotesTab,
@@ -241,6 +253,8 @@ pub struct App {
     /// `Some` once you pick an appearance; otherwise the system's.
     pub dark: Option<bool>,
     pub now: f64,
+    /// Without an engine: the frame clock when pretend playback last moved.
+    pub played_at: f64,
 }
 
 impl Default for App {
@@ -250,6 +264,7 @@ impl Default for App {
             meetings: Vec::new(),
             selected: None,
             live: None,
+            playback: None,
             stage_ends: None,
             tab: NotesTab::default(),
             sidebar_visible: true,
@@ -270,6 +285,7 @@ impl Default for App {
             settings: None,
             dark: None,
             now: 0.0,
+            played_at: 0.0,
         }
     }
 }
@@ -289,6 +305,10 @@ impl App {
 
     pub fn select(&mut self, id: &str) {
         self.commit_title();
+        if self.selected.as_deref() != Some(id) {
+            // The player belongs to the meeting on screen.
+            self.close_player();
+        }
         self.selected = Some(id.to_string());
         self.find.clear();
         self.renaming = None;
@@ -340,11 +360,54 @@ impl App {
         self.toast = Some((message.into(), self.now + 3.5));
     }
 
+    /// Plays the open meeting's recording from `at` seconds, or from where it was left.
+    pub fn play(&mut self, at: Option<f64>) {
+        let Some((id, length)) = self.open().map(|m| (m.id.clone(), m.seconds as f64)) else { return };
+        if self.live.is_some() {
+            return self.say("Playback waits until the recording stops, or it would record itself.");
+        }
+        let resumed = self.playback.as_ref().filter(|p| p.id == id).map(|p| p.position);
+        let mut position = at.or(resumed).unwrap_or(0.0).clamp(0.0, length);
+        if at.is_none() && position >= length {
+            position = 0.0;
+        }
+        if let Some(Err(e)) = self.engine.as_mut().map(|engine| engine.play(&id, position)) {
+            return self.say(format!("Couldn’t play the recording: {e:#}"));
+        }
+        self.playback = Some(Playback { id, position, playing: true });
+    }
+
+    pub fn pause(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.pause();
+        }
+        if let Some(playback) = &mut self.playback {
+            playback.playing = false;
+        }
+    }
+
+    pub fn toggle_play(&mut self) {
+        match &self.playback {
+            Some(playback) if playback.playing && self.selected.as_deref() == Some(playback.id.as_str()) => {
+                self.pause()
+            }
+            _ => self.play(None),
+        }
+    }
+
+    fn close_player(&mut self) {
+        if let Some(engine) = &mut self.engine {
+            engine.close_player();
+        }
+        self.playback = None;
+    }
+
     /// Starts a new meeting and opens its notepad.
     pub fn start(&mut self) {
         if self.live.is_some() {
             return;
         }
+        self.close_player();
         let source = self.offer.take();
         let meeting = match &mut self.engine {
             Some(engine) => match engine.start() {
@@ -684,6 +747,15 @@ mod tests {
         for file in ["meeting.json", "notes.md", "enhanced.md", "transcript.json", "mic.ogg", "system.ogg"] {
             assert!(dir.join(file).is_file(), "{file} is on disk");
         }
+
+        // The recording plays back, from a moment of your choosing.
+        app.play(Some(0.5));
+        std::thread::sleep(Duration::from_millis(700));
+        let (position, playing) = app.engine.as_ref().unwrap().playback().unwrap();
+        assert!(playing && position > 0.8, "playing from 0.5 s: at {position}, playing {playing} ({:?})", app.toast);
+        app.pause();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!app.engine.as_ref().unwrap().playback().unwrap().1);
 
         // Naming a voice is saved, and a fresh start reads everything back.
         app.renaming = Some((1, TextEdit::new("Priya")));

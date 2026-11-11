@@ -11,6 +11,7 @@ use runola_core::capture::Capture;
 use runola_core::config::Config;
 use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
 use runola_core::pipeline::{self, Step};
+use runola_core::playback::Player;
 use runola_core::store::{self, DEFAULT_TITLE, Library, Status};
 use runola_core::stt::{Transcript, YOU};
 
@@ -35,6 +36,8 @@ pub struct Engine {
     library: Library,
     /// The recording in progress, and the meeting it belongs to.
     capture: Option<(String, Capture)>,
+    /// The meeting being played back.
+    player: Option<(String, Player)>,
     updates_tx: Sender<Update>,
     updates_rx: Receiver<Update>,
     waker: Waker,
@@ -60,6 +63,7 @@ impl Engine {
         Ok(Engine {
             library,
             capture: None,
+            player: None,
             updates_tx,
             updates_rx,
             waker,
@@ -172,6 +176,33 @@ impl Engine {
         });
     }
 
+    /// Plays a meeting's recording from `at` seconds.
+    pub fn play(&mut self, id: &str, at: f64) -> Result<()> {
+        if self.player.as_ref().is_none_or(|(playing, _)| playing != id) {
+            let on_disk = self.find(id)?;
+            self.player = Some((id.to_string(), Player::open(&on_disk.mic_track(), &on_disk.system_track())?));
+        }
+        let (_, player) = self.player.as_ref().expect("a player was just ensured");
+        player.seek(at);
+        player.play();
+        Ok(())
+    }
+
+    pub fn pause(&self) {
+        if let Some((_, player)) = &self.player {
+            player.pause();
+        }
+    }
+
+    pub fn close_player(&mut self) {
+        self.player = None;
+    }
+
+    /// Where playback is, in seconds, and whether it is still going.
+    pub fn playback(&self) -> Option<(f64, bool)> {
+        self.player.as_ref().map(|(_, player)| (player.position(), player.is_playing()))
+    }
+
     pub fn updates(&self) -> Vec<Update> {
         self.updates_rx.try_iter().collect()
     }
@@ -247,6 +278,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         when,
         date: started.strftime("%a %-d %b · %H:%M").to_string(),
         minutes: m.meta.duration_ms.div_ceil(60_000) as u32,
+        seconds: (m.meta.duration_ms / 1000) as u32,
         stage,
         interrupted,
         others: Vec::new(),

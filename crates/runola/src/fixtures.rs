@@ -74,6 +74,7 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         when: when.to_string(),
         date: format!("{day} · {when}"),
         minutes,
+        seconds: minutes * 60 + 10,
         stage,
         interrupted: false,
         others: Vec::new(),

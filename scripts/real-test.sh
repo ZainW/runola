@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs the app's end-to-end test: real PipeWire capture into a throwaway library, written up
-# against local stand-ins for Soniox and the notes model. Nothing is audible: the tone plays
+# Runs the tests that need real audio: playback, then the app's end-to-end path (real PipeWire
+# capture into a throwaway library, written up against local stand-ins for Soniox and the
+# notes model). Nothing is audible: the tone plays
 # into a temporary null sink, and that sink is what gets recorded.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -20,6 +21,9 @@ cleanup() {
 trap cleanup EXIT
 
 sleep 0.5
+# Playback first, while the sink is otherwise silent: what the recorder hears is the player.
+PIPEWIRE_NODE="$sink" cargo test -p runola-core -- --ignored --nocapture a_recording_plays
+
 # The target is a sink, so this cannot fall through to the speakers.
 pw-play --target "$sink" "$work/tone.wav" &
 player=$!

@@ -61,6 +61,13 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(100));
         changed = true;
     }
+    if let (Some((position, playing)), Some(playback)) = (engine.playback(), &mut s.playback) {
+        changed |= playing || playback.playing;
+        (playback.position, playback.playing) = (position, playing);
+        if playing {
+            tx.wake_after(Duration::from_millis(100));
+        }
+    }
     let updates = engine.updates();
     let (offer, settling) = engine.detect();
     if settling {
@@ -99,6 +106,15 @@ fn poll_made_up(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed |= s.advance();
         tx.wake_at(s.stage_ends.unwrap_or(ends));
     }
+    // Pretend playback: the position moves with the clock and stops at the end.
+    let length = s.playback.as_ref().and_then(|p| s.meeting(&p.id)).map_or(0.0, |m| m.seconds as f64);
+    if let Some(playback) = s.playback.as_mut().filter(|p| p.playing) {
+        playback.position = (playback.position + (clock - s.played_at).clamp(0.0, 0.5)).min(length);
+        playback.playing = playback.position < length;
+        tx.wake_after(Duration::from_millis(100));
+        changed = true;
+    }
+    s.played_at = clock;
     changed
 }
 
@@ -131,6 +147,11 @@ fn scene_search(s: &mut App) {
     library(s);
     s.filter = TextEdit::new("discount");
     s.refilter();
+}
+
+fn scene_playing(s: &mut App) {
+    scene_after(s);
+    s.playback = Some(app::Playback { id: "roadmap".into(), position: 760.0, playing: true });
 }
 
 fn scene_no_transcript(s: &mut App) {
@@ -212,6 +233,7 @@ const SCENES: &[Scene] = &[
     ("mine", scene_mine),
     ("find", scene_find),
     ("search", scene_search),
+    ("playing", scene_playing),
     ("renaming", scene_renaming),
     ("no-transcript", scene_no_transcript),
     ("interrupted", scene_interrupted),

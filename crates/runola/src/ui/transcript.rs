@@ -45,6 +45,12 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                 .build(p)
                 .on_press_tx(actions::toggle_transcript),
         );
+    // The line being said right now, while this meeting plays.
+    let playing_turn = s
+        .playback
+        .as_ref()
+        .filter(|playback| playback.id == m.id)
+        .and_then(|playback| m.transcript.iter().rev().find(|t| t.at as f64 <= playback.position).map(|t| t.at));
     let body = match m.stage {
         Stage::Recording => listening(s, p),
         Stage::Transcribing | Stage::Writing => waiting(p, k, m),
@@ -61,7 +67,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         _ => {
             let mut rows = col().key("turns").w_full().px(16.0).pt(14.0).pb(16.0).gap(16.0);
             for t in turns {
-                rows = rows.child(turn(p, m, t));
+                rows = rows.child(turn(p, m, t, Some(t.at) == playing_turn));
             }
             col()
                 .key(format!("transcript-scroll-{}", m.id))
@@ -85,13 +91,16 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .child(head)
         .child(rule(p))
         .child(body);
+    if m.seconds > 0 && !matches!(m.stage, Stage::Recording) {
+        card = card.child(rule(p)).child(player(s, p, m));
+    }
     if !m.transcript.is_empty() {
         card = card.child(find_box(s, p, k));
     }
     card
 }
 
-fn turn(p: &Pal, m: &Meeting, t: &Turn) -> El {
+fn turn(p: &Pal, m: &Meeting, t: &Turn, current: bool) -> El {
     let index = match t.voice {
         Voice::You => None,
         Voice::Other(i) => Some(i),
@@ -110,13 +119,84 @@ fn turn(p: &Pal, m: &Meeting, t: &Turn) -> El {
                 .shrink()
                 .min_w(0.0),
         )
-        .child(text(clock(t.at)).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+        .child({
+            // The time is a button: press it to hear this moment.
+            let at = t.at as f64;
+            el().key("at")
+                .role("button")
+                .label(format!("Play from {}", clock(t.at)))
+                .px(4.0)
+                .radius(4.0)
+                .hover(p.hover)
+                .help("Play from here")
+                .child(
+                    text(clock(t.at))
+                        .font(mono(11.0, if current { 500.0 } else { 400.0 }))
+                        .color(if current { p.accent } else { p.tertiary })
+                        .single_line(),
+                )
+                .on_press(move |s: &mut App| s.play(Some(at)))
+        });
     col()
         .key(format!("turn-{}", t.at))
         .w_full()
         .gap(4.0)
         .child(who)
         .child(text(t.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.text).wrap().selectable(true).pl(27.0))
+}
+
+/// Play, pause and scrub through the recording.
+fn player(s: &App, p: &Pal, m: &Meeting) -> El {
+    let playback = s.playback.as_ref().filter(|playback| playback.id == m.id);
+    let (position, playing) = playback.map_or((0.0, false), |playback| (playback.position, playback.playing));
+    let length = m.seconds as f64;
+    let played = (position / length).clamp(0.0, 1.0) as f32;
+    // Two bars sharing the width in proportion, with the knob between them.
+    let bar = |share: f32, color| el().grow(share.max(0.0001)).h(3.0).radius(1.5).fill(color);
+    let scrubber = row()
+        .key("scrub")
+        .role("slider")
+        .label("Position in the recording")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(24.0)
+        .center_y()
+        .cursor(rune::Cursor::Pointer)
+        .child(bar(played, p.accent))
+        .child(el().size(9.0, 9.0).radius(4.5).fill(p.accent))
+        .child(bar(1.0 - played, p.line))
+        .on_drag(move |s: &mut App, d: &mut rune::Drag, _: &mut Tx| {
+            let at = (d.x / d.w.max(1.0)).clamp(0.0, 1.0) as f64 * length;
+            match d.phase {
+                // Dragging moves the knob; the audio follows when you let go.
+                rune::Phase::Down | rune::Phase::Move => {
+                    if let Some(playback) = &mut s.playback {
+                        playback.position = at;
+                    }
+                }
+                rune::Phase::Up => s.play(Some(at)),
+            }
+        });
+    row()
+        .key("player")
+        .w_full()
+        .h(40.0)
+        .pl(8.0)
+        .pr(14.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            ChromeButton::new("play", if playing { "Pause" } else { "Play Recording" })
+                .icon(if playing { &I::PAUSE } else { &I::PLAY }, 13.0)
+                .hint("Space")
+                .build(p)
+                .on_press_tx(actions::toggle_play),
+        )
+        .child(
+            text(clock(position as u32)).font(mono(11.0, 400.0).features("'tnum' 1")).color(p.secondary).single_line(),
+        )
+        .child(scrubber)
+        .child(text(clock(m.seconds)).font(mono(11.0, 400.0).features("'tnum' 1")).color(p.tertiary).single_line())
 }
 
 /// The call is still on: the clock, and proof that both sides are being heard.
