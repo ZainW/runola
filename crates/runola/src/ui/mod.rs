@@ -69,6 +69,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(app) = s.offer.as_ref().filter(|_| s.live.is_none()) {
         root = root.child(offer(p, app));
     }
+    if s.live.as_ref().is_some_and(|live| live.call_ended) {
+        root = root.child(call_ended(p));
+    }
     if let Some((message, _)) = &s.toast {
         root = root.child(toast(p, message));
     }
@@ -107,6 +110,36 @@ fn offer(p: &Pal, app: &str) -> El {
                     .build(p)
                     .on_press_tx(actions::dismiss_offer),
             ),
+    )
+}
+
+/// The call a recording was started for is over: one press stops and writes it up.
+fn call_ended(p: &Pal) -> El {
+    row().key("ended-layer").absolute(0.0, HEADER_HEIGHT + 10.0).w_full().justify_center().child(
+        row()
+            .key("ended")
+            .role("status")
+            .h(40.0)
+            .pl(14.0)
+            .pr(5.0)
+            .gap(10.0)
+            .radius(20.0)
+            .center_y()
+            .fill(p.elevated)
+            .border(1.0, p.line)
+            .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
+            .child(text("The call has ended").font(ui(12.5, MEDIUM)).color(p.text).single_line())
+            .child(
+                components::action_button(p, "ended-stop", Some(&I::STOP), "Stop and write notes", true, true)
+                    .on_press_tx(actions::stop),
+            )
+            .child(ChromeButton::new("ended-dismiss", "Keep Recording").icon(&I::CLOSE, 12.0).build(p).on_press(
+                |s: &mut App| {
+                    if let Some(live) = &mut s.live {
+                        live.call_ended = false;
+                    }
+                },
+            )),
     )
 }
 

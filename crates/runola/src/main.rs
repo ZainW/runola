@@ -75,8 +75,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
 fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let Some(engine) = &mut s.engine else { return false };
-    if let (Some((seconds, mic, system)), Some(live)) = (engine.recording(), &mut s.live) {
-        (live.base, live.since, live.mic, live.system) = (seconds, clock, mic, system);
+    if let (Some(recording), Some(live)) = (engine.recording(), &mut s.live) {
+        (live.base, live.since, live.mic, live.system) = (recording.seconds, clock, recording.mic, recording.system);
+        live.problems = recording.problems;
         tx.wake_after(Duration::from_millis(100));
         changed = true;
     }
@@ -88,12 +89,12 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     let updates = engine.updates();
-    let (offer, settling) = engine.detect();
-    if settling {
+    let detected = engine.detect();
+    if detected.settling {
         // A call has to stay open for a few seconds before it counts; look again then.
         tx.wake_after(Duration::from_millis(4200));
     }
-    if let Some(app) = offer.filter(|_| s.live.is_none()) {
+    if let Some(app) = detected.started.filter(|_| s.live.is_none()) {
         desktop::notify(
             &format!("{app} is on a call"),
             "Record it with Runola?",
@@ -102,6 +103,20 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.offer = Some(app);
         changed = true;
     }
+    // A recording started for a call offers to stop when that call ends.
+    if s.on_call && !detected.on_call {
+        if let Some(live) = s.live.as_mut().filter(|live| live.source.is_some() && !live.call_ended) {
+            live.call_ended = true;
+            desktop::notify(
+                "The call has ended",
+                "Stop recording and write the notes?",
+                Some(("Stop", desktop::Command::Stop)),
+            );
+            changed = true;
+        }
+        s.offer = None;
+    }
+    s.on_call = detected.on_call;
     // Typing is saved about once a second, so a crash loses almost nothing.
     if s.live.is_some() && s.pad.text != s.pad_saved && clock.fract() < 0.12 {
         s.save_pad();
@@ -208,8 +223,17 @@ fn scene_during(s: &mut App) {
         mic: 0.0,
         system: 0.0,
         source: Some("Firefox".into()),
+        problems: Vec::new(),
+        call_ended: false,
     });
     s.select("roadmap");
+}
+
+fn scene_no_mic(s: &mut App) {
+    scene_during(s);
+    let live = s.live.as_mut().expect("the scene is recording");
+    live.problems = vec!["The microphone is not being recorded: no target node available".into()];
+    live.call_ended = true;
 }
 
 fn scene_working(s: &mut App) {
@@ -264,6 +288,7 @@ type Scene = (&'static str, fn(&mut App));
 const SCENES: &[Scene] = &[
     ("home", scene_home),
     ("during", scene_during),
+    ("no-mic", scene_no_mic),
     ("working", scene_working),
     ("after", scene_after),
     ("mine", scene_mine),

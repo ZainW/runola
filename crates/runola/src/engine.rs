@@ -24,6 +24,26 @@ pub enum Update {
     Finished(String, Result<(), String>),
 }
 
+/// A recording in progress.
+pub struct Recording {
+    pub seconds: f64,
+    /// The microphone's and the system audio's levels, as meter positions from 0 to 1.
+    pub mic: f32,
+    pub system: f32,
+    /// Things that have gone wrong without ending it.
+    pub problems: Vec<String>,
+}
+
+/// What call detection noticed.
+pub struct Detected {
+    /// The app that has just started a call. Reported once per call.
+    pub started: Option<String>,
+    /// A call is still settling: look again in a few seconds.
+    pub settling: bool,
+    /// Some meeting app holds the microphone right now.
+    pub on_call: bool,
+}
+
 /// How a recording ended.
 pub struct Stopped {
     /// Things that went wrong without ending it, such as a microphone that wasn't there.
@@ -130,11 +150,16 @@ impl Engine {
         Ok(m)
     }
 
-    /// Seconds recorded, and the microphone's and system audio's levels as meter positions.
-    pub fn recording(&self) -> Option<(f64, f32, f32)> {
+    /// How the recording in progress is going.
+    pub fn recording(&self) -> Option<Recording> {
         let (_, capture) = self.capture.as_ref()?;
         let levels = capture.levels();
-        Some((capture.elapsed().as_secs_f64(), meter(levels.mic), meter(levels.system)))
+        Some(Recording {
+            seconds: capture.elapsed().as_secs_f64(),
+            mic: meter(levels.mic),
+            system: meter(levels.system),
+            problems: capture.problems(),
+        })
     }
 
     /// Stops recording, saves what is known about it, and starts writing it up.
@@ -212,16 +237,19 @@ impl Engine {
         self.updates_rx.try_iter().collect()
     }
 
-    /// The app that has just started a call, once, and whether a call is still settling (so
-    /// the caller knows to look again soon).
-    pub fn detect(&mut self) -> (Option<String>, bool) {
+    /// What call detection has to say since it was last asked.
+    pub fn detect(&mut self) -> Detected {
         let now = Instant::now();
         let mut settling = false;
         for event in self.mic_events.try_iter() {
             settling |= matches!(&event, MicEvent::Opened(user) if user.is_meeting_app());
             self.detector.handle(event, now);
         }
-        (self.detector.poll(now).map(|user| app_name(&user.app)), settling)
+        Detected {
+            started: self.detector.poll(now).map(|user| app_name(&user.app)),
+            settling,
+            on_call: self.detector.in_meeting(),
+        }
     }
 
     pub fn save_notes(&self, id: &str, notes: &str) -> Result<()> {

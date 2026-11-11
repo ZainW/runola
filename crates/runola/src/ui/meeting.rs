@@ -167,9 +167,23 @@ fn people(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
 fn facts(s: &App, p: &Pal, m: &Meeting) -> El {
     let mut r = row().w_full().gap(6.0).flex_wrap();
     if s.is_recording(&m.id) {
-        r = r.child(chip(p, Some(&I::MIC), "Microphone and system audio", p.secondary, None, false));
+        // Say what is really being captured, not what was hoped for.
+        let no_mic = s.live.as_ref().is_some_and(|l| l.problems.iter().any(|problem| problem.contains("microphone")));
+        r = r.child(chip(
+            p,
+            Some(&I::MIC),
+            if no_mic { "System audio only" } else { "Microphone and system audio" },
+            p.secondary,
+            None,
+            false,
+        ));
         if let Some(source) = s.live.as_ref().and_then(|l| l.source.clone()) {
             r = r.child(chip(p, None, &format!("{source} is on a call"), p.secondary, None, false));
+        }
+        for problem in s.live.iter().flat_map(|l| &l.problems) {
+            // Said while there is still time to plug a microphone in.
+            let short = problem.split(':').next().unwrap_or(problem);
+            r = r.child(chip(p, Some(&I::WARNING), short, p.amber, None, false).help(problem.clone()));
         }
         return r;
     }

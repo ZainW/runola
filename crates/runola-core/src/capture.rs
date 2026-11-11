@@ -7,9 +7,9 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,8 @@ pub struct Capture {
     backend: Box<dyn Backend>,
     writer: JoinHandle<Result<Recording>>,
     meters: Arc<Meters>,
+    /// What has gone wrong so far without ending the recording.
+    problems: Arc<Mutex<Vec<String>>>,
     started: Instant,
 }
 
@@ -83,18 +85,25 @@ impl Capture {
         let started = Instant::now();
         let backend = platform::start(tx)?;
         let meters = Arc::new(Meters::default());
+        let problems = Arc::new(Mutex::new(Vec::new()));
         let writer = {
-            let meters = meters.clone();
+            let (meters, problems) = (meters.clone(), problems.clone());
             std::thread::Builder::new()
                 .name("runola-encoder".into())
-                .spawn(move || write_tracks(rx, mic, system, started, &meters))
+                .spawn(move || write_tracks(rx, mic, system, started, &meters, &problems))
                 .context("starting the encoder thread")?
         };
-        Ok(Self { backend, writer, meters, started })
+        Ok(Self { backend, writer, meters, problems, started })
     }
 
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    /// What has gone wrong so far without ending the recording, such as a microphone that
+    /// isn't there. Worth showing while there is still time to do something about it.
+    pub fn problems(&self) -> Vec<String> {
+        self.problems.lock().map(|problems| problems.clone()).unwrap_or_default()
     }
 
     pub fn levels(&self) -> Levels {
@@ -138,8 +147,8 @@ fn write_tracks<W: Write>(
     mut system: TrackWriter<W>,
     started: Instant,
     meters: &Meters,
+    problems: &Mutex<Vec<String>>,
 ) -> Result<Recording> {
-    let mut problems = Vec::new();
     // Ends when the backend stops and drops its senders.
     for event in events {
         match event {
@@ -151,14 +160,19 @@ fn write_tracks<W: Write>(
                 let level = writer.write(at.saturating_duration_since(started), &samples)?;
                 meter.store(level.to_bits(), Ordering::Relaxed);
             }
-            // A stream that cannot connect keeps retrying and reporting.
-            Event::Problem(problem) if problems.contains(&problem) => {}
-            Event::Problem(problem) => problems.push(problem),
+            Event::Problem(problem) => {
+                // A stream that cannot connect keeps retrying and reporting the same thing.
+                let mut known = problems.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !known.contains(&problem) {
+                    known.push(problem);
+                }
+            }
         }
     }
     let duration = started.elapsed();
     // A device clock can run a little ahead of ours; the longest track wins.
     let end = position(duration).max(mic.ogg.samples()).max(system.ogg.samples());
+    let problems = problems.lock().map(|problems| problems.clone()).unwrap_or_default();
     Ok(Recording { duration, mic: mic.finish(end)?, system: system.finish(end)?, problems })
 }
 
@@ -234,7 +248,7 @@ mod tests {
 
     /// A sink the test can read back after the writer is done with it.
     #[derive(Clone, Default)]
-    struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+    struct Shared(Arc<Mutex<Vec<u8>>>);
 
     impl Write for Shared {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -337,7 +351,7 @@ mod tests {
         let meters = Meters::default();
         let mic = TrackWriter::new(mic_out.clone()).unwrap();
         let system = TrackWriter::new(system_out.clone()).unwrap();
-        let recording = write_tracks(rx, mic, system, started, &meters).unwrap();
+        let recording = write_tracks(rx, mic, system, started, &meters, &Mutex::default()).unwrap();
 
         assert_eq!(mic_out.decode().len(), system_out.decode().len());
         assert!(recording.mic.has_audio());

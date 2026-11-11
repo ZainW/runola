@@ -199,6 +199,10 @@ pub struct Live {
     pub system: f32,
     /// The app whose call this is, when detection found one.
     pub source: Option<String>,
+    /// Things going wrong while it records, such as a microphone that isn't there.
+    pub problems: Vec<String>,
+    /// The call this recording was started for has ended: offer to stop.
+    pub call_ended: bool,
 }
 
 /// A recording being played back.
@@ -253,6 +257,8 @@ pub struct App {
     pub renaming: Option<(usize, TextEdit)>,
     /// An app that has just started a call, which Runola is offering to record.
     pub offer: Option<String>,
+    /// Whether a meeting app held the microphone when detection was last asked.
+    pub on_call: bool,
     /// A passing message, and when it goes away on the frame clock.
     pub toast: Option<(String, f64)>,
     pub settings: Option<SettingsDraft>,
@@ -292,6 +298,7 @@ impl Default for App {
             title: TextEdit::new(""),
             renaming: None,
             offer: None,
+            on_call: false,
             toast: None,
             settings: None,
             dark: None,
@@ -435,7 +442,16 @@ impl App {
         self.pad = TextEdit::new("");
         self.pad.focused = true;
         self.pad_saved.clear();
-        self.live = Some(Live { id: id.clone(), base: 0.0, since: self.now, mic: 0.0, system: 0.0, source });
+        self.live = Some(Live {
+            id: id.clone(),
+            base: 0.0,
+            since: self.now,
+            mic: 0.0,
+            system: 0.0,
+            source,
+            problems: Vec::new(),
+            call_ended: false,
+        });
         self.select(&id);
     }
 
@@ -826,7 +842,12 @@ mod tests {
         app.pad = TextEdit::new("ship friday");
         app.save_pad();
         std::thread::sleep(Duration::from_millis(2500));
-        let (seconds, _mic, system) = app.engine.as_ref().unwrap().recording().unwrap();
+        let crate::engine::Recording { seconds, system, problems, .. } =
+            app.engine.as_ref().unwrap().recording().unwrap();
+        assert!(
+            problems.iter().any(|p| p.contains("microphone")),
+            "the missing microphone is reported while recording: {problems:?}"
+        );
         assert!(seconds >= 2.4 && system > 0.1, "the system track hears the tone: {seconds}s at level {system}");
 
         let id = app.selected.clone().unwrap();
