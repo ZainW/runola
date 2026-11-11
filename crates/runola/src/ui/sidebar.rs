@@ -1,6 +1,7 @@
 //! The library: start a meeting, filter, and the meetings grouped by day.
 
-use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::text::Span;
+use rune::{El, ScrollSpec, Tx, col, el, icon, rich, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::app::{App, Meeting, Stage};
@@ -95,7 +96,7 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
         .width(None)
         .height(28.0)
         .text_style(ui(12.5, 400.0))
-        .placeholder("Filter meetings")
+        .placeholder("Search meetings")
         .on_edit(|s: &mut App| &mut s.filter)
         .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
             rune::Key::Escape => {
@@ -254,7 +255,13 @@ fn library_row(s: &App, p: &Pal, m: &Meeting) -> El {
         };
         meta = meta.child(icon(&I::WARNING, 11.0).color(p.amber).help(why));
     }
-    let body = col().gap(4.0).grow(1.0).shrink().min_w(0.0).child(title_row).child(meta);
+    let mut body = col().gap(4.0).grow(1.0).shrink().min_w(0.0).child(title_row).child(meta);
+    if let Some(Some(found)) = s.hits.get(&m.id).filter(|_| !s.filter.text.trim().is_empty()) {
+        // Why this meeting matched, with the match itself in full ink.
+        let spans = vec![Span::new(found.hit.0, found.hit.1).color(p.text).weight(MEDIUM)];
+        body = body
+            .child(rich(found.text.clone(), spans).font(ui(11.5, 400.0)).color(p.tertiary).single_line().truncate());
+    }
     // The dot marks notes you haven't read, or the meeting on air.
     let dot_color = if live {
         p.red

@@ -43,6 +43,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     } else if let Some((_, until)) = &s.toast {
         tx.wake_at(*until);
     }
+    changed |= s.refilter();
     if !s.title.focused {
         let before = s.selected.clone();
         s.commit_title();
@@ -126,6 +127,12 @@ fn scene_find(s: &mut App) {
     s.find = TextEdit::new("discount");
 }
 
+fn scene_search(s: &mut App) {
+    library(s);
+    s.filter = TextEdit::new("discount");
+    s.refilter();
+}
+
 fn scene_no_transcript(s: &mut App) {
     scene_after(s);
     s.transcript_visible = false;
@@ -204,6 +211,7 @@ const SCENES: &[Scene] = &[
     ("after", scene_after),
     ("mine", scene_mine),
     ("find", scene_find),
+    ("search", scene_search),
     ("renaming", scene_renaming),
     ("no-transcript", scene_no_transcript),
     ("interrupted", scene_interrupted),

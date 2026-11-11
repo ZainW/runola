@@ -119,6 +119,61 @@ impl Meeting {
     pub fn working(&self) -> bool {
         matches!(self.stage, Stage::Transcribing | Stage::Writing)
     }
+
+    /// Looks for `needle` (lowercase) in the meeting. A match in the title needs no
+    /// explaining; a match anywhere else comes with the words around it.
+    pub fn find(&self, needle: &str) -> Option<Option<Snippet>> {
+        if self.title.to_lowercase().contains(needle) {
+            return Some(None);
+        }
+        let said = self.transcript.iter().map(|t| (Some(self.voice_name(t.voice)), t.text.as_str()));
+        let written = [self.notes.as_str(), self.markdown.as_str()].into_iter().map(|text| (None, text));
+        written.chain(said).find_map(|(who, text)| Snippet::around(text, needle, who.as_deref())).map(Some)
+    }
+}
+
+/// A few words around a search match, and where the match sits in them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snippet {
+    pub text: String,
+    /// The byte range of the match within `text`.
+    pub hit: (usize, usize),
+}
+
+impl Snippet {
+    /// How much is shown before the match, in characters.
+    const LEAD: usize = 18;
+    const LENGTH: usize = 90;
+
+    fn around(text: &str, needle: &str, who: Option<&str>) -> Option<Snippet> {
+        let lower = text.to_lowercase();
+        let at = lower.find(needle)?;
+        // Lowercasing can change byte lengths, so the match is located by counting characters.
+        let start = lower[..at].chars().count();
+        let length = needle.chars().count();
+        let chars: Vec<char> = text.chars().collect();
+        // The words shown stay on the line the match is on.
+        let line_start = chars[..start].iter().rposition(|c| *c == '\n').map_or(0, |newline| newline + 1);
+        let end = (start + length).min(chars.len());
+        let line_end = chars[end..].iter().position(|c| *c == '\n').map_or(chars.len(), |newline| end + newline);
+        let from = match start.saturating_sub(Self::LEAD) {
+            cut if cut <= line_start => line_start,
+            // Start on a word, not in the middle of one.
+            cut => chars[cut..start].iter().position(|c| c.is_whitespace()).map_or(cut, |space| cut + space + 1),
+        };
+        let lead = if from > line_start { "…" } else { "" };
+        let before = format!(
+            "{}{lead}{}",
+            who.map(|w| format!("{w}: ")).unwrap_or_default(),
+            chars[from..start].iter().collect::<String>()
+        );
+        let hit: String = chars[start..end].iter().collect();
+        let after: String = chars[end..line_end].iter().take(Self::LENGTH).collect();
+        let text = format!("{before}{hit}{after}").replace("**", "");
+        // Markup was only ever outside the match, so it shifts the match left by what was removed before it.
+        let removed = before.len() - before.replace("**", "").len();
+        Some(Snippet { hit: (before.len() - removed, before.len() - removed + hit.len()), text })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -167,6 +222,9 @@ pub struct App {
     /// The width when a resize drag started.
     pub drag_from: f32,
     pub filter: TextEdit,
+    /// What the filter found, by meeting, and the filter text it was found for.
+    pub hits: std::collections::HashMap<String, Option<Snippet>>,
+    pub filtered_for: Option<String>,
     pub find: TextEdit,
     /// The notepad of the meeting being recorded, and the text last saved from it.
     pub pad: TextEdit,
@@ -200,6 +258,8 @@ impl Default for App {
             transcript_width: 380.0,
             drag_from: 0.0,
             filter: TextEdit::new(""),
+            hits: Default::default(),
+            filtered_for: None,
             find: TextEdit::new(""),
             pad: TextEdit::new(""),
             pad_saved: String::new(),
@@ -242,10 +302,29 @@ impl App {
         }
     }
 
-    /// Meetings whose title matches the sidebar's filter, newest first.
+    /// Meetings the sidebar's filter matches, newest first: by title, notes or anything said.
     pub fn visible(&self) -> Vec<&Meeting> {
+        let filtering = !self.filter.text.trim().is_empty();
+        self.meetings.iter().filter(|m| !filtering || self.hits.contains_key(&m.id)).collect()
+    }
+
+    /// Searches again if the filter's text, or the meetings, changed since the last search.
+    /// Returns whether it did.
+    pub fn refilter(&mut self) -> bool {
         let needle = self.filter.text.trim().to_lowercase();
-        self.meetings.iter().filter(|m| needle.is_empty() || m.title.to_lowercase().contains(&needle)).collect()
+        if self.filtered_for.as_deref() == Some(needle.as_str()) {
+            return false;
+        }
+        self.hits.clear();
+        if !needle.is_empty() {
+            // Searching reads every meeting once; after that they are in memory.
+            if let Some(engine) = &self.engine {
+                self.meetings.iter_mut().filter(|m| !m.loaded).for_each(|m| engine.load(m));
+            }
+            self.hits = self.meetings.iter().filter_map(|m| Some((m.id.clone(), m.find(&needle)?))).collect();
+        }
+        self.filtered_for = Some(needle);
+        true
     }
 
     /// Seconds recorded so far.
@@ -359,6 +438,7 @@ impl App {
                 } else if open {
                     self.tab = NotesTab::Enhanced;
                 }
+                self.filtered_for = None;
             }
         }
     }
@@ -421,6 +501,7 @@ impl App {
                     live.id = new_id.clone();
                 }
                 self.selected = Some(new_id);
+                self.filtered_for = None;
             }
             Err(e) => self.say(format!("Couldn’t rename the meeting: {e:#}")),
         }
@@ -503,6 +584,42 @@ mod tests {
             }
         });
         base
+    }
+
+    #[test]
+    fn search_reaches_into_notes_and_what_was_said() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.filter = TextEdit::new("  Discount ");
+        assert!(app.refilter());
+        assert!(!app.refilter(), "nothing changed, so it does not search again");
+        let found: Vec<&str> = app.visible().iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(found, ["roadmap"]);
+        let snippet = app.hits["roadmap"].clone().expect("matched in the notes, not the title");
+        assert_eq!(&snippet.text[snippet.hit.0..snippet.hit.1], "discount");
+        assert!(snippet.text.starts_with("discount for pilot"), "{}", snippet.text);
+
+        // A title match needs no snippet, and a speaker's words carry their name.
+        app.filter = TextEdit::new("standup");
+        app.refilter();
+        assert_eq!(app.hits["standup"], None);
+        app.filter = TextEdit::new("twenty seats");
+        app.refilter();
+        let said = app.hits["roadmap"].clone().unwrap();
+        assert!(said.text.starts_with("Speaker 3: …pilot start with twenty seats"), "{}", said.text);
+        assert_eq!(&said.text[said.hit.0..said.hit.1], "twenty seats");
+
+        app.filter = TextEdit::new("");
+        app.refilter();
+        assert_eq!(app.visible().len(), app.meetings.len());
+    }
+
+    #[test]
+    fn a_snippet_survives_markup_accents_and_case() {
+        let found =
+            Snippet::around("## Pricing\n- **$12 per seat** für Müller, ANNUAL only\n- next", "müller", None).unwrap();
+        assert_eq!(&found.text[found.hit.0..found.hit.1], "Müller");
+        assert_eq!(found.text, "…per seat für Müller, ANNUAL only");
+        assert_eq!(Snippet::around("nothing here", "absent", None), None);
     }
 
     /// The whole real path, minus the window: record through PipeWire, stop, and let the
