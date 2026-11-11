@@ -33,6 +33,24 @@ cargo run -p runola        # your library, recording for real
 Add a Soniox key and a notes key in Settings (Ctrl+,) or through the environment variables below.
 A meeting that fails to write up keeps its recording and can be retried.
 
+### Without the window
+
+A running Runola takes commands, so recording can be bound to a key in your compositor:
+
+```sh
+runola --toggle    # start recording, or stop and write up; starts Runola if it isn't running
+runola --start     # also --stop, --show, --quit
+```
+
+```
+# Hyprland
+bind = SUPER SHIFT, R, exec, runola --toggle
+```
+
+Where the desktop has a tray, Runola puts an icon there (red while recording) with the same
+commands, and closing the window leaves it running. It posts a notification when a meeting app
+opens the microphone, with a Record button, and another when notes are ready.
+
 Headless renders use made-up meetings and touch nothing on disk:
 
 ```sh

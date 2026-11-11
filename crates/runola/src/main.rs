@@ -5,6 +5,7 @@
 //! `runola --scene after --size 1240x820 --theme light --snap out.png` (`--list-scenes` names them).
 
 mod app;
+mod desktop;
 mod doc;
 mod engine;
 mod fixtures;
@@ -20,6 +21,8 @@ use engine::Engine;
 
 /// Set for headless runs (snapshots, trees, scripts), which use made-up meetings and record nothing.
 static HEADLESS: AtomicBool = AtomicBool::new(false);
+/// Set when launched by `runola --toggle` or `--start`: record as soon as the window is up.
+static START_RECORDING: AtomicBool = AtomicBool::new(false);
 
 fn setup(s: &mut App, waker: Waker) {
     if HEADLESS.load(Ordering::Relaxed) {
@@ -29,6 +32,13 @@ fn setup(s: &mut App, waker: Waker) {
         Ok((meetings, engine)) => {
             s.meetings = meetings;
             s.engine = Some(engine);
+            #[cfg(target_os = "linux")]
+            {
+                s.tray = desktop::Tray::start();
+            }
+            if START_RECORDING.swap(false, Ordering::Relaxed) {
+                s.start();
+            }
         }
         Err(e) => s.say(format!("Couldn’t open your meetings: {e:#}")),
     }
@@ -44,6 +54,14 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_at(*until);
     }
     changed |= s.refilter();
+    // The tray shows whether a recording is on.
+    #[cfg(target_os = "linux")]
+    if s.tray_recording != s.live.is_some() {
+        s.tray_recording = s.live.is_some();
+        if let Some(tray) = &s.tray {
+            tray.set_recording(s.tray_recording);
+        }
+    }
     if !s.title.focused {
         let before = s.selected.clone();
         s.commit_title();
@@ -75,6 +93,11 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(4200));
     }
     if let Some(app) = offer.filter(|_| s.live.is_none()) {
+        desktop::notify(
+            &format!("{app} is on a call"),
+            "Record it with Runola?",
+            Some(("Record", desktop::Command::Start)),
+        );
         s.offer = Some(app);
         changed = true;
     }
@@ -244,9 +267,29 @@ const SCENES: &[Scene] = &[
 
 fn main() {
     rune::set_app_id("com.zain.runola");
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let headless =
-        std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--script" | "--list-scenes" | "--strip"));
+        args.iter().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--script" | "--list-scenes" | "--strip"));
     HEADLESS.store(headless, Ordering::Relaxed);
+
+    // `runola --toggle` and friends talk to the Runola that is already running. That is what a
+    // compositor hotkey runs.
+    let command = args.iter().find_map(|a| desktop::Command::from_flag(a));
+    if !headless {
+        match (command, desktop::send(command.unwrap_or(desktop::Command::Show))) {
+            // Someone answered: a second window would only fight over the microphone.
+            (_, Ok(())) => return,
+            (Some(desktop::Command::Toggle | desktop::Command::Start), Err(_)) => {
+                START_RECORDING.store(true, Ordering::Relaxed)
+            }
+            (Some(command), Err(_)) => {
+                eprintln!("Runola isn't running, so there is nothing to {}.", command.name());
+                std::process::exit(1);
+            }
+            (None, Err(_)) => {}
+        }
+    }
+
     let spec = AppSpec {
         min_size: Some((760.0, 460.0)),
         scenes: SCENES,
@@ -257,13 +300,29 @@ fn main() {
         on_key: Some(ui::actions::on_key),
         ..AppSpec::new("Runola", (1240.0, 820.0), App::default, ui::view)
     };
-    rune::App::new(spec)
+    let mut app = rune::App::new(spec)
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((13.0, 13.0)), drag_regions: true })
         .standard_menus()
         // Closing the window mid-call must not lose the recording.
         .on_quit(|s: &mut App, _: &mut Tx| {
             s.save_pad();
             s.stop();
-        })
-        .run();
+        });
+    if !headless {
+        // With a tray icon, or while there is work in hand, closing the window only hides it.
+        app = app.keep_running().on_close(|s: &mut App, tx: &mut Tx| {
+            if !s.outlives_its_window() {
+                tx.quit();
+            }
+        });
+        if command.is_some() {
+            // Our own flag is not one of Rune's.
+            app = app.args(Vec::new());
+        }
+        desktop::install(app.handle());
+        if let Err(e) = desktop::listen() {
+            eprintln!("warning: the hotkey commands won't work: {e}");
+        }
+    }
+    app.run();
 }

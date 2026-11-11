@@ -33,3 +33,10 @@ XDG_CONFIG_HOME="$work/runola-real-test-config" \
 RUNOLA_LIBRARY="$work/library" \
 PIPEWIRE_NODE="$sink" \
     cargo test -p runola -- --ignored --nocapture a_real_meeting
+
+# The tray icon, where this desktop has a tray. It appears for about a second.
+if busctl --user status org.kde.StatusNotifierWatcher >/dev/null 2>&1; then
+    cargo test -p runola -- --ignored --nocapture the_desktop_tray
+else
+    echo "no tray on this desktop: skipping the tray test"
+fi

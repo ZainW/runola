@@ -255,6 +255,10 @@ pub struct App {
     pub now: f64,
     /// Without an engine: the frame clock when pretend playback last moved.
     pub played_at: f64,
+    /// The tray icon, where the desktop has a tray, and what it last showed.
+    #[cfg(target_os = "linux")]
+    pub tray: Option<crate::desktop::Tray>,
+    pub tray_recording: bool,
 }
 
 impl Default for App {
@@ -286,6 +290,9 @@ impl Default for App {
             dark: None,
             now: 0.0,
             played_at: 0.0,
+            #[cfg(target_os = "linux")]
+            tray: None,
+            tray_recording: false,
         }
     }
 }
@@ -474,6 +481,16 @@ impl App {
         }
     }
 
+    /// Whether closing the window should leave Runola running: there is a tray icon to bring
+    /// it back from, or a recording or write-up that must not be cut off.
+    pub fn outlives_its_window(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        let tray = self.tray.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let tray = false;
+        tray || self.live.is_some() || self.meetings.iter().any(Meeting::working)
+    }
+
     /// Lands news from a write-up running in the background.
     pub fn apply(&mut self, update: Update) {
         match update {
@@ -495,11 +512,23 @@ impl App {
                     }
                     Err(e) => m.problem = Some(format!("{e:#}")),
                 }
+                let title = m.title.clone();
                 if let Err(problem) = outcome {
                     m.stage = Stage::Unfinished;
-                    m.problem = Some(problem);
-                } else if open {
-                    self.tab = NotesTab::Enhanced;
+                    m.problem = Some(problem.clone());
+                    crate::desktop::notify(
+                        &format!("{title} wasn’t written up"),
+                        &problem,
+                        Some(("Show", crate::desktop::Command::Show)),
+                    );
+                } else {
+                    if open {
+                        self.tab = NotesTab::Enhanced;
+                    }
+                    if !open || !crate::desktop::window_showing() {
+                        // You are elsewhere: say the notes are ready.
+                        crate::desktop::notify("Notes ready", &title, Some(("Show", crate::desktop::Command::Show)));
+                    }
                 }
                 self.filtered_for = None;
             }
