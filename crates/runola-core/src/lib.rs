@@ -1,13 +1,18 @@
 //! Runola's engine: capture two audio tracks, keep meetings as plain files,
 //! transcribe them and turn rough notes into finished ones. No UI lives here.
 
+pub mod api;
+pub mod assistants;
 pub mod audio;
 pub mod capture;
 pub mod config;
+pub mod control;
 pub mod detect;
 pub mod notes;
+pub mod paths;
 pub mod pipeline;
 pub mod playback;
+pub mod search;
 pub mod speakers;
 pub mod store;
 pub mod stt;

@@ -1,13 +1,11 @@
 //! Life outside the window: a control socket (so a hotkey can start and stop recording), a tray
 //! icon, and desktop notifications.
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use rune::AppHandle;
+use runola_core::control::{self, Reply, Request};
 
 use crate::app::App;
 
@@ -43,6 +41,17 @@ impl Command {
     pub fn from_flag(arg: &str) -> Option<Command> {
         arg.strip_prefix("--").and_then(Command::parse)
     }
+
+    /// The request that carries it to a Runola that is already running.
+    pub fn request(self) -> Request {
+        match self {
+            Command::Toggle => Request::Toggle { origin: None },
+            Command::Start => Request::Start { title: None, origin: None },
+            Command::Stop => Request::Stop { origin: None },
+            Command::Show => Request::Show { meeting: None },
+            Command::Quit => Request::Quit,
+        }
+    }
 }
 
 static HANDLE: OnceLock<AppHandle<App>> = OnceLock::new();
@@ -69,45 +78,76 @@ pub fn run(command: Command) {
     }
 }
 
-/// Where a running Runola listens. Private to the user: the runtime directory is theirs alone.
-pub fn socket_path() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("runola.sock"),
-        None => std::env::temp_dir().join(format!("runola-{}.sock", std::env::var("USER").unwrap_or_default())),
+/// Starts answering the command line, hotkeys and assistants. Call once, after checking no
+/// other Runola answers.
+pub fn listen() -> anyhow::Result<()> {
+    control::serve(answer)?;
+    Ok(())
+}
+
+/// Whether `listen` failed because another Runola already answers.
+pub fn another_is_running(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+/// How long a request may wait for the app to get to it.
+const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+
+/// Carries out a request from outside, on the app's own thread, and says how it went.
+fn answer(request: Request) -> Reply {
+    let Some(handle) = HANDLE.get() else { return Reply::error("Runola is still starting") };
+    match request {
+        Request::Ping => Reply::ok(),
+        Request::Quit => {
+            handle.quit();
+            Reply::ok()
+        }
+        Request::Show { meeting } => {
+            let reply = ask(handle, move |s| match meeting {
+                Some(query) => s.service_show(&query),
+                None => Reply::ok(),
+            });
+            handle.open();
+            reply
+        }
+        Request::Status => ask(handle, |s| Reply { status: Some(s.service_status()), ..Reply::ok() }),
+        Request::Toggle { origin } => ask(handle, move |s| match s.live.is_some() {
+            true => s.service_stop(origin),
+            false => s.service_start(None, origin),
+        }),
+        Request::Start { title, origin } => ask(handle, move |s| s.service_start(title, origin)),
+        Request::Stop { origin } => ask(handle, move |s| s.service_stop(origin)),
+        Request::WriteUp { meeting, again } => ask(handle, move |s| s.service_write_up(&meeting, again)),
+        Request::RewriteNotes { meeting } => ask(handle, move |s| s.service_rewrite(&meeting)),
+        Request::SetTitle { meeting, title } => ask(handle, move |s| s.service_retitle(&meeting, &title)),
+        Request::Changed { meeting } => ask(handle, move |s| s.service_changed(&meeting)),
     }
 }
 
-/// Sends a command to the Runola that is already running. Fails if none is.
-pub fn send(command: Command) -> std::io::Result<()> {
-    send_to(&socket_path(), command)
+/// Runs `f` on the app's thread and waits for what it says.
+fn ask(handle: &AppHandle<App>, f: impl FnOnce(&mut App) -> Reply + Send + 'static) -> Reply {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.update(move |s: &mut App, _| {
+        let _ = tx.send(f(s));
+    });
+    rx.recv_timeout(ANSWER_WITHIN).unwrap_or_else(|_| Reply::error("Runola didn't answer in time"))
 }
 
-fn send_to(path: &std::path::Path, command: Command) -> std::io::Result<()> {
-    let mut stream = UnixStream::connect(path)?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    writeln!(stream, "{}", command.name())
-}
-
-/// Starts listening for commands. Call once, after checking no other Runola answers.
-pub fn listen() -> std::io::Result<()> {
-    listen_at(&socket_path(), run)
-}
-
-fn listen_at(path: &std::path::Path, on_command: impl Fn(Command) + Send + 'static) -> std::io::Result<()> {
-    // Nobody answered there, so anything left at the path is from a Runola that has gone.
-    let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)?;
-    std::thread::Builder::new().name("runola-control".into()).spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let mut line = String::new();
-            if BufReader::new(stream).read_line(&mut line).is_ok()
-                && let Some(command) = Command::parse(&line)
-            {
-                on_command(command);
-            }
-        }
-    })?;
-    Ok(())
+/// Does slow work (running another program, say) off the app's thread, then lands its result on
+/// the app's thread. Without a running app (tests, headless scenes) it all happens at once.
+pub fn in_background<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    land: impl FnOnce(&mut App, T) + Send + 'static,
+) -> Option<impl FnOnce(&mut App)> {
+    let Some(handle) = HANDLE.get().cloned() else {
+        let done = work();
+        return Some(move |s: &mut App| land(s, done));
+    };
+    std::thread::spawn(move || {
+        let done = work();
+        handle.update(move |s: &mut App, _| land(s, done));
+    });
+    None
 }
 
 /// Whether the window is on screen.
@@ -293,24 +333,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_command_sent_to_the_socket_arrives_and_junk_does_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("runola.sock");
-        assert!(send_to(&path, Command::Toggle).is_err(), "nobody is listening yet");
-        // A file left behind by a Runola that crashed does not get in the way.
-        std::fs::write(&path, "stale").unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        listen_at(&path, move |command| tx.send(command).unwrap()).unwrap();
-
-        send_to(&path, Command::Toggle).unwrap();
-        UnixStream::connect(&path).unwrap().write_all(b"format the disk\n").unwrap();
-        send_to(&path, Command::Show).unwrap();
-        let got: Vec<Command> = (0..2).map(|_| rx.recv_timeout(Duration::from_secs(2)).unwrap()).collect();
-        assert_eq!(got, [Command::Toggle, Command::Show]);
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "the junk line was ignored");
-    }
-
-    #[test]
     fn commands_round_trip_through_their_names_and_flags() {
         for command in Command::ALL {
             assert_eq!(Command::parse(command.name()), Some(command));
@@ -320,5 +342,6 @@ mod tests {
         assert_eq!(Command::parse("rm -rf"), None);
         assert_eq!(Command::from_flag("--snap"), None);
         assert_eq!(Command::from_flag("toggle"), None);
+        assert_eq!(Command::Toggle.request(), Request::Toggle { origin: None });
     }
 }

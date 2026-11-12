@@ -1,0 +1,230 @@
+//! What the running Runola does when asked from outside the window: by the command line, a
+//! hotkey or an assistant. Everything here runs on the app's thread, by way of
+//! `desktop::answer`, so it changes the same state the window shows.
+
+use runola_core::control::{Job, Origin, Problem, Recording, Reply, Status};
+
+use crate::app::{App, Meeting, Stage};
+use crate::desktop::{self, Command};
+
+impl App {
+    pub fn service_status(&self) -> Status {
+        let measured = self.engine.as_ref().and_then(|engine| engine.recording());
+        let recording = self.live.as_ref().map(|live| Recording {
+            meeting: live.id.clone(),
+            title: self.meeting(&live.id).map(|m| m.title.clone()).unwrap_or_default(),
+            // Measured now, not as of the last frame: a hidden window draws none.
+            seconds: measured.as_ref().map_or(self.elapsed() as f64, |r| r.seconds) as u64,
+            mic: measured.as_ref().map_or(live.mic, |r| r.mic),
+            system: measured.as_ref().map_or(live.system, |r| r.system),
+            started_by: live.started_by.clone(),
+        });
+        Status {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            recording,
+            working: self
+                .meetings
+                .iter()
+                .filter(|m| m.working())
+                .map(|m| Job { meeting: m.id.clone(), step: step(m) })
+                .collect(),
+            problems: self
+                .meetings
+                .iter()
+                .filter(|m| !m.working())
+                .filter_map(|m| Some(Problem { meeting: m.id.clone(), message: m.problem.clone()? }))
+                .collect(),
+            window: desktop::window_showing(),
+        }
+    }
+
+    pub fn service_start(&mut self, title: Option<String>, origin: Option<Origin>) -> Reply {
+        if let Some(live) = &self.live {
+            let title = self.meeting(&live.id).map(|m| m.title.clone()).unwrap_or_default();
+            return Reply::error(format!("Runola is already recording \"{title}\""));
+        }
+        self.toast = None;
+        self.start();
+        let Some(live) = self.live.as_mut() else {
+            let why = self.toast.as_ref().map(|(why, _)| why.clone());
+            return Reply::error(why.unwrap_or_else(|| "Runola couldn't start recording".into()));
+        };
+        live.started_by = origin.as_ref().filter(|o| o.assistant).map(|o| o.by.clone());
+        let mut id = live.id.clone();
+        if let Some(title) = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+            match self.retitle(&id, &title) {
+                Ok(renamed) => id = renamed,
+                Err(e) => self.say(format!("Couldn’t name the meeting: {e:#}")),
+            }
+        }
+        if let Some(by) = origin.filter(|o| o.assistant).map(|o| o.by) {
+            // You should never be recorded without knowing, least of all by an assistant.
+            desktop::notify(
+                &format!("{by} started recording"),
+                "Runola is recording your microphone and the computer’s audio.",
+                Some(("Stop", Command::Stop)),
+            );
+        }
+        Reply::meeting(id)
+    }
+
+    pub fn service_stop(&mut self, origin: Option<Origin>) -> Reply {
+        let Some(id) = self.live.as_ref().map(|live| live.id.clone()) else {
+            return Reply::error("nothing is being recorded");
+        };
+        self.stop();
+        if let Some(by) = origin.filter(|o| o.assistant).map(|o| o.by) {
+            desktop::notify(&format!("{by} stopped recording"), "Runola is writing it up.", None);
+        }
+        Reply::meeting(id)
+    }
+
+    pub fn service_show(&mut self, query: &str) -> Reply {
+        match self.known(query) {
+            Ok(id) => {
+                self.select(&id);
+                Reply::meeting(id)
+            }
+            Err(why) => Reply::error(why),
+        }
+    }
+
+    pub fn service_write_up(&mut self, query: &str, again: bool) -> Reply {
+        let id = match self.known(query) {
+            Ok(id) => id,
+            Err(why) => return Reply::error(why),
+        };
+        if let Some(refused) = self.busy(&id) {
+            return refused;
+        }
+        let done = self.meeting(&id).is_some_and(|m| m.stage == Stage::Done);
+        match (again, done) {
+            (true, _) => self.write_up_again(&id),
+            // Nothing is left to do.
+            (false, true) => return Reply::meeting(id),
+            (false, false) => self.write_up(&id),
+        }
+        let started = self.meeting(&id).is_some_and(Meeting::working);
+        if !started {
+            let why = self.toast.as_ref().map(|(why, _)| why.clone());
+            return Reply::error(why.unwrap_or_else(|| "Runola couldn't start writing it up".into()));
+        }
+        Reply { started, ..Reply::meeting(id) }
+    }
+
+    pub fn service_rewrite(&mut self, query: &str) -> Reply {
+        let id = match self.known(query) {
+            Ok(id) => id,
+            Err(why) => return Reply::error(why),
+        };
+        if let Some(refused) = self.busy(&id) {
+            return refused;
+        }
+        if self.meeting(&id).is_some_and(|m| m.stage != Stage::Done) {
+            return Reply::error("it has no notes yet: write it up instead");
+        }
+        self.rewrite_notes(&id);
+        let started = self.meeting(&id).is_some_and(Meeting::working);
+        Reply { started, ..Reply::meeting(id) }
+    }
+
+    pub fn service_retitle(&mut self, query: &str, title: &str) -> Reply {
+        let id = match self.known(query) {
+            Ok(id) => id,
+            Err(why) => return Reply::error(why),
+        };
+        if self.meeting(&id).is_some_and(Meeting::working) {
+            return Reply::error("it is being written up; rename it once that's done");
+        }
+        match self.retitle(&id, title) {
+            Ok(renamed) => Reply::meeting(renamed),
+            Err(e) => Reply::error(format!("{e:#}")),
+        }
+    }
+
+    /// A meeting changed on disk: shows it as it now is, unless the window is busy with it.
+    pub fn service_changed(&mut self, query: &str) -> Reply {
+        let id = match self.known(query) {
+            Ok(id) => id,
+            Err(why) => return Reply::error(why),
+        };
+        if self.is_recording(&id) || self.meeting(&id).is_some_and(Meeting::working) {
+            return Reply::meeting(id);
+        }
+        let Some(engine) = &self.engine else { return Reply::meeting(id) };
+        match engine.reload(&id) {
+            Ok(fresh) => {
+                if let Some(m) = self.meeting_mut(&id) {
+                    let (day, when, unread) = (m.day, m.when.clone(), m.unread);
+                    *m = Meeting { day, when, unread, ..fresh };
+                }
+                // A name being typed in this meeting would now be typed over another's.
+                if self.selected.as_deref() == Some(id.as_str()) {
+                    self.renaming = None;
+                }
+                self.filtered_for = None;
+                Reply::meeting(id)
+            }
+            Err(e) => Reply::error(format!("{e:#}")),
+        }
+    }
+
+    /// The folder of the meeting `query` means, making sure the window knows it.
+    fn known(&mut self, query: &str) -> Result<String, String> {
+        let Some(engine) = &self.engine else { return Err("Runola has no library open".into()) };
+        let id = engine.resolve(query).map_err(|e| format!("{e:#}"))?;
+        if self.meeting(&id).is_none() {
+            // Made outside the window since it last looked: read the library again.
+            self.refresh();
+        }
+        match self.meeting(&id) {
+            Some(_) => Ok(id),
+            None => Err(format!("Runola can't open \"{id}\"")),
+        }
+    }
+
+    /// Why the meeting can't be written up now, if it can't.
+    fn busy(&self, id: &str) -> Option<Reply> {
+        if self.is_recording(id) {
+            return Some(Reply::error("it is still being recorded"));
+        }
+        if self.meeting(id).is_some_and(Meeting::working) {
+            return Some(Reply::error("it is already being written up"));
+        }
+        if self.engine.as_ref().is_some_and(|engine| engine.busy_elsewhere(id)) {
+            return Some(Reply::error("it is being written up elsewhere (the command line, or an assistant)"));
+        }
+        None
+    }
+
+    /// Reads the library again, keeping the meetings the window already has as they are.
+    pub fn refresh(&mut self) {
+        let Some(engine) = &self.engine else { return };
+        let Ok(fresh) = engine.meetings() else { return };
+        let mut kept = std::mem::take(&mut self.meetings);
+        self.meetings = fresh
+            .into_iter()
+            .map(|m| match kept.iter().position(|old| old.id == m.id) {
+                Some(at) => kept.swap_remove(at),
+                None => m,
+            })
+            .collect();
+        // A meeting being recorded or written up stays, wherever it went.
+        let live = self.live.as_ref().map(|l| l.id.clone());
+        self.meetings.extend(kept.into_iter().filter(|m| m.working() || live.as_deref() == Some(m.id.as_str())));
+        if self.selected.as_ref().is_some_and(|id| self.meeting(id).is_none()) {
+            self.selected = None;
+        }
+        self.filtered_for = None;
+    }
+}
+
+/// What a meeting being written up is doing, in words.
+fn step(m: &Meeting) -> String {
+    match (m.rewriting, m.stage, m.downloading) {
+        (true, _, _) => "writing the notes again".into(),
+        (_, _, Some(percent)) => format!("downloading the transcription models, {percent}%"),
+        (_, Stage::Transcribing, None) => "transcribing".into(),
+        _ => "writing the notes".into(),
+    }
+}

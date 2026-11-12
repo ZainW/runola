@@ -15,11 +15,13 @@ ogg = "0.9"
 toml = "1"
 ureq = { version = "3", features = ["json"] }
 log = "0.4"
+libc = "0.2"
+sha2 = { version = "0.10", optional = true }
 
 [features]
 default = ["local"]
 # Transcription on this machine, through transcribe.cpp.
-local = ["dep:transcribe-cpp"]
+local = ["dep:transcribe-cpp", "dep:sha2"]
 # Use cpal instead of PipeWire on Linux. For testing the path macOS takes.
 cpal-backend = ["dep:cpal"]
 

@@ -12,7 +12,7 @@ A local-first meeting recorder: jot notes during a call, get finished notes afte
 
 - `crates/runola-core`: capture, storage, transcription and notes. No UI.
 - `crates/runola`: the app, drawn with Rune in the same design system as Mrow.
-- `crates/runola-cli`: drives the core from a terminal.
+- `crates/runola-cli`: the command line and the MCP server, which the app runs as `runola <command>`.
 - `docs/`: the UI direction and screenshots.
 - `web/`: the website and download page, at <https://runola.wania.app>.
 
@@ -85,7 +85,7 @@ Two tracks, kept apart so Runola knows you from everyone else:
 - **Everyone else**: whatever the computer plays, on any output. On Linux that is the default
   output's monitor in PipeWire; on macOS it is a system audio tap.
 
-`runola-cli microphones` lists the microphones and their ids.
+`runola microphones` lists the microphones and their ids.
 
 ## Where your audio goes
 
@@ -145,14 +145,53 @@ tray icon.
 
 ## From a terminal
 
+The app is also the command line: `runola <command>`. `runola help` lists the commands, and
+`runola setup` walks through setting up in a terminal.
+
+```sh
+runola record "Weekly sync"    # Ctrl-C stops; the notes follow
+runola show                    # the latest meeting's notes and transcript
+runola search pricing          # titles, notes and what was said
+runola speaker last s1 Priya   # name a voice
+runola doctor                  # check everything, and say how to fix what won't work
+```
+
+A meeting is `last`, its id, its folder name, or part of the folder name. Reading commands
+take `--json`. While Runola runs, recording and writing up happen in it, so the window shows
+them; on a machine with no desktop, `runola record` records by itself. Keys come from
+`runola keys set soniox` (typed or piped, never an argument) or the environment:
+
 ```sh
 export SONIOX_API_KEY=…      # transcription
 export OPENCODE_API_KEY=…    # notes, through OpenCode Zen by default
-
-runola-cli record "Weekly sync"    # Ctrl-C to stop
-runola-cli write-up weekly         # transcribe, then write the notes
-runola-cli watch                   # report apps that open the microphone
 ```
+
+`runola-cli` is the old name for the same commands and goes away in the next release.
+
+### In the background
+
+Settings → In the background (or `runola autostart on`) starts Runola at login with no window,
+so hotkeys and assistants always find it. `runola cli install` links `runola` into
+`~/.local/bin` where the installer hasn't. Both are off unless you turn them on.
+
+## Assistants
+
+Claude Code, Claude Desktop, Codex, Cursor, VS Code and OpenCode can read your meetings
+through Runola's MCP server, `runola mcp`. It runs on this computer over stdin and stdout: no
+port, no account, no server in between. It is off until you turn it on:
+
+```sh
+runola assistants connect          # finds the assistants here, shows the change, asks first
+runola assistants access read,edit # what they may do: read, edit, write_up, record
+runola assistants log              # what they did: tools and meetings, never the contents
+runola assistants off              # stop them all at once
+```
+
+Or Settings → Assistants. Connected assistants may only read until you allow more, and never
+delete, hear audio, see file paths or read keys. Recording by an assistant only happens through
+the running Runola, which shows who started it. *Keep from Assistants* in a meeting's More menu
+(`runola hide`) leaves it out of everything they see. The design is in
+[docs/assistants-and-cli.md](docs/assistants-and-cli.md).
 
 Meetings are plain folders under `~/Documents/Runola`. Settings live in
 `~/.config/runola/config.toml`:

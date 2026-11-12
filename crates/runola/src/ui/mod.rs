@@ -2,6 +2,7 @@
 //! transcript on a second card beside it.
 
 pub mod actions;
+pub mod assistants;
 pub mod components;
 pub mod icons;
 pub mod meeting;

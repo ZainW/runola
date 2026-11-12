@@ -75,6 +75,9 @@ pub struct Meta {
     /// date. `None` for notes written before Runola kept track, which are taken as current.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhanced_names: Option<BTreeMap<String, String>>,
+    /// Left out of everything assistants can see, search included.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_from_assistants: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +113,7 @@ impl Library {
                 transcribed_with: None,
                 enhanced_with: None,
                 enhanced_names: None,
+                keep_from_assistants: false,
             },
         };
         meeting.save()?;
@@ -118,11 +122,13 @@ impl Library {
 
     /// Every meeting, newest first. Folders that aren't meetings are skipped, and so is a
     /// meeting whose `meeting.json` can't be read: one damaged folder must not hide the rest.
+    /// A link in the library to a folder elsewhere counts: someone put it there on purpose.
     pub fn meetings(&self) -> Result<Vec<Meeting>> {
         let mut meetings = Vec::new();
         for entry in fs::read_dir(&self.root).with_context(|| format!("reading {}", self.root.display()))? {
-            let dir = entry?.path();
-            if dir.join(META).is_file() {
+            let entry = entry?;
+            let dir = entry.path();
+            if dir.is_dir() && dir.join(META).is_file() {
                 match Meeting::load(&dir) {
                     Ok(meeting) => meetings.push(meeting),
                     Err(e) => log::warn!("skipping {}: {e:#}", dir.display()),
@@ -133,21 +139,72 @@ impl Library {
         Ok(meetings)
     }
 
-    /// Finds a meeting by folder name, or by a unique fragment of one.
+    /// Finds a meeting by what people (and assistants) call it: `last` for the newest, its
+    /// [`Meeting::uid`], its folder name, or a fragment of the folder name that only one
+    /// meeting has. Nothing outside the library is ever reached: a folder name must be a
+    /// single plain name, not a path.
     pub fn find(&self, query: &str) -> Result<Meeting> {
-        let exact = self.root.join(query);
-        if exact.join(META).is_file() {
-            return Meeting::load(exact);
+        let query = query.trim();
+        if query.is_empty() {
+            bail!("which meeting? Give its name, part of it, or `last`");
         }
-        let needle = query.to_lowercase();
-        let mut hits: Vec<Meeting> =
-            self.meetings()?.into_iter().filter(|m| m.id().to_lowercase().contains(&needle)).collect();
-        match hits.len() {
-            0 => bail!("no meeting matches \"{query}\" in {}", self.root.display()),
-            1 => Ok(hits.remove(0)),
-            n => bail!("\"{query}\" matches {n} meetings; use more of the folder name"),
+        if matches!(query.to_lowercase().as_str(), "last" | "latest") {
+            return self
+                .meetings()?
+                .into_iter()
+                .next()
+                .with_context(|| format!("no meetings in {} yet", self.root.display()));
+        }
+        if is_plain_name(query) {
+            let exact = self.root.join(query);
+            if exact.is_dir() && exact.join(META).is_file() {
+                return Meeting::load(exact);
+            }
+        }
+        resolve_in(&self.meetings()?, query)
+    }
+}
+
+/// Picks the meeting `query` means from `meetings` (newest first): `last`, a uid, a folder
+/// name, or a fragment of a folder name that only one of them has. Only `meetings` are
+/// searched, so whoever chose them chose what can be found.
+pub fn resolve_in(meetings: &[Meeting], query: &str) -> Result<Meeting> {
+    let query = query.trim();
+    if query.is_empty() {
+        bail!("which meeting? Give its id, its name, part of it, or `last`");
+    }
+    if matches!(query.to_lowercase().as_str(), "last" | "latest") {
+        return meetings.first().cloned().context("no meetings have been recorded yet");
+    }
+    if let Some(found) = meetings.iter().find(|m| m.id() == query) {
+        return Ok(found.clone());
+    }
+    // A copied folder shares its original's id, so an id can match more than one.
+    let same_id: Vec<&Meeting> = meetings.iter().filter(|m| m.uid() == query).collect();
+    let needle = query.to_lowercase();
+    let hits: Vec<&Meeting> = match same_id.is_empty() {
+        true => meetings.iter().filter(|m| m.id().to_lowercase().contains(&needle)).collect(),
+        false => same_id,
+    };
+    match hits.as_slice() {
+        [] => bail!("no meeting matches \"{query}\""),
+        [one] => Ok((*one).clone()),
+        many => {
+            let some: Vec<String> = many.iter().take(5).map(|m| format!("  {}  {}", m.uid(), m.id())).collect();
+            let more = if many.len() > 5 { format!("\n  …and {} more", many.len() - 5) } else { String::new() };
+            bail!(
+                "\"{query}\" matches {} meetings; use more of the name, or an id:\n{}{more}",
+                many.len(),
+                some.join("\n")
+            )
         }
     }
+}
+
+/// A file name of its own, not a path: no separators, no `.` or `..`.
+fn is_plain_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(part)), None) if part == name)
 }
 
 #[derive(Debug, Clone)]
@@ -169,9 +226,22 @@ impl Meeting {
         &self.dir
     }
 
+    /// Reads `meeting.json` again.
+    pub fn reload(&mut self) -> Result<()> {
+        *self = Meeting::load(&self.dir)?;
+        Ok(())
+    }
+
     /// The folder name, which is how a meeting is addressed.
     pub fn id(&self) -> String {
         self.dir.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
+    /// An id that survives renaming, unlike the folder name: `m` and the moment the meeting
+    /// started, to the nanosecond, in base 32. Derived rather than stored, so every meeting
+    /// already has one and reading one never writes.
+    pub fn uid(&self) -> String {
+        uid_for(&self.meta.started_at)
     }
 
     pub fn mic_track(&self) -> PathBuf {
@@ -183,21 +253,104 @@ impl Meeting {
     }
 
     pub fn save(&self) -> Result<()> {
+        let _held = self.hold_meta()?;
         write_atomic(&self.dir.join(META), &serde_json::to_string_pretty(&self.meta)?)
     }
 
-    /// Renames the meeting and its folder. Open audio files keep recording.
+    /// Changes `meeting.json` as it is on disk now, not as it was when this was loaded, so two
+    /// changes made at once (a rename here, notes being written there) both land.
+    pub fn modify(&mut self, change: impl FnOnce(&mut Meta)) -> Result<()> {
+        let _held = self.hold_meta()?;
+        let path = self.dir.join(META);
+        let mut meta = match fs::read_to_string(&path) {
+            Ok(json) => serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.meta.clone(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        change(&mut meta);
+        write_atomic(&path, &serde_json::to_string_pretty(&meta)?)?;
+        self.meta = meta;
+        Ok(())
+    }
+
+    /// Held for the moment `meeting.json` is read and written.
+    fn hold_meta(&self) -> Result<Option<Held>> {
+        self.lock_path("meta").map(|path| Held::wait(&path)).transpose()
+    }
+
+    /// Claims the meeting for recording or writing up, which only one Runola may do at once.
+    /// Fails straight away if another has it.
+    pub fn claim(&self) -> Result<Claim> {
+        let key = self.lock_name("work");
+        let mut held_here = claims();
+        if held_here.contains(&key) {
+            return Err(Busy(format!("\"{}\" is already being recorded or written up", self.meta.title)).into());
+        }
+        let held = match self.lock_path("work") {
+            Some(path) => {
+                // Asking whether someone has it ([`Self::claimed_elsewhere`]) holds the lock
+                // for an instant, so a claim tries a few times before giving up.
+                let mut held = None;
+                for _ in 0..5 {
+                    held = Held::try_now(&path)?;
+                    if held.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                match held {
+                    Some(held) => Some(held),
+                    None => {
+                        let title = &self.meta.title;
+                        return Err(
+                            Busy(format!("\"{title}\" is being recorded or written up by another Runola")).into()
+                        );
+                    }
+                }
+            }
+            // No lock folder: this process still keeps to one at a time.
+            None => None,
+        };
+        held_here.insert(key.clone());
+        Ok(Claim { held, key })
+    }
+
+    /// Whether another process is recording or writing this meeting up right now. Claims this
+    /// process holds don't count.
+    pub fn claimed_elsewhere(&self) -> bool {
+        let Some(path) = self.lock_path("work") else { return false };
+        !claims().contains(&self.lock_name("work")) && Held::try_now(&path).is_ok_and(|held| held.is_none())
+    }
+
+    /// A lock's name: the library and the meeting's [`uid`](Self::uid), so it follows a meeting
+    /// through renames.
+    fn lock_name(&self, what: &str) -> String {
+        let library = self.dir.parent().unwrap_or(&self.dir);
+        let library = fs::canonicalize(library).unwrap_or_else(|_| library.to_path_buf());
+        format!("{:016x}-{}.{what}", fnv1a(library.as_os_str().as_encoded_bytes()), self.uid())
+    }
+
+    /// Where a lock lives, in the private runtime folder. `None` when there is no such folder,
+    /// which only costs the locking between Runolas, never the saving.
+    fn lock_path(&self, what: &str) -> Option<PathBuf> {
+        locks_dir().map(|dir| dir.join(self.lock_name(what)))
+    }
+
+    /// Renames the meeting and its folder. Open audio files keep recording. Not while another
+    /// Runola is writing it up, which would lose track of the folder.
     pub fn set_title(&mut self, title: &str) -> Result<()> {
         let title = clean_title(title);
         let parent = self.dir.parent().context("meeting folder has no parent")?;
         let target = free_dir(parent, &folder_name(&self.meta.started_at, &title), Some(&self.dir))?;
         if target != self.dir {
+            if self.claimed_elsewhere() {
+                bail!("\"{}\" is being recorded or written up; rename it once that's done", self.meta.title);
+            }
             fs::rename(&self.dir, &target)
                 .with_context(|| format!("renaming {} to {}", self.dir.display(), target.display()))?;
             self.dir = target;
         }
-        self.meta.title = title;
-        self.save()
+        self.modify(|meta| meta.title = title)
     }
 
     pub fn notes(&self) -> Result<String> {
@@ -216,12 +369,16 @@ impl Meeting {
         Ok(Some(read_optional(&path)?))
     }
 
+    /// Saves finished notes. They were written with the speaker names this was loaded with,
+    /// which may no longer be the names on disk if someone renamed a voice meanwhile.
     pub fn set_enhanced(&mut self, markdown: &str, model: &str) -> Result<()> {
         write_atomic(&self.dir.join(ENHANCED), markdown)?;
-        self.meta.enhanced_with = Some(model.to_owned());
-        self.meta.enhanced_names = Some(self.meta.speakers.clone());
-        self.meta.status = Status::Enhanced;
-        self.save()
+        let written_with = self.meta.speakers.clone();
+        self.modify(|meta| {
+            meta.enhanced_with = Some(model.to_owned());
+            meta.enhanced_names = Some(written_with);
+            meta.status = Status::Enhanced;
+        })
     }
 
     /// Whether speakers were named, or renamed, after the finished notes were written, so
@@ -229,6 +386,14 @@ impl Meeting {
     pub fn notes_predate_names(&self) -> bool {
         self.meta.status == Status::Enhanced
             && self.meta.enhanced_names.as_ref().is_some_and(|names| *names != self.meta.speakers)
+    }
+
+    pub fn has_transcript(&self) -> bool {
+        self.dir.join(TRANSCRIPT).is_file()
+    }
+
+    pub fn has_enhanced(&self) -> bool {
+        self.dir.join(ENHANCED).is_file()
     }
 
     pub fn transcript(&self) -> Result<Option<Transcript>> {
@@ -242,12 +407,13 @@ impl Meeting {
 
     pub fn set_transcript(&mut self, transcript: &Transcript) -> Result<()> {
         write_atomic(&self.dir.join(TRANSCRIPT), &serde_json::to_string_pretty(transcript)?)?;
-        self.meta.transcribed_with = Some(transcript.engine.clone());
-        // Re-transcribing an enhanced meeting keeps its notes.
-        if self.meta.status != Status::Enhanced {
-            self.meta.status = Status::Transcribed;
-        }
-        self.save()
+        self.modify(|meta| {
+            meta.transcribed_with = Some(transcript.engine.clone());
+            // Re-transcribing an enhanced meeting keeps its notes.
+            if meta.status != Status::Enhanced {
+                meta.status = Status::Transcribed;
+            }
+        })
     }
 
     /// The name shown for a speaker id: a rename if there is one, else a default.
@@ -263,12 +429,17 @@ impl Meeting {
 
     pub fn rename_speaker(&mut self, id: &str, name: &str) -> Result<()> {
         let name = name.trim();
-        if name.is_empty() {
-            self.meta.speakers.remove(id);
-        } else {
-            self.meta.speakers.insert(id.to_owned(), name.to_owned());
-        }
-        self.save()
+        self.modify(|meta| {
+            if name.is_empty() {
+                meta.speakers.remove(id);
+            } else {
+                meta.speakers.insert(id.to_owned(), name.to_owned());
+            }
+        })
+    }
+
+    pub fn set_keep_from_assistants(&mut self, keep: bool) -> Result<()> {
+        self.modify(|meta| meta.keep_from_assistants = keep)
     }
 
     /// Throws away the transcript and the finished notes, leaving the recording and your own
@@ -282,14 +453,113 @@ impl Meeting {
                 Err(e) => return Err(e).with_context(|| format!("removing {name}")),
             }
         }
-        self.meta.speakers.clear();
-        (self.meta.transcribed_with, self.meta.enhanced_with) = (None, None);
-        self.meta.enhanced_names = None;
-        if self.meta.status != Status::Recording {
-            self.meta.status = Status::Recorded;
-        }
-        self.save()
+        self.modify(|meta| {
+            meta.speakers.clear();
+            (meta.transcribed_with, meta.enhanced_with) = (None, None);
+            meta.enhanced_names = None;
+            if meta.status != Status::Recording {
+                meta.status = Status::Recorded;
+            }
+        })
     }
+}
+
+/// See [`Meeting::uid`].
+pub fn uid_for(started_at: &Zoned) -> String {
+    const DIGITS: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let mut n = started_at.timestamp().as_nanosecond().clamp(0, u64::MAX as i128) as u64;
+    let mut digits = [b'0'; 13];
+    for digit in digits.iter_mut().rev() {
+        *digit = DIGITS[(n % 32) as usize];
+        n /= 32;
+    }
+    format!("m{}", std::str::from_utf8(&digits).expect("base 32 digits are ASCII"))
+}
+
+/// FNV-1a: a hash that is the same in every build, so the app and the command line agree on
+/// lock names.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// An exclusive lock on a file, let go when dropped.
+struct Held(#[allow(dead_code)] fs::File);
+
+impl Held {
+    fn open(path: &Path) -> Result<fs::File> {
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))
+    }
+
+    fn wait(path: &Path) -> Result<Held> {
+        let file = Self::open(path)?;
+        file.lock().with_context(|| format!("locking {}", path.display()))?;
+        Ok(Held(file))
+    }
+
+    fn try_now(path: &Path) -> Result<Option<Held>> {
+        let file = Self::open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Held(file))),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
+        }
+    }
+}
+
+/// Someone else is recording or writing the meeting up.
+#[derive(Debug)]
+pub struct Busy(pub String);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// A meeting claimed for recording or writing up. Dropping it lets go.
+pub struct Claim {
+    held: Option<Held>,
+    key: String,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // The lock goes first and the record of it second, under the same guard, so nobody
+        // in this process sees the lock taken but not by us.
+        let mut held_here = claims();
+        self.held.take();
+        held_here.remove(&self.key);
+    }
+}
+
+/// The claims this process holds, by lock name. A second lock on a file this process already
+/// locked would look like someone else's.
+fn claims() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
+    static CLAIMS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    CLAIMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The folder locks live in, found once. Without one Runola still saves, unlocked, and says so.
+fn locks_dir() -> Option<&'static Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        match crate::paths::runtime_dir().and_then(|dir| crate::paths::private_dir(&dir.join("locks"))) {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                log::warn!("meetings won't be locked against other Runolas: {e:#}");
+                None
+            }
+        }
+    })
+    .as_deref()
 }
 
 /// Titles become folder names, so path separators and control characters go.
@@ -472,7 +742,7 @@ mod tests {
         assert!(!library.find("Call").unwrap().notes_predate_names());
 
         // Notes from before Runola kept track of names are taken as written with them.
-        meeting.meta.enhanced_names = None;
+        meeting.modify(|meta| meta.enhanced_names = None).unwrap();
         meeting.rename_speaker("s1", "Priya Raman").unwrap();
         assert!(!library.find("Call").unwrap().notes_predate_names());
     }
@@ -484,5 +754,90 @@ mod tests {
         library.create("Standup", at("2026-11-10T09:00:00[UTC]")).unwrap();
         assert!(library.find("standup").is_err());
         assert!(library.find("2026-11-10").is_ok());
+    }
+
+    #[test]
+    fn lookups_never_leave_the_library() {
+        let (tmp, library) = library();
+        library.create("Inside", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        // A meeting-shaped folder next to the library, and one far away.
+        let outside = tmp.path().join("Outside");
+        fs::create_dir(&outside).unwrap();
+        let meta = fs::read_to_string(library.find("Inside").unwrap().dir().join(META)).unwrap();
+        fs::write(outside.join(META), &meta).unwrap();
+        for query in ["../Outside", "..", ".", "/", outside.to_str().unwrap(), "Inside/../../Outside"] {
+            if let Ok(found) = library.find(query) {
+                assert_eq!(found.dir().parent().unwrap(), library.root(), "{query} escaped");
+            }
+        }
+        // A link someone put in the library is theirs, and counts; it is reached by its own name.
+        std::os::unix::fs::symlink(&outside, library.root().join("Linked")).unwrap();
+        assert_eq!(library.find("Linked").unwrap().dir(), library.root().join("Linked"));
+        assert_eq!(library.meetings().unwrap().len(), 2);
+        // It is a copy, so it shares the original's id, and the id alone no longer says which.
+        let uid = library.find("Inside").unwrap().uid();
+        assert!(format!("{:#}", library.find(&uid).unwrap_err()).contains("matches 2 meetings"));
+    }
+
+    #[test]
+    fn last_is_the_newest_and_uids_survive_renaming() {
+        let (_tmp, library) = library();
+        library.create("Old", at("2026-11-01T09:00:00.123456789[UTC]")).unwrap();
+        let mut new = library.create("New", at("2026-11-09T09:00:00[UTC]")).unwrap();
+        assert_eq!(library.find("last").unwrap().meta.title, "New");
+        assert_eq!(library.find(" Latest ").unwrap().meta.title, "New");
+
+        let uid = new.uid();
+        assert!(uid.starts_with('m') && uid.len() == 14, "{uid}");
+        new.set_title("Renamed").unwrap();
+        assert_eq!(new.uid(), uid);
+        assert_eq!(library.find(&uid).unwrap().meta.title, "Renamed");
+        assert_ne!(library.find("Old").unwrap().uid(), uid);
+    }
+
+    #[test]
+    fn an_ambiguous_lookup_names_the_candidates() {
+        let (_tmp, library) = library();
+        let first = library.create("Standup", at("2026-11-09T09:00:00[UTC]")).unwrap();
+        library.create("Standup", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        let error = format!("{:#}", library.find("standup").unwrap_err());
+        assert!(error.contains("matches 2 meetings") && error.contains(&first.uid()), "{error}");
+        assert!(!error.contains(library.root().to_str().unwrap()), "no paths in what people read: {error}");
+        assert!(library.find("").is_err());
+    }
+
+    #[test]
+    fn a_rename_made_while_notes_are_written_is_kept() {
+        let (_tmp, library) = library();
+        let mut writer = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        let said = Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hello".into() };
+        writer.set_transcript(&Transcript { engine: "test".into(), segments: vec![said] }).unwrap();
+        // Someone else names the voice while the notes are being written from the old copy.
+        library.find("Call").unwrap().rename_speaker("s1", "Priya").unwrap();
+        writer.set_enhanced("## Notes", "model").unwrap();
+
+        let reloaded = library.find("Call").unwrap();
+        assert_eq!(reloaded.speaker_name("s1"), "Priya", "the rename survives");
+        assert!(reloaded.notes_predate_names(), "and the notes are known to predate it");
+    }
+
+    #[test]
+    fn one_claim_at_a_time() {
+        let (_tmp, library) = library();
+        let meeting = library.create("Call", at("2026-11-10T09:00:00.5[UTC]")).unwrap();
+        let claim = meeting.claim().unwrap();
+        assert!(meeting.claim().is_err(), "claimed already");
+        assert!(!meeting.claimed_elsewhere(), "this process's own claim");
+        drop(claim);
+        assert!(meeting.claim().is_ok());
+    }
+
+    #[test]
+    fn keeping_from_assistants_is_saved_only_when_set() {
+        let (_tmp, library) = library();
+        let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        assert!(!fs::read_to_string(meeting.dir().join(META)).unwrap().contains("keep_from_assistants"));
+        meeting.set_keep_from_assistants(true).unwrap();
+        assert!(library.find("Call").unwrap().meta.keep_from_assistants);
     }
 }

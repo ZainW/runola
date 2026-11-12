@@ -278,6 +278,10 @@ fn facts(s: &App, p: &Pal, m: &Meeting) -> El {
         if let Some(source) = s.live.as_ref().and_then(|l| l.source.clone()) {
             r = r.child(chip(p, None, &format!("{source} is on a call"), p.secondary, None, false));
         }
+        if let Some(by) = s.live.as_ref().and_then(|l| l.started_by.clone()) {
+            // An assistant started this: say so wherever the recording shows.
+            r = r.child(chip(p, None, &format!("Started by {by}"), p.amber, None, false));
+        }
         for problem in s.live.iter().flat_map(|l| &l.problems) {
             // Said while there is still time to plug a microphone in.
             let short = problem.split(':').next().unwrap_or(problem);

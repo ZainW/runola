@@ -17,6 +17,7 @@ pub struct Config {
     pub capture: CaptureConfig,
     pub stt: Stt,
     pub notes: Notes,
+    pub assistants: crate::assistants::AssistantsConfig,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

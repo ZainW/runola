@@ -1,0 +1,305 @@
+//! Runola's command line and its MCP server. `runola <command>` runs this; so does
+//! `runola-cli`, the old name, for one more release.
+
+mod assistants;
+pub mod clients;
+pub mod mcp;
+mod meetings;
+pub mod service;
+mod setup;
+pub mod system;
+mod term;
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use runola_core::assistants::Access;
+
+/// Exit codes, so scripts can tell what went wrong.
+pub mod exit {
+    pub const FAILED: u8 = 1;
+    pub const USAGE: u8 = 2;
+    /// No such meeting, or more than one matched.
+    pub const NOT_FOUND: u8 = 3;
+    /// It needs the running Runola, which isn't running and couldn't be started.
+    pub const NO_SERVICE: u8 = 4;
+    /// Not allowed: an assistant's access, or a meeting that is busy.
+    pub const NOT_ALLOWED: u8 = 5;
+}
+
+/// An error with the exit code it should end the program with.
+#[derive(Debug)]
+pub struct Coded {
+    pub code: u8,
+    pub message: String,
+}
+
+impl Coded {
+    pub fn new(code: u8, message: impl Into<String>) -> Coded {
+        Coded { code, message: message.into() }
+    }
+}
+
+impl std::fmt::Display for Coded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Coded {}
+
+#[derive(Parser)]
+#[command(
+    name = "runola",
+    version,
+    about = "Record meetings, transcribe them and write up the notes.",
+    after_help = "Run `runola` with no command to open the window. A meeting is `last`, its id, its folder name, or part of the folder name."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args, Clone, Copy, Default)]
+pub struct Json {
+    /// Print JSON instead of text.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// What Runola is up to: the library, the latest meeting, recording, assistants.
+    Status(Json),
+    /// Set Runola up in a terminal: where meetings go, the microphone, transcription, notes.
+    Setup(setup::SetupArgs),
+    /// Check that recording, transcription and notes will work, and say how to fix what won't.
+    Doctor,
+
+    /// Record a meeting until Ctrl-C, then write it up.
+    Record {
+        /// Name for the meeting.
+        title: Option<String>,
+        /// Stop by itself after this many seconds.
+        #[arg(long)]
+        seconds: Option<u64>,
+        /// Don't wait for the write-up; leave it to Runola.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Start recording, or stop if Runola is recording.
+    Toggle,
+    /// Start recording.
+    Start {
+        /// Name for the meeting.
+        title: Option<String>,
+    },
+    /// Stop recording, and write the meeting up.
+    Stop,
+
+    /// List meetings, newest first.
+    List {
+        /// Only meetings since then: 7d, 2w, 24h, or a date such as 2026-11-01.
+        #[arg(long)]
+        since: Option<String>,
+        /// At most this many.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[command(flatten)]
+        json: Json,
+    },
+    /// Find words in titles, notes and transcripts.
+    Search {
+        #[arg(required = true)]
+        words: Vec<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[command(flatten)]
+        json: Json,
+    },
+    /// Print a meeting's notes and transcript.
+    Show {
+        #[arg(default_value = "last")]
+        meeting: String,
+        /// Only the finished notes.
+        #[arg(long, conflicts_with_all = ["mine", "transcript"])]
+        notes: bool,
+        /// Only what you typed during the meeting.
+        #[arg(long, conflicts_with = "transcript")]
+        mine: bool,
+        /// Only the transcript.
+        #[arg(long)]
+        transcript: bool,
+        #[command(flatten)]
+        json: Json,
+    },
+    /// Do whatever is left: recover a cut-short recording, transcribe, write the notes.
+    WriteUp {
+        #[arg(default_value = "last")]
+        meeting: String,
+        /// Start over: a new transcript, then new notes.
+        #[arg(long)]
+        again: bool,
+    },
+    /// Write the notes again from the transcript, with speakers as they are named now.
+    #[command(alias = "enhance")]
+    RewriteNotes {
+        #[arg(default_value = "last")]
+        meeting: String,
+    },
+    /// Transcribe a meeting again, keeping its notes.
+    Transcribe {
+        #[arg(default_value = "last")]
+        meeting: String,
+    },
+    /// Name a speaker, for example `runola speaker last s1 Priya`. An empty name resets it.
+    Speaker { meeting: String, id: String, name: Vec<String> },
+    /// Retitle a meeting, which renames its folder.
+    Title {
+        meeting: String,
+        #[arg(required = true)]
+        title: Vec<String>,
+    },
+    /// Keep a meeting from assistants: it leaves every tool, search included.
+    Hide { meeting: String },
+    /// Let assistants see a meeting again.
+    Unhide { meeting: String },
+    /// Open a meeting in the window.
+    Open {
+        #[arg(default_value = "last")]
+        meeting: String,
+    },
+    /// List the microphones that can be recorded from.
+    Microphones(Json),
+    /// Report apps opening the microphone, and when that looks like a meeting.
+    Watch,
+
+    /// Set the API keys for transcription and notes, without them showing anywhere.
+    #[command(subcommand)]
+    Keys(setup::KeysCommand),
+    /// Let assistants (Claude Code, Cursor, Codex…) use Runola, and see what they did.
+    #[command(subcommand)]
+    Assistants(assistants::AssistantsCommand),
+    /// Put `runola` on your PATH, or take it off.
+    #[command(subcommand)]
+    Cli(setup::CliCommand),
+    /// Start Runola, with no window, when you log in.
+    Autostart {
+        #[arg(value_enum)]
+        state: Option<setup::OnOff>,
+    },
+    /// Print shell completions: `runola completions zsh > ~/.zfunc/_runola`.
+    Completions { shell: clap_complete::Shell },
+
+    /// The MCP server assistants run. It speaks over stdin and stdout.
+    Mcp {
+        /// Allow less than Settings does, for this assistant only: `read`, or `read,edit`.
+        #[arg(long, value_parser = parse_access)]
+        access: Option<BTreeSet<Access>>,
+    },
+}
+
+fn parse_access(words: &str) -> Result<BTreeSet<Access>, String> {
+    Access::parse_list(words).map_err(|e| e.to_string())
+}
+
+/// Runs the command line on `args` (without the program name) and says how it went.
+pub fn run(args: Vec<OsString>) -> ExitCode {
+    log::set_logger(&StderrLog).ok();
+    log::set_max_level(log::LevelFilter::Warn);
+    let cli = match Cli::try_parse_from(std::iter::once(OsString::from("runola")).chain(args)) {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(if e.use_stderr() { exit::USAGE } else { 0 });
+        }
+    };
+    match dispatch(cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let busy = e.chain().any(|cause| cause.is::<runola_core::store::Busy>());
+            let code = match e.downcast_ref::<Coded>() {
+                Some(coded) => coded.code,
+                None if busy => exit::NOT_ALLOWED,
+                None => exit::FAILED,
+            };
+            eprintln!("runola: {e:#}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+/// Whether `word`, the first argument, is one of the commands here.
+pub fn is_command(word: &str) -> bool {
+    Cli::command().get_subcommands().any(|c| c.get_name() == word || c.get_all_aliases().any(|a| a == word))
+        || matches!(word, "help" | "--help" | "-h" | "--version" | "-V")
+}
+
+fn dispatch(command: Command) -> Result<()> {
+    match command {
+        Command::Status(json) => meetings::status(json.json),
+        Command::Setup(args) => setup::setup(args),
+        Command::Doctor => setup::doctor(),
+        Command::Record { title, seconds, no_wait } => meetings::record(title, seconds, no_wait),
+        Command::Toggle => meetings::toggle(),
+        Command::Start { title } => meetings::start(title),
+        Command::Stop => meetings::stop(),
+        Command::List { since, limit, json } => meetings::list(since.as_deref(), limit, json.json),
+        Command::Search { words, limit, json } => meetings::search(&words.join(" "), limit, json.json),
+        Command::Show { meeting, notes, mine, transcript, json } => {
+            meetings::show(&meeting, meetings::Part::pick(notes, mine, transcript), json.json)
+        }
+        Command::WriteUp { meeting, again } => meetings::write_up(&meeting, again),
+        Command::RewriteNotes { meeting } => meetings::rewrite_notes(&meeting),
+        Command::Transcribe { meeting } => meetings::transcribe(&meeting),
+        Command::Speaker { meeting, id, name } => meetings::speaker(&meeting, &id, &name.join(" ")),
+        Command::Title { meeting, title } => meetings::title(&meeting, &title.join(" ")),
+        Command::Hide { meeting } => meetings::hide(&meeting, true),
+        Command::Unhide { meeting } => meetings::hide(&meeting, false),
+        Command::Open { meeting } => meetings::open(&meeting),
+        Command::Microphones(json) => meetings::microphones(json.json),
+        Command::Watch => meetings::watch(),
+        Command::Keys(command) => setup::keys(command),
+        Command::Assistants(command) => assistants::run(command),
+        Command::Cli(command) => setup::cli(command),
+        Command::Autostart { state } => setup::autostart(state),
+        Command::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "runola", &mut std::io::stdout());
+            Ok(())
+        }
+        Command::Mcp { access } => mcp::serve(access),
+    }
+}
+
+struct StderrLog;
+
+impl log::Log for StderrLog {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        eprintln!("{}: {}", record.level().as_str().to_lowercase(), record.args());
+    }
+
+    fn flush(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn commands_are_told_from_the_window_and_its_flags() {
+        assert!(is_command("list") && is_command("mcp") && is_command("enhance") && is_command("--help"));
+        assert!(!is_command("--toggle") && !is_command("--snap") && !is_command("service"));
+    }
+}

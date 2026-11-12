@@ -1,6 +1,8 @@
 //! Runola: a meeting notepad that records the call and writes it up, drawn with Rune.
 //!
-//! `runola` opens the window on your library and records for real. Rune's own flags render
+//! `runola` opens the window on your library and records for real. `runola service` runs the
+//! same app with no window, for start at login. `runola <command>` is the command line
+//! (`runola help`), and `runola mcp` the server assistants start. Rune's own flags render
 //! headlessly from made-up meetings, touching nothing on disk:
 //! `runola --scene after --size 1240x820 --theme light --snap out.png` (`--list-scenes` names them).
 
@@ -9,6 +11,7 @@ mod desktop;
 mod doc;
 mod engine;
 mod fixtures;
+mod service;
 mod ui;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +26,8 @@ use engine::Engine;
 static HEADLESS: AtomicBool = AtomicBool::new(false);
 /// Set when launched by `runola --toggle` or `--start`: record as soon as the window is up.
 static START_RECORDING: AtomicBool = AtomicBool::new(false);
+/// Set for `runola service`: no window to start with, and closing one never quits.
+static SERVICE: AtomicBool = AtomicBool::new(false);
 
 fn setup(s: &mut App, waker: Waker) {
     if HEADLESS.load(Ordering::Relaxed) {
@@ -248,6 +253,7 @@ fn scene_during(s: &mut App) {
         source: Some("Firefox".into()),
         problems: Vec::new(),
         call_ended: false,
+        started_by: None,
     });
     s.select("roadmap");
 }
@@ -288,6 +294,24 @@ fn scene_settings_local(s: &mut App) {
     s.settings.as_mut().expect("the scene opened settings").local = true;
 }
 
+/// Recording a call an assistant started, which the window says.
+fn scene_assistant_recording(s: &mut App) {
+    scene_during(s);
+    if let Some(live) = &mut s.live {
+        live.started_by = Some("Claude Code".into());
+    }
+}
+
+fn scene_settings_assistants(s: &mut App) {
+    scene_settings(s);
+    s.settings.as_mut().expect("the scene opened settings").page = app::Page::Assistants;
+}
+
+fn scene_settings_command_line(s: &mut App) {
+    scene_settings(s);
+    s.settings.as_mut().expect("the scene opened settings").page = app::Page::CommandLine;
+}
+
 fn scene_offer(s: &mut App) {
     scene_after(s);
     s.offer = Some("Firefox".into());
@@ -295,7 +319,16 @@ fn scene_offer(s: &mut App) {
 
 fn scene_settings(s: &mut App) {
     scene_after(s);
+    let opening = fixtures::assistants();
     s.settings = Some(app::SettingsDraft {
+        page: app::Page::Recording,
+        assistants: opening.assistants,
+        access: opening.access,
+        clients: opening.clients,
+        other: false,
+        activity: opening.activity,
+        autostart: opening.autostart,
+        cli: opening.cli,
         soniox_key: TextEdit::new("soniox-key-goes-here"),
         notes_url: TextEdit::new(runola_core::notes::ZEN_BASE_URL),
         notes_model: TextEdit::new(runola_core::notes::DEFAULT_MODEL),
@@ -313,6 +346,9 @@ type Scene = (&'static str, fn(&mut App));
 const SCENES: &[Scene] = &[
     ("home", scene_home),
     ("during", scene_during),
+    ("assistant-recording", scene_assistant_recording),
+    ("settings-assistants", scene_settings_assistants),
+    ("settings-command-line", scene_settings_command_line),
     ("no-mic", scene_no_mic),
     ("working", scene_working),
     ("after", scene_after),
@@ -347,12 +383,16 @@ impl log::Log for StderrLog {
     fn flush(&self) {}
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version") {
-        println!("runola {}", env!("CARGO_PKG_VERSION"));
-        return;
+fn main() -> std::process::ExitCode {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let first = args.first().and_then(|a| a.to_str()).unwrap_or_default().to_string();
+    // `runola list`, `runola mcp` and the rest are the command line, which needs no window.
+    if first != "service" && runola_cli::is_command(&first) {
+        return runola_cli::run(args);
     }
+    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let service = first == "service";
+    SERVICE.store(service, Ordering::Relaxed);
     // Warnings from the core (a meeting that couldn't be read, an upload that couldn't be
     // deleted) go to the terminal or the journal; the window has nowhere to keep them.
     if log::set_logger(&StderrLog).is_ok() {
@@ -364,21 +404,43 @@ fn main() {
     HEADLESS.store(headless, Ordering::Relaxed);
 
     // `runola --toggle` and friends talk to the Runola that is already running. That is what a
-    // compositor hotkey runs.
+    // compositor hotkey runs. `runola service` with one running has nothing to do.
     let command = args.iter().find_map(|a| desktop::Command::from_flag(a));
     if !headless {
-        match (command, desktop::send(command.unwrap_or(desktop::Command::Show))) {
-            // Someone answered: a second window would only fight over the microphone.
-            (_, Ok(())) => return,
+        let request = match (service, command) {
+            (true, _) => runola_core::control::Request::Ping,
+            (false, command) => command.unwrap_or(desktop::Command::Show).request(),
+        };
+        match (command, runola_core::control::call(&request)) {
+            // Someone answered: a second Runola would only fight over the microphone.
+            (_, Ok(reply)) => {
+                // `--start` while recording, or `--stop` with nothing to stop, has nothing to
+                // do. It says so, but a hotkey's script isn't failed for it, as before.
+                if let Some(why) = reply.error {
+                    eprintln!("runola: {why}");
+                }
+                return std::process::ExitCode::SUCCESS;
+            }
             (Some(desktop::Command::Toggle | desktop::Command::Start), Err(_)) => {
                 START_RECORDING.store(true, Ordering::Relaxed)
             }
             (Some(command), Err(_)) => {
                 eprintln!("Runola isn't running, so there is nothing to {}.", command.name());
-                std::process::exit(1);
+                return std::process::ExitCode::FAILURE;
             }
             (None, Err(_)) => {}
         }
+    }
+
+    // Without a display the window can't start, and Rune would only panic saying so.
+    let display = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
+    if cfg!(target_os = "linux") && !headless && !display {
+        eprintln!(
+            "Runola needs a desktop session to run; there is no display here. The command line works without one: `runola help`."
+        );
+        return std::process::ExitCode::FAILURE;
     }
 
     let spec = AppSpec {
@@ -401,19 +463,29 @@ fn main() {
         });
     if !headless {
         // With a tray icon, or while there is work in hand, closing the window only hides it.
+        // Started as the service, it never quits on its own.
         app = app.keep_running().on_close(|s: &mut App, tx: &mut Tx| {
-            if !s.outlives_its_window() {
+            if !SERVICE.load(Ordering::Relaxed) && !s.outlives_its_window() {
                 tx.quit();
             }
         });
-        if command.is_some() {
-            // Our own flag is not one of Rune's.
+        if service {
+            app = app.windowless();
+        }
+        if command.is_some() || service {
+            // Our own words are not Rune's flags.
             app = app.args(Vec::new());
         }
         desktop::install(app.handle());
         if let Err(e) = desktop::listen() {
-            eprintln!("warning: the hotkey commands won't work: {e}");
+            if desktop::another_is_running(&e) {
+                // It started a moment before this one did: show that one instead.
+                let _ = runola_core::control::call(&runola_core::control::Request::Show { meeting: None });
+                return std::process::ExitCode::SUCCESS;
+            }
+            eprintln!("warning: the command line, hotkeys and assistants can't reach Runola: {e:#}");
         }
     }
     app.run();
+    std::process::ExitCode::SUCCESS
 }

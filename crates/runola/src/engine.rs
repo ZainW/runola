@@ -56,6 +56,8 @@ pub struct Engine {
     library: Library,
     /// The recording in progress, and the meeting it belongs to.
     capture: Option<(String, Capture)>,
+    /// Held while recording, so no other Runola writes the meeting up underneath it.
+    claim: Option<store::Claim>,
     /// The meeting being played back.
     player: Option<(String, Player)>,
     updates_tx: Sender<Update>,
@@ -83,6 +85,7 @@ impl Engine {
         Ok(Engine {
             library,
             capture: None,
+            claim: None,
             player: None,
             updates_tx,
             updates_rx,
@@ -101,6 +104,12 @@ impl Engine {
 
     fn find(&self, id: &str) -> Result<store::Meeting> {
         store::Meeting::load(self.library.root().join(id))
+    }
+
+    /// The folder of the meeting someone outside the window means: `last`, an id, a folder
+    /// name, or part of one. Never anything outside the library.
+    pub fn resolve(&self, query: &str) -> Result<String> {
+        Ok(self.library.find(query)?.id())
     }
 
     /// Reads a meeting's notes and transcript from disk.
@@ -133,16 +142,16 @@ impl Engine {
     pub fn start(&mut self) -> Result<Meeting> {
         let now = Zoned::now();
         let on_disk = self.library.create(DEFAULT_TITLE, now.clone())?;
+        // Nothing was recorded, so the folder made a moment ago would only be clutter.
+        let discard = |e: anyhow::Error| {
+            let _ = std::fs::remove_dir_all(on_disk.dir());
+            e
+        };
+        let claim = on_disk.claim().map_err(discard)?;
         // Read afresh each time, so a microphone just chosen in Settings is the one used.
         let microphone = Config::load().ok().and_then(|config| config.capture.microphone);
-        let capture = match Capture::start(on_disk.dir(), microphone.as_deref()) {
-            Ok(capture) => capture,
-            Err(e) => {
-                // Nothing was recorded, so the folder made a moment ago would only be clutter.
-                let _ = std::fs::remove_dir_all(on_disk.dir());
-                return Err(e);
-            }
-        };
+        let capture = Capture::start(on_disk.dir(), microphone.as_deref()).map_err(discard)?;
+        self.claim = Some(claim);
         let mut m = summary(&on_disk, &now);
         m.stage = Stage::Recording;
         m.interrupted = false;
@@ -168,14 +177,18 @@ impl Engine {
     pub fn stop(&mut self, id: &str, notes: &str) -> Result<Stopped> {
         let (_, capture) = self.capture.take().context("nothing is being recorded")?;
         // Stopped before anything else can fail: a capture that is only dropped keeps recording.
-        let recording = capture.stop()?;
+        let recording = capture.stop();
+        // Let go either way, so the write-up (or a retry) can claim it.
+        self.claim = None;
+        let recording = recording?;
         let mut on_disk = self.find(id)?;
         on_disk.set_notes(notes)?;
-        on_disk.meta.duration_ms = recording.duration.as_millis() as u64;
-        on_disk.meta.mic = recording.mic;
-        on_disk.meta.system = recording.system;
-        on_disk.meta.status = Status::Recorded;
-        on_disk.save()?;
+        on_disk.modify(|meta| {
+            meta.duration_ms = recording.duration.as_millis() as u64;
+            meta.mic = recording.mic;
+            meta.system = recording.system;
+            meta.status = Status::Recorded;
+        })?;
         let silent = !recording.mic.has_audio() && !recording.system.has_audio();
         if !silent {
             self.write_up(id);
@@ -286,13 +299,31 @@ impl Engine {
         Ok(on_disk.notes_predate_names())
     }
 
+    pub fn keep_from_assistants(&self, id: &str, keep: bool) -> Result<()> {
+        self.find(id)?.set_keep_from_assistants(keep)
+    }
+
     /// Throws away a meeting's transcript and finished notes, so it can be written up again.
     pub fn forget_write_up(&self, id: &str) -> Result<()> {
-        self.find(id)?.forget_write_up()
+        let mut on_disk = self.find(id)?;
+        // Not while someone else is writing it up: their transcript would land on the clean slate.
+        let claim = on_disk.claim()?;
+        on_disk.forget_write_up()?;
+        drop(claim);
+        Ok(())
+    }
+
+    /// Whether another Runola (the command line, an assistant) is recording or writing this
+    /// meeting up.
+    pub fn busy_elsewhere(&self, id: &str) -> bool {
+        self.find(id).is_ok_and(|m| m.claimed_elsewhere())
     }
 
     /// Moves a meeting's folder to the trash, where it can still be recovered.
     pub fn trash(&mut self, id: &str) -> Result<()> {
+        if self.busy_elsewhere(id) {
+            anyhow::bail!("it is being recorded or written up elsewhere");
+        }
         if self.player.as_ref().is_some_and(|(playing, _)| playing == id) {
             self.player = None;
         }
@@ -362,6 +393,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         downloading: None,
         dir: Some(m.dir().to_path_buf()),
         loaded: false,
+        kept: m.meta.keep_from_assistants,
     }
 }
 
