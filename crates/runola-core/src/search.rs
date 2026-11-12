@@ -94,6 +94,9 @@ pub fn find_in(meeting: &Meeting, query: &str, limit: usize) -> Result<Vec<Hit>>
     if meeting.meta.title.to_lowercase().contains(&needle) {
         hits.push(Hit { place: Place::Title, snippet: None, speaker: None, at_ms: None });
     }
+    if !might_contain(meeting, &needle) {
+        return Ok(hits);
+    }
     let enhanced = meeting.enhanced()?.unwrap_or_default();
     for (place, text) in [(Place::MyNotes, meeting.notes()?), (Place::Notes, enhanced)] {
         for line in text.lines() {
@@ -119,6 +122,68 @@ pub fn find_in(meeting: &Meeting, query: &str, limit: usize) -> Result<Vec<Hit>>
     Ok(hits)
 }
 
+/// Whether `needle` (lowercase) may be in a meeting's notes, finished notes or transcript,
+/// judged from the raw files without parsing them. No means certainly not; yes means look
+/// properly. Most searches find nothing in most meetings, and parsing every transcript to learn
+/// that was nearly all of their time.
+///
+/// It is exact for plain ASCII needles: JSON writes such text unchanged, and lowering ASCII
+/// bytes lowers exactly the letters `to_lowercase` would. Two letters lower into ASCII from
+/// outside it (İ to "i̇", the Kelvin sign to "k"); a file with either is always looked at.
+pub fn might_contain(meeting: &Meeting, needle: &str) -> bool {
+    if !needle.is_ascii() || needle.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        return true;
+    }
+    let finder = memchr::memmem::Finder::new(needle.as_bytes());
+    let lowers_into_ascii = |bytes: &[u8]| {
+        memchr::memmem::find(bytes, "İ".as_bytes()).is_some()
+            || memchr::memmem::find(bytes, "\u{212A}".as_bytes()).is_some()
+    };
+    ["notes.md", "enhanced.md", "transcript.json"].iter().any(|file| match std::fs::read(meeting.dir().join(file)) {
+        Ok(mut bytes) => {
+            if !bytes.is_ascii() && lowers_into_ascii(&bytes) {
+                return true;
+            }
+            bytes.make_ascii_lowercase();
+            finder.find(&bytes).is_some()
+        }
+        // Not there is nothing to find; unreadable is for the real search to report.
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    })
+}
+
+/// Searches `meetings` in order until `limit` hits, at most `per_meeting` from each. A few
+/// meetings at a time and in parallel, more at a time the longer it goes: a common word stops
+/// after the first few, and a rare one reads the library on every core.
+pub fn find_in_all(meetings: &[Meeting], query: &str, limit: usize, per_meeting: usize) -> Result<Vec<(usize, Hit)>> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut hits = Vec::new();
+    let (mut at, mut batch) = (0, threads.min(8));
+    while at < meetings.len() && hits.len() < limit {
+        let these = &meetings[at..(at + batch).min(meetings.len())];
+        let chunk = these.len().div_ceil(threads).max(1);
+        let found: Vec<Result<Vec<Hit>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = these
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || part.iter().map(|m| find_in(m, query, per_meeting)).collect::<Vec<_>>())
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("a search thread panicked")).collect()
+        });
+        for (offset, found) in found.into_iter().enumerate() {
+            for hit in found? {
+                if hits.len() < limit {
+                    hits.push((at + offset, hit));
+                }
+            }
+        }
+        at += these.len();
+        batch *= 4;
+    }
+    Ok(hits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +205,56 @@ mod tests {
         // "İ" is two characters once lowercased, which must not push the match off the end.
         let found = Snippet::around("İşte bu İstanbul", "l", None).unwrap();
         assert_eq!((found.text.as_str(), &found.text[found.hit.0..found.hit.1]), ("İşte bu İstanbul", "l"));
+    }
+
+    #[test]
+    fn the_quick_look_never_misses_what_the_real_search_finds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut m = library.create("Call", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        let said = |text: &str| Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: text.into() };
+        let lines = ["He said \"SHIP IT\" twice.", "Straße and Müller.", "The \u{212A}elvin sign.", "İstanbul office."];
+        m.set_transcript(&Transcript { engine: "test".into(), segments: lines.iter().map(|l| said(l)).collect() })
+            .unwrap();
+        m.set_notes("- **Bold** move").unwrap();
+        for needle in
+            ["ship it", "\"ship", "müller", "kelvin", "i\u{307}stanbul", "istanbul", "bold", "** move", "zebra"]
+        {
+            let found = !find_in(&m, needle, 10).unwrap().is_empty();
+            // The quick look may say yes when there is nothing; never no when there is something.
+            assert!(!found || might_contain(&m, needle), "{needle} was found but the quick look said no");
+        }
+        // Those two letters make it look at everything; a plain meeting is ruled out quickly.
+        assert!(might_contain(&m, "zebra"));
+        let mut plain = library.create("Plain", "2026-11-11T09:00:00[UTC]".parse().unwrap()).unwrap();
+        plain
+            .set_transcript(&Transcript { engine: "test".into(), segments: vec![said("Ship it on Friday.")] })
+            .unwrap();
+        assert!(!might_contain(&plain, "zebra") && might_contain(&plain, "friday"));
+    }
+
+    #[test]
+    fn searching_many_keeps_their_order_and_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        for day in 1..=40 {
+            let m = library
+                .create(&format!("Day {day}"), format!("2026-10-{:02}T09:00:00[UTC]", day.min(28)).parse().unwrap())
+                .unwrap();
+            m.set_notes(if day % 3 == 0 { "- pricing again" } else { "- nothing" }).unwrap();
+        }
+        let all = library.meetings().unwrap();
+        let hits = find_in_all(&all, "pricing", 5, 1).unwrap();
+        assert_eq!(hits.len(), 5);
+        assert!(hits.windows(2).all(|w| w[0].0 < w[1].0), "in the meetings' order");
+        let one_by_one: Vec<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !find_in(m, "pricing", 1).unwrap().is_empty())
+            .map(|(i, _)| i)
+            .take(5)
+            .collect();
+        assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), one_by_one, "the same as searching one at a time");
     }
 
     #[test]

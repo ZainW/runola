@@ -114,28 +114,54 @@ impl Engine {
 
     /// Reads a meeting's notes and transcript from disk.
     pub fn load(&self, m: &mut Meeting) {
-        m.loaded = true;
-        let mut read = || -> Result<()> {
-            let on_disk = self.find(&m.id)?;
-            m.notes = on_disk.notes()?;
-            m.markdown = on_disk.enhanced()?.unwrap_or_default();
-            m.doc = doc::parse(&m.markdown);
-            match on_disk.transcript()? {
-                Some(transcript) => place_voices(m, &on_disk, &transcript),
-                None => m.transcript.clear(),
+        load_from(self.library.root(), m);
+    }
+
+    /// Reads several meetings in full, on every core at once: a search may need hundreds.
+    pub fn load_all(&self, meetings: Vec<&mut Meeting>) {
+        let root = self.library.root();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let mut meetings = meetings;
+        let chunk = meetings.len().div_ceil(threads).max(8);
+        std::thread::scope(|scope| {
+            for part in meetings.chunks_mut(chunk) {
+                scope.spawn(move || part.iter_mut().for_each(|m| load_from(root, m)));
             }
-            Ok(())
-        };
-        if let Err(e) = read() {
-            m.problem = Some(format!("This meeting couldn’t be read: {e:#}"));
-        }
+        });
     }
 
     /// A meeting as it now is on disk, read in full.
     pub fn reload(&self, id: &str) -> Result<Meeting> {
         let mut m = summary(&self.find(id)?, &Zoned::now());
         self.load(&mut m);
+        m.guess_names();
         Ok(m)
+    }
+
+    /// Which of these meetings may say `needle` (lowercase) in their notes or transcript,
+    /// judged from their files without reading them in full, on every core at once.
+    pub fn might_say(&self, ids: Vec<String>, needle: &str) -> std::collections::HashSet<String> {
+        let root = self.library.root().to_path_buf();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let chunk = ids.len().div_ceil(threads).max(16);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = ids
+                .chunks(chunk)
+                .map(|part| {
+                    let root = &root;
+                    scope.spawn(move || {
+                        part.iter()
+                            .filter(|id| {
+                                store::Meeting::load(root.join(id))
+                                    .map_or(true, |m| runola_core::search::might_contain(&m, needle))
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+        })
     }
 
     /// Creates a meeting and starts recording into it.
@@ -336,6 +362,25 @@ impl Engine {
     }
 }
 
+/// Reads a meeting's notes and transcript from the library at `root`.
+fn load_from(root: &std::path::Path, m: &mut Meeting) {
+    m.loaded = true;
+    let mut read = || -> Result<()> {
+        let on_disk = store::Meeting::load(root.join(&m.id))?;
+        m.notes = on_disk.notes()?;
+        m.markdown = on_disk.enhanced()?.unwrap_or_default();
+        m.doc = doc::parse(&m.markdown);
+        match on_disk.transcript()? {
+            Some(transcript) => place_voices(m, &on_disk, &transcript),
+            None => m.transcript.clear(),
+        }
+        Ok(())
+    };
+    if let Err(e) = read() {
+        m.problem = Some(format!("This meeting couldn’t be read: {e:#}"));
+    }
+}
+
 /// Something done to a meeting on disk, reporting its steps as it goes.
 type Job = fn(&Config, &mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
 
@@ -431,7 +476,8 @@ fn place_voices(m: &mut Meeting, on_disk: &store::Meeting, transcript: &Transcri
         .map(|s| Turn { at: (s.start_ms / 1000) as u32, voice: Voice::of(&s.speaker), text: s.text.clone() })
         .collect();
     m.said = transcript.segments.clone();
-    m.guess_names();
+    // Who the voices might be is worked out when the meeting is opened (`App::select`), not
+    // here: searching loads every meeting, and guessing is the costly part of loading one.
 }
 
 #[cfg(test)]

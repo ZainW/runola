@@ -138,6 +138,19 @@ target/debug/runola --scene after --size 1240x820 --theme light --snap out.png
 
 `scripts/check-macos.sh` type-checks the macOS build from Linux.
 
+### Benchmarks
+
+`crates/runola-cli/examples/bench.rs` makes a library of 600 hour-long meetings in a temporary
+folder and times the core, the command line and an MCP session against it:
+
+```sh
+cargo build --release -p runola -p runola-cli --bins
+cargo run --release -p runola-cli --example bench -- --meetings 600
+```
+
+`--make <dir>` only writes the library, to time the window's first search against it:
+`RUNOLA_LIBRARY=<dir> cargo test --release -p runola -- --ignored --nocapture first_search`.
+
 `scripts/real-test.sh` runs what unit tests can't: playback and capture through real PipeWire
 (into a temporary null sink, so nothing is audible), the whole recording-to-notes path against
 local stand-ins for Soniox and the notes model, the on-device engine on real speech, and the

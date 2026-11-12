@@ -124,17 +124,34 @@ impl Library {
     /// meeting whose `meeting.json` can't be read: one damaged folder must not hide the rest.
     /// A link in the library to a folder elsewhere counts: someone put it there on purpose.
     pub fn meetings(&self) -> Result<Vec<Meeting>> {
-        let mut meetings = Vec::new();
+        let mut dirs = Vec::new();
         for entry in fs::read_dir(&self.root).with_context(|| format!("reading {}", self.root.display()))? {
-            let entry = entry?;
-            let dir = entry.path();
-            if dir.is_dir() && dir.join(META).is_file() {
-                match Meeting::load(&dir) {
-                    Ok(meeting) => meetings.push(meeting),
-                    Err(e) => log::warn!("skipping {}: {e:#}", dir.display()),
-                }
-            }
+            dirs.push(entry?.path());
         }
+        // Every command and every assistant call starts here, so the files are read on all
+        // cores at once.
+        let load = |part: &[PathBuf]| -> Vec<Meeting> {
+            part.iter()
+                .filter(|dir| dir.join(META).is_file())
+                .filter_map(|dir| match Meeting::load(dir) {
+                    Ok(meeting) => Some(meeting),
+                    Err(e) => {
+                        log::warn!("skipping {}: {e:#}", dir.display());
+                        None
+                    }
+                })
+                .collect()
+        };
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let chunk = dirs.len().div_ceil(threads).max(64);
+        let mut meetings: Vec<Meeting> = if dirs.len() <= chunk {
+            load(&dirs)
+        } else {
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = dirs.chunks(chunk).map(|part| scope.spawn(move || load(part))).collect();
+                workers.into_iter().flat_map(|w| w.join().expect("a thread reading meetings panicked")).collect()
+            })
+        };
         meetings.sort_by_key(|m| std::cmp::Reverse(m.meta.started_at.timestamp()));
         Ok(meetings)
     }

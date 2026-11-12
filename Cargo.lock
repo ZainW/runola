@@ -3577,6 +3577,7 @@ dependencies = [
  "jiff",
  "libc",
  "log",
+ "memchr",
  "ogg",
  "opusic-sys",
  "pipewire",

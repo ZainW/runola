@@ -407,26 +407,22 @@ impl Server {
                 let now = Zoned::now();
                 let since = optional_str(args, "since")?.map(|s| crate::meetings::since(s, &now)).transpose()?;
                 let limit = number(args, "limit", 20)?.clamp(1, 50);
-                let mut hits = Vec::new();
-                let mut truncated = false;
-                for m in self.visible(config, policy)? {
-                    if since.is_some_and(|t| m.meta.started_at.timestamp() < t) {
-                        continue;
+                let meetings: Vec<Meeting> = self
+                    .visible(config, policy)?
+                    .into_iter()
+                    .filter(|m| since.is_none_or(|t| m.meta.started_at.timestamp() >= t))
+                    .collect();
+                // One more than asked for says whether there is more, without a second search.
+                let mut found = runola_core::search::find_in_all(&meetings, query, limit + 1, 5)?;
+                let truncated = found.len() > limit;
+                found.truncate(limit);
+                for (at, _) in &found {
+                    if touched.last() != Some(&meetings[*at].id()) {
+                        touched.push(meetings[*at].id());
                     }
-                    if hits.len() >= limit {
-                        // Full: only say there is more if another meeting does match.
-                        if !runola_core::search::find_in(&m, query, 1)?.is_empty() {
-                            truncated = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    let found = runola_core::search::find_in(&m, query, (limit - hits.len()).min(5))?;
-                    if !found.is_empty() {
-                        touched.push(m.id());
-                    }
-                    hits.extend(found.into_iter().map(|hit| api::search_hit(&m, hit)));
                 }
+                let hits: Vec<api::SearchHit> =
+                    found.into_iter().map(|(at, hit)| api::search_hit(&meetings[at], hit)).collect();
                 Ok(structured(json!({
                     "hits": hits,
                     "truncated": truncated,

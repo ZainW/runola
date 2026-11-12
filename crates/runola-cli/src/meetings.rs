@@ -378,15 +378,12 @@ pub fn list(since_text: Option<&str>, limit: usize, json: bool) -> Result<()> {
 
 pub fn search(query: &str, limit: usize, json: bool) -> Result<()> {
     let (_, library) = open_library()?;
-    let mut hits = Vec::new();
-    for m in library.meetings()? {
-        if hits.len() >= limit {
-            break;
-        }
-        for hit in runola_core::search::find_in(&m, query, limit - hits.len())? {
-            hits.push((m.clone(), hit));
-        }
-    }
+    let meetings = library.meetings()?;
+    let hits: Vec<(Meeting, runola_core::search::Hit)> =
+        runola_core::search::find_in_all(&meetings, query, limit, limit)?
+            .into_iter()
+            .map(|(at, hit)| (meetings[at].clone(), hit))
+            .collect();
     if json {
         let out: Vec<api::SearchHit> = hits.into_iter().map(|(m, hit)| api::search_hit(&m, hit)).collect();
         println!("{}", serde_json::to_string_pretty(&out)?);

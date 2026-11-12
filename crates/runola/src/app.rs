@@ -447,6 +447,7 @@ impl App {
             if let (Some(engine), false) = (engine, m.loaded) {
                 engine.load(m);
             }
+            m.guess_names();
             self.title = TextEdit::new(m.title.clone());
         }
     }
@@ -466,9 +467,12 @@ impl App {
         }
         self.hits.clear();
         if !needle.is_empty() {
-            // Searching reads every meeting once; after that they are in memory.
+            // A meeting is read in full the first time a search may find something in it; one
+            // whose files can't contain the words is passed over (its title is in memory).
             if let Some(engine) = &self.engine {
-                self.meetings.iter_mut().filter(|m| !m.loaded).for_each(|m| engine.load(m));
+                let unread: Vec<String> = self.meetings.iter().filter(|m| !m.loaded).map(|m| m.id.clone()).collect();
+                let wanted = engine.might_say(unread, &needle);
+                engine.load_all(self.meetings.iter_mut().filter(|m| wanted.contains(&m.id)).collect());
             }
             self.hits = self.meetings.iter().filter_map(|m| Some((m.id.clone(), m.find(&needle)?))).collect();
         }
@@ -1257,5 +1261,36 @@ mod tests {
             app.trash(&id);
         }
         assert!(app.meetings.is_empty(), "{:?}", app.toast);
+    }
+
+    /// How long the window takes to open a large library and search it for the first time.
+    /// `cargo run --release -p runola-cli --example bench -- --make <dir>` writes the library;
+    /// run this with `RUNOLA_LIBRARY=<dir>` and a throwaway `XDG_CONFIG_HOME`.
+    #[test]
+    #[ignore = "times the window against a library made by the bench example"]
+    fn first_search_of_a_large_library() {
+        let library = std::env::var("RUNOLA_LIBRARY").expect("RUNOLA_LIBRARY names a made-up library");
+        assert!(library.contains("bench"), "refusing to time a real library: {library}");
+        let time = |what: &str, f: &mut dyn FnMut()| {
+            let started = Instant::now();
+            f();
+            println!("window     {what:<44} {:>10.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+        };
+        let mut app = App::default();
+        time("open the library", &mut || {
+            let engine = Engine::open(Arc::new(|| {})).unwrap();
+            app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        });
+        for needle in ["zebra", "pricing", "e"] {
+            // Each search starts from a window that has read nothing yet.
+            app.meetings.iter_mut().for_each(|m| m.loaded = false);
+            app.filter = TextEdit::new(needle);
+            time(&format!("first search for \"{needle}\""), &mut || {
+                app.refilter();
+            });
+        }
+        let id = app.meetings[0].id.clone();
+        app.meetings[0].loaded = false;
+        time("open a meeting", &mut || app.select(&id));
     }
 }
