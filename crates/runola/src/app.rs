@@ -9,6 +9,8 @@ use rune::TextEdit;
 
 use crate::doc::Doc;
 use runola_core::pipeline::Step;
+use runola_core::speakers::{self, Guess};
+use runola_core::stt::{Segment, YOU};
 
 use crate::engine::{Engine, Update};
 
@@ -17,6 +19,24 @@ use crate::engine::{Engine, Update};
 pub enum Voice {
     You,
     Other(usize),
+}
+
+impl Voice {
+    /// The voice a transcript speaker id stands for: `s1` is the first voice besides you.
+    pub fn of(speaker: &str) -> Voice {
+        match speaker.strip_prefix('s').and_then(|n| n.parse::<usize>().ok()) {
+            Some(n) if n > 0 => Voice::Other(n - 1),
+            _ => Voice::You,
+        }
+    }
+
+    /// The speaker id the transcript and `meeting.json` use for this voice.
+    pub fn id(self) -> String {
+        match self {
+            Voice::You => YOU.to_string(),
+            Voice::Other(i) => format!("s{}", i + 1),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -61,6 +81,14 @@ pub struct Meeting {
     pub others: Vec<String>,
     /// Whether the microphone track is its own speaker, as on a call.
     pub has_you: bool,
+    /// The transcript as it was saved, with when each line ends, for guessing names from.
+    pub said: Vec<Segment>,
+    /// Who the transcript suggests each unnamed voice in `others` is, by the same index.
+    pub guesses: Vec<Option<Guess>>,
+    /// Speakers were named after the finished notes were written, so the notes don't use the names.
+    pub names_changed: bool,
+    /// The finished notes are being written again. They stay on screen meanwhile.
+    pub rewriting: bool,
     pub notes: String,
     /// The finished notes, and the Markdown they were read from.
     pub doc: Doc,
@@ -108,6 +136,27 @@ impl Meeting {
         }
     }
 
+    /// The name the transcript suggests for a voice nobody has named yet.
+    pub fn guess(&self, voice: Voice) -> Option<&Guess> {
+        let Voice::Other(i) = voice else { return None };
+        self.guesses.get(i)?.as_ref().filter(|_| !self.is_named(voice))
+    }
+
+    /// Works out the guesses afresh, leaving out the voices and the names already given.
+    pub fn guess_names(&mut self) {
+        let named = (0..self.others.len())
+            .filter(|i| !self.others[*i].is_empty())
+            .map(|i| (Voice::Other(i).id(), self.others[i].clone()))
+            .collect();
+        let mut found = speakers::guess_names(&self.said, &named);
+        self.guesses = (0..self.others.len()).map(|i| found.remove(&Voice::Other(i).id())).collect();
+    }
+
+    /// Who said the line a guess came from, as the window names them.
+    pub fn said_by(&self, guess: &Guess) -> String {
+        self.voice_name(Voice::of(&guess.said_by))
+    }
+
     pub fn is_named(&self, voice: Voice) -> bool {
         match voice {
             Voice::You => true,
@@ -121,7 +170,7 @@ impl Meeting {
     }
 
     pub fn working(&self) -> bool {
-        matches!(self.stage, Stage::Transcribing | Stage::Writing)
+        self.rewriting || matches!(self.stage, Stage::Transcribing | Stage::Writing)
     }
 
     /// Looks for `needle` (lowercase) in the meeting. A match in the title needs no
@@ -193,6 +242,28 @@ pub enum NotesTab {
     #[default]
     Enhanced,
     Mine,
+}
+
+/// A voice being named, and where: in the row of people, or on one line of the transcript.
+pub struct Renaming {
+    pub voice: usize,
+    pub edit: TextEdit,
+    /// Which transcript line, by position, the name was clicked on, or `None` for the row of people.
+    pub line: Option<usize>,
+}
+
+impl Renaming {
+    /// Starts naming a voice, filled in with its name, or with what the transcript suggests.
+    pub fn start(m: &Meeting, voice: usize, line: Option<usize>) -> Renaming {
+        let current = m.others.get(voice).cloned().unwrap_or_default();
+        let filled = match m.guess(Voice::Other(voice)) {
+            Some(guess) if current.is_empty() => guess.name.clone(),
+            _ => current,
+        };
+        let mut edit = TextEdit::new(filled);
+        edit.focused = true;
+        Renaming { voice, edit, line }
+    }
 }
 
 /// A recording in progress.
@@ -268,8 +339,7 @@ pub struct App {
     pub pad_saved: String,
     /// The open meeting's title, as being edited.
     pub title: TextEdit,
-    /// The voice being renamed, and its name so far.
-    pub renaming: Option<(usize, TextEdit)>,
+    pub renaming: Option<Renaming>,
     /// An app that has just started a call, which Runola is offering to record.
     pub offer: Option<String>,
     /// Whether a meeting app held the microphone when detection was last asked.
@@ -541,7 +611,8 @@ impl App {
     pub fn apply(&mut self, update: Update) {
         match update {
             Update::Step(id, step) => {
-                if let Some(m) = self.meeting_mut(&id) {
+                // Writing notes again leaves the meeting on screen as it is.
+                if let Some(m) = self.meeting_mut(&id).filter(|m| !m.rewriting) {
                     (m.stage, m.downloading) = match step {
                         Step::Downloading(percent) => (Stage::Transcribing, Some(percent)),
                         Step::Transcribing => (Stage::Transcribing, None),
@@ -554,15 +625,32 @@ impl App {
                 let open = self.selected.as_deref() == Some(id.as_str());
                 let fresh = engine.reload(&id);
                 let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
+                let rewrote = m.rewriting;
+                let failed = outcome.is_err();
                 match fresh {
                     Ok(fresh) => {
                         // The sidebar keeps saying "now" until the next launch regroups the list.
                         let (day, when) = (m.day, m.when.clone());
-                        *m = Meeting { day, when, unread: !open && fresh.stage == Stage::Done, ..fresh };
+                        let unread = !open && fresh.stage == Stage::Done && !(rewrote && failed);
+                        *m = Meeting { day, when, unread, ..fresh };
                     }
                     Err(e) => m.problem = Some(format!("{e:#}")),
                 }
+                m.rewriting = false;
                 let title = m.title.clone();
+                if let (Err(problem), true) = (&outcome, rewrote) {
+                    // The notes it was replacing are still there, and still out of date.
+                    m.problem = Some(format!("Couldn’t write the notes again: {problem}"));
+                    if !open || !crate::desktop::window_showing() {
+                        crate::desktop::notify(
+                            &format!("{title}: the notes weren’t written again"),
+                            problem,
+                            Some(("Show", crate::desktop::Command::Show)),
+                        );
+                    }
+                    self.filtered_for = None;
+                    return;
+                }
                 if let Err(problem) = outcome {
                     m.stage = Stage::Unfinished;
                     m.problem = Some(problem.clone());
@@ -593,6 +681,9 @@ impl App {
         if let Some(m) = self.meeting_mut(id) {
             m.transcript.clear();
             m.others.clear();
+            m.said.clear();
+            m.guesses.clear();
+            m.names_changed = false;
             m.has_you = false;
             m.doc = Doc::default();
             m.markdown.clear();
@@ -638,6 +729,10 @@ impl App {
         let now = self.now;
         let mut next = None;
         for m in &mut self.meetings {
+            if m.rewriting {
+                (m.rewriting, m.names_changed) = (false, false);
+                continue;
+            }
             match m.stage {
                 Stage::Transcribing => {
                     m.stage = Stage::Writing;
@@ -645,6 +740,7 @@ impl App {
                 }
                 Stage::Writing => {
                     m.stage = Stage::Done;
+                    m.names_changed = false;
                     crate::fixtures::write_up(m);
                 }
                 _ => {}
@@ -705,18 +801,59 @@ impl App {
 
     /// Gives the voice being renamed its new name.
     pub fn commit_rename(&mut self) {
-        let Some((index, edit)) = self.renaming.take() else { return };
+        let Some(renaming) = self.renaming.take() else { return };
+        self.name_voice(renaming.voice, &renaming.edit.text);
+    }
+
+    /// Calls a voice in the open meeting by the name the transcript suggests for it.
+    pub fn accept_guess(&mut self, voice: usize) {
+        let Some(name) = self.open().and_then(|m| m.guess(Voice::Other(voice))).map(|g| g.name.clone()) else {
+            return;
+        };
+        self.renaming = None;
+        self.name_voice(voice, &name);
+    }
+
+    /// Names a voice in the open meeting, everywhere it speaks. An empty name unnames it.
+    fn name_voice(&mut self, index: usize, name: &str) {
         let Some(id) = self.selected.clone() else { return };
         if self.meeting(&id).is_some_and(Meeting::working) {
             // The write-up saves the meeting's details as it read them, which would undo this.
             return self.say("Names can be changed once the notes are written.");
         }
-        let name = edit.text.trim().to_string();
-        if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.rename_speaker(&id, index, &name)) {
-            return self.say(format!("Couldn’t save the name: {e:#}"));
+        let name = name.trim().to_string();
+        if self.meeting(&id).and_then(|m| m.others.get(index)) == Some(&name) {
+            return;
         }
-        if let Some(slot) = self.meeting_mut(&id).and_then(|m| m.others.get_mut(index)) {
-            *slot = name;
+        let outdated = match self.engine.as_ref().map(|engine| engine.rename_speaker(&id, index, &name)) {
+            Some(Err(e)) => return self.say(format!("Couldn’t save the name: {e:#}")),
+            Some(Ok(outdated)) => outdated,
+            None => true,
+        };
+        if let Some(m) = self.meeting_mut(&id) {
+            if let Some(slot) = m.others.get_mut(index) {
+                *slot = name;
+            }
+            m.names_changed = outdated && m.stage == Stage::Done && !m.markdown.is_empty();
+            m.guess_names();
+        }
+        self.filtered_for = None;
+    }
+
+    /// Writes the open meeting's notes again from the transcript as it is now named, keeping
+    /// the transcript itself.
+    pub fn rewrite_notes(&mut self, id: &str) {
+        let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
+        if m.working() || m.stage != Stage::Done {
+            return;
+        }
+        // The notes and transcript on screen stay until the new notes arrive, and stay if they don't.
+        m.problem = None;
+        m.rewriting = true;
+        self.renaming = None;
+        match &self.engine {
+            Some(engine) => engine.rewrite_notes(id),
+            None => self.stage_ends = Some(self.now + 1.6),
         }
     }
 
@@ -810,6 +947,42 @@ mod tests {
         app.trash("dana");
         assert_eq!(app.meetings.len(), before - 1);
         assert!(app.meeting("dana").is_none() && app.selected.is_none());
+    }
+
+    #[test]
+    fn a_suggested_name_names_the_voice_everywhere_and_the_notes_can_catch_up() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        let m = app.open().unwrap();
+        let guess = m.guess(Voice::Other(2)).expect("Priya asks Jonas a question, and Speaker 3 answers");
+        assert_eq!((guess.name.as_str(), m.said_by(guess).as_str()), ("Jonas", "Priya Raman"));
+        assert!(m.guess(Voice::Other(0)).is_none(), "named voices get no suggestion");
+
+        app.accept_guess(2);
+        let m = app.open().unwrap();
+        assert!(app.transcript_text().unwrap().contains("[13:02] Jonas: Could the pilot start"));
+        assert!(m.guess(Voice::Other(2)).is_none() && m.names_changed);
+
+        // Starting to name a voice from a transcript line fills in its name.
+        crate::ui::meeting::start_renaming(&mut app, 2, Some(9));
+        let renaming = app.renaming.as_ref().unwrap();
+        assert_eq!((renaming.edit.text.as_str(), renaming.line), ("Jonas", Some(9)));
+        app.renaming = None;
+
+        // The notes are written again, and both they and the transcript stay on screen meanwhile.
+        app.rewrite_notes("roadmap");
+        let m = app.open().unwrap();
+        assert!(m.rewriting && m.working() && m.stage == Stage::Done);
+        assert!(!m.doc.is_empty() && !m.transcript.is_empty());
+        app.renaming = Some(Renaming { voice: 1, edit: TextEdit::new("Marc"), line: None });
+        app.commit_rename();
+        assert_eq!(app.open().unwrap().voice_name(Voice::Other(1)), "Marcus Feld", "not while writing");
+
+        app.now = 10.0;
+        assert!(app.advance());
+        let m = app.open().unwrap();
+        assert!(!m.rewriting && !m.names_changed && m.stage == Stage::Done);
+        assert_eq!(m.voice_name(Voice::Other(2)), "Jonas", "the names survive");
     }
 
     #[test]
@@ -932,8 +1105,9 @@ mod tests {
         assert!(!app.engine.as_ref().unwrap().playback().unwrap().1);
 
         // Naming a voice is saved, and a fresh start reads everything back.
-        app.renaming = Some((1, TextEdit::new("Priya")));
+        app.renaming = Some(Renaming { voice: 1, edit: TextEdit::new("Priya"), line: None });
         app.commit_rename();
+        assert!(app.open().unwrap().names_changed, "the notes were written before the name");
         let engine = Engine::open(Arc::new(|| {})).unwrap();
         let mut reopened = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
         assert_eq!(reopened.meetings.len(), 1);
@@ -944,6 +1118,21 @@ mod tests {
             ("Planning sync", Stage::Done, "Priya".to_string())
         );
         assert_eq!(m.transcript[0].text, "We ship Friday.");
+        assert!(m.names_changed, "still out of date after a restart");
+
+        // The notes are written again with the name, and the transcript stays as it was.
+        reopened.rewrite_notes(&id);
+        let started = Instant::now();
+        while reopened.open().unwrap().working() && started.elapsed() < Duration::from_secs(30) {
+            for update in reopened.engine.as_ref().unwrap().updates() {
+                reopened.apply(update);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let m = reopened.open().unwrap();
+        assert_eq!(m.stage, Stage::Done, "{:?}", m.problem);
+        assert!(!m.names_changed && !m.markdown.is_empty());
+        assert_eq!(m.voice_name(Voice::Other(1)), "Priya");
 
         // Written up again from scratch, then moved to the trash (a throwaway one).
         reopened.write_up_again(&id);

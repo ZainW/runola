@@ -5,18 +5,20 @@ use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Spinner, TextInput};
 
 use crate::app::{App, Meeting, Stage, Turn, Voice};
-use crate::ui::actions;
 use crate::ui::components::{ChromeButton, clock, level_bar, message, rule, voice_disc};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{CARD_RADIUS, MEDIUM, Pal, SEMIBOLD, mono, ui};
+use crate::ui::{actions, meeting};
 
 pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let needle = s.find.text.trim().to_lowercase();
-    let turns: Vec<&Turn> = m
+    // Each with its place in the whole transcript, which a filter doesn't change.
+    let turns: Vec<(usize, &Turn)> = m
         .transcript
         .iter()
-        .filter(|t| {
+        .enumerate()
+        .filter(|(_, t)| {
             needle.is_empty()
                 || t.text.to_lowercase().contains(&needle)
                 || m.voice_name(t.voice).to_lowercase().contains(&needle)
@@ -66,8 +68,8 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         )),
         _ => {
             let mut rows = col().key("turns").w_full().px(16.0).pt(14.0).pb(16.0).gap(16.0);
-            for t in turns {
-                rows = rows.child(turn(p, m, t, Some(t.at) == playing_turn));
+            for (line, t) in turns {
+                rows = rows.child(turn(s, p, k, m, line, t, Some(t.at) == playing_turn));
             }
             col()
                 .key(format!("transcript-scroll-{}", m.id))
@@ -100,25 +102,46 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     card
 }
 
-fn turn(p: &Pal, m: &Meeting, t: &Turn, current: bool) -> El {
+fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, t: &Turn, current: bool) -> El {
     let index = match t.voice {
         Voice::You => None,
         Voice::Other(i) => Some(i),
     };
     let named = m.is_named(t.voice);
+    let editing = s.renaming.as_ref().filter(|r| Some(r.voice) == index && r.line == Some(line));
+    let name = match (editing, index.filter(|_| !m.working())) {
+        (Some(renaming), _) => {
+            el().px(6.0).ml(-6.0).radius(6.0).fill(p.hover).border(1.0, p.line).child(meeting::rename_field(
+                k,
+                &renaming.edit,
+                160.0,
+            ))
+        }
+        // A name is a button: naming a voice here names it on every line.
+        (None, Some(i)) => el()
+            .key("who")
+            .role("button")
+            .label(format!("Rename {}", m.voice_name(t.voice)))
+            .shrink()
+            .min_w(0.0)
+            .px(4.0)
+            .ml(-4.0)
+            .radius(4.0)
+            .hover(p.hover)
+            .help(match m.guess(t.voice) {
+                Some(guess) => format!("Click to say who this is. Maybe {}?", guess.name),
+                None if named => "Click to rename, on every line".to_string(),
+                None => "Click to say who this is, on every line".to_string(),
+            })
+            .child(speaker_name(p, m, t.voice, named))
+            .on_press(move |s: &mut App| meeting::start_renaming(s, i, Some(line))),
+        (None, None) => speaker_name(p, m, t.voice, named),
+    };
     let who = row()
         .gap(7.0)
         .center_y()
         .child(voice_disc(p, &m.voice_initials(t.voice), p.voice(index), 20.0))
-        .child(
-            text(m.voice_name(t.voice))
-                .font(ui(12.5, if named { SEMIBOLD } else { MEDIUM }))
-                .color(if named { p.text } else { p.secondary })
-                .single_line()
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
+        .child(name)
         .child({
             // The time is a button: press it to hear this moment.
             let at = t.at as f64;
@@ -138,11 +161,21 @@ fn turn(p: &Pal, m: &Meeting, t: &Turn, current: bool) -> El {
                 .on_press(move |s: &mut App| s.play(Some(at)))
         });
     col()
-        .key(format!("turn-{}", t.at))
+        .key(format!("turn-{line}"))
         .w_full()
         .gap(4.0)
         .child(who)
         .child(text(t.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.text).wrap().selectable(true).pl(27.0))
+}
+
+fn speaker_name(p: &Pal, m: &Meeting, voice: Voice, named: bool) -> El {
+    text(m.voice_name(voice))
+        .font(ui(12.5, if named { SEMIBOLD } else { MEDIUM }))
+        .color(if named { p.text } else { p.secondary })
+        .single_line()
+        .truncate()
+        .shrink()
+        .min_w(0.0)
 }
 
 /// Play, pause and scrub through the recording.

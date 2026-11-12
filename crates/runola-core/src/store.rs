@@ -71,6 +71,10 @@ pub struct Meta {
     pub transcribed_with: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhanced_with: Option<String>,
+    /// The speaker names the finished notes were written with, to tell when they are out of
+    /// date. `None` for notes written before Runola kept track, which are taken as current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhanced_names: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +109,7 @@ impl Library {
                 speakers: BTreeMap::new(),
                 transcribed_with: None,
                 enhanced_with: None,
+                enhanced_names: None,
             },
         };
         meeting.save()?;
@@ -214,8 +219,16 @@ impl Meeting {
     pub fn set_enhanced(&mut self, markdown: &str, model: &str) -> Result<()> {
         write_atomic(&self.dir.join(ENHANCED), markdown)?;
         self.meta.enhanced_with = Some(model.to_owned());
+        self.meta.enhanced_names = Some(self.meta.speakers.clone());
         self.meta.status = Status::Enhanced;
         self.save()
+    }
+
+    /// Whether speakers were named, or renamed, after the finished notes were written, so
+    /// the notes still call them something else.
+    pub fn notes_predate_names(&self) -> bool {
+        self.meta.status == Status::Enhanced
+            && self.meta.enhanced_names.as_ref().is_some_and(|names| *names != self.meta.speakers)
     }
 
     pub fn transcript(&self) -> Result<Option<Transcript>> {
@@ -271,6 +284,7 @@ impl Meeting {
         }
         self.meta.speakers.clear();
         (self.meta.transcribed_with, self.meta.enhanced_with) = (None, None);
+        self.meta.enhanced_names = None;
         if self.meta.status != Status::Recording {
             self.meta.status = Status::Recorded;
         }
@@ -436,6 +450,31 @@ mod tests {
         assert!(reloaded.mic_track().is_file(), "the recording is untouched");
         // Doing it twice is harmless.
         meeting.forget_write_up().unwrap();
+    }
+
+    #[test]
+    fn notes_written_before_a_rename_are_out_of_date_until_written_again() {
+        let (_tmp, library) = library();
+        let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        let said = Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hello".into() };
+        meeting.set_transcript(&Transcript { engine: "test".into(), segments: vec![said] }).unwrap();
+        assert!(!meeting.notes_predate_names(), "no notes yet");
+        meeting.set_enhanced("## Notes", "model").unwrap();
+        assert!(!meeting.notes_predate_names());
+
+        meeting.rename_speaker("s1", "Priya").unwrap();
+        assert!(library.find("Call").unwrap().notes_predate_names());
+
+        meeting.rename_speaker("s1", "").unwrap();
+        assert!(!meeting.notes_predate_names(), "back to the names the notes were written with");
+        meeting.rename_speaker("s1", "Priya").unwrap();
+        meeting.set_enhanced("## Notes, with Priya", "model").unwrap();
+        assert!(!library.find("Call").unwrap().notes_predate_names());
+
+        // Notes from before Runola kept track of names are taken as written with them.
+        meeting.meta.enhanced_names = None;
+        meeting.rename_speaker("s1", "Priya Raman").unwrap();
+        assert!(!library.find("Call").unwrap().notes_predate_names());
     }
 
     #[test]
