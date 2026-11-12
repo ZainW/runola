@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://runola.wania.app/sitemap.xml

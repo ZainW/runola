@@ -1,0 +1,137 @@
+@layer reset, stylex;
+
+/* Inter, Geist Mono and Charter are the faces the app bundles (SIL OFL, see /fonts/*-OFL.txt). */
+@font-face {
+  font-family: 'Inter';
+  src: url('/fonts/InterVariable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Geist Mono';
+  src: url('/fonts/GeistMono-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Charter';
+  src: url('/fonts/Charter-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Charter';
+  src: url('/fonts/Charter-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@layer reset {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html {
+    color-scheme: light dark;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    font-synthesis: none;
+    scroll-behavior: smooth;
+  }
+
+  /* Room for the sticky header when an in-page link lands on a section. */
+  [id] {
+    scroll-margin-top: 76px;
+  }
+
+  body {
+    margin: 0;
+    min-width: 320px;
+    font: 400 16px/1.5 Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-feature-settings: 'cv11', 'ss01';
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-wrap: break-word;
+  }
+
+  h1,
+  h2,
+  h3,
+  p,
+  dl,
+  dd,
+  ol,
+  ul,
+  figure,
+  pre {
+    margin: 0;
+  }
+
+  ol,
+  ul {
+    padding: 0;
+    list-style: none;
+  }
+
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+    border: 0;
+    background: none;
+    padding: 0;
+  }
+
+  a,
+  button {
+    touch-action: manipulation;
+  }
+
+  img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+  }
+
+  :focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+
+  /* The app's clay, as in tokens.stylex.ts. Light enough to read through in both themes. */
+  ::selection {
+    background: oklch(0.577 0.134 41.9 / 0.18);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+
+  /* The one orchestrated moment: the window settles in on load, once per session.
+     __root.tsx sets data-intro="seen" before first paint on later page views. */
+  @media (prefers-reduced-motion: no-preference) {
+    html:not([data-intro='seen']) [data-settle] {
+      animation: settle 0.8s cubic-bezier(0.23, 1, 0.32, 1) 0.1s both;
+    }
+
+    @keyframes settle {
+      from {
+        opacity: 0;
+        transform: translateY(16px) scale(0.985);
+      }
+    }
+  }
+}

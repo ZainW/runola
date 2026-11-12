@@ -1,0 +1,259 @@
+import * as stylex from '@stylexjs/stylex'
+import { Link, type LinkProps } from '@tanstack/react-router'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { color, ease, font, media, radius } from '../tokens.stylex'
+
+export const a11y = stylex.create({
+  srOnly: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
+  },
+})
+
+const styles = stylex.create({
+  button: {
+    position: 'relative',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    height: 44,
+    paddingInline: 22,
+    borderRadius: 999,
+    backgroundColor: {
+      default: color.accentFill,
+      ':hover': { default: null, [media.hover]: color.accentFillHover },
+    },
+    color: color.onAccent,
+    fontFamily: font.sans,
+    fontSize: 15,
+    fontWeight: 500,
+    lineHeight: 1,
+    whiteSpace: 'nowrap',
+    userSelect: 'none',
+    WebkitTouchCallout: 'none',
+    cursor: 'pointer',
+    // The button's own text colour would vanish against the page.
+    outlineColor: color.text,
+    scale: { default: null, ':active': { default: 0.97, [media.calm]: null } },
+    transitionProperty: { default: 'background-color, scale', [media.calm]: 'background-color' },
+    transitionDuration: '150ms',
+    transitionTimingFunction: ease.out,
+  },
+  buttonSmall: {
+    height: 36,
+    paddingInline: 16,
+    fontSize: 14,
+    // 36px tall to the eye, 44px to a thumb.
+    '::before': { content: '""', position: 'absolute', insetBlock: -4, insetInline: 0 },
+  },
+  quiet: {
+    backgroundColor: {
+      default: color.elevated,
+      ':hover': { default: null, [media.hover]: color.well },
+    },
+    color: color.text,
+    boxShadow: `inset 0 0 0 1px ${color.lineStrong}`,
+  },
+  textLink: {
+    color: color.text,
+    fontWeight: 500,
+    opacity: { default: null, ':active': 0.7 },
+    textDecorationLine: 'underline',
+    textDecorationThickness: 1,
+    textUnderlineOffset: 4,
+    textDecorationColor: {
+      default: color.lineStrong,
+      ':hover': { default: null, [media.hover]: color.accent },
+    },
+    transitionProperty: 'text-decoration-color',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'ease',
+  },
+  // A link that stands by itself, not in a sentence, gets a thumb-sized target.
+  textLinkAlone: { display: 'inline-flex', alignItems: 'center', minHeight: 44 },
+  code: {
+    paddingInline: '0.35em',
+    paddingBlock: '0.1em',
+    borderRadius: 4,
+    backgroundColor: color.well,
+    boxShadow: `inset 0 0 0 1px ${color.line}`,
+    color: color.text,
+    fontFamily: font.mono,
+    fontSize: '0.8em',
+    whiteSpace: 'nowrap',
+  },
+  // Both labels share one grid cell, so swapping them never changes the button's width.
+  swap: { display: 'grid', justifyItems: 'center' },
+  swapItem: {
+    gridArea: '1 / 1',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 8,
+    transitionProperty: 'opacity, filter',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'ease',
+  },
+  swapHidden: { opacity: 0, filter: 'blur(2px)', visibility: 'hidden' },
+  command: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 12,
+    paddingBlock: 8,
+    paddingInlineStart: 16,
+    paddingInlineEnd: 8,
+    borderRadius: radius.card,
+    backgroundColor: color.well,
+    boxShadow: `inset 0 0 0 1px ${color.line}`,
+  },
+  commandText: {
+    flexGrow: 1,
+    minWidth: 0,
+    color: color.text,
+    fontFamily: font.mono,
+    fontSize: 14,
+    lineHeight: 1.5,
+    // A long command wraps on a phone instead of hiding its end behind a scroll.
+    whiteSpace: 'pre-wrap',
+    overflowWrap: 'anywhere',
+  },
+})
+
+type Target = { to: LinkProps['to']; hash?: string; href?: never } | { href: string; to?: never; hash?: never }
+
+/** A router link for a page of this site, a plain anchor for anywhere else. */
+function Anchor({
+  target,
+  children,
+  ...rest
+}: {
+  target: Target
+  children: ReactNode
+  className?: string
+  style?: React.CSSProperties
+}) {
+  if (target.href !== undefined) {
+    return (
+      <a href={target.href} {...rest}>
+        {children}
+      </a>
+    )
+  }
+  return (
+    <Link to={target.to} hash={target.hash} {...rest}>
+      {children}
+    </Link>
+  )
+}
+
+export function ButtonLink({
+  size = 'md',
+  variant = 'primary',
+  children,
+  ...target
+}: Target & { size?: 'md' | 'sm'; variant?: 'primary' | 'quiet'; children: ReactNode }) {
+  return (
+    <Anchor
+      target={target}
+      {...stylex.props(styles.button, size === 'sm' && styles.buttonSmall, variant === 'quiet' && styles.quiet)}
+    >
+      {children}
+    </Anchor>
+  )
+}
+
+export function TextLink({ alone = false, children, ...target }: Target & { alone?: boolean; children: ReactNode }) {
+  return (
+    <Anchor target={target} {...stylex.props(styles.textLink, alone && styles.textLinkAlone)}>
+      {children}
+    </Anchor>
+  )
+}
+
+export function Code({ children }: { children: ReactNode }) {
+  return <code {...stylex.props(styles.code)}>{children}</code>
+}
+
+function CopyIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+      <rect x="5.5" y="5.5" width="8" height="8" rx="2" />
+      <path d="M10.5 3.5v-.25A1.75 1.75 0 0 0 8.75 1.5h-5.5A1.75 1.75 0 0 0 1.5 3.25v5.5c0 .97.78 1.75 1.75 1.75h.25" />
+    </svg>
+  )
+}
+
+function CheckIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="m3 8.5 3.25 3.25L13 4.75" />
+    </svg>
+  )
+}
+
+type CopyState = 'idle' | 'copied' | 'failed'
+
+function CopyButton({ text, variant }: { text: string; variant: 'primary' | 'quiet' }) {
+  const [state, setState] = useState<CopyState>('idle')
+  const timer = useRef<number | undefined>(undefined)
+
+  useEffect(() => () => window.clearTimeout(timer.current), [])
+
+  function copy() {
+    navigator.clipboard.writeText(text).then(
+      () => setState('copied'),
+      () => setState('failed'),
+    )
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => setState('idle'), 1500)
+  }
+
+  const outcome = state === 'copied' ? 'Copied' : 'Couldn’t copy'
+  return (
+    <>
+      <button
+        type="button"
+        onClick={copy}
+        {...stylex.props(styles.button, styles.buttonSmall, variant === 'quiet' && styles.quiet)}
+      >
+        <span {...stylex.props(styles.swap)}>
+          <span {...stylex.props(styles.swapItem, state !== 'idle' && styles.swapHidden)}>
+            <CopyIcon />
+            Copy
+          </span>
+          <span {...stylex.props(styles.swapItem, state === 'idle' && styles.swapHidden)}>
+            {state === 'copied' && <CheckIcon />}
+            {outcome}
+          </span>
+        </span>
+      </button>
+      <span role="status" {...stylex.props(a11y.srOnly)}>
+        {state === 'idle' ? '' : outcome}
+      </span>
+    </>
+  )
+}
+
+/** A shell command to paste, with the button that copies it. */
+export function Command({ children, variant = 'quiet' }: { children: string; variant?: 'primary' | 'quiet' }) {
+  return (
+    <div {...stylex.props(styles.command)}>
+      <code {...stylex.props(styles.commandText)}>{children}</code>
+      <CopyButton text={children} variant={variant} />
+    </div>
+  )
+}

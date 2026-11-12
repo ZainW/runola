@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the latest Runola release, for people who don't build it themselves. This is the
 # script a website points at:
-#   curl -fsSL https://raw.githubusercontent.com/ZainW/runola/master/scripts/get.sh | bash
+#   curl -fsSL https://runola.wania.app/install.sh | bash
 #
 # macOS (Apple silicon, 14.6 or later): Runola.app into ~/Applications (DEST=… to change).
 # Linux (x86_64): the app, runola-cli, a desktop entry and an icon into ~/.local (PREFIX=… to
