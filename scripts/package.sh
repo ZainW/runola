@@ -2,9 +2,12 @@
 # Builds a release of this checkout and packs it for the machine it runs on. Nothing is
 # uploaded anywhere.
 #   Linux: dist/runola-linux-<arch>.tar.gz, holding the app, runola-cli, a desktop entry and an icon
-#   macOS: dist/Runola.app, signed ad hoc, and dist/runola-macos-<arch>.tar.gz
+#   macOS: dist/Runola.app and dist/runola-macos-<arch>.tar.gz
 #
 #   PROFILE=dev scripts/package.sh              # faster, unoptimised build
+#   SIGN_IDENTITY="Developer ID Application: …" scripts/package.sh
+#                                               # signed for distribution, not ad hoc
+#   … and APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID set: notarized and stapled too
 #   scripts/package.sh --no-default-features    # without the on-device engine; flags go to cargo
 #
 # Needs a Rust toolchain (rustup picks the version from rust-toolchain.toml), CMake and a C++
@@ -60,7 +63,35 @@ else
     done
     iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
-    codesign --force --timestamp=none --sign - "$APP"
+    # A Developer ID build gets the hardened runtime and a secure timestamp, which notarization
+    # requires. An ad hoc build is only for this Mac.
+    ENTITLEMENTS=crates/runola/packaging/macos/Runola.entitlements
+    if [[ -n "${SIGN_IDENTITY:-}" ]]; then
+        codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$APP"
+        codesign --verify --strict --verbose=2 "$APP"
+    else
+        codesign --force --timestamp=none --entitlements "$ENTITLEMENTS" --sign - "$APP"
+    fi
+
+    # Notarized and stapled, a copy a browser downloaded opens without Gatekeeper refusing it,
+    # even offline.
+    if [[ -n "${SIGN_IDENTITY:-}" && -n "${APPLE_ID:-}" ]]; then
+        : "${APPLE_APP_SPECIFIC_PASSWORD:?needed to notarize}" "${APPLE_TEAM_ID:?needed to notarize}"
+        SUBMISSION="$(mktemp -d)/Runola.zip"
+        ditto -c -k --keepParent "$APP" "$SUBMISSION"
+        NOTARY=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
+        RESULT="$(xcrun notarytool submit "$SUBMISSION" "${NOTARY[@]}" --wait --output-format json)"
+        rm -f "$SUBMISSION"
+        if [[ "$(plutil -extract status raw -o - - <<<"$RESULT")" != "Accepted" ]]; then
+            echo "Notarization didn't accept Runola.app: $RESULT" >&2
+            # Apple's log says which file and which rule.
+            xcrun notarytool log "$(plutil -extract id raw -o - - <<<"$RESULT")" "${NOTARY[@]}" >&2 || true
+            exit 1
+        fi
+        xcrun stapler staple "$APP"
+        xcrun stapler validate "$APP"
+        spctl --assess --type execute --verbose=2 "$APP"
+    fi
     COPYFILE_DISABLE=1 tar -C dist -czf "$ARCHIVE" Runola.app
 fi
 echo "Built $ARCHIVE ($VERSION)"

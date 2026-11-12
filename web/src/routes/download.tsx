@@ -227,8 +227,8 @@ function Released({ release }: { release: Release }) {
         </h2>
         <Platforms release={release} />
         <p {...stylex.props(styles.body)}>
-          On a Mac, use the command. Runola isn’t notarised yet, so macOS refuses to open a copy that a browser
-          downloaded.
+          The Mac app is signed and notarised by Apple, so a copy your browser downloaded opens like any other app.
+          Unpack it and drag <Code>Runola.app</Code> into Applications.
         </p>
       </section>
 

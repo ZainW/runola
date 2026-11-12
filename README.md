@@ -70,6 +70,12 @@ archives with a `latest.json` on GitHub. Then `scripts/mirror-release.sh` copies
 from. It runs on your machine, with your `gh` and `wrangler` logins, because the repository has
 no Cloudflare token. Nothing runs on push or merge.
 
+The Mac app is signed with a Developer ID, notarized and stapled, with the same certificate and
+repository secrets as Mdow: `CSC_LINK` (the `.p12`, base64), `CSC_KEY_PASSWORD`, `APPLE_ID`,
+`APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID`. A release fails without them. On a Mac,
+`SIGN_IDENTITY="Developer ID Application: …" scripts/package.sh` signs a local build the same
+way, and notarizes it too when the three `APPLE_*` variables are set.
+
 ## What is recorded
 
 Two tracks, kept apart so Runola knows you from everyone else:
