@@ -12,7 +12,7 @@ set -euo pipefail
 
 REPO="ZainW/runola"
 # RUNOLA_RELEASE=… installs from another place that serves latest.json, such as a mirror.
-BASE="${RUNOLA_RELEASE:-https://github.com/$REPO/releases/latest/download}"
+BASE="${RUNOLA_RELEASE:-https://runola.wania.app/releases}"
 
 # Everything runs from one function, so a download that is cut short runs nothing.
 main() {

@@ -5,7 +5,8 @@
 #   scripts/release.sh 1.4.0      # an exact version
 #
 # The workflow builds macOS and Linux from origin/master, then (only if every build passed)
-# bumps the version, tags, and publishes the GitHub release that scripts/get.sh installs.
+# bumps the version, tags, and publishes the GitHub release. Then it copies the release to the
+# website (scripts/mirror-release.sh), which is where scripts/get.sh installs from.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -31,3 +32,6 @@ sleep 3
 RUN="$(gh run list -R "$REPO" --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
 echo "https://github.com/$REPO/actions/runs/$RUN"
 gh run watch -R "$REPO" "$RUN" --exit-status
+
+# The repository is private, so the website serves its own copy of the release.
+scripts/mirror-release.sh

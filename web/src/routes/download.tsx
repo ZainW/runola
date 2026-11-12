@@ -199,8 +199,13 @@ function Released({ release }: { release: Release }) {
     <>
       <h1 {...stylex.props(styles.title)}>Download Runola</h1>
       <p {...stylex.props(styles.lede)}>
-        Version {release.version}, for Apple silicon Macs and x86_64 Linux.{' '}
-        <TextLink href={release.notesUrl}>Release notes</TextLink>
+        Version {release.version}, for Apple silicon Macs and x86_64 Linux.
+        {release.notesUrl && (
+          <>
+            {' '}
+            <TextLink href={release.notesUrl}>Release notes</TextLink>
+          </>
+        )}
       </p>
 
       <section aria-labelledby="install" {...stylex.props(styles.section)}>

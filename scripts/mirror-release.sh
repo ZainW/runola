@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Copies a published GitHub release into the R2 bucket the website serves /releases/ from:
+#   scripts/mirror-release.sh           # the latest release
+#   scripts/mirror-release.sh 0.1.0     # a given one
+#   LOCAL=1 scripts/mirror-release.sh   # into the bucket `pnpm preview` uses, to try the site
+#
+# The repository is private, so its release downloads only work for people signed in to it. The
+# site and scripts/get.sh read the copy at https://runola.wania.app/releases/ instead. Needs gh
+# (signed in to the repository), jq and web/node_modules (wrangler, signed in to Cloudflare).
+# latest.json goes up last, so the site never points at an archive that isn't there yet.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+REPO="ZainW/runola"
+BUCKET="runola-releases"
+SITE="https://runola.wania.app/releases"
+WHERE=(--remote)
+[[ "${LOCAL:-}" == 1 ]] && WHERE=(--local)
+
+if [[ -n "${1:-}" ]]; then
+    TAG="v${1#v}"
+else
+    TAG="$(gh release view -R "$REPO" --json tagName --jq .tagName)"
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+gh release download "$TAG" -R "$REPO" -D "$work" -p 'latest.json' -p 'runola-*.tar.gz'
+
+version="$(jq -r .version "$work/latest.json")"
+[[ "v$version" == "$TAG" ]] || { echo "$TAG's latest.json says version $version" >&2; exit 1; }
+
+put() {
+    (cd web && pnpm exec wrangler r2 object put "$BUCKET/$1" --file "$2" --content-type "$3" "${WHERE[@]}") >/dev/null
+    echo "  $1"
+}
+
+# Every archive the manifest names must be here and match its checksum, before anything is uploaded.
+for key in $(jq -r '.assets | keys[]' "$work/latest.json"); do
+    file="$work/runola-$key.tar.gz"
+    [[ -f "$file" ]] || { echo "$TAG has no runola-$key.tar.gz" >&2; exit 1; }
+    want="$(jq -r --arg k "$key" '.assets[$k].sha256' "$work/latest.json")"
+    [[ "$(sha256sum "$file" | cut -d' ' -f1)" == "$want" ]] || { echo "runola-$key.tar.gz doesn't match latest.json" >&2; exit 1; }
+done
+
+echo "Mirroring Runola $version to $BUCKET (${WHERE[0]#--}):"
+for key in $(jq -r '.assets | keys[]' "$work/latest.json"); do
+    put "$TAG/runola-$key.tar.gz" "$work/runola-$key.tar.gz" application/gzip
+done
+# The archives' new home, and no link to release notes visitors can't open.
+jq --arg base "$SITE/$TAG" \
+    'del(.notes_url) | .assets |= with_entries(.value.url = "\($base)/runola-\(.key).tar.gz")' \
+    "$work/latest.json" >"$work/mirror.json"
+put latest.json "$work/mirror.json" application/json
+echo "$SITE/latest.json"

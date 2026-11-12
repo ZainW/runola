@@ -4,7 +4,8 @@
 #   plan     picks the version and checks there's something to release
 #   build    macOS (Apple silicon) and Linux (x86_64) archives, from the planned commit
 #   publish  only once every build passed: bumps the version, tags, and publishes the GitHub
-#            release with the latest.json that scripts/get.sh installs from
+#            release with a latest.json; scripts/mirror-release.sh then copies it to the website,
+#            which is where scripts/get.sh installs from
 name: Release
 
 on:
