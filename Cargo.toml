@@ -15,7 +15,16 @@ serde_json = "1"
 [profile.dev.package."*"]
 opt-level = 2
 
-# The local engine builds transcribe.cpp from Anomaly's fork, at the revision Hex ships with.
 [patch.crates-io]
+# Rune patches these four, and a dependency's `[patch]` doesn't reach this workspace, so they are
+# patched here from the rev Rune is pinned at (see "Depending on Rune" in Rune's README): winit
+# carries macOS input-method fixes, parley_engine bidi and shaping fixes. Keep the wgpu crates at
+# the version Rune's own Cargo.lock has (`cargo update` moves them past it, and wgpu-hal's patch
+# then goes unused, with a warning).
+winit = { git = "https://github.com/anomalyco/rune", rev = "dbd9335bd59b479d5f894c36d49648a725c6213d" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "dbd9335bd59b479d5f894c36d49648a725c6213d" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "dbd9335bd59b479d5f894c36d49648a725c6213d" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "dbd9335bd59b479d5f894c36d49648a725c6213d" }
+# The local engine builds transcribe.cpp from Anomaly's fork, at the revision Hex ships with.
 transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "bcb639faa4c74a2300ba19e30360cb2355b1663a" }
 transcribe-cpp-sys = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "bcb639faa4c74a2300ba19e30360cb2355b1663a" }
