@@ -57,14 +57,18 @@ The website serves it:
 curl -fsSL https://runola.wania.app/install.sh | bash
 ```
 
-It needs a release to exist and the repository to be public; neither is true yet.
+It downloads from https://runola.wania.app/releases/, the website's copy of the latest
+release, so it works while the repository is private.
 
 ## Releasing
 
 `scripts/release.sh` starts the Release workflow on GitHub Actions (`patch` by default, or
 `minor`, `major`, or an exact version). It builds macOS (Apple silicon) and Linux (x86_64) with
 `scripts/package.sh`, and only if both pass does it bump the version, tag, and publish the
-archives with the `latest.json` that `get.sh` reads. Nothing runs on push or merge.
+archives with a `latest.json` on GitHub. Then `scripts/mirror-release.sh` copies them into the
+`runola-releases` R2 bucket, which the website serves at `/releases/` and `get.sh` installs
+from. It runs on your machine, with your `gh` and `wrangler` logins, because the repository has
+no Cloudflare token. Nothing runs on push or merge.
 
 ## What is recorded
 
