@@ -30,6 +30,19 @@ pub struct Transcript {
     pub segments: Vec<Segment>,
 }
 
+impl Transcript {
+    /// Everyone who speaks, in the order they first do.
+    pub fn speaker_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for segment in &self.segments {
+            if !ids.contains(&segment.speaker) {
+                ids.push(segment.speaker.clone());
+            }
+        }
+        ids
+    }
+}
+
 /// One run of speech from a single track, labelled by the engine's own
 /// speaker ids, which mean nothing outside that track.
 #[derive(Debug, Clone, PartialEq)]

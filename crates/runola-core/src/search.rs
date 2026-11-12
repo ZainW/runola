@@ -23,6 +23,9 @@ impl Snippet {
     /// The words around the first place `needle` (lowercase) appears in `text`, on the line it
     /// is on, with `who:` before them when it is something a speaker said.
     pub fn around(text: &str, needle: &str, who: Option<&str>) -> Option<Snippet> {
+        // Bold markup isn't shown, so it's taken out before searching: then no `**` can sit
+        // half inside a match and leave the match pointing past the end of the text.
+        let text = text.replace("**", "");
         let lower = text.to_lowercase();
         let at = lower.find(needle)?;
         let chars: Vec<char> = text.chars().collect();
@@ -54,10 +57,7 @@ impl Snippet {
         );
         let hit: String = chars[start..end].iter().collect();
         let after: String = chars[end..line_end].iter().take(Self::LENGTH).collect();
-        let text = format!("{before}{hit}{after}").replace("**", "");
-        // Markup was only ever outside the match, so it shifts the match left by what was removed before it.
-        let removed = before.len() - before.replace("**", "").len();
-        Some(Snippet { hit: (before.len() - removed, before.len() - removed + hit.len()), text })
+        Some(Snippet { hit: (before.len(), before.len() + hit.len()), text: format!("{before}{hit}{after}") })
     }
 }
 
@@ -130,8 +130,13 @@ mod tests {
         let found =
             Snippet::around("## Pricing\n- **$12 per seat** für Müller, ANNUAL only\n- next", "müller", None).unwrap();
         assert_eq!(&found.text[found.hit.0..found.hit.1], "Müller");
-        assert_eq!(found.text, "…per seat für Müller, ANNUAL only");
+        assert_eq!(found.text, "…$12 per seat für Müller, ANNUAL only");
         assert_eq!(Snippet::around("nothing here", "absent", None), None);
+        // Markup half inside the match.
+        let found = Snippet::around("a **b", "*b", None);
+        assert!(found.is_none_or(|s| s.hit.1 <= s.text.len()));
+        let found = Snippet::around("a **bold** word", "bold", None).unwrap();
+        assert_eq!(&found.text[found.hit.0..found.hit.1], "bold");
         // "İ" is two characters once lowercased, which must not push the match off the end.
         let found = Snippet::around("İşte bu İstanbul", "l", None).unwrap();
         assert_eq!((found.text.as_str(), &found.text[found.hit.0..found.hit.1]), ("İşte bu İstanbul", "l"));

@@ -339,13 +339,18 @@ impl Meeting {
     /// Renames the meeting and its folder. Open audio files keep recording. Not while another
     /// Runola is writing it up, which would lose track of the folder.
     pub fn set_title(&mut self, title: &str) -> Result<()> {
+        let claim =
+            self.claim().with_context(|| format!("\"{}\" can't be renamed until that's done", self.meta.title))?;
+        self.retitle_claimed(title, &claim)
+    }
+
+    /// Renames a meeting the caller has claimed already: the one it is recording, say. Open
+    /// audio files keep recording into the moved folder.
+    pub fn retitle_claimed(&mut self, title: &str, _claim: &Claim) -> Result<()> {
         let title = clean_title(title);
         let parent = self.dir.parent().context("meeting folder has no parent")?;
         let target = free_dir(parent, &folder_name(&self.meta.started_at, &title), Some(&self.dir))?;
         if target != self.dir {
-            if self.claimed_elsewhere() {
-                bail!("\"{}\" is being recorded or written up; rename it once that's done", self.meta.title);
-            }
             fs::rename(&self.dir, &target)
                 .with_context(|| format!("renaming {} to {}", self.dir.display(), target.display()))?;
             self.dir = target;
@@ -830,6 +835,20 @@ mod tests {
         assert!(!meeting.claimed_elsewhere(), "this process's own claim");
         drop(claim);
         assert!(meeting.claim().is_ok());
+    }
+
+    #[test]
+    fn a_meeting_being_written_up_is_not_renamed_under_it() {
+        let (_tmp, library) = library();
+        let mut meeting = library.create("Call", at("2026-11-10T09:00:00.25[UTC]")).unwrap();
+        let claim = meeting.claim().unwrap();
+        // Another thread of this same process tries to retitle it meanwhile.
+        let mut other = library.find("Call").unwrap();
+        assert!(other.set_title("Renamed").is_err());
+        assert!(meeting.dir().exists(), "the folder stayed where the write-up expects it");
+        // Whoever holds the claim may rename it, as the window does while recording.
+        meeting.retitle_claimed("Renamed", &claim).unwrap();
+        assert_eq!(library.find("Renamed").unwrap().uid(), meeting.uid());
     }
 
     #[test]

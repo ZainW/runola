@@ -86,12 +86,7 @@ pub fn detail(m: &Meeting) -> Result<Detail> {
     let transcript = m.transcript()?;
     let segments = transcript.as_ref().map(|t| t.segments.as_slice()).unwrap_or_default();
     let mut guesses = crate::speakers::guess_names(segments, &m.meta.speakers);
-    let mut ids: Vec<String> = Vec::new();
-    for segment in segments {
-        if !ids.contains(&segment.speaker) {
-            ids.push(segment.speaker.clone());
-        }
-    }
+    let ids = transcript.as_ref().map(Transcript::speaker_ids).unwrap_or_default();
     // Named voices that no longer speak (after a fresh transcript) aren't listed.
     let speakers = ids
         .into_iter()

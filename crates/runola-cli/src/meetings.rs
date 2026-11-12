@@ -284,7 +284,15 @@ fn record_here(title: &str, seconds: Option<u64>) -> Result<()> {
     let (config, library) = open_library()?;
     let mut meeting = library.create(title, Zoned::now())?;
     let claim = meeting.claim()?;
-    let capture = Capture::start(meeting.dir(), config.capture.microphone.as_deref())?;
+    let capture = match Capture::start(meeting.dir(), config.capture.microphone.as_deref()) {
+        Ok(capture) => capture,
+        Err(e) => {
+            // Nothing was recorded, so the folder made a moment ago would only be clutter.
+            drop(claim);
+            let _ = std::fs::remove_dir_all(meeting.dir());
+            return Err(e);
+        }
+    };
     eprintln!("Recording into {}", tilde(meeting.dir()));
     eprintln!("Press Ctrl-C to stop.");
     let limit = seconds.map(Duration::from_secs);

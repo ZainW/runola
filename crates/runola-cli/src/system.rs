@@ -12,7 +12,8 @@ fn app() -> Result<PathBuf> {
     Ok(std::fs::canonicalize(&binary).unwrap_or(binary))
 }
 
-fn bundle(binary: &Path) -> Option<PathBuf> {
+/// The app bundle a program is in, on macOS.
+pub fn bundle(binary: &Path) -> Option<PathBuf> {
     binary.ancestors().find(|dir| dir.extension().is_some_and(|ext| ext == "app")).map(PathBuf::from)
 }
 

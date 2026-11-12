@@ -124,10 +124,6 @@ fn connect(mut chosen: Vec<Client>, access: Option<&str>, yes: bool, print: bool
             return Ok(());
         }
     }
-    change_settings(|config| {
-        config.assistants.enabled = true;
-        config.assistants.access = granted.clone();
-    })?;
     let mut done = Vec::new();
     for client in plans {
         match client.connect(&entry) {
@@ -137,6 +133,13 @@ fn connect(mut chosen: Vec<Client>, access: Option<&str>, yes: bool, print: bool
             }
             Err(e) => eprintln!("Couldn't connect {}: {e:#}", client.name()),
         }
+    }
+    // Access is granted only once some assistant can use it.
+    if !done.is_empty() {
+        change_settings(|config| {
+            config.assistants.enabled = true;
+            config.assistants.access = granted.clone();
+        })?;
     }
     if let Some(first) = done.first() {
         println!("\nRestart {} if it's open. Then {}.", first.name(), first.try_this());

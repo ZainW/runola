@@ -103,7 +103,10 @@ pub fn serve_on(input: impl BufRead, out: Out, narrow: Option<BTreeSet<Access>>,
                 continue;
             }
         };
-        server.tell_if_tools_changed();
+        // Only a request can be answered with the tools as they now are.
+        if message.get("id").is_some() && message.get("method").is_some() {
+            server.tell_if_tools_changed();
+        }
         let method = message["method"].as_str().unwrap_or_default().to_string();
         let id = message.get("id").cloned();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
@@ -411,8 +414,12 @@ impl Server {
                         continue;
                     }
                     if hits.len() >= limit {
-                        truncated = true;
-                        break;
+                        // Full: only say there is more if another meeting does match.
+                        if !runola_core::search::find_in(&m, query, 1)?.is_empty() {
+                            truncated = true;
+                            break;
+                        }
+                        continue;
                     }
                     let found = runola_core::search::find_in(&m, query, (limit - hits.len()).min(5))?;
                     if !found.is_empty() {
@@ -502,12 +509,7 @@ impl Server {
                     bail!("\"{}\" is being recorded or written up; rename speakers once that's done", m.meta.title);
                 }
                 let transcript = m.transcript()?.context("this meeting has no transcript, so no speakers yet")?;
-                let mut ids: Vec<String> = Vec::new();
-                for s in &transcript.segments {
-                    if !ids.contains(&s.speaker) {
-                        ids.push(s.speaker.clone());
-                    }
-                }
+                let ids = transcript.speaker_ids();
                 let speaker = ids
                     .iter()
                     .find(|id| id.eq_ignore_ascii_case(&wanted) || m.speaker_name(id).eq_ignore_ascii_case(&wanted))
@@ -648,7 +650,9 @@ impl Server {
 
     /// Whether the meeting in `folder` is one this assistant may see.
     fn shown(&self, config: &Config, policy: &Policy, folder: &str) -> bool {
-        self.visible(config, policy).is_ok_and(|visible| visible.iter().any(|m| m.id() == folder))
+        let Ok(library) = self.library(config) else { return false };
+        // A folder name, so exactly that meeting is read; nothing else in the library is.
+        library.find(folder).is_ok_and(|m| m.id() == folder && policy.shows(&m, &Zoned::now()))
     }
 
     fn read_resource(&self, params: &Value) -> Result<Value> {

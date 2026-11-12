@@ -59,21 +59,38 @@ pub fn app_binary() -> Option<PathBuf> {
     if beside.is_file() {
         return Some(beside);
     }
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-        .map(|dir| dir.join("runola"))
-        .find(|path| path.is_file())
+    crate::clients::on_path("runola")
 }
 
-/// The app bundle the program is in, on macOS.
-fn bundle(binary: &std::path::Path) -> Option<PathBuf> {
-    binary.ancestors().find(|dir| dir.extension().is_some_and(|ext| ext == "app")).map(PathBuf::from)
+/// What the desktop session knows that this process may not: an assistant can start its MCP
+/// server with little more than HOME and PATH, and Runola needs the display, the audio
+/// server and the session bus. Asked of systemd's user manager, which the session told.
+fn session_environment() -> Vec<(String, String)> {
+    const WANTED: [&str; 6] = [
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CURRENT_DESKTOP",
+        "XAUTHORITY",
+    ];
+    if !cfg!(target_os = "linux") || WANTED[..2].iter().any(|name| std::env::var_os(name).is_some()) {
+        return Vec::new();
+    }
+    let Ok(output) = std::process::Command::new("systemctl").args(["--user", "show-environment"]).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(name, _)| WANTED.contains(name) && std::env::var_os(name).is_none())
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
 }
 
 fn launch() -> Result<()> {
     let binary = app_binary().context("can't find the Runola app to start; is it installed?")?;
-    let mut command = match bundle(&binary).filter(|_| cfg!(target_os = "macos")) {
+    let mut command = match crate::system::bundle(&binary).filter(|_| cfg!(target_os = "macos")) {
         // Through Launch Services, so macOS asks for the microphone on Runola's behalf rather
         // than the terminal's.
         Some(app) => {
@@ -99,6 +116,9 @@ fn launch() -> Result<()> {
                 Ok(())
             });
         }
+    }
+    for (name, value) in session_environment() {
+        command.env(name, value);
     }
     let mut child = command.spawn().with_context(|| format!("starting {}", binary.display()))?;
     // A service that can't start (no display) exits at once; say so rather than wait.

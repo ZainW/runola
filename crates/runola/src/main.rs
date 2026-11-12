@@ -479,8 +479,11 @@ fn main() -> std::process::ExitCode {
         desktop::install(app.handle());
         if let Err(e) = desktop::listen() {
             if desktop::another_is_running(&e) {
-                // It started a moment before this one did: show that one instead.
-                let _ = runola_core::control::call(&runola_core::control::Request::Show { meeting: None });
+                // It started a moment before this one did. Opened from the apps, show that one
+                // instead; started as the service, there is nothing to show.
+                if !service {
+                    let _ = runola_core::control::call(&runola_core::control::Request::Show { meeting: None });
+                }
                 return std::process::ExitCode::SUCCESS;
             }
             eprintln!("warning: the command line, hotkeys and assistants can't reach Runola: {e:#}");

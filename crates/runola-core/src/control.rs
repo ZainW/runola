@@ -241,11 +241,20 @@ pub struct Server {
 /// Connections from other users are dropped unanswered. Call it once nobody answers at `path`:
 /// whatever is left there then is from a Runola that has gone.
 pub fn serve_at(path: &Path, handle: impl Fn(Request) -> Reply + Send + Sync + 'static) -> std::io::Result<Server> {
-    // Two Runolas starting at once both find nobody there; the second must not take the socket
-    // from the first, or two would fight over the microphone.
-    if UnixStream::connect(path).is_ok() {
-        return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "another Runola is already running"));
+    // Two Runolas starting at once both find nobody there. A lock held for as long as this
+    // process lives settles which one answers, before either touches the socket; the other
+    // must not take it, or two would fight over the microphone.
+    let lock =
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "another Runola is already running"));
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
     }
+    static HELD: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+    HELD.lock().unwrap_or_else(|p| p.into_inner()).push(lock);
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
     #[cfg(unix)]

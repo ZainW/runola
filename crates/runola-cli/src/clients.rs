@@ -74,7 +74,8 @@ fn xdg_config() -> Result<PathBuf> {
     }
 }
 
-fn on_path(program: &str) -> Option<PathBuf> {
+/// Where `program` is on the PATH, if it is.
+pub fn on_path(program: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")
         .into_iter()
         .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())

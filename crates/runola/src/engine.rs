@@ -284,7 +284,12 @@ impl Engine {
     /// Renames a meeting, which moves its folder. Returns its new id and cleaned-up title.
     pub fn rename(&mut self, id: &str, title: &str) -> Result<(String, String)> {
         let mut on_disk = self.find(id)?;
-        on_disk.set_title(title)?;
+        // The meeting being recorded is already claimed, by this engine.
+        let recording = self.capture.as_ref().is_some_and(|(recording, _)| recording == id);
+        match (&self.claim, recording) {
+            (Some(claim), true) => on_disk.retitle_claimed(title, claim)?,
+            _ => on_disk.set_title(title)?,
+        }
         let renamed = (on_disk.id(), on_disk.meta.title.clone());
         if let Some((recording, _)) = self.capture.as_mut().filter(|(recording, _)| recording == id) {
             *recording = renamed.0.clone();
