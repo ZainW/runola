@@ -118,7 +118,8 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             );
             changed = true;
         }
-        s.offer = None;
+        // The offer goes with the call, and the window shows it going.
+        changed |= s.offer.take().is_some();
     }
     s.on_call = detected.on_call;
     // Typing is saved about once a second, so a crash loses almost nothing.
