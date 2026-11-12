@@ -25,7 +25,7 @@ fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-gh release download "$TAG" -R "$REPO" -D "$work" -p 'latest.json' -p 'runola-*.tar.gz'
+gh release download "$TAG" -R "$REPO" -D "$work" -p 'latest.json' -p 'runola-*.tar.gz' -p 'runola-*.dmg'
 
 version="$(jq -r .version "$work/latest.json")"
 [[ "v$version" == "$TAG" ]] || { echo "$TAG's latest.json says version $version" >&2; exit 1; }
@@ -36,20 +36,26 @@ put() {
 }
 
 # Every archive the manifest names must be here and match its checksum, before anything is uploaded.
+# Its file name is the one in its GitHub URL: runola-<key>.tar.gz, or .dmg for the Mac.
 for key in $(jq -r '.assets | keys[]' "$work/latest.json"); do
-    file="$work/runola-$key.tar.gz"
-    [[ -f "$file" ]] || { echo "$TAG has no runola-$key.tar.gz" >&2; exit 1; }
+    name="$(jq -r --arg k "$key" '.assets[$k].url | split("/") | last' "$work/latest.json")"
+    [[ "$name" =~ ^runola-$key\.(tar\.gz|dmg)$ ]] || { echo "$key's archive is named $name" >&2; exit 1; }
+    file="$work/$name"
+    [[ -f "$file" ]] || { echo "$TAG has no $name" >&2; exit 1; }
     want="$(jq -r --arg k "$key" '.assets[$k].sha256' "$work/latest.json")"
-    [[ "$(sha256sum "$file" | cut -d' ' -f1)" == "$want" ]] || { echo "runola-$key.tar.gz doesn't match latest.json" >&2; exit 1; }
+    [[ "$(sha256sum "$file" | cut -d' ' -f1)" == "$want" ]] || { echo "$name doesn't match latest.json" >&2; exit 1; }
 done
 
 echo "Mirroring Runola $version to $BUCKET (${WHERE[0]#--}):"
 for key in $(jq -r '.assets | keys[]' "$work/latest.json"); do
-    put "$TAG/runola-$key.tar.gz" "$work/runola-$key.tar.gz" application/gzip
+    name="$(jq -r --arg k "$key" '.assets[$k].url | split("/") | last' "$work/latest.json")"
+    type=application/gzip
+    [[ "$name" == *.dmg ]] && type=application/x-apple-diskimage
+    put "$TAG/$name" "$work/$name" "$type"
 done
 # The archives' new home, and no link to release notes visitors can't open.
 jq --arg base "$SITE/$TAG" \
-    'del(.notes_url) | .assets |= with_entries(.value.url = "\($base)/runola-\(.key).tar.gz")' \
+    'del(.notes_url) | .assets |= with_entries(.value.url = "\($base)/\(.value.url | split("/") | last)")' \
     "$work/latest.json" >"$work/mirror.json"
 put latest.json "$work/mirror.json" application/json
 echo "$SITE/latest.json"

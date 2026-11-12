@@ -26,7 +26,7 @@ main() {
 
     local work
     work="$(mktemp -d)"
-    trap "rm -rf '$work'" EXIT
+    trap "[[ -d '$work/image' ]] && hdiutil detach -quiet '$work/image' 2>/dev/null; rm -rf '$work'" EXIT
 
     if ! curl -fsSL "$BASE/latest.json" -o "$work/latest.json"; then
         echo "Couldn't fetch the latest Runola release from $BASE." >&2
@@ -46,15 +46,23 @@ main() {
     fi
 
     echo "Downloading Runola $version ($key)…"
-    curl -fsSL "$url" -o "$work/runola.tar.gz"
+    # A disk image on a Mac, a tarball on Linux.
+    local download="$work/${url##*/}"
+    curl -fsSL "$url" -o "$download"
     local got
     if command -v sha256sum >/dev/null; then
-        got="$(sha256sum "$work/runola.tar.gz" | cut -d' ' -f1)"
+        got="$(sha256sum "$download" | cut -d' ' -f1)"
     else
-        got="$(shasum -a 256 "$work/runola.tar.gz" | cut -d' ' -f1)"
+        got="$(shasum -a 256 "$download" | cut -d' ' -f1)"
     fi
     [[ "$got" == "$sum" ]] || { echo "Checksum mismatch; not installing." >&2; exit 1; }
-    tar -xzf "$work/runola.tar.gz" -C "$work"
+    if [[ "$download" == *.dmg ]]; then
+        hdiutil attach -quiet -nobrowse -readonly -mountpoint "$work/image" "$download"
+        ditto "$work/image/Runola.app" "$work/Runola.app"
+        hdiutil detach -quiet "$work/image"
+    else
+        tar -xzf "$download" -C "$work"
+    fi
 
     if [[ "$key" == macos-* ]]; then
         local dest="${DEST:-$HOME/Applications}"

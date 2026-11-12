@@ -223,12 +223,12 @@ function Released({ release }: { release: Release }) {
 
       <section aria-labelledby="archives" {...stylex.props(styles.section)}>
         <h2 id="archives" {...stylex.props(styles.heading)}>
-          Or download the archive
+          Or download it yourself
         </h2>
         <Platforms release={release} />
         <p {...stylex.props(styles.body)}>
-          The Mac app is signed and notarised by Apple, so a copy your browser downloaded opens like any other app.
-          Unpack it and drag <Code>Runola.app</Code> into Applications.
+          The Mac download is a disk image, signed and notarised by Apple: open it and drag <Code>Runola.app</Code>{' '}
+          onto Applications.
         </p>
       </section>
 

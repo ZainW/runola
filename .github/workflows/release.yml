@@ -92,8 +92,10 @@ jobs:
         include:
           - key: macos-aarch64
             os: macos-26
+            archive: runola-macos-aarch64.dmg
           - key: linux-x86_64
             os: ubuntu-24.04
+            archive: runola-linux-x86_64.tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -117,10 +119,10 @@ jobs:
       - name: Package
         run: |
           scripts/package.sh
-          test -f "dist/runola-${{ matrix.key }}.tar.gz"
-      # Developer ID, notarized and stapled, with the same certificate as Mdow. The archive is
-      # packed again afterwards, since stapling writes the ticket into the bundle.
-      - name: Sign and notarize (macOS)
+          test -f "dist/${{ matrix.archive }}"
+      # Developer ID, notarized and stapled, with the same certificate as Mdow: the app, then the
+      # disk image made again from it, since stapling writes the ticket into the app.
+      - name: Sign and notarize the app (macOS)
         if: runner.os == 'macOS'
         uses: ZainW/macos-sign@v1
         with:
@@ -131,25 +133,49 @@ jobs:
           apple-id: ${{ secrets.APPLE_ID }}
           apple-password: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           team-id: ${{ secrets.APPLE_TEAM_ID }}
+      - name: Disk image of the signed app (macOS)
+        if: runner.os == 'macOS'
+        run: scripts/make-dmg.sh dist/Runola.app "dist/${{ matrix.archive }}"
+      - name: Sign and notarize the disk image (macOS)
+        if: runner.os == 'macOS'
+        uses: ZainW/macos-sign@v1
+        with:
+          app: dist/${{ matrix.archive }}
+          certificate: ${{ secrets.CSC_LINK }}
+          certificate-password: ${{ secrets.CSC_KEY_PASSWORD }}
+          apple-id: ${{ secrets.APPLE_ID }}
+          apple-password: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          team-id: ${{ secrets.APPLE_TEAM_ID }}
       - name: It is the version being released (macOS)
         if: runner.os == 'macOS'
         run: |
-          COPYFILE_DISABLE=1 tar -C dist -czf "dist/runola-${{ matrix.key }}.tar.gz" Runola.app
-          test "$(dist/Runola.app/Contents/MacOS/Runola --version)" = "runola $VERSION"
-          # Signed with a Developer ID, notarized, and still so once unpacked from the archive.
-          mkdir -p "$RUNNER_TEMP/unpacked"
-          tar -xzf "dist/runola-${{ matrix.key }}.tar.gz" -C "$RUNNER_TEMP/unpacked"
-          codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$RUNNER_TEMP/unpacked/Runola.app"
-          codesign -d --entitlements - "$RUNNER_TEMP/unpacked/Runola.app" 2>/dev/null | grep -q com.apple.security.device.audio-input
-          xcrun stapler validate "$RUNNER_TEMP/unpacked/Runola.app"
-          spctl --assess --type execute --verbose=2 "$RUNNER_TEMP/unpacked/Runola.app"
+          # Checked as it is downloaded: the disk image, mounted.
+          DMG="dist/${{ matrix.archive }}"
+          xcrun stapler validate "$DMG"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
+          MOUNT="$RUNNER_TEMP/mounted"
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$MOUNT" "$DMG"
+          trap 'hdiutil detach -quiet "$MOUNT"' EXIT
+          APP="$MOUNT/Runola.app"
+          test "$("$APP/Contents/MacOS/Runola" --version)" = "runola $VERSION"
+          # Apple silicon only: every Mach-O file in the bundle is arm64 and nothing else.
+          find "$APP" -type f -print0 | while IFS= read -r -d '' file; do
+            file -b "$file" | grep -q Mach-O || continue
+            archs="$(lipo -archs "$file")"
+            [[ "$archs" == arm64 ]] || { echo "::error::$file is $archs, not arm64 only"; exit 1; }
+          done
+          codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$APP"
+          codesign -d --entitlements - "$APP" 2>/dev/null | grep -q com.apple.security.device.audio-input
+          xcrun stapler validate "$APP"
+          spctl --assess --type execute --verbose=2 "$APP"
+          test -L "$MOUNT/Applications"
       - name: It is the version being released (Linux)
         if: runner.os == 'Linux'
         run: test "$(dist/runola-${{ matrix.key }}/bin/runola --version)" = "runola $VERSION"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.key }}
-          path: dist/runola-${{ matrix.key }}.tar.gz
+          path: dist/${{ matrix.archive }}
           if-no-files-found: error
           retention-days: 3
 
@@ -189,10 +215,11 @@ jobs:
       - name: Manifest
         run: |
           assets='{}'
-          for file in dist/runola-*.tar.gz; do
+          for file in dist/runola-*.tar.gz dist/runola-*.dmg; do
             name="$(basename "$file")"
             key="${name#runola-}"
             key="${key%.tar.gz}"
+            key="${key%.dmg}"
             sum="$(sha256sum "$file" | cut -d' ' -f1)"
             url="https://github.com/$REPO/releases/download/v$VERSION/$name"
             assets="$(jq -c --arg k "$key" --arg u "$url" --arg s "$sum" '. + {($k): {url: $u, sha256: $s}}' <<<"$assets")"
