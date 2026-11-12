@@ -58,6 +58,7 @@ fn transcript() -> Vec<Turn> {
         ),
         turn(740, You, "Understood. If we commit to SAML before the pilot, what does that do to the launch date?"),
         turn(754, Other(1), "It pushes us about a week. The migration script also needs a dry run on staging first."),
+        turn(776, Other(0), "Jonas, you had a question about the pilot?"),
         turn(782, Other(2), "Could the pilot start with twenty seats at a discount while SSO is being finished?"),
         turn(795, Other(0), "We can’t agree to a discount today. Let’s revisit after the pilot numbers."),
         turn(1900, Other(1), "So the new date is the ninth of December instead of the second."),
@@ -79,6 +80,10 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         interrupted: false,
         others: Vec::new(),
         has_you: false,
+        said: Vec::new(),
+        guesses: Vec::new(),
+        names_changed: false,
+        rewriting: false,
         notes: String::new(),
         doc: doc::Doc::default(),
         markdown: String::new(),
@@ -93,16 +98,35 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
     }
 }
 
+/// The transcript as it would be saved: each line runs until the next one starts.
+fn said(turns: &[Turn]) -> Vec<runola_core::stt::Segment> {
+    turns
+        .iter()
+        .enumerate()
+        .map(|(i, t)| runola_core::stt::Segment {
+            speaker: t.voice.id(),
+            start_ms: t.at as u64 * 1000,
+            end_ms: turns.get(i + 1).map_or(t.at + 5, |next| next.at) as u64 * 1000,
+            text: t.text.clone(),
+        })
+        .collect()
+}
+
 /// A meeting that has just started.
 pub fn blank(id: String) -> Meeting {
     brief(&id, "Untitled meeting", "Today", "now", 0, Stage::Recording)
 }
 
-/// Fills a meeting that has just been written up, standing in for the real engines.
+/// Fills a meeting that has just been written up, standing in for the real engines. Notes
+/// written again keep the transcript and the names.
 pub fn write_up(m: &mut Meeting) {
-    m.others = others();
-    m.has_you = true;
-    m.transcript = transcript();
+    if m.transcript.is_empty() {
+        m.others = others();
+        m.has_you = true;
+        m.transcript = transcript();
+        m.said = said(&m.transcript);
+        m.guess_names();
+    }
     m.markdown = ENHANCED.to_string();
     m.doc = doc::parse(ENHANCED);
     m.heard_by = Some("Soniox".into());

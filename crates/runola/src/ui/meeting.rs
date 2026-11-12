@@ -5,7 +5,7 @@ use rune::text::Span;
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
 use rune_kit::{Kit, Spinner, TextInput};
 
-use crate::app::{App, Meeting, NotesTab, Stage, Voice};
+use crate::app::{App, Meeting, NotesTab, Renaming, Stage, Voice};
 use crate::doc::{Block, Doc};
 use crate::ui::actions;
 use crate::ui::components::{
@@ -65,6 +65,9 @@ fn header(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     if !m.voices().is_empty() {
         head = head.child(people(s, p, k, m));
     }
+    if m.names_changed && m.stage == Stage::Done {
+        head = head.child(outdated_names(p, k, m));
+    }
     head.child(facts(s, p, m)).child(action_bar(s, p, m).pt(4.0))
 }
 
@@ -90,7 +93,8 @@ fn title(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         })
 }
 
-/// Everyone who spoke. A voice nobody has named yet is an invitation to name it.
+/// Everyone who spoke. A voice nobody has named yet is an invitation to name it, and when the
+/// transcript gives a name away, the name is offered beside it.
 fn people(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let mut r = row().key("people").w_full().gap(6.0).flex_wrap();
     for voice in m.voices() {
@@ -110,58 +114,147 @@ fn people(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             .radius(12.0)
             .fill(p.hover)
             .child(voice_disc(p, &m.voice_initials(voice), p.voice(index), 18.0));
-        match (&s.renaming, index) {
-            (Some((renaming, edit)), Some(i)) if *renaming == i => {
-                let field = TextInput::new(edit)
-                    .plain()
-                    .width(Some(150.0))
-                    .height(22.0)
-                    .text_style(ui(12.0, MEDIUM))
-                    .placeholder("Who is this?")
-                    .on_edit(|s: &mut App| &mut s.renaming.as_mut().expect("a voice is being renamed").1)
-                    .on_submit(|s: &mut App, _: &mut Tx| s.commit_rename())
-                    .on_key(|s: &mut App, ev: &rune::KeyEvent, _: &mut Tx| {
-                        let cancel = ev.key == rune::Key::Escape;
-                        if cancel {
-                            s.renaming = None;
-                        }
-                        cancel
-                    })
-                    .build(k);
-                c = c.child(field);
-            }
-            _ => {
-                c = c.child(
-                    text(m.voice_name(voice))
-                        .font(ui(12.0, MEDIUM))
-                        .color(if named { p.text } else { p.secondary })
-                        .single_line()
-                        .truncate()
-                        .max_w(220.0),
-                );
-                if !named {
-                    // A pen says this voice is waiting for a name.
-                    c = c.child(icon(&I::PEN, 11.0).color(p.tertiary));
-                }
-                // Not while it is being written up: that saves the meeting as it read it, names and all.
-                if let Some(i) = index.filter(|_| !m.working()) {
-                    let current = m.others.get(i).cloned().unwrap_or_default();
-                    c = c
-                        .role("button")
-                        .label(format!("Rename {}", m.voice_name(voice)))
-                        .hover(p.selected)
-                        .help(if named { "Click to rename" } else { "Click to say who this is" })
-                        .on_press(move |s: &mut App| {
-                            let mut edit = TextEdit::new(current.clone());
-                            edit.focused = true;
-                            s.renaming = Some((i, edit));
-                        });
-                }
-            }
+        let editing = s.renaming.as_ref().filter(|r| Some(r.voice) == index && r.line.is_none());
+        if let Some(renaming) = editing {
+            c = c.child(rename_field(k, &renaming.edit, 150.0));
+            r = r.child(c);
+            continue;
         }
-        r = r.child(c);
+        c = c.child(
+            text(m.voice_name(voice))
+                .font(ui(12.0, MEDIUM))
+                .color(if named { p.text } else { p.secondary })
+                .single_line()
+                .truncate()
+                .max_w(220.0),
+        );
+        if !named {
+            // A pen says this voice is waiting for a name.
+            c = c.child(icon(&I::PEN, 11.0).color(p.tertiary));
+        }
+        // Not while it is being written up: that saves the meeting as it read it, names and all.
+        let Some(i) = index.filter(|_| !m.working()) else {
+            r = r.child(c);
+            continue;
+        };
+        c = c
+            .role("button")
+            .label(format!("Rename {}", m.voice_name(voice)))
+            .hover(p.selected)
+            .help(if named { "Click to rename" } else { "Click to say who this is" })
+            .on_press(move |s: &mut App| start_renaming(s, i, None));
+        match m.guess(voice) {
+            Some(guess) => r = r.child(row().gap(4.0).center_y().child(c).child(suggestion(p, m, i, guess))),
+            None => r = r.child(c),
+        }
     }
     r
+}
+
+/// The name the transcript suggests for a voice, as a button that gives it that name.
+fn suggestion(p: &Pal, m: &Meeting, voice: usize, guess: &runola_core::speakers::Guess) -> El {
+    let who = m.voice_name(Voice::Other(voice));
+    let line: String = guess.line.chars().take(120).collect();
+    let line = if line.len() < guess.line.len() { format!("{}…", line.trim_end()) } else { line };
+    let because = if guess.introduced(&Voice::Other(voice).id()) {
+        format!("{who} said “{line}” at {}.", clock((guess.at_ms / 1000) as u32))
+    } else {
+        format!("{} said “{line}” at {}.", m.said_by(guess), clock((guess.at_ms / 1000) as u32))
+    };
+    row()
+        .key(format!("guess-{}", voice + 1))
+        .role("button")
+        .label(format!("Call {who} {}", guess.name))
+        .h(24.0)
+        .pl(7.0)
+        .pr(9.0)
+        .gap(4.0)
+        .center_y()
+        .radius(12.0)
+        .border(1.0, p.accent.alpha(0.35))
+        .hover(p.accent.alpha(0.1))
+        .press(p.accent.alpha(0.16))
+        .help(format!("{because} Click to call {who} {}.", guess.name))
+        .child(icon(&I::CHECK, 11.0).color(p.accent))
+        .child(
+            text(format!("{}?", guess.name))
+                .font(ui(12.0, MEDIUM))
+                .color(p.accent)
+                .single_line()
+                .truncate()
+                .max_w(180.0),
+        )
+        .on_press(move |s: &mut App| s.accept_guess(voice))
+}
+
+/// Starts naming a voice of the open meeting, from the row of people or from a transcript line.
+pub fn start_renaming(s: &mut App, voice: usize, line: Option<usize>) {
+    if let Some(renaming) = s.open().map(|m| Renaming::start(m, voice, line)) {
+        s.renaming = Some(renaming);
+    }
+}
+
+/// The field a voice's name is typed into. Enter saves it, Escape leaves it as it was.
+pub fn rename_field(k: &Kit, edit: &TextEdit, width: f32) -> El {
+    TextInput::new(edit)
+        .plain()
+        .width(Some(width))
+        .height(22.0)
+        .text_style(ui(12.0, MEDIUM))
+        .placeholder("Who is this?")
+        .on_edit(|s: &mut App| &mut s.renaming.as_mut().expect("a voice is being renamed").edit)
+        .on_submit(|s: &mut App, _: &mut Tx| s.commit_rename())
+        .on_key(|s: &mut App, ev: &rune::KeyEvent, _: &mut Tx| {
+            let cancel = ev.key == rune::Key::Escape;
+            if cancel {
+                s.renaming = None;
+            }
+            cancel
+        })
+        .build(k)
+}
+
+/// The finished notes were written before the names were given, so they don't use them.
+/// While they are written again this says so, and if that fails, why.
+fn outdated_names(p: &Pal, k: &Kit, m: &Meeting) -> El {
+    let r = row().key("outdated-names").w_full().gap(8.0).center_y().flex_wrap();
+    if m.rewriting {
+        return r.child(Spinner::new().size(12.0).build(k)).child(
+            text("Writing the notes again with these names…").font(ui(12.0, 400.0)).color(p.secondary).single_line(),
+        );
+    }
+    let said = match &m.problem {
+        Some(problem) => text(problem.clone()).font(ui(12.0, 400.0)).color(p.amber).wrap().shrink().min_w(0.0),
+        None => {
+            text("The notes were written before these names.").font(ui(12.0, 400.0)).color(p.secondary).single_line()
+        }
+    };
+    r.child(said).child(
+        row()
+            .key("rewrite-notes")
+            .role("button")
+            .label("Write the notes again with these names")
+            .h(24.0)
+            .px(9.0)
+            .gap(5.0)
+            .center_y()
+            .radius(6.0)
+            .fill(p.hover)
+            .hover(p.selected)
+            .help("Only the notes are written again. The transcript stays as it is.")
+            .child(icon(&I::PEN, 11.0).color(p.text))
+            .child(
+                text(if m.problem.is_some() { "Try again" } else { "Rewrite notes" })
+                    .font(ui(12.0, MEDIUM))
+                    .color(p.text)
+                    .single_line(),
+            )
+            .on_press(|s: &mut App| {
+                if let Some(id) = s.selected.clone() {
+                    s.rewrite_notes(&id);
+                }
+            }),
+    )
 }
 
 /// How long, and what heard and wrote it: whether audio or text left this machine is on the page.

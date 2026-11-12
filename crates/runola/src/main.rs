@@ -204,7 +204,26 @@ fn scene_no_transcript(s: &mut App) {
 
 fn scene_renaming(s: &mut App) {
     scene_after(s);
-    s.renaming = Some((2, TextEdit::new("Jonas")));
+    s.renaming = Some(app::Renaming { voice: 2, edit: TextEdit::new("Jonas"), line: None });
+}
+
+/// A name being typed on a line of the transcript.
+fn scene_renaming_line(s: &mut App) {
+    scene_after(s);
+    s.renaming = Some(app::Renaming { voice: 1, edit: TextEdit::new("Marcus Feld"), line: Some(7) });
+}
+
+/// Speaker 3 named after the notes were written.
+fn scene_names_changed(s: &mut App) {
+    scene_after(s);
+    s.accept_guess(2);
+}
+
+/// Writing the notes again failed, and the old notes are still there.
+fn scene_rewrite_failed(s: &mut App) {
+    scene_names_changed(s);
+    let m = s.meeting_mut("roadmap").expect("the roadmap meeting is in the library");
+    m.problem = Some("Couldn’t write the notes again: the notes model needs an API key. Add one in Settings.".into());
 }
 
 fn scene_during(s: &mut App) {
@@ -302,6 +321,9 @@ const SCENES: &[Scene] = &[
     ("search", scene_search),
     ("playing", scene_playing),
     ("renaming", scene_renaming),
+    ("renaming-line", scene_renaming_line),
+    ("names-changed", scene_names_changed),
+    ("rewrite-failed", scene_rewrite_failed),
     ("no-transcript", scene_no_transcript),
     ("interrupted", scene_interrupted),
     ("failed", scene_failed),

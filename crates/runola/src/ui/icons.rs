@@ -108,3 +108,8 @@ icon!(
     "plus",
     r#"<path d="M8 3.4v9.2M3.4 8h9.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#
 );
+icon!(
+    CHECK,
+    "check",
+    r#"<path d="M3.5 8.4l2.9 2.9 6.1-6.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);

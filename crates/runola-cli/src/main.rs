@@ -194,11 +194,8 @@ fn transcribe(config: &Config, mut meeting: Meeting) -> Result<()> {
 }
 
 fn enhance(config: &Config, mut meeting: Meeting) -> Result<()> {
-    let writer = config.notes_writer()?;
-    eprintln!("Writing notes with {}…", writer.model());
-    let notes = writer.enhance(&meeting)?;
-    meeting.set_enhanced(&notes, writer.model())?;
-    print!("{notes}");
+    pipeline::write_notes(config, &mut meeting, &mut |_| eprintln!("Writing notes…"))?;
+    print!("{}", meeting.enhanced()?.unwrap_or_default());
     Ok(())
 }
 
@@ -218,10 +215,33 @@ fn show(meeting: &Meeting) -> Result<()> {
         println!();
     }
     match meeting.transcript()? {
-        Some(transcript) => print!("{}", render_transcript(meeting, &transcript)),
+        Some(transcript) => {
+            print!("{}", render_transcript(meeting, &transcript));
+            // Who the unnamed voices might be, with the command that names them.
+            let guesses = runola_core::speakers::guess_names(&transcript.segments, &meeting.meta.speakers);
+            if !guesses.is_empty() {
+                println!();
+            }
+            for (id, guess) in guesses {
+                println!(
+                    "{} might be {}: {} said \"{}\"\n  runola-cli speaker {} {id} {}",
+                    meeting.speaker_name(&id),
+                    guess.name,
+                    meeting.speaker_name(&guess.said_by),
+                    guess.line,
+                    shell_quote(&meeting.id()),
+                    shell_quote(&guess.name)
+                );
+            }
+        }
         None => println!("Not transcribed yet. Run `runola-cli transcribe \"{}\"`.", meeting.id()),
     }
     Ok(())
+}
+
+/// Quotes a word for a POSIX shell, so a title with quotes or `$` in it pastes as one argument.
+fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
 }
 
 fn watch() -> Result<()> {

@@ -185,6 +185,15 @@ impl Engine {
 
     /// Writes a meeting up on another thread. Progress and the outcome arrive as [`Update`]s.
     pub fn write_up(&self, id: &str) {
+        self.in_background(id, pipeline::write_up);
+    }
+
+    /// Writes a meeting's notes again, with its speakers' names as they are now, on another thread.
+    pub fn rewrite_notes(&self, id: &str) {
+        self.in_background(id, pipeline::write_notes);
+    }
+
+    fn in_background(&self, id: &str, job: Job) {
         let dir = self.library.root().join(id);
         let (tx, waker, id) = (self.updates_tx.clone(), self.waker.clone(), id.to_string());
         std::thread::spawn(move || {
@@ -193,7 +202,7 @@ impl Engine {
                 // Read afresh each time, so a key just added in Settings is used.
                 let config = Config::load()?;
                 let mut meeting = store::Meeting::load(&dir)?;
-                pipeline::write_up(&config, &mut meeting, &mut |step| {
+                job(&config, &mut meeting, &mut |step| {
                     let _ = steps.send(Update::Step(step_id.clone(), step));
                     wake();
                 })
@@ -270,8 +279,11 @@ impl Engine {
         Ok(renamed)
     }
 
-    pub fn rename_speaker(&self, id: &str, index: usize, name: &str) -> Result<()> {
-        self.find(id)?.rename_speaker(&format!("s{}", index + 1), name)
+    /// Names a voice. Returns whether the finished notes now predate the names.
+    pub fn rename_speaker(&self, id: &str, index: usize, name: &str) -> Result<bool> {
+        let mut on_disk = self.find(id)?;
+        on_disk.rename_speaker(&Voice::Other(index).id(), name)?;
+        Ok(on_disk.notes_predate_names())
     }
 
     /// Throws away a meeting's transcript and finished notes, so it can be written up again.
@@ -287,6 +299,9 @@ impl Engine {
         trash::delete(self.library.root().join(id)).context("moving the meeting to the trash")
     }
 }
+
+/// Something done to a meeting on disk, reporting its steps as it goes.
+type Job = fn(&Config, &mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
 
 /// A linear level as a meter position: -48 dB to 0 dB across the bar.
 fn meter(level: f32) -> f32 {
@@ -332,6 +347,10 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         interrupted,
         others: Vec::new(),
         has_you: false,
+        said: Vec::new(),
+        guesses: Vec::new(),
+        names_changed: m.notes_predate_names(),
+        rewriting: false,
         notes: String::new(),
         doc: doc::Doc::default(),
         markdown: String::new(),
@@ -361,22 +380,21 @@ fn engine_name(recorded: &str) -> String {
 
 /// Turns the transcript's speaker ids into the window's voices, with the names people gave them.
 fn place_voices(m: &mut Meeting, on_disk: &store::Meeting, transcript: &Transcript) {
-    let index = |speaker: &str| {
-        speaker.strip_prefix('s').and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).map(|n| n - 1)
+    let others = |s: &&runola_core::stt::Segment| match Voice::of(&s.speaker) {
+        Voice::Other(i) => Some(i),
+        Voice::You => None,
     };
-    let count = transcript.segments.iter().filter_map(|s| index(&s.speaker)).max().map_or(0, |max| max + 1);
+    let count = transcript.segments.iter().filter_map(|s| others(&s)).max().map_or(0, |max| max + 1);
     m.others =
-        (0..count).map(|i| on_disk.meta.speakers.get(&format!("s{}", i + 1)).cloned().unwrap_or_default()).collect();
+        (0..count).map(|i| on_disk.meta.speakers.get(&Voice::Other(i).id()).cloned().unwrap_or_default()).collect();
     m.has_you = transcript.segments.iter().any(|s| s.speaker == YOU);
     m.transcript = transcript
         .segments
         .iter()
-        .map(|s| Turn {
-            at: (s.start_ms / 1000) as u32,
-            voice: index(&s.speaker).map_or(Voice::You, Voice::Other),
-            text: s.text.clone(),
-        })
+        .map(|s| Turn { at: (s.start_ms / 1000) as u32, voice: Voice::of(&s.speaker), text: s.text.clone() })
         .collect();
+    m.said = transcript.segments.clone();
+    m.guess_names();
 }
 
 #[cfg(test)]

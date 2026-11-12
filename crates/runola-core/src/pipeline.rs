@@ -33,12 +33,18 @@ pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(
         meeting.set_transcript(&transcript)?;
     }
     if meeting.enhanced()?.is_none() {
-        on_step(Step::Writing);
-        let writer = config.notes_writer()?;
-        let notes = writer.enhance(meeting)?;
-        meeting.set_enhanced(&notes, writer.model())?;
+        write_notes(config, meeting, on_step)?;
     }
     Ok(())
+}
+
+/// Writes the finished notes, from the transcript with its speakers as they are named now.
+/// Notes already there are replaced only once the new ones have arrived.
+pub fn write_notes(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
+    on_step(Step::Writing);
+    let writer = config.notes_writer()?;
+    let notes = writer.enhance(meeting)?;
+    meeting.set_enhanced(&notes, writer.model())
 }
 
 /// Transcribes a recorded meeting with the engine the settings choose, leaving out a track
