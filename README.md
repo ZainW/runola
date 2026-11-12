@@ -76,6 +76,11 @@ reads five repository secrets: `CSC_LINK` (the `.p12`, base64), `CSC_KEY_PASSWOR
 `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID`, and a release fails without them. Its
 `bin/sign.sh` signs a local build on a Mac the same way.
 
+The Mac download is `runola-macos-aarch64.dmg`, for Apple silicon only: the release checks
+every executable in it is arm64. The app is signed and notarized first, then
+`scripts/make-dmg.sh` packs it beside an Applications shortcut, and the disk image is signed and
+notarized too. Linux is a `.tar.gz`.
+
 ## What is recorded
 
 Two tracks, kept apart so Runola knows you from everyone else:

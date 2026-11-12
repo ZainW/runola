@@ -2,7 +2,7 @@
 # Builds a release of this checkout and packs it for the machine it runs on. Nothing is
 # uploaded anywhere.
 #   Linux: dist/runola-linux-<arch>.tar.gz, holding the app, runola-cli, a desktop entry and an icon
-#   macOS: dist/Runola.app, signed ad hoc, and dist/runola-macos-<arch>.tar.gz
+#   macOS: dist/Runola.app, signed ad hoc, and dist/runola-macos-<arch>.dmg holding it
 #
 #   PROFILE=dev scripts/package.sh              # faster, unoptimised build
 #   scripts/package.sh --no-default-features    # without the on-device engine; flags go to cargo
@@ -26,11 +26,11 @@ PROFILE="${PROFILE:-release}"
 DIR="$PROFILE"
 [[ "$PROFILE" == "dev" ]] && DIR="debug"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-ARCHIVE="dist/runola-$KEY.tar.gz"
 mkdir -p dist
 
 if [[ "$KEY" == linux-* ]]; then
     cargo build --locked --profile "$PROFILE" -p runola -p runola-cli "$@"
+    ARCHIVE="dist/runola-$KEY.tar.gz"
     STAGE="dist/runola-$KEY"
     rm -rf "$STAGE"
     install -Dm 755 "target/$DIR/runola" "$STAGE/bin/runola"
@@ -63,6 +63,7 @@ else
     # Ad hoc, for this Mac. The release signs it again with the Developer ID and notarizes it
     # (ZainW/macos-sign); the entitlements are the ones that signature will carry.
     codesign --force --timestamp=none --entitlements crates/runola/packaging/macos/Runola.entitlements --sign - "$APP"
-    COPYFILE_DISABLE=1 tar -C dist -czf "$ARCHIVE" Runola.app
+    ARCHIVE="dist/runola-$KEY.dmg"
+    scripts/make-dmg.sh "$APP" "$ARCHIVE"
 fi
 echo "Built $ARCHIVE ($VERSION)"

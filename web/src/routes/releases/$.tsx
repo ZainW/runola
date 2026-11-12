@@ -1,8 +1,8 @@
 import { createFileRoute } from '@tanstack/react-router'
 
-// /releases/latest.json and /releases/v<version>/runola-<platform>.tar.gz, from the R2 bucket that
+// /releases/latest.json and /releases/v<version>/runola-<platform>.tar.gz (.dmg for the Mac), from the R2 bucket that
 // scripts/mirror-release.sh fills. Nothing else in the bucket is served.
-const KEY = /^(latest\.json|v\d+\.\d+\.\d+\/runola-[a-z0-9_-]+\.tar\.gz)$/
+const KEY = /^(latest\.json|v\d+\.\d+\.\d+\/runola-[a-z0-9_-]+\.(tar\.gz|dmg))$/
 
 export const Route = createFileRoute('/releases/$')({
   server: {
@@ -13,9 +13,10 @@ export const Route = createFileRoute('/releases/$')({
         const object = KEY.test(key) ? await env.RELEASES.get(key) : null
         if (!object) return new Response('Not found\n', { status: 404 })
         const manifest = key === 'latest.json'
+        const type = manifest ? 'application/json' : key.endsWith('.dmg') ? 'application/x-apple-diskimage' : 'application/gzip'
         return new Response(object.body, {
           headers: {
-            'content-type': manifest ? 'application/json' : 'application/gzip',
+            'content-type': type,
             'content-length': String(object.size),
             etag: object.httpEtag,
             // A version's archive never changes; which version is latest does.

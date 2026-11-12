@@ -38,7 +38,7 @@ function parse(raw: unknown): Release | null {
 const SAMPLE: Release = {
   version: '0.1.0',
   assets: {
-    'macos-aarch64': { url: `${RELEASES}v0.1.0/runola-macos-aarch64.tar.gz`, sha256: '4f'.repeat(32) },
+    'macos-aarch64': { url: `${RELEASES}v0.1.0/runola-macos-aarch64.dmg`, sha256: '4f'.repeat(32) },
     'linux-x86_64': { url: `${RELEASES}v0.1.0/runola-linux-x86_64.tar.gz`, sha256: 'a9'.repeat(32) },
   },
 }
