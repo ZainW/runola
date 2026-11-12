@@ -87,7 +87,7 @@ const styles = stylex.create({
     fontSize: '0.8em',
     whiteSpace: 'nowrap',
   },
-  // Both labels share one grid cell, so swapping them never changes the button's width.
+  // Every label shares one grid cell, so swapping them never changes the button's width.
   swap: { display: 'grid', justifyItems: 'center' },
   swapItem: {
     gridArea: '1 / 1',
@@ -213,16 +213,21 @@ function CopyButton({ text, variant }: { text: string; variant: 'primary' | 'qui
 
   useEffect(() => () => window.clearTimeout(timer.current), [])
 
-  function copy() {
-    navigator.clipboard.writeText(text).then(
-      () => setState('copied'),
-      () => setState('failed'),
-    )
+  function show(outcome: CopyState) {
+    setState(outcome)
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(() => setState('idle'), 1500)
   }
 
-  const outcome = state === 'copied' ? 'Copied' : 'Couldn’t copy'
+  function copy() {
+    // There is no clipboard on a page that isn't served over HTTPS.
+    const written = navigator.clipboard?.writeText(text) ?? Promise.reject(new Error('No clipboard'))
+    written.then(
+      () => show('copied'),
+      () => show('failed'),
+    )
+  }
+
   return (
     <>
       <button
@@ -235,16 +240,27 @@ function CopyButton({ text, variant }: { text: string; variant: 'primary' | 'qui
             <CopyIcon />
             Copy
           </span>
-          <span {...stylex.props(styles.swapItem, state === 'idle' && styles.swapHidden)}>
-            {state === 'copied' && <CheckIcon />}
-            {outcome}
+          <span {...stylex.props(styles.swapItem, state !== 'copied' && styles.swapHidden)}>
+            <CheckIcon />
+            Copied
           </span>
+          <span {...stylex.props(styles.swapItem, state !== 'failed' && styles.swapHidden)}>Couldn’t copy</span>
         </span>
       </button>
       <span role="status" {...stylex.props(a11y.srOnly)}>
-        {state === 'idle' ? '' : outcome}
+        {state === 'copied' && 'Copied'}
+        {state === 'failed' && 'Couldn’t copy'}
       </span>
     </>
+  )
+}
+
+/** A button in the accent colour, for the one thing a screen asks you to do. */
+export function Button({ onClick, children }: { onClick: () => void; children: ReactNode }) {
+  return (
+    <button type="button" onClick={onClick} {...stylex.props(styles.button)}>
+      {children}
+    </button>
   )
 }
 

@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite dev",
+    "dev": "node scripts/sync-install-script.mjs && vite dev",
     "build": "node scripts/sync-install-script.mjs && vite build",
     "preview": "vite preview",
     "deploy": "pnpm run build && wrangler deploy",

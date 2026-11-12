@@ -19,7 +19,8 @@ archives and their checksums. The answer is kept for five minutes.
 
 `VITE_SAMPLE_RELEASE=1 pnpm dev` shows the site as it looks with a release.
 
-`/install.sh` is `scripts/get.sh` from this repository, copied in by the build.
+`/install.sh` is `scripts/get.sh` from this repository, copied in by `pnpm dev` and the build.
+`public/_headers` serves it as plain text, so a browser shows it instead of saving it.
 
 ## Layout
 

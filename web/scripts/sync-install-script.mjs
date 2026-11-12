@@ -1,5 +1,6 @@
 // The site serves the release installer at /install.sh. It is scripts/get.sh from this
-// repository, copied at build time so the two can't drift.
+// repository as it was at the last deploy: a change to get.sh reaches the site on the next
+// `pnpm run deploy`.
 import { copyFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 

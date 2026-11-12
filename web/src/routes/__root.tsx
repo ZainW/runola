@@ -4,9 +4,9 @@ import { HeadContent, Scripts, createRootRoute, useRouter } from '@tanstack/reac
 import type { ReactNode } from 'react'
 import appCss from '../app.css?url'
 import { SiteFooter, SiteHeader, SkipLink } from '../components/Site'
-import { TextLink } from '../components/ui'
+import { Button, TextLink } from '../components/ui'
 import { DESCRIPTION, SITE_URL } from '../site'
-import { color, ease, font, media } from '../tokens.stylex'
+import { color, font } from '../tokens.stylex'
 
 const TITLE = 'Runola: jot a few lines, get the meeting written up'
 
@@ -94,23 +94,7 @@ const styles = stylex.create({
     fontSize: 19,
     lineHeight: 1.6,
   },
-  retry: {
-    height: 44,
-    marginTop: 28,
-    paddingInline: 22,
-    borderRadius: 999,
-    backgroundColor: { default: color.accentFill, ':hover': { default: null, [media.hover]: color.accentFillHover } },
-    color: color.onAccent,
-    fontSize: 15,
-    fontWeight: 500,
-    cursor: 'pointer',
-    userSelect: 'none',
-    outlineColor: color.text,
-    scale: { default: null, ':active': { default: 0.97, [media.calm]: null } },
-    transitionProperty: { default: 'background-color, scale', [media.calm]: 'background-color' },
-    transitionDuration: '150ms',
-    transitionTimingFunction: ease.out,
-  },
+  retry: { marginTop: 28 },
 })
 
 function NotFound() {
@@ -132,9 +116,9 @@ function LoadFailed() {
       <p {...stylex.props(styles.body)}>
         The connection dropped, or the site had a problem answering.
       </p>
-      <button type="button" onClick={() => router.invalidate()} {...stylex.props(styles.retry)}>
-        Try again
-      </button>
+      <div {...stylex.props(styles.retry)}>
+        <Button onClick={() => router.invalidate()}>Try again</Button>
+      </div>
     </main>
   )
 }

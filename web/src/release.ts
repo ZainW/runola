@@ -54,6 +54,7 @@ async function latestRelease(): Promise<Release | null> {
   if (cached && Date.now() < cached.until) return cached.release
 
   let res: Response
+  let manifest: unknown
   try {
     res = await fetch(MANIFEST, {
       headers: { accept: 'application/json' },
@@ -62,6 +63,8 @@ async function latestRelease(): Promise<Release | null> {
       // at the edge, so a fresh Worker doesn't wait on GitHub before it can render a page.
       cf: { cacheEverything: true, cacheTtlByStatus: { '200-299': 300, '404': 300 } },
     } as RequestInit)
+    // The timeout covers the body too, so a manifest that is cut short lands in the catch.
+    if (res.ok) manifest = await res.json()
   } catch (error) {
     // GitHub is slow or down. Keep showing what was last known and ask again soon.
     console.error('Release manifest: request failed', error)
@@ -73,7 +76,7 @@ async function latestRelease(): Promise<Release | null> {
     console.error(`Release manifest: GitHub answered ${res.status}`)
     return remember(cached?.release ?? null, RETRY_MS)
   }
-  const release = parse(await res.json().catch(() => null))
+  const release = parse(manifest)
   if (!release) console.error('Release manifest: latest.json is not in the shape the Release workflow writes')
   return remember(release, FRESH_MS)
 }
