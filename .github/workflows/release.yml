@@ -114,53 +114,27 @@ jobs:
         with:
           shared-key: release
       - run: scripts/set-version.sh "$VERSION"
-      # The same Developer ID certificate and secrets as Mdow's release.
-      - name: Import the signing certificate (macOS)
-        if: runner.os == 'macOS'
-        env:
-          BUILD_CERTIFICATE_BASE64: ${{ secrets.CSC_LINK }}
-          P12_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-        run: |
-          if [[ -z "$BUILD_CERTIFICATE_BASE64" || -z "$P12_PASSWORD" ]]; then
-            echo "::error::The CSC_LINK and CSC_KEY_PASSWORD secrets are needed to sign the Mac app."
-            exit 1
-          fi
-          CERTIFICATE_PATH="$RUNNER_TEMP/build_certificate.p12"
-          KEYCHAIN_PATH="$RUNNER_TEMP/mac-app-signing.keychain-db"
-          KEYCHAIN_PASSWORD="$(uuidgen)"
-          printf '%s' "$BUILD_CERTIFICATE_BASE64" | base64 --decode >"$CERTIFICATE_PATH"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$CERTIFICATE_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-          rm -f "$CERTIFICATE_PATH"
-          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
-            | awk -F'"' '/Developer ID Application/{print $2; exit}')"
-          if [[ -z "$IDENTITY" ]]; then
-            echo "::error::No Developer ID Application identity in the certificate."
-            security find-identity -v -p codesigning "$KEYCHAIN_PATH"
-            exit 1
-          fi
-          echo "SIGN_IDENTITY=$IDENTITY" >>"$GITHUB_ENV"
-          echo "Signing as $IDENTITY"
       - name: Package
-        env:
-          # Read by scripts/package.sh on macOS, which notarizes and staples with them.
-          APPLE_ID: ${{ runner.os == 'macOS' && secrets.APPLE_ID || '' }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
         run: |
-          if [[ "$RUNNER_OS" == macOS && ( -z "$APPLE_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" || -z "$APPLE_TEAM_ID" ) ]]; then
-            echo "::error::The APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD and APPLE_TEAM_ID secrets are needed to notarize the Mac app."
-            exit 1
-          fi
           scripts/package.sh
           test -f "dist/runola-${{ matrix.key }}.tar.gz"
+      # Developer ID, notarized and stapled, with the same certificate as Mdow. The archive is
+      # packed again afterwards, since stapling writes the ticket into the bundle.
+      - name: Sign and notarize (macOS)
+        if: runner.os == 'macOS'
+        uses: ZainW/macos-sign@v1
+        with:
+          app: dist/Runola.app
+          entitlements: crates/runola/packaging/macos/Runola.entitlements
+          certificate: ${{ secrets.CSC_LINK }}
+          certificate-password: ${{ secrets.CSC_KEY_PASSWORD }}
+          apple-id: ${{ secrets.APPLE_ID }}
+          apple-password: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          team-id: ${{ secrets.APPLE_TEAM_ID }}
       - name: It is the version being released (macOS)
         if: runner.os == 'macOS'
         run: |
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/runola-${{ matrix.key }}.tar.gz" Runola.app
           test "$(dist/Runola.app/Contents/MacOS/Runola --version)" = "runola $VERSION"
           # Signed with a Developer ID, notarized, and still so once unpacked from the archive.
           mkdir -p "$RUNNER_TEMP/unpacked"
@@ -169,9 +143,6 @@ jobs:
           codesign -d --entitlements - "$RUNNER_TEMP/unpacked/Runola.app" 2>/dev/null | grep -q com.apple.security.device.audio-input
           xcrun stapler validate "$RUNNER_TEMP/unpacked/Runola.app"
           spctl --assess --type execute --verbose=2 "$RUNNER_TEMP/unpacked/Runola.app"
-      - name: Remove the signing keychain (macOS)
-        if: always() && runner.os == 'macOS'
-        run: security delete-keychain "$RUNNER_TEMP/mac-app-signing.keychain-db" 2>/dev/null || true
       - name: It is the version being released (Linux)
         if: runner.os == 'Linux'
         run: test "$(dist/runola-${{ matrix.key }}/bin/runola --version)" = "runola $VERSION"
