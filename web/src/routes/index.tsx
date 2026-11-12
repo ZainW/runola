@@ -1,0 +1,218 @@
+import * as stylex from '@stylexjs/stylex'
+import { createFileRoute } from '@tanstack/react-router'
+import { Chapter } from '../components/Chapter'
+import { EngineTable, MeetingFolder, NotesPair } from '../components/figures'
+import { TranscriptShot, WindowShot, windowPreloads } from '../components/Shot'
+import { ButtonLink, Code, TextLink } from '../components/ui'
+import { getRelease, type Release } from '../release'
+import { SITE_URL } from '../site'
+import { color, font, media } from '../tokens.stylex'
+
+export const Route = createFileRoute('/')({
+  loader: () => getRelease(),
+  staleTime: 60_000,
+  head: () => ({
+    meta: [{ property: 'og:url', content: `${SITE_URL}/` }],
+    links: [{ rel: 'canonical', href: `${SITE_URL}/` }, ...windowPreloads('after')],
+  }),
+  component: Home,
+})
+
+const styles = stylex.create({
+  hero: { paddingInline: 16, paddingTop: 'clamp(48px, 9vw, 112px)' },
+  heroCopy: { maxWidth: 1000, marginInline: 'auto', paddingInlineStart: { default: 0, [media.wide]: 80 } },
+  heroTitle: {
+    maxWidth: '16ch',
+    fontFamily: font.serif,
+    fontSize: 'clamp(40px, 6.4vw, 76px)',
+    fontWeight: 400,
+    lineHeight: 1.04,
+    letterSpacing: '-0.022em',
+    textWrap: 'balance',
+  },
+  lede: {
+    maxWidth: '34em',
+    marginTop: 28,
+    color: color.text2,
+    fontFamily: font.serif,
+    fontSize: 'clamp(18px, 1.9vw, 21px)',
+    lineHeight: 1.6,
+    textWrap: 'pretty',
+  },
+  actions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: 24,
+    rowGap: 14,
+    marginTop: 36,
+    fontSize: 15,
+  },
+  state: { flexBasis: { default: '100%', [media.wide]: 'auto' }, color: color.text2, fontSize: 14 },
+  heroWindow: { maxWidth: 1180, marginInline: 'auto', marginTop: 'clamp(48px, 7vw, 88px)' },
+  caption: {
+    marginTop: 16,
+    color: color.text2,
+    fontSize: 14,
+    lineHeight: 1.5,
+    textAlign: 'center',
+    textWrap: 'balance',
+  },
+  closingActions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 24, rowGap: 14, marginTop: 12 },
+  closingState: { color: color.text2, fontFamily: font.sans, fontSize: 14 },
+})
+
+function releaseState(release: Release | null) {
+  return release
+    ? `Version ${release.version}, for Apple silicon Macs and x86_64 Linux.`
+    : 'No release yet. The download page says what’s coming.'
+}
+
+function Home() {
+  const release = Route.useLoaderData()
+  return (
+    <main id="main">
+      <section aria-labelledby="hero-title" {...stylex.props(styles.hero)}>
+        <div {...stylex.props(styles.heroCopy)}>
+          <h1 id="hero-title" {...stylex.props(styles.heroTitle)}>
+            Jot a few lines in the meeting. Runola writes up the rest.
+          </h1>
+          <p {...stylex.props(styles.lede)}>
+            Runola is a meeting recorder for Linux and macOS. It records your microphone and whatever your computer
+            plays, transcribes the call once it’s over, and turns the lines you typed into finished notes. No bot
+            joins the call, and each meeting is a plain folder on your disk.
+          </p>
+          <div {...stylex.props(styles.actions)}>
+            <ButtonLink to="/download">Download</ButtonLink>
+            <TextLink alone to="/" hash="during">
+              How it works
+            </TextLink>
+            <span {...stylex.props(styles.state)}>{releaseState(release)}</span>
+          </div>
+        </div>
+        <div data-settle {...stylex.props(styles.heroWindow)}>
+          <WindowShot
+            name="after"
+            eager
+            alt="The Runola window after a meeting: a list of meetings on the left, the finished notes in the middle and the transcript on the right."
+          />
+        </div>
+      </section>
+
+      <Chapter
+        id="during"
+        time="14:00"
+        label="The call starts"
+        title="During the call, it’s a notepad"
+        note={
+          <>
+            <p>
+              Start a recording from the window, or from a key you bind to <Code>runola --toggle</Code>.
+            </p>
+            <p>
+              On Linux there’s a tray icon too, and Runola offers to record when a meeting app opens the microphone.
+            </p>
+          </>
+        }
+        figure={
+          <>
+            <WindowShot
+              name="during"
+              alt="The Runola window while recording: a timer, level meters for you and for everyone else, and four lines of rough notes."
+            />
+            <p {...stylex.props(styles.caption)}>
+              Thirteen minutes into a call in Firefox. The two meters are your microphone and everyone else.
+            </p>
+          </>
+        }
+      >
+        <p>
+          Start a recording and Runola gives you a blank page and a timer. Type what you’d write down anyway: a price,
+          or who owes what by Thursday.
+        </p>
+        <p>
+          While you type, Runola records two tracks. One is your microphone. The other is whatever the computer plays,
+          so it works with whichever app the call is in, and your voice is never mixed up with anyone else’s.
+        </p>
+        <p>Nothing is transcribed while you talk. Until the call ends, the recording doesn’t leave your machine.</p>
+      </Chapter>
+
+      <Chapter
+        id="after"
+        time="14:47"
+        label="The call ends"
+        title="When the call ends, Runola writes it up"
+        note={
+          <>
+            <p>Chips under the title name what transcribed the audio and which model wrote the notes.</p>
+            <p>If a write-up goes wrong, the recording is still there and you can run it again.</p>
+          </>
+        }
+        figure={<NotesPair />}
+      >
+        <p>
+          Stop the recording and Runola transcribes it. Then a model reads your notes next to the transcript and
+          writes the finished version: your four lines, filled in with what was said.
+        </p>
+        <p>
+          Your own words stay in full ink and whatever the transcript added is a step lighter, so you can tell what
+          you wrote from what was filled in. The notes you typed are kept as they were, one tab over.
+        </p>
+      </Chapter>
+
+      <Chapter
+        id="transcript"
+        label="Any time after"
+        title="Check any line against the recording"
+        layout="beside"
+        note={<p>Find a word in one transcript, or search the notes and transcripts of every meeting from the sidebar.</p>}
+        figure={
+          <TranscriptShot alt="The transcript card: each turn has a speaker and a time, with a playback bar and a search field underneath." />
+        }
+      >
+        <p>
+          The transcript sits beside the notes, one turn per speaker, each with the time it was said. Click a line and
+          playback starts from that moment.
+        </p>
+        <p>
+          Your microphone is always You. Everyone else is told apart by voice, and renaming Speaker 3 once renames
+          them through the whole meeting.
+        </p>
+      </Chapter>
+
+      <Chapter
+        id="audio"
+        title="You choose where the audio goes"
+        layout="text"
+        note={
+          <p>
+            The model that writes the notes never gets audio. It reads your notes and the transcript, and it can be
+            any OpenAI-compatible endpoint, including one on the same computer.
+          </p>
+        }
+        figure={<EngineTable />}
+      >
+        <p>
+          Transcription has two engines, and you pick one in Settings. Soniox is the default. It needs less setup and
+          copes with a crowded call. The other engine runs on your own machine and uploads nothing.
+        </p>
+      </Chapter>
+
+      <Chapter id="files" title="Every meeting is a folder" layout="text" figure={<MeetingFolder />}>
+        <p>
+          Runola keeps meetings in <Code>~/Documents/Runola</Code>, one folder each. The notes are Markdown, the
+          transcript is JSON and the audio is two Ogg files, so all of it opens without Runola.
+        </p>
+        <p>There’s no account and nothing to export. To back up a meeting, copy its folder.</p>
+      </Chapter>
+
+      <Chapter id="get" title="Runs on Linux and macOS" layout="text">
+        <p>Runola needs an Apple silicon Mac on macOS 14.6 or later, or x86_64 Linux with PipeWire.</p>
+        <div {...stylex.props(styles.closingActions)}>
+          <ButtonLink to="/download">Download</ButtonLink>
+          <span {...stylex.props(styles.closingState)}>{releaseState(release)}</span>
+        </div>
+      </Chapter>
+    </main>
+  )
+}

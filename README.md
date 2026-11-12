@@ -14,6 +14,7 @@ A local-first meeting recorder: jot notes during a call, get finished notes afte
 - `crates/runola`: the app, drawn with Rune in the same design system as Mrow.
 - `crates/runola-cli`: drives the core from a terminal.
 - `docs/`: the UI direction and screenshots.
+- `web/`: the website and download page, at <https://runola.wania.app>.
 
 ## Build
 
@@ -50,10 +51,10 @@ or run on a Mac.
 ### Without building
 
 `scripts/get.sh` installs the latest published release instead, checked against its SHA-256.
-It is the script a website points at:
+The website serves it:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ZainW/runola/master/scripts/get.sh | bash
+curl -fsSL https://runola.wania.app/install.sh | bash
 ```
 
 It needs a release to exist and the repository to be public; neither is true yet.

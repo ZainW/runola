@@ -1,0 +1,8 @@
+# "Read the script" on the download page opens it in the browser. As application/x-sh, the
+# type a .sh file gets by default, the browser would save it instead.
+/install.sh
+  Content-Type: text/plain; charset=utf-8
+
+# Without this every page view asks whether each font has changed before it can use it.
+/fonts/*
+  Cache-Control: public, max-age=2592000
