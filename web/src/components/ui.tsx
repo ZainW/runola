@@ -87,6 +87,8 @@ const styles = stylex.create({
     fontSize: '0.8em',
     whiteSpace: 'nowrap',
   },
+  // A path too long for a phone's line breaks where it must rather than running off the page.
+  codeBreaks: { whiteSpace: 'normal', overflowWrap: 'anywhere' },
   // Every label shares one grid cell, so swapping them never changes the button's width.
   swap: { display: 'grid', justifyItems: 'center' },
   swapItem: {
@@ -110,6 +112,8 @@ const styles = stylex.create({
     backgroundColor: color.well,
     boxShadow: `inset 0 0 0 1px ${color.line}`,
   },
+  // A file's worth of text keeps its button at the top, beside the first line.
+  commandTall: { alignItems: 'flex-start' },
   commandText: {
     flexGrow: 1,
     minWidth: 0,
@@ -174,8 +178,8 @@ export function TextLink({ alone = false, children, ...target }: Target & { alon
   )
 }
 
-export function Code({ children }: { children: ReactNode }) {
-  return <code {...stylex.props(styles.code)}>{children}</code>
+export function Code({ children, breaks = false }: { children: ReactNode; breaks?: boolean }) {
+  return <code {...stylex.props(styles.code, breaks && styles.codeBreaks)}>{children}</code>
 }
 
 function CopyIcon() {
@@ -207,7 +211,16 @@ function CheckIcon() {
 
 type CopyState = 'idle' | 'copied' | 'failed'
 
-function CopyButton({ text, variant }: { text: string; variant: 'primary' | 'quiet' }) {
+/** Copies `text`, and says so for a moment. */
+export function CopyButton({
+  text,
+  variant,
+  label = 'Copy',
+}: {
+  text: string
+  variant: 'primary' | 'quiet'
+  label?: string
+}) {
   const [state, setState] = useState<CopyState>('idle')
   const timer = useRef<number | undefined>(undefined)
 
@@ -238,7 +251,7 @@ function CopyButton({ text, variant }: { text: string; variant: 'primary' | 'qui
         <span {...stylex.props(styles.swap)}>
           <span {...stylex.props(styles.swapItem, state !== 'idle' && styles.swapHidden)}>
             <CopyIcon />
-            Copy
+            {label}
           </span>
           <span {...stylex.props(styles.swapItem, state !== 'copied' && styles.swapHidden)}>
             <CheckIcon />
@@ -267,7 +280,7 @@ export function Button({ onClick, children }: { onClick: () => void; children: R
 /** A shell command to paste, with the button that copies it. */
 export function Command({ children, variant = 'quiet' }: { children: string; variant?: 'primary' | 'quiet' }) {
   return (
-    <div {...stylex.props(styles.command)}>
+    <div {...stylex.props(styles.command, children.includes('\n') && styles.commandTall)}>
       <code {...stylex.props(styles.commandText)}>{children}</code>
       <CopyButton text={children} variant={variant} />
     </div>

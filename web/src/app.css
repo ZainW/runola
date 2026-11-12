@@ -109,6 +109,14 @@
     border-radius: 4px;
   }
 
+  /* An open question's + turns into a ×, the way to close it. */
+  [data-open-mark] {
+    transition: transform 150ms ease-out;
+  }
+  details[open] > summary [data-open-mark] {
+    transform: rotate(45deg);
+  }
+
   /* The app's clay, as in tokens.stylex.ts. Light enough to read through in both themes. */
   ::selection {
     background: oklch(0.577 0.134 41.9 / 0.18);
@@ -117,6 +125,9 @@
   @media (prefers-reduced-motion: reduce) {
     html {
       scroll-behavior: auto;
+    }
+    [data-open-mark] {
+      transition: none;
     }
   }
 

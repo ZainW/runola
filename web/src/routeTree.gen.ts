@@ -10,12 +10,24 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as AssistantsRouteImport } from './routes/assistants'
+import { Route as AssistantsDotmdRouteImport } from './routes/assistants[.]md'
 import { Route as DownloadRouteImport } from './routes/download'
 import { Route as ReleasesSplatRouteImport } from './routes/releases/$'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AssistantsRoute = AssistantsRouteImport.update({
+  id: '/assistants',
+  path: '/assistants',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AssistantsDotmdRoute = AssistantsDotmdRouteImport.update({
+  id: '/assistants.md',
+  path: '/assistants.md',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DownloadRoute = DownloadRouteImport.update({
@@ -31,30 +43,45 @@ const ReleasesSplatRoute = ReleasesSplatRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/assistants': typeof AssistantsRoute
+  '/assistants.md': typeof AssistantsDotmdRoute
   '/download': typeof DownloadRoute
   '/releases/$': typeof ReleasesSplatRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/assistants': typeof AssistantsRoute
+  '/assistants.md': typeof AssistantsDotmdRoute
   '/download': typeof DownloadRoute
   '/releases/$': typeof ReleasesSplatRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/assistants': typeof AssistantsRoute
+  '/assistants.md': typeof AssistantsDotmdRoute
   '/download': typeof DownloadRoute
   '/releases/$': typeof ReleasesSplatRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/download' | '/releases/$'
+  fullPaths:
+    '/' | '/assistants' | '/assistants.md' | '/download' | '/releases/$'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/download' | '/releases/$'
-  id: '__root__' | '/' | '/download' | '/releases/$'
+  to: '/' | '/assistants' | '/assistants.md' | '/download' | '/releases/$'
+  id:
+    | '__root__'
+    | '/'
+    | '/assistants'
+    | '/assistants.md'
+    | '/download'
+    | '/releases/$'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  AssistantsRoute: typeof AssistantsRoute
+  AssistantsDotmdRoute: typeof AssistantsDotmdRoute
   DownloadRoute: typeof DownloadRoute
   ReleasesSplatRoute: typeof ReleasesSplatRoute
 }
@@ -66,6 +93,20 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/assistants': {
+      id: '/assistants'
+      path: '/assistants'
+      fullPath: '/assistants'
+      preLoaderRoute: typeof AssistantsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/assistants.md': {
+      id: '/assistants.md'
+      path: '/assistants.md'
+      fullPath: '/assistants.md'
+      preLoaderRoute: typeof AssistantsDotmdRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/download': {
@@ -87,6 +128,8 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  AssistantsRoute: AssistantsRoute,
+  AssistantsDotmdRoute: AssistantsDotmdRoute,
   DownloadRoute: DownloadRoute,
   ReleasesSplatRoute: ReleasesSplatRoute,
 }
