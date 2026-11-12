@@ -2,7 +2,8 @@
 # Nothing here runs on push or merge.
 #
 #   plan     picks the version and checks there's something to release
-#   build    macOS (Apple silicon) and Linux (x86_64) archives, from the planned commit
+#   build    macOS (Apple silicon, signed and notarized) and Linux (x86_64) archives, from the
+#            planned commit
 #   publish  only once every build passed: bumps the version, tags, and publishes the GitHub
 #            release with a latest.json; scripts/mirror-release.sh then copies it to the website,
 #            which is where scripts/get.sh installs from
@@ -117,9 +118,31 @@ jobs:
         run: |
           scripts/package.sh
           test -f "dist/runola-${{ matrix.key }}.tar.gz"
+      # Developer ID, notarized and stapled, with the same certificate as Mdow. The archive is
+      # packed again afterwards, since stapling writes the ticket into the bundle.
+      - name: Sign and notarize (macOS)
+        if: runner.os == 'macOS'
+        uses: ZainW/macos-sign@v1
+        with:
+          app: dist/Runola.app
+          entitlements: crates/runola/packaging/macos/Runola.entitlements
+          certificate: ${{ secrets.CSC_LINK }}
+          certificate-password: ${{ secrets.CSC_KEY_PASSWORD }}
+          apple-id: ${{ secrets.APPLE_ID }}
+          apple-password: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          team-id: ${{ secrets.APPLE_TEAM_ID }}
       - name: It is the version being released (macOS)
         if: runner.os == 'macOS'
-        run: test "$(dist/Runola.app/Contents/MacOS/Runola --version)" = "runola $VERSION"
+        run: |
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/runola-${{ matrix.key }}.tar.gz" Runola.app
+          test "$(dist/Runola.app/Contents/MacOS/Runola --version)" = "runola $VERSION"
+          # Signed with a Developer ID, notarized, and still so once unpacked from the archive.
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -xzf "dist/runola-${{ matrix.key }}.tar.gz" -C "$RUNNER_TEMP/unpacked"
+          codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$RUNNER_TEMP/unpacked/Runola.app"
+          codesign -d --entitlements - "$RUNNER_TEMP/unpacked/Runola.app" 2>/dev/null | grep -q com.apple.security.device.audio-input
+          xcrun stapler validate "$RUNNER_TEMP/unpacked/Runola.app"
+          spctl --assess --type execute --verbose=2 "$RUNNER_TEMP/unpacked/Runola.app"
       - name: It is the version being released (Linux)
         if: runner.os == 'Linux'
         run: test "$(dist/runola-${{ matrix.key }}/bin/runola --version)" = "runola $VERSION"

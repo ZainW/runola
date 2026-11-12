@@ -60,7 +60,9 @@ else
     done
     iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
-    codesign --force --timestamp=none --sign - "$APP"
+    # Ad hoc, for this Mac. The release signs it again with the Developer ID and notarizes it
+    # (ZainW/macos-sign); the entitlements are the ones that signature will carry.
+    codesign --force --timestamp=none --entitlements crates/runola/packaging/macos/Runola.entitlements --sign - "$APP"
     COPYFILE_DISABLE=1 tar -C dist -czf "$ARCHIVE" Runola.app
 fi
 echo "Built $ARCHIVE ($VERSION)"
