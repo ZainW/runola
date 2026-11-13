@@ -136,6 +136,19 @@ enum Command {
         #[command(flatten)]
         json: Json,
     },
+    /// Write a meeting's notes out as Markdown, text or JSON, with its transcript if asked.
+    Export {
+        #[arg(default_value = "last")]
+        meeting: String,
+        #[arg(long, value_enum, default_value_t = meetings::Format::Md)]
+        format: meetings::Format,
+        /// Include the transcript.
+        #[arg(long)]
+        transcript: bool,
+        /// Write to this file instead of printing.
+        #[arg(short, long)]
+        output: Option<std::path::PathBuf>,
+    },
     /// Do whatever is left: recover a cut-short recording, transcribe, write the notes.
     WriteUp {
         #[arg(default_value = "last")]
@@ -251,6 +264,9 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Search { words, limit, json } => meetings::search(&words.join(" "), limit, json.json),
         Command::Show { meeting, notes, mine, transcript, json } => {
             meetings::show(&meeting, meetings::Part::pick(notes, mine, transcript), json.json)
+        }
+        Command::Export { meeting, format, transcript, output } => {
+            meetings::export(&meeting, format, transcript, output.as_deref())
         }
         Command::WriteUp { meeting, again } => meetings::write_up(&meeting, again),
         Command::RewriteNotes { meeting } => meetings::rewrite_notes(&meeting),

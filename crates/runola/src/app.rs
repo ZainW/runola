@@ -196,6 +196,23 @@ impl Meeting {
         snippet.map(Some)
     }
 
+    /// The meeting as a document to copy or save, with what was said if `transcript`.
+    pub fn export(&self, transcript: bool) -> runola_core::export::Export {
+        let line = |t: &Turn| runola_core::export::Line {
+            at_ms: t.at as u64 * 1000,
+            name: self.voice_name(t.voice),
+            text: t.text.clone(),
+        };
+        runola_core::export::Export {
+            title: self.title.clone(),
+            date: self.date.clone(),
+            minutes: self.minutes as u64,
+            notes: self.markdown.clone(),
+            mine: self.notes.clone(),
+            transcript: transcript.then(|| self.transcript.iter().map(line).collect()),
+        }
+    }
+
     /// The texts [`Meeting::find`] searches, in the order it reports them: your notes, the
     /// finished notes, then each line of the transcript.
     pub fn index(&self) -> Index {
@@ -1295,6 +1312,21 @@ mod tests {
         app.edit_notes();
         app.rewrite_notes("roadmap");
         assert!(app.editing.is_none() && app.open().unwrap().rewriting);
+    }
+
+    #[test]
+    fn a_meeting_exports_with_its_title_date_and_names_as_shown() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        app.accept_guess(2);
+        let m = app.open().unwrap();
+        let notes = m.export(false).markdown();
+        assert!(notes.starts_with(&format!("# {}\n\n{} · 47 min\n\n## Pricing\n", m.title, m.date)), "{notes}");
+        assert!(!notes.contains("## Transcript"));
+        let both = m.export(true).markdown();
+        assert!(both.contains("\n## Transcript\n\n**[00:42] Priya Raman:** Okay"), "{both}");
+        assert!(both.contains("**[13:02] Jonas:** Could the pilot"), "voices as they are named now");
+        assert_eq!(m.export(true).file_name("md"), format!("{}.md", m.title));
     }
 
     #[test]

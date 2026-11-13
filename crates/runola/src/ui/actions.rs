@@ -52,10 +52,54 @@ pub fn toggle_play(s: &mut App, _: &mut Tx) {
     s.toggle_play();
 }
 
+/// Copies the open meeting's notes as Markdown, under its title and date.
 pub fn copy_notes(s: &mut App, tx: &mut Tx) {
-    let Some(markdown) = s.open().map(|m| m.markdown.clone()).filter(|text| !text.trim().is_empty()) else { return };
-    tx.copy(markdown);
+    let Some(m) = s.open().filter(|m| !m.markdown.trim().is_empty()) else { return };
+    tx.copy(m.export(false).markdown());
     s.say("Notes copied");
+}
+
+/// Copies the notes and then the transcript, as one Markdown document.
+pub fn copy_notes_and_transcript(s: &mut App, tx: &mut Tx) {
+    let Some(m) = s.open() else { return };
+    tx.copy(m.export(true).markdown());
+    s.say("Notes and transcript copied");
+}
+
+/// Saves the open meeting's notes and transcript as a Markdown file, where you choose. Without
+/// a save dialog it goes in the meeting's folder, and says so.
+pub fn save_markdown(s: &mut App, tx: &mut Tx) {
+    let Some(m) = s.open() else { return };
+    let export = m.export(true);
+    let (name, folder) = (export.file_name("md"), m.dir.clone());
+    let markdown = export.markdown();
+    let options = rune::FileDialogOptions {
+        title: "Save as Markdown".into(),
+        directory: downloads(),
+        file_name: Some(name.clone()),
+        ..Default::default()
+    }
+    .filter("Markdown", &["md"]);
+    tx.save_file(options, move |s: &mut App, picked, _| {
+        let path = match picked {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(_) => match &folder {
+                Some(folder) => folder.join(&name),
+                None => return s.say("This meeting is made up, so there is nowhere to save it."),
+            },
+        };
+        match std::fs::write(&path, &markdown) {
+            Ok(()) => s.say(format!("Saved to {}", path.display())),
+            Err(e) => s.say(format!("Couldn’t save {}: {e}", path.display())),
+        }
+    });
+}
+
+/// The Downloads folder, where a save dialog starts.
+fn downloads() -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    Some(home.join("Downloads")).filter(|dir| dir.is_dir())
 }
 
 /// Opens the open meeting's finished notes for editing.
@@ -117,14 +161,24 @@ pub fn more(s: &mut App, tx: &mut Tx) {
     let id = m.id.clone();
     let idle = !m.working() && !s.is_recording(&id);
     let kept = m.kept;
+    let (has_notes, has_transcript) = (!m.markdown.trim().is_empty(), !m.transcript.is_empty());
     let menu = PopupMenu::new()
-        .item(PopupItem::new("copy-transcript", "Copy Transcript").enabled(!m.transcript.is_empty()))
+        .item(PopupItem::new("copy-notes", "Copy Notes").enabled(has_notes))
+        .item(PopupItem::new("copy-both", "Copy Notes and Transcript").enabled(has_notes || has_transcript))
+        .item(PopupItem::new("copy-transcript", "Copy Transcript").enabled(has_transcript))
+        .item(PopupItem::new("save", "Save as Markdown…").enabled(has_notes || has_transcript))
+        .item(PopupItem::new("folder", "Show in Folder").enabled(m.dir.is_some()))
+        .separator()
         .item(PopupItem::new("again", "Write Up Again").enabled(idle && m.stage == Stage::Done))
         .separator()
         .item(PopupItem::new("keep", "Keep from Assistants").checked(kept))
         .separator()
         .item(PopupItem::new("trash", "Move to Trash").enabled(idle));
     tx.popup_menu(menu, "more", move |s: &mut App, picked, tx| match picked {
+        Some("copy-notes") => copy_notes(s, tx),
+        Some("copy-both") => copy_notes_and_transcript(s, tx),
+        Some("save") => save_markdown(s, tx),
+        Some("folder") => show_in_folder(s, tx),
         Some("copy-transcript") => {
             if let Some(text) = s.transcript_text() {
                 tx.copy(text);
