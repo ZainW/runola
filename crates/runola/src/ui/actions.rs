@@ -1,9 +1,10 @@
 //! What the window can do, and the keys for it. On Linux, Ctrl stands in for ⌘.
 
 use rune::{Key, KeyEvent, PopupItem, PopupMenu, TextEdit, Tx};
-use runola_core::config::{Config, SttEngine};
+use runola_core::config::{Config, NotesProvider, SttEngine};
+use runola_core::notes::local::Preset;
 
-use crate::app::{App, NotesTab, SettingsDraft, Stage};
+use crate::app::{App, NotesTab, NotesVia, SettingsDraft, Stage};
 
 pub fn toggle_sidebar(s: &mut App, tx: &mut Tx) {
     tx.instant();
@@ -78,6 +79,7 @@ pub fn more(s: &mut App, tx: &mut Tx) {
     let menu = PopupMenu::new()
         .item(PopupItem::new("copy-transcript", "Copy Transcript").enabled(!m.transcript.is_empty()))
         .item(PopupItem::new("again", "Write Up Again").enabled(idle && m.stage == Stage::Done))
+        .item(PopupItem::new("template", "Notes For…").enabled(idle))
         .separator()
         .item(PopupItem::new("keep", "Keep from Assistants").checked(kept))
         .separator()
@@ -90,6 +92,7 @@ pub fn more(s: &mut App, tx: &mut Tx) {
             }
         }
         Some("again") => s.write_up_again(&id),
+        Some("template") => pick_meeting_template(s, tx),
         Some("keep") => s.keep_from_assistants(&id, !kept),
         Some("trash") => s.trash(&id),
         _ => {}
@@ -136,10 +139,14 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         activity: opening.activity,
         autostart: opening.autostart,
         cli: opening.cli,
-        soniox_key: TextEdit::new(config.stt.soniox.api_key),
-        notes_url: TextEdit::new(config.notes.base_url),
-        notes_model: TextEdit::new(config.notes.model),
-        notes_key: TextEdit::new(config.notes.api_key),
+        soniox_key: TextEdit::new(config.stt.soniox.api_key.clone()),
+        notes_url: TextEdit::new(config.notes.base_url.clone()),
+        notes_model: TextEdit::new(config.notes.model.clone()),
+        notes_key: TextEdit::new(config.notes.api_key.clone()),
+        notes: match &s.engine {
+            Some(_) => crate::ui::settings::notes_opening(&config),
+            None => crate::fixtures::notes(),
+        },
         local: config.stt.engine == SttEngine::Local,
         microphone: config.capture.microphone,
         microphones,
@@ -167,6 +174,150 @@ pub fn pick_microphone(s: &mut App, tx: &mut Tx) {
     });
 }
 
+/// The menu id for OpenCode's own default model.
+const OPENCODE_DEFAULT: &str = "runola:opencode-default";
+
+/// Offers who can write the notes, saying which of those on this computer are running.
+pub fn pick_notes_via(s: &mut App, tx: &mut Tx) {
+    let Some(draft) = &s.settings else { return };
+    let notes = &draft.notes;
+    let state = |up: Option<bool>| match up {
+        Some(true) => " (running)",
+        Some(false) => " (not running)",
+        None => "",
+    };
+    let found = notes.found.as_ref();
+    let mut menu = PopupMenu::new().item(
+        PopupItem::new("opencode", format!("OpenCode on this computer{}", state(found.map(|f| f.opencode.is_ok()))))
+            .checked(notes.via == NotesVia::OpenCode),
+    );
+    for preset in Preset::ALL {
+        if preset == Preset::Zen {
+            menu = menu.separator();
+        }
+        let up = preset.is_local().then(|| found.map(|f| f.server(preset).is_some())).flatten();
+        menu = menu.item(
+            PopupItem::new(format!("{preset:?}"), format!("{}{}", preset.name(), state(up)))
+                .checked(notes.via == NotesVia::Endpoint(preset)),
+        );
+    }
+    tx.popup_menu(menu, "notes-via", |s: &mut App, picked, _| {
+        let (Some(picked), Some(draft)) = (picked, &mut s.settings) else { return };
+        draft.notes.picked = true;
+        if picked == "opencode" {
+            draft.notes.via = NotesVia::OpenCode;
+            return;
+        }
+        let Some(preset) = Preset::ALL.into_iter().find(|p| format!("{p:?}") == picked) else { return };
+        draft.notes.via = NotesVia::Endpoint(preset);
+        if preset != Preset::Custom {
+            draft.notes_url = TextEdit::new(preset.base_url());
+        } else if Preset::of(&draft.notes_url.text) != Preset::Custom {
+            draft.notes_url = TextEdit::new("");
+        }
+        // A model server here offers its own models; the first stands in until one is chosen.
+        let server = draft.notes.found.as_ref().and_then(|f| f.server(preset));
+        if let Some(server) = server
+            && server.model(draft.notes_model.text.trim()).is_none()
+            && let Some(first) = server.models.first()
+        {
+            draft.notes_model = TextEdit::new(first.id.clone());
+        } else if matches!(preset, Preset::Zen | Preset::Go) && draft.notes_model.text.trim().is_empty() {
+            draft.notes_model = TextEdit::new(runola_core::notes::DEFAULT_MODEL);
+        }
+    });
+}
+
+/// Offers the models of whoever writes the notes: OpenCode's (its default first), or a model
+/// server's here.
+pub fn pick_notes_model(s: &mut App, tx: &mut Tx) {
+    let Some(draft) = &s.settings else { return };
+    let notes = &draft.notes;
+    let Some(found) = &notes.found else { return };
+    let menu = match notes.via {
+        NotesVia::OpenCode => {
+            let Ok((_, catalog)) = &found.opencode else { return };
+            let default = catalog.default.as_ref().map_or_else(String::new, |m| format!(" ({})", m.name));
+            let mut menu = PopupMenu::new()
+                .item(
+                    PopupItem::new(OPENCODE_DEFAULT, format!("OpenCode’s default{default}"))
+                        .checked(notes.opencode_model.is_empty()),
+                )
+                .separator();
+            for model in &catalog.models {
+                let key = model.key();
+                let checked = key == notes.opencode_model;
+                menu = menu.item(PopupItem::new(key, format!("{} · {}", model.name, model.provider)).checked(checked));
+            }
+            menu
+        }
+        NotesVia::Endpoint(preset) => {
+            let Some(server) = found.server(preset) else { return };
+            let chosen = draft.notes_model.text.trim();
+            PopupMenu::new().items(server.models.iter().map(|m| {
+                let title = match m.context {
+                    Some(context) => format!("{} · {}k context", m.id, context / 1000),
+                    None => m.id.clone(),
+                };
+                PopupItem::new(m.id.clone(), title).checked(m.id == chosen)
+            }))
+        }
+    };
+    tx.popup_menu(menu, "notes-model", |s: &mut App, picked, _| {
+        let (Some(picked), Some(draft)) = (picked, &mut s.settings) else { return };
+        draft.notes.picked = true;
+        match draft.notes.via {
+            NotesVia::OpenCode if picked == OPENCODE_DEFAULT => draft.notes.opencode_model.clear(),
+            NotesVia::OpenCode => draft.notes.opencode_model = picked.to_string(),
+            NotesVia::Endpoint(_) => draft.notes_model = TextEdit::new(picked),
+        }
+    });
+}
+
+/// Offers the kinds of meeting notes can be written for.
+pub fn pick_template(s: &mut App, tx: &mut Tx) {
+    let Some(draft) = &s.settings else { return };
+    let chosen = draft.notes.template.clone();
+    let menu = PopupMenu::new().items(
+        draft.notes.templates.iter().map(|(id, name)| PopupItem::new(id.clone(), name.clone()).checked(*id == chosen)),
+    );
+    tx.popup_menu(menu, "notes-template", |s: &mut App, picked, _| {
+        if let (Some(id), Some(draft)) = (picked, &mut s.settings) {
+            draft.notes.template = id.to_string();
+        }
+    });
+}
+
+/// The menu id for following the kind Settings chooses.
+const SETTINGS_TEMPLATE: &str = "runola:settings-template";
+
+/// Offers the kinds of meeting this one's notes can be written for. Choosing writes them again.
+fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
+    let Some(m) = s.open() else { return };
+    let (id, chosen) = (m.id.clone(), m.template.clone());
+    let dir = runola_core::notes::templates::dir();
+    let all = runola_core::notes::templates::all(dir.as_deref());
+    let default = match &s.engine {
+        Some(_) => Config::load_file().map(|c| c.notes.template).unwrap_or_default(),
+        None => runola_core::notes::templates::GENERAL.to_string(),
+    };
+    let default_name = all.iter().find(|t| t.id == default).map_or("General", |t| t.name.as_str());
+    let mut menu = PopupMenu::new()
+        .item(PopupItem::new(SETTINGS_TEMPLATE, format!("As in Settings ({default_name})")).checked(chosen.is_none()))
+        .separator();
+    for t in &all {
+        menu =
+            menu.item(PopupItem::new(t.id.clone(), t.name.clone()).checked(chosen.as_deref() == Some(t.id.as_str())));
+    }
+    tx.popup_menu(menu, "more", move |s: &mut App, picked, _| {
+        let Some(picked) = picked else { return };
+        let template = (picked != SETTINGS_TEMPLATE).then(|| picked.to_string());
+        if template != chosen {
+            s.set_template(&id, template);
+        }
+    });
+}
+
 /// Saves the settings and closes the sheet. If saving fails the sheet stays, saying why.
 pub fn close_settings(s: &mut App, _: &mut Tx) {
     let Some(draft) = &mut s.settings else { return };
@@ -178,6 +329,16 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
         config.notes.base_url = draft.notes_url.text.trim().to_string();
         config.notes.model = draft.notes_model.text.trim().to_string();
         config.notes.api_key = draft.notes_key.text.trim().to_string();
+        let notes = &draft.notes;
+        // Left unset, who writes keeps following what runs here.
+        if !(notes.auto && !notes.picked) {
+            config.notes.provider = Some(match notes.via {
+                NotesVia::OpenCode => NotesProvider::Opencode,
+                NotesVia::Endpoint(_) => NotesProvider::Endpoint,
+            });
+        }
+        config.notes.opencode_model = notes.opencode_model.clone();
+        config.notes.template = notes.template.clone();
         if let Err(e) = config.save() {
             draft.problem = Some(format!("Couldn’t save: {e:#}"));
             return;

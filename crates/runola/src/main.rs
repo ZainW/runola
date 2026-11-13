@@ -70,6 +70,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_at(*until);
     }
     changed |= s.refilter();
+    changed |= ui::settings::poll(s, tx);
     // The tray shows whether a recording is on.
     #[cfg(target_os = "linux")]
     if s.tray_recording != s.live.is_some() {
@@ -324,6 +325,42 @@ fn scene_settings_command_line(s: &mut App) {
     s.settings.as_mut().expect("the scene opened settings").page = app::Page::CommandLine;
 }
 
+/// The Notes page with OpenCode running here, writing with its default model.
+fn scene_settings_notes(s: &mut App) {
+    scene_settings(s);
+    s.settings.as_mut().expect("the scene opened settings").page = app::Page::Notes;
+}
+
+/// LM Studio here, with a model loaded at too short a context for a long meeting.
+fn scene_settings_notes_local(s: &mut App) {
+    scene_settings_notes(s);
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    draft.notes.via = app::NotesVia::Endpoint(runola_core::notes::local::Preset::LmStudio);
+    draft.notes_url = TextEdit::new(runola_core::notes::local::Preset::LmStudio.base_url());
+    draft.notes_model = TextEdit::new("qwen3-8b");
+    draft.notes.template = "standup".into();
+}
+
+/// OpenCode chosen, but not running, on a computer with no keyring.
+fn scene_settings_notes_missing(s: &mut App) {
+    scene_settings_notes(s);
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    if let Some(found) = &mut draft.notes.found {
+        found.opencode = Err("OpenCode isn't running on this computer".into());
+    }
+    draft.notes.opencode_model = "opencode-go/glm-5.3-flash".into();
+}
+
+/// Another endpoint, on this computer, with no key; no keyring here.
+fn scene_settings_notes_custom(s: &mut App) {
+    scene_settings_notes(s);
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    draft.notes.via = app::NotesVia::Endpoint(runola_core::notes::local::Preset::Custom);
+    draft.notes_url = TextEdit::new("http://localhost:8080/v1");
+    draft.notes_model = TextEdit::new("llama-4-scout");
+    draft.notes.no_keyring = true;
+}
+
 fn scene_offer(s: &mut App) {
     scene_after(s);
     s.offer = Some("Firefox".into());
@@ -345,6 +382,7 @@ fn scene_settings(s: &mut App) {
         notes_url: TextEdit::new(runola_core::notes::ZEN_BASE_URL),
         notes_model: TextEdit::new(runola_core::notes::DEFAULT_MODEL),
         notes_key: TextEdit::new(""),
+        notes: fixtures::notes(),
         local: false,
         microphone: Some("airpods".into()),
         microphones: fixtures::microphones(),
@@ -378,6 +416,10 @@ const SCENES: &[Scene] = &[
     ("offer", scene_offer),
     ("settings", scene_settings),
     ("settings-local", scene_settings_local),
+    ("settings-notes", scene_settings_notes),
+    ("settings-notes-local", scene_settings_notes_local),
+    ("settings-notes-missing", scene_settings_notes_missing),
+    ("settings-notes-custom", scene_settings_notes_custom),
     ("downloading", scene_downloading),
 ];
 

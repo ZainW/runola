@@ -89,6 +89,9 @@ pub struct Meta {
     /// Why the last write-up failed, until one gets through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Failure>,
+    /// The kind of meeting the notes are written for, when it isn't the one Settings chooses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 /// A write-up that failed.
@@ -136,6 +139,7 @@ impl Library {
                 keep_from_assistants: false,
                 problems: Vec::new(),
                 failed: None,
+                template: None,
             },
         };
         meeting.save()?;
@@ -503,6 +507,11 @@ impl Meeting {
 
     pub fn set_keep_from_assistants(&mut self, keep: bool) -> Result<()> {
         self.modify(|meta| meta.keep_from_assistants = keep)
+    }
+
+    /// The notes template for this meeting; `None` follows Settings.
+    pub fn set_template(&mut self, template: Option<&str>) -> Result<()> {
+        self.modify(|meta| meta.template = template.map(str::to_owned))
     }
 
     /// Throws away the transcript and the finished notes, leaving the recording and your own

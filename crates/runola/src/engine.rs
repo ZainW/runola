@@ -391,6 +391,11 @@ impl Engine {
         self.find(id)?.set_keep_from_assistants(keep)
     }
 
+    /// The kind of meeting its notes are written for; `None` follows Settings.
+    pub fn set_template(&self, id: &str, template: Option<&str>) -> Result<()> {
+        self.find(id)?.set_template(template)
+    }
+
     /// Throws away a meeting's transcript and finished notes, so it can be written up again.
     pub fn forget_write_up(&self, id: &str) -> Result<()> {
         let mut on_disk = self.find(id)?;
@@ -529,6 +534,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         dir: Some(m.dir().to_path_buf()),
         loaded: false,
         kept: m.meta.keep_from_assistants,
+        template: m.meta.template.clone(),
     }
 }
 

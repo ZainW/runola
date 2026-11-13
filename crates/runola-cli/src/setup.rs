@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use runola_core::config::{Config, SttEngine};
+use runola_core::config::{Config, NotesProvider, SttEngine};
+use runola_core::keys::{self, Secret, Source};
+use runola_core::notes::local::{self, Preset};
+use runola_core::notes::{self, Found, templates};
 
 use crate::term::{self, tilde};
 use crate::{clients, system};
@@ -23,6 +26,25 @@ pub struct SetupArgs {
     /// Where meetings go.
     #[arg(long)]
     library: Option<PathBuf>,
+    /// Who writes the notes: `opencode` (the one running here), `lm-studio`, `ollama`, `zen` or `go`.
+    #[arg(long, value_enum)]
+    notes: Option<NotesVia>,
+    /// The notes model. For OpenCode, `provider/model`; empty for its default.
+    #[arg(long)]
+    notes_model: Option<String>,
+    /// The kind of meeting notes are written for: general, one-on-one, standup, interview,
+    /// customer-call, lecture, or one of yours in ~/.config/runola/templates.
+    #[arg(long)]
+    template: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NotesVia {
+    Opencode,
+    LmStudio,
+    Ollama,
+    Zen,
+    Go,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -71,12 +93,15 @@ pub enum CliCommand {
 
 // MARK: Keys
 
+fn secret(which: Key) -> Secret {
+    match which {
+        Key::Soniox => Secret::Soniox,
+        Key::Notes => Secret::Notes,
+    }
+}
+
 fn env_key(which: Key) -> Option<&'static str> {
-    let names: &[&'static str] = match which {
-        Key::Soniox => &["SONIOX_API_KEY"],
-        Key::Notes => &["RUNOLA_NOTES_API_KEY", "OPENCODE_API_KEY"],
-    };
-    names.iter().copied().find(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
+    secret(which).from_env()
 }
 
 fn key_name(which: Key) -> &'static str {
@@ -84,6 +109,16 @@ fn key_name(which: Key) -> &'static str {
         Key::Soniox => "Soniox API key",
         Key::Notes => "notes API key",
     }
+}
+
+/// Where a saved key is, in words.
+fn saved_where(which: Key) -> Result<String> {
+    let path = Config::path()?;
+    Ok(match keys::stored(secret(which), &path, keys::system()) {
+        Source::Keyring => "in the system keyring".to_string(),
+        Source::File => format!("in {} (this computer has no keyring; only you can read the file)", tilde(&path)),
+        Source::Env(_) | Source::None => "nowhere".to_string(),
+    })
 }
 
 pub fn keys(command: KeysCommand) -> Result<()> {
@@ -94,7 +129,7 @@ pub fn keys(command: KeysCommand) -> Result<()> {
                 bail!("no key given; nothing was changed");
             }
             save_key(which, &key)?;
-            println!("Saved the {} in {} (readable only by you).", key_name(which), tilde(&Config::path()?));
+            println!("Saved the {} {}.", key_name(which), saved_where(which)?);
             if let Some(name) = env_key(which) {
                 println!("{name} is set in the environment, and wins over the saved key.");
             }
@@ -112,16 +147,13 @@ pub fn keys(command: KeysCommand) -> Result<()> {
             Ok(())
         }
         KeysCommand::Status => {
-            let file = Config::load_file()?;
+            let path = Config::path()?;
             for which in [Key::Soniox, Key::Notes] {
-                let saved = match which {
-                    Key::Soniox => !file.stt.soniox.api_key.is_empty(),
-                    Key::Notes => !file.notes.api_key.is_empty(),
-                };
-                let source = match (env_key(which), saved) {
-                    (Some(name), _) => format!("from {name}"),
-                    (None, true) => "saved in the settings".to_string(),
-                    (None, false) => "not set".to_string(),
+                let source = match keys::source(secret(which), &path, keys::system()) {
+                    Source::Env(name) => format!("from {name}"),
+                    Source::Keyring => "saved in the system keyring".to_string(),
+                    Source::File => "saved in the settings file (this computer has no keyring)".to_string(),
+                    Source::None => "not set".to_string(),
                 };
                 println!("{:<16} {source}", key_name(which));
             }
@@ -192,42 +224,157 @@ fn check_key(which: Key, config: &Config) -> Check {
                 Err(e) => Check::Note(format!("couldn't reach Soniox to check the key: {e:#}")),
             }
         }
-        Key::Notes => {
-            let notes = &config.notes;
-            if notes.api_key.is_empty() && notes.base_url.starts_with("https://opencode.ai") {
-                return Check::Bad("the notes model has no API key".into(), "runola keys set notes".into());
+        Key::Notes => check_endpoint(config),
+    }
+}
+
+/// An endpoint's address as people say it: `localhost:1234`, `opencode.ai`.
+fn host(base_url: &str) -> String {
+    let rest = base_url.split_once("://").map_or(base_url, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    host.rsplit_once('@').map_or(host, |(_, host)| host).to_string()
+}
+
+/// What an endpoint is called: a preset's name, else its host.
+fn endpoint_name(base_url: &str) -> String {
+    match Preset::of(base_url) {
+        Preset::Custom => host(base_url),
+        preset => preset.name().to_string(),
+    }
+}
+
+/// Asks an OpenAI-compatible endpoint whether it offers the model, with a call that costs nothing.
+fn check_endpoint(config: &Config) -> Check {
+    let notes = &config.notes;
+    let name = endpoint_name(&notes.base_url);
+    let here = local::is_loopback(&notes.base_url);
+    if notes.api_key.is_empty() && !here {
+        return Check::Bad(format!("{name} needs an API key for notes"), "runola keys set notes".into());
+    }
+    match get(&format!("{}/models", notes.base_url.trim_end_matches('/')), &notes.api_key) {
+        Ok((200, body)) => {
+            let listed = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| {
+                v["data"].as_array().map(|models| models.iter().any(|m| m["id"].as_str() == Some(notes.model.as_str())))
+            });
+            match listed {
+                Some(true) if here => {
+                    Check::Good(format!("Notes: {name} at {}, model {}", host(&notes.base_url), notes.model))
+                }
+                Some(true) => Check::Good(format!(
+                    "Notes: {name}, model {}; the key is checked on the first write-up",
+                    notes.model
+                )),
+                Some(false) => Check::Bad(
+                    format!("{} isn't offered at {}", notes.model, notes.base_url),
+                    "choose another model with `runola setup`, or `model = …` under [notes] in the settings file"
+                        .into(),
+                ),
+                None => Check::Note(format!("{} answers; the key is checked on the first write-up", notes.base_url)),
             }
-            match get(&format!("{}/models", notes.base_url.trim_end_matches('/')), &notes.api_key) {
-                Ok((200, body)) => {
-                    let listed = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| {
-                        v["data"]
-                            .as_array()
-                            .map(|models| models.iter().any(|m| m["id"].as_str() == Some(notes.model.as_str())))
-                    });
-                    match listed {
-                        Some(true) => Check::Good(format!(
-                            "{} is offered at {}; the key is checked on the first write-up",
-                            notes.model, notes.base_url
-                        )),
-                        Some(false) => Check::Bad(
-                            format!("{} isn't offered at {}", notes.model, notes.base_url),
-                            "change the model in Settings, or `model = …` under [notes] in the settings file".into(),
-                        ),
-                        None => {
-                            Check::Note(format!("{} answers; the key is checked on the first write-up", notes.base_url))
+        }
+        Ok((401 | 403, _)) if notes.api_key.is_empty() => {
+            Check::Bad(format!("{name} wants an API key"), "runola keys set notes".into())
+        }
+        Ok((401 | 403, _)) => Check::Bad(format!("{name} rejected the notes key"), "runola keys set notes".into()),
+        Ok((code, _)) => Check::Note(format!("{name} answered HTTP {code}; the key is checked on the first write-up")),
+        Err(e) => Check::Bad(
+            format!("couldn't reach {name}: {e:#}"),
+            "is it running? Or choose another with `runola setup`".into(),
+        ),
+    }
+}
+
+/// How notes will be written, and what stops them.
+fn check_notes(config: &Config, found: &Found) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let chosen = config.notes.provider.is_some();
+    match config.notes_provider() {
+        NotesProvider::Opencode => match &found.opencode {
+            Err(why) => checks.push(Check::Bad(
+                capitalised(why),
+                "open OpenCode, or choose another way to write notes with `runola setup`".into(),
+            )),
+            Ok((version, catalog)) => {
+                let model = config.notes.opencode_model.trim();
+                checks.push(if model.is_empty() {
+                    let default = catalog.default.as_ref().map(|m| format!(" ({})", m.key())).unwrap_or_default();
+                    Check::Good(format!(
+                        "Notes: OpenCode on this computer (version {version}), its default model{default}"
+                    ))
+                } else if catalog.find(model).is_some() {
+                    Check::Good(format!("Notes: OpenCode on this computer (version {version}), model {model}"))
+                } else {
+                    Check::Bad(format!("OpenCode has no model {model}"), "choose one with `runola setup`".into())
+                });
+                if !chosen {
+                    checks.push(Check::Note(
+                        "OpenCode writes the notes because it is running and nothing else is set up".into(),
+                    ));
+                }
+            }
+        },
+        NotesProvider::Endpoint => {
+            let preset = Preset::of(&config.notes.base_url);
+            let model = &config.notes.model;
+            match (preset.is_local(), found.server(preset)) {
+                (true, None) => {
+                    let start = match preset {
+                        Preset::LmStudio => "start its server (`lms server start`, or Developer → Start server)",
+                        _ => "start it (`ollama serve`)",
+                    };
+                    checks.push(Check::Bad(
+                        format!("{} isn't running at {}", preset.name(), host(preset.base_url())),
+                        format!("{start}, or choose another way with `runola setup`"),
+                    ));
+                }
+                (true, Some(server)) => match server.model(model) {
+                    None => checks.push(Check::Bad(
+                        format!("{} has no model {model}", preset.name()),
+                        match server.models.first() {
+                            Some(first) => {
+                                format!("choose one of its models with `runola setup`, such as {}", first.id)
+                            }
+                            None => format!("download a model in {}, then `runola setup`", preset.name()),
+                        },
+                    )),
+                    Some(found) => {
+                        checks.push(Check::Good(format!(
+                            "Notes: {} at {}, model {model}",
+                            preset.name(),
+                            host(&server.base_url)
+                        )));
+                        if let Some(minutes) = found.context.and_then(local::too_small) {
+                            checks.push(Check::Note(format!(
+                                "{model} reads about {minutes} minutes of talk at once; longer meetings are written in parts, which loses detail. Give it a longer context in {}.",
+                                preset.name()
+                            )));
                         }
                     }
+                },
+                (false, _) => {
+                    checks.push(check_endpoint(config));
+                    if config.notes_unconfigured() {
+                        checks.push(Check::Note(
+                            "or write notes on this computer: open OpenCode, LM Studio or Ollama, then `runola setup`"
+                                .into(),
+                        ));
+                    }
                 }
-                Ok((401 | 403, _)) => {
-                    Check::Bad("the notes provider rejected the key".into(), "runola keys set notes".into())
-                }
-                Ok((code, _)) => Check::Note(format!(
-                    "the notes provider answered HTTP {code}; the key is checked on the first write-up"
-                )),
-                Err(e) => Check::Note(format!("couldn't reach the notes provider: {e:#}")),
             }
         }
     }
+    let template = &config.notes.template;
+    checks.push(match templates::find(template, templates::dir().as_deref()) {
+        Some(t) if t.id == templates::GENERAL => {
+            Check::Good("notes are written for any kind of meeting (General)".into())
+        }
+        Some(t) => Check::Good(format!("notes are written for: {}", t.name)),
+        None => Check::Bad(
+            format!("there is no notes template \"{template}\", so notes are written as General"),
+            "choose one with `runola setup --template …`".into(),
+        ),
+    });
+    checks
 }
 
 pub fn doctor() -> Result<()> {
@@ -242,6 +389,12 @@ pub fn doctor() -> Result<()> {
             return Ok(());
         }
     };
+    if let Err(why) = keys::available(keys::system()) {
+        report(&Check::Note(format!(
+            "no system keyring ({}), so API keys are kept in the settings file, which only you can read",
+            why.0
+        )));
+    }
     let library = config.library_dir()?;
     let writable = runola_core::store::Library::open(&library)
         .and_then(|_| tempfile::NamedTempFile::new_in(&library).map_err(Into::into))
@@ -298,7 +451,9 @@ pub fn doctor() -> Result<()> {
     }
 
     println!("Notes");
-    report(&check_key(Key::Notes, &config));
+    for check in check_notes(&config, &notes::discover()) {
+        report(&check);
+    }
 
     println!("Runola");
     match crate::service::status() {
@@ -360,6 +515,40 @@ pub fn setup(args: SetupArgs) -> Result<()> {
                 Engine::Soniox => SttEngine::Soniox,
             };
         }
+        if let Some(via) = args.notes {
+            let model = args.notes_model.clone();
+            match via {
+                NotesVia::Opencode => {
+                    config.notes.provider = Some(NotesProvider::Opencode);
+                    config.notes.opencode_model = model.unwrap_or_default();
+                }
+                via => {
+                    let preset = match via {
+                        NotesVia::LmStudio => Preset::LmStudio,
+                        NotesVia::Ollama => Preset::Ollama,
+                        NotesVia::Zen => Preset::Zen,
+                        _ => Preset::Go,
+                    };
+                    config.notes.provider = Some(NotesProvider::Endpoint);
+                    config.notes.base_url = preset.base_url().to_string();
+                    if let Some(model) = model {
+                        config.notes.model = model;
+                    } else if let Some(first) = local::probe(preset).and_then(|s| s.models.into_iter().next()) {
+                        config.notes.model = first.id;
+                    }
+                }
+            }
+        } else if let Some(model) = args.notes_model {
+            match config.notes_provider() {
+                NotesProvider::Opencode => config.notes.opencode_model = model,
+                NotesProvider::Endpoint => config.notes.model = model,
+            }
+        }
+        if let Some(template) = args.template {
+            config.notes.template = templates::find(&template, templates::dir().as_deref())
+                .with_context(|| format!("there is no notes template \"{template}\""))?
+                .id;
+        }
         config.save()?;
         println!("Saved {}.", tilde(&Config::path()?));
         return doctor();
@@ -416,11 +605,30 @@ pub fn setup(args: SetupArgs) -> Result<()> {
 
     println!("\n4  Notes");
     println!("   Notes are written by a model you choose, from text only: your notes and the transcript.");
-    println!("   Any OpenAI-compatible endpoint works, one on this machine included.");
-    config.notes.base_url = term::ask("   Endpoint", &config.notes.base_url)?;
-    config.notes.model = term::ask("   Model", &config.notes.model)?;
+    eprintln!("   Looking for OpenCode, LM Studio and Ollama…");
+    let found = notes::discover();
+    choose_notes(&mut config, &found, args.notes)?;
     config.save()?;
-    ask_key(Key::Notes, &mut config)?;
+    let all = templates::all(templates::dir().as_deref());
+    let shown: Vec<(&str, &str)> = all.iter().map(|t| (t.name.as_str(), if t.custom { "yours" } else { "" })).collect();
+    let current = all.iter().position(|t| t.id == config.notes.template).unwrap_or(0);
+    let default = args
+        .template
+        .as_deref()
+        .and_then(|wanted| {
+            all.iter().position(|t| t.id.eq_ignore_ascii_case(wanted) || t.name.eq_ignore_ascii_case(wanted))
+        })
+        .unwrap_or(current);
+    let picked =
+        term::choose("   What kind of meetings are they, mostly? (Each meeting can choose its own.)", &shown, default)?;
+    config.notes.template = all[picked].id.clone();
+    config.save()?;
+    if let Some(dir) = templates::dir() {
+        println!("   Add your own kinds as Markdown files in {}.", tilde(&dir));
+    }
+    for check in check_notes(&Config::load()?, &found) {
+        report(&check);
+    }
 
     println!("\n5  Assistants (optional)");
     let found: Vec<&str> = clients::Client::ALL.into_iter().filter(|c| c.installed()).map(|c| c.name()).collect();
@@ -461,6 +669,98 @@ pub fn setup(args: SetupArgs) -> Result<()> {
     println!("  runola record \"Weekly sync\"   record, Ctrl-C to stop; the notes follow");
     println!("  runola show                   read the latest meeting");
     println!("  runola doctor                 check everything again");
+    Ok(())
+}
+
+/// Asks who writes the notes, and with which model.
+fn choose_notes(config: &mut Config, found: &Found, wanted: Option<NotesVia>) -> Result<()> {
+    let running = |preset: Preset| match found.server(preset) {
+        Some(server) => format!("running here with {} models; nothing leaves this computer", server.models.len()),
+        None => format!("not running now (it would be at {})", host(preset.base_url())),
+    };
+    let opencode = match &found.opencode {
+        Ok((_, catalog)) => {
+            format!("running here with {} models, through the providers it is signed in to", catalog.models.len())
+        }
+        Err(why) => format!("{why}; open it first"),
+    };
+    let options: Vec<(String, String)> = vec![
+        ("OpenCode on this computer".into(), opencode),
+        ("LM Studio".into(), running(Preset::LmStudio)),
+        ("Ollama".into(), running(Preset::Ollama)),
+        ("OpenCode Zen".into(), "pay as you go; needs a key".into()),
+        ("OpenCode Go".into(), "the subscription; needs a key".into()),
+        ("Another endpoint".into(), "any OpenAI-compatible URL".into()),
+    ];
+    let shown: Vec<(&str, &str)> = options.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let current = match config.notes_provider() {
+        NotesProvider::Opencode => 0,
+        NotesProvider::Endpoint => match Preset::of(&config.notes.base_url) {
+            Preset::LmStudio => 1,
+            Preset::Ollama => 2,
+            Preset::Zen => 3,
+            Preset::Go => 4,
+            Preset::Custom => 5,
+        },
+    };
+    let default = match wanted {
+        Some(NotesVia::Opencode) => 0,
+        Some(NotesVia::LmStudio) => 1,
+        Some(NotesVia::Ollama) => 2,
+        Some(NotesVia::Zen) => 3,
+        Some(NotesVia::Go) => 4,
+        None => current,
+    };
+    let picked = term::choose("   Who should write them?", &shown, default)?;
+    if picked == 0 {
+        config.notes.provider = Some(NotesProvider::Opencode);
+        let Ok((_, catalog)) = &found.opencode else {
+            config.notes.opencode_model =
+                term::ask("   Model, as provider/model (empty for OpenCode's default)", &config.notes.opencode_model)?;
+            return Ok(());
+        };
+        let default_name = catalog.default.as_ref().map_or_else(String::new, |m| m.key());
+        let mut models: Vec<(String, String)> = vec![("OpenCode's default".into(), default_name)];
+        models.extend(catalog.models.iter().map(|m| (m.key(), m.name.clone())));
+        let shown: Vec<(&str, &str)> = models.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let current = models.iter().position(|(key, _)| *key == config.notes.opencode_model).unwrap_or(0);
+        let picked = term::choose("   Which model?", &shown, current)?;
+        config.notes.opencode_model = if picked == 0 { String::new() } else { models[picked].0.clone() };
+        return Ok(());
+    }
+    config.notes.provider = Some(NotesProvider::Endpoint);
+    let preset = [Preset::LmStudio, Preset::Ollama, Preset::Zen, Preset::Go, Preset::Custom][picked - 1];
+    if preset == Preset::Custom {
+        config.notes.base_url = term::ask("   Endpoint", &config.notes.base_url)?;
+    } else {
+        config.notes.base_url = preset.base_url().to_string();
+    }
+    match found.server(preset).filter(|server| !server.models.is_empty()) {
+        Some(server) => {
+            let shown: Vec<(&str, &str)> = server.models.iter().map(|m| (m.id.as_str(), "")).collect();
+            let current = server.models.iter().position(|m| m.id == config.notes.model).unwrap_or(0);
+            let model = &server.models[term::choose("   Which model?", &shown, current)?];
+            config.notes.model = model.id.clone();
+            if let Some(minutes) = model.context.and_then(local::too_small) {
+                println!(
+                    "   {} reads about {minutes} minutes of talk at once. Longer meetings are written in parts,\n   which loses detail: give it a longer context in {} for better notes.",
+                    model.id,
+                    preset.name()
+                );
+            }
+        }
+        None => {
+            let current = match preset {
+                Preset::Zen | Preset::Go if config.notes.model.is_empty() => notes::DEFAULT_MODEL.to_string(),
+                _ => config.notes.model.clone(),
+            };
+            config.notes.model = term::ask("   Model", &current)?;
+        }
+    }
+    if !local::is_loopback(&config.notes.base_url) {
+        config.save()?;
+        ask_key(Key::Notes, config)?;
+    }
     Ok(())
 }
 

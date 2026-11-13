@@ -53,6 +53,7 @@ pactl unload-module "$mic_module"
 mic_module=""
 wait "$recording"
 
+RUNOLA_KEYRING=off \
 XDG_CONFIG_HOME="$work/runola-real-test-config" \
 XDG_DATA_HOME="$work/runola-real-test-data" \
 RUNOLA_LIBRARY="$work/library" \

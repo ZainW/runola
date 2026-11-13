@@ -928,10 +928,27 @@ fn needs(tool: &str) -> Option<Option<Access>> {
 
 /// What the settings send where, for the tools that write up.
 fn engine(config: &Config) -> Value {
-    let local_notes = ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| config.notes.base_url.contains(host));
+    let local_notes = runola_core::notes::local::is_loopback(&config.notes.base_url);
+    // Asking whether OpenCode runs would reach out over loopback; an unset provider is described as it resolves.
+    let opencode =
+        config.notes.provider == Some(runola_core::config::NotesProvider::Opencode) || config.notes_unconfigured();
+    let notes_written_by = if opencode {
+        let model = match config.notes.opencode_model.trim() {
+            "" => "its default model",
+            model => model,
+        };
+        format!("the OpenCode running on this computer, with {model} (text is sent to that model's provider)")
+    } else {
+        format!(
+            "{} at {}{}",
+            config.notes.model,
+            host(&config.notes.base_url),
+            if local_notes { " (on this computer)" } else { " (text is sent there)" }
+        )
+    };
     json!({
         "transcribes_with": match config.stt.engine { SttEngine::Local => "this computer", SttEngine::Soniox => "Soniox (audio is uploaded, then deleted)" },
-        "notes_written_by": format!("{} at {}{}", config.notes.model, host(&config.notes.base_url), if local_notes { " (on this computer)" } else { " (text is sent there)" }),
+        "notes_written_by": notes_written_by,
     })
 }
 
