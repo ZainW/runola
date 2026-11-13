@@ -82,7 +82,9 @@ impl Local {
         // The whole track goes to the speaker model in one run, which is how it keeps track of
         // who is who: it works through the audio a chunk at a time itself, carrying the voices
         // it has heard so far. Cutting the track up here would number the voices afresh in
-        // every piece. What it costs is the track at 16 kHz, 230 MB an hour, held meanwhile.
+        // every piece. Memory grows with the track: measured with `a_long_track`, the whole
+        // track peaks at 1.8 GB for an hour without this step, 2.3 GB with it, and 3.5 GB
+        // for two hours, so a five-hour call wants about 7 GB.
         let turns = if diarize {
             let mut session = self
                 .model(|l| &mut l.diarizer, &self.diarizer)
@@ -432,6 +434,29 @@ mod tests {
         );
         let close = whole.iter().zip(&streamed).take(whole.len() - 20).all(|(a, b)| (a - b).abs() < 1e-6);
         assert!(close, "the same audio");
+    }
+
+    /// How long, and how much memory, a long track takes. Measured with
+    /// `RUNOLA_LONG_TRACK=<an hour of speech> /usr/bin/time -v cargo test --release …`.
+    #[test]
+    #[ignore = "needs the models and a long recording"]
+    fn a_long_track() {
+        let models = PathBuf::from(std::env::var("RUNOLA_MODELS").expect("RUNOLA_MODELS points at the models"));
+        let track = PathBuf::from(std::env::var("RUNOLA_LONG_TRACK").expect("RUNOLA_LONG_TRACK is a long recording"));
+        let diarize = std::env::var_os("RUNOLA_NO_DIARIZE").is_none();
+        let engine = Local::new(models::ensure(&models, &mut |_, _| {}).unwrap());
+        let started = std::time::Instant::now();
+        let heard = engine.transcribe_track(&track, diarize).unwrap();
+        let mut speakers: Vec<&str> = heard.iter().map(|u| u.speaker.as_str()).collect();
+        speakers.sort();
+        speakers.dedup();
+        println!(
+            "{} utterances, {} speakers, the last at {} s, in {:.0} s",
+            heard.len(),
+            speakers.len(),
+            heard.last().map_or(0, |u| u.end_ms / 1000),
+            started.elapsed().as_secs_f32()
+        );
     }
 
     #[test]

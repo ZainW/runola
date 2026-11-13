@@ -34,7 +34,8 @@ const LONGEST_WAIT: Duration = Duration::from_secs(120);
 
 enum Check {
     Answered(Status),
-    Unreachable(anyhow::Error),
+    /// No answer, and how long Soniox asked to be left alone, if it did.
+    Unreachable(anyhow::Error, Option<Duration>),
 }
 /// A transcript runs to megabytes of tokens for a long meeting.
 const MAX_TRANSCRIPT_BYTES: u64 = 256 * 1024 * 1024;
@@ -225,13 +226,13 @@ impl Soniox {
                 Check::Answered(status) => status,
                 // The transcription carries on at Soniox whether or not it can be reached, and
                 // giving up deletes it, so a check that fails in passing is made again.
-                Check::Unreachable(why) if failed < CHECKS_TO_REPEAT => {
+                Check::Unreachable(why, asked) if failed < CHECKS_TO_REPEAT => {
                     failed += 1;
                     log::warn!("{why:#}; checking again");
-                    sleep(backoff(self.first_wait * 2, failed));
+                    sleep(asked.unwrap_or_else(|| backoff(self.first_wait * 2, failed)));
                     continue;
                 }
-                Check::Unreachable(why) => return Err(why.context(Unreachable)),
+                Check::Unreachable(why, _) => return Err(why.context(Unreachable)),
             };
             failed = 0;
             match status.status.as_str() {
@@ -254,14 +255,11 @@ impl Soniox {
         let request = self.agent.get(self.url(&format!("transcriptions/{id}"))).header("Authorization", self.auth());
         let response = match request.call() {
             Ok(response) => response,
-            Err(e) => return Ok(Check::Unreachable(anyhow::Error::new(e).context(doing))),
+            Err(e) => return Ok(Check::Unreachable(anyhow::Error::new(e).context(doing), None)),
         };
         let status = response.status();
         if worth_repeating(Some(status.as_u16())) {
-            if let Some(wait) = retry_after(&response) {
-                sleep(wait);
-            }
-            return Ok(Check::Unreachable(anyhow::anyhow!("{doing}: HTTP {status}")));
+            return Ok(Check::Unreachable(anyhow::anyhow!("{doing}: HTTP {status}"), retry_after(&response)));
         }
         Ok(Check::Answered(read_json(response, doing)?))
     }
