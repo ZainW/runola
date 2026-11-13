@@ -145,7 +145,7 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
 fn list(s: &App, p: &Pal) -> El {
     let meetings = s.visible();
     if meetings.is_empty() {
-        let line = if s.filter.text.trim().is_empty() {
+        let line = if s.meetings.is_empty() || s.filter.text.trim().is_empty() {
             "No meetings yet. Start one, or join a call and Runola will offer to record it.".to_string()
         } else {
             format!("Nothing matches “{}”", s.filter.text.trim())
@@ -256,7 +256,7 @@ fn library_row(s: &App, p: &Pal, m: &Meeting) -> El {
         meta = meta.child(icon(&I::WARNING, 11.0).color(p.amber).help(why));
     }
     let mut body = col().gap(4.0).grow(1.0).shrink().min_w(0.0).child(title_row).child(meta);
-    if let Some(Some(found)) = s.hits.get(&m.id).filter(|_| !s.filter.text.trim().is_empty()) {
+    if let Some(Some(found)) = s.hits.get(&m.id) {
         // Why this meeting matched, with the match itself in full ink.
         let spans = vec![Span::new(found.hit.0, found.hit.1).color(p.text).weight(MEDIUM)];
         body = body

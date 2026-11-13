@@ -63,7 +63,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     } else if let Some((_, until)) = &s.toast {
         tx.wake_at(*until);
     }
-    changed |= s.refilter();
+    match s.search_due(clock) {
+        Ok(()) => changed |= s.refilter(),
+        Err(at) => tx.wake_at(at),
+    }
     // The tray shows whether a recording is on.
     #[cfg(target_os = "linux")]
     if s.tray_recording != s.live.is_some() {
