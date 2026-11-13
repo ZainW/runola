@@ -89,17 +89,23 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
 fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let Some(engine) = &mut s.engine else { return false };
+    // Meters, the clock and the playhead move ten times a second while there is a window to
+    // show them in. Hidden in the tray, a look once a second keeps the state current; news
+    // from the background wakes the app by itself.
+    let showing = desktop::window_showing();
+    let tick = Duration::from_millis(if showing { 100 } else { 1000 });
     if let (Some(recording), Some(live)) = (engine.recording(), &mut s.live) {
+        let problems_changed = live.problems != recording.problems;
         (live.base, live.since, live.mic, live.system) = (recording.seconds, clock, recording.mic, recording.system);
         live.problems = recording.problems;
-        tx.wake_after(Duration::from_millis(100));
-        changed = true;
+        tx.wake_after(tick);
+        changed = showing || problems_changed;
     }
     if let (Some((position, playing)), Some(playback)) = (engine.playback(), &mut s.playback) {
-        changed |= playing || playback.playing;
+        changed |= (playing || playback.playing) && (showing || playing != playback.playing);
         (playback.position, playback.playing) = (position, playing);
         if playing {
-            tx.wake_after(Duration::from_millis(100));
+            tx.wake_after(tick);
         }
     }
     let updates = engine.updates();
