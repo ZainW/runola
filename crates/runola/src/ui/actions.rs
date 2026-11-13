@@ -58,6 +58,48 @@ pub fn copy_notes(s: &mut App, tx: &mut Tx) {
     s.say("Notes copied");
 }
 
+/// Opens the open meeting's finished notes for editing.
+pub fn edit_notes(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.tab = NotesTab::Enhanced;
+    s.edit_notes();
+    if s.editing.is_some() {
+        tx.focus("notes-editor", true);
+    }
+}
+
+pub fn finish_editing_notes(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.finish_editing_notes();
+    tx.blur();
+}
+
+pub fn discard_note_edits(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.discard_note_edits();
+}
+
+/// Does `replace`, which writes the meeting's notes afresh, after asking first if you edited
+/// them by hand. The menu opens from `anchor`.
+pub fn unless_edited(s: &mut App, tx: &mut Tx, id: &str, anchor: &str, replace: fn(&mut App, &str)) {
+    if !s.meeting(id).is_some_and(|m| m.edited) {
+        return replace(s, id);
+    }
+    let menu = PopupMenu::new()
+        .item(
+            PopupItem::new("edited", "You edited these notes. Writing them again replaces your edits.").enabled(false),
+        )
+        .separator()
+        .item(PopupItem::new("replace", "Replace My Edits"))
+        .item(PopupItem::new("keep", "Keep My Edits"));
+    let id = id.to_string();
+    tx.popup_menu(menu, anchor, move |s: &mut App, picked, _| {
+        if picked == Some("replace") {
+            replace(s, &id);
+        }
+    });
+}
+
 /// Opens the meeting's folder in the file manager.
 pub fn show_in_folder(s: &mut App, _: &mut Tx) {
     let Some(dir) = s.open().and_then(|m| m.dir.clone()) else {
@@ -89,7 +131,7 @@ pub fn more(s: &mut App, tx: &mut Tx) {
                 s.say("Transcript copied");
             }
         }
-        Some("again") => s.write_up_again(&id),
+        Some("again") => unless_edited(s, tx, &id, "more", App::write_up_again),
         Some("keep") => s.keep_from_assistants(&id, !kept),
         Some("trash") => s.trash(&id),
         _ => {}
@@ -231,6 +273,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "\\" => toggle_sidebar(s, tx),
         "1" => set_tab(s, tx, NotesTab::Enhanced),
         "2" => set_tab(s, tx, NotesTab::Mine),
+        "e" if s.editing.is_none() => edit_notes(s, tx),
         _ => return false,
     }
     true

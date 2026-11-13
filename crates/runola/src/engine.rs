@@ -307,6 +307,11 @@ impl Engine {
         self.find(id)?.set_notes(notes)
     }
 
+    /// Saves the finished notes as edited by hand, or puts back the ones written.
+    pub fn save_enhanced(&self, id: &str, markdown: &str, edited: bool) -> Result<()> {
+        self.find(id)?.edit_enhanced(markdown, edited)
+    }
+
     /// Renames a meeting, which moves its folder. Returns its new id and cleaned-up title.
     pub fn rename(&mut self, id: &str, title: &str) -> Result<(String, String)> {
         let mut on_disk = self.find(id)?;
@@ -444,6 +449,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         dir: Some(m.dir().to_path_buf()),
         loaded: false,
         kept: m.meta.keep_from_assistants,
+        edited: m.meta.notes_edited,
     }
 }
 

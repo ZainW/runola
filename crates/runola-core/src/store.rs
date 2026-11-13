@@ -75,6 +75,9 @@ pub struct Meta {
     /// date. `None` for notes written before Runola kept track, which are taken as current.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhanced_names: Option<BTreeMap<String, String>>,
+    /// The finished notes were changed by hand since they were written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notes_edited: bool,
     /// Left out of everything assistants can see, search included.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_from_assistants: bool,
@@ -113,6 +116,7 @@ impl Library {
                 transcribed_with: None,
                 enhanced_with: None,
                 enhanced_names: None,
+                notes_edited: false,
                 keep_from_assistants: false,
             },
         };
@@ -397,10 +401,18 @@ impl Meeting {
         write_atomic(&self.dir.join(ENHANCED), markdown)?;
         let written_with = self.meta.speakers.clone();
         self.modify(|meta| {
+            meta.notes_edited = false;
             meta.enhanced_with = Some(model.to_owned());
             meta.enhanced_names = Some(written_with);
             meta.status = Status::Enhanced;
         })
+    }
+
+    /// Saves finished notes changed by hand. `edited` is false when putting back the notes
+    /// as they were written.
+    pub fn edit_enhanced(&mut self, markdown: &str, edited: bool) -> Result<()> {
+        write_atomic(&self.dir.join(ENHANCED), markdown)?;
+        self.modify(|meta| meta.notes_edited = edited)
     }
 
     /// Whether speakers were named, or renamed, after the finished notes were written, so
@@ -479,6 +491,7 @@ impl Meeting {
             meta.speakers.clear();
             (meta.transcribed_with, meta.enhanced_with) = (None, None);
             meta.enhanced_names = None;
+            meta.notes_edited = false;
             if meta.status != Status::Recording {
                 meta.status = Status::Recorded;
             }
@@ -875,5 +888,22 @@ mod tests {
         assert!(!fs::read_to_string(meeting.dir().join(META)).unwrap().contains("keep_from_assistants"));
         meeting.set_keep_from_assistants(true).unwrap();
         assert!(library.find("Call").unwrap().meta.keep_from_assistants);
+    }
+
+    #[test]
+    fn notes_edited_by_hand_are_marked_until_written_again() {
+        let (_tmp, library) = library();
+        let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        meeting.set_enhanced("## Plan\n- ship", "model").unwrap();
+        assert!(!library.find("Call").unwrap().meta.notes_edited);
+        meeting.edit_enhanced("## Plan\n- ship **friday**", true).unwrap();
+        let read = library.find("Call").unwrap();
+        assert!(read.meta.notes_edited);
+        assert_eq!(read.enhanced().unwrap().unwrap(), "## Plan\n- ship **friday**");
+        meeting.set_enhanced("## Plan\n- new", "model").unwrap();
+        assert!(!library.find("Call").unwrap().meta.notes_edited, "written again, they are the model's");
+        meeting.edit_enhanced("x", true).unwrap();
+        meeting.forget_write_up().unwrap();
+        assert!(!library.find("Call").unwrap().meta.notes_edited);
     }
 }

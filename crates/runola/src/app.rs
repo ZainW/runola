@@ -111,6 +111,8 @@ pub struct Meeting {
     pub loaded: bool,
     /// Kept from assistants: they can't see it at all.
     pub kept: bool,
+    /// The finished notes were changed by hand since they were written.
+    pub edited: bool,
 }
 
 impl Meeting {
@@ -241,6 +243,16 @@ impl Renaming {
         edit.focused = true;
         Renaming { voice, edit, line }
     }
+}
+
+/// The finished notes of a meeting being edited, as Markdown.
+pub struct NotesEdit {
+    pub id: String,
+    pub edit: TextEdit,
+    /// The text last saved, and the notes as they were before editing began.
+    pub saved: String,
+    pub before: String,
+    pub was_edited: bool,
 }
 
 /// A recording in progress.
@@ -389,6 +401,7 @@ pub struct App {
     /// The notepad of the meeting being recorded, and the text last saved from it.
     pub pad: TextEdit,
     pub pad_saved: String,
+    pub editing: Option<NotesEdit>,
     /// The open meeting's title, as being edited.
     pub title: TextEdit,
     pub renaming: Option<Renaming>,
@@ -437,6 +450,7 @@ impl Default for App {
             followed: None,
             pad: TextEdit::new(""),
             pad_saved: String::new(),
+            editing: None,
             title: TextEdit::new(""),
             renaming: None,
             offer: None,
@@ -469,6 +483,9 @@ impl App {
 
     pub fn select(&mut self, id: &str) {
         self.commit_title();
+        if self.editing.as_ref().is_some_and(|e| e.id != id) {
+            self.finish_editing_notes();
+        }
         if self.selected.as_deref() != Some(id) {
             // The player belongs to the meeting on screen.
             self.close_player();
@@ -821,6 +838,7 @@ impl App {
 
     /// Writes a finished meeting up from scratch: a new transcript, then new notes.
     pub fn write_up_again(&mut self, id: &str) {
+        self.stop_editing(id);
         if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.forget_write_up(id)) {
             return self.say(format!("Couldn’t start over: {e:#}"));
         }
@@ -1008,6 +1026,7 @@ impl App {
     /// Writes the open meeting's notes again from the transcript as it is now named, keeping
     /// the transcript itself.
     pub fn rewrite_notes(&mut self, id: &str) {
+        self.stop_editing(id);
         let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
         if m.working() || m.stage != Stage::Done {
             return;
@@ -1020,6 +1039,71 @@ impl App {
             Some(engine) => engine.rewrite_notes(id),
             None => self.stage_ends = Some(self.now + 1.6),
         }
+    }
+
+    /// Opens the open meeting's finished notes for editing, as Markdown.
+    pub fn edit_notes(&mut self) {
+        let Some(m) = self.open().filter(|m| m.stage == Stage::Done && !m.working()) else { return };
+        let mut edit = TextEdit::new(m.markdown.clone());
+        edit.focused = true;
+        let (saved, before, was_edited) = (m.markdown.clone(), m.markdown.clone(), m.edited);
+        self.editing = Some(NotesEdit { id: m.id.clone(), edit, saved, before, was_edited });
+    }
+
+    /// Saves the notes being edited if they changed since they were last saved.
+    pub fn save_edited_notes(&mut self) {
+        let Some(editing) = &self.editing else { return };
+        if editing.edit.text == editing.saved {
+            return;
+        }
+        let (id, text) = (editing.id.clone(), editing.edit.text.clone());
+        if let Err(e) = self.set_markdown(&id, &text, true) {
+            return self.say(format!("Couldn’t save the notes: {e:#}"));
+        }
+        if let Some(editing) = &mut self.editing {
+            editing.saved = text;
+        }
+    }
+
+    /// Saves the notes being edited and stops editing them.
+    pub fn finish_editing_notes(&mut self) {
+        self.save_edited_notes();
+        if self.editing.as_ref().is_none_or(|e| e.edit.text == e.saved) {
+            self.editing = None;
+        }
+    }
+
+    /// Saves and closes the editor if it holds this meeting's notes, which are about to be replaced.
+    fn stop_editing(&mut self, id: &str) {
+        if self.editing.as_ref().is_some_and(|e| e.id == id) {
+            self.save_edited_notes();
+            self.editing = None;
+        }
+    }
+
+    /// Stops editing and puts the notes back as they were before.
+    pub fn discard_note_edits(&mut self) {
+        let Some(editing) = self.editing.take() else { return };
+        if editing.saved == editing.before {
+            return;
+        }
+        if let Err(e) = self.set_markdown(&editing.id, &editing.before, editing.was_edited) {
+            self.say(format!("Couldn’t put the notes back: {e:#}"));
+        }
+    }
+
+    /// Replaces a meeting's finished notes, on disk and on screen.
+    fn set_markdown(&mut self, id: &str, markdown: &str, edited: bool) -> anyhow::Result<()> {
+        if let Some(engine) = &self.engine {
+            engine.save_enhanced(id, markdown, edited)?;
+        }
+        if let Some(m) = self.meeting_mut(id) {
+            m.markdown = markdown.to_string();
+            m.doc = crate::doc::parse(markdown);
+            m.edited = edited;
+        }
+        self.filtered_for = None;
+        Ok(())
     }
 
     /// Saves the notepad if it changed since it was last saved.
@@ -1175,6 +1259,42 @@ mod tests {
         app.filter = TextEdit::new("");
         app.refilter();
         assert_eq!(app.visible().len(), app.meetings.len());
+    }
+
+    #[test]
+    fn finished_notes_can_be_edited_saved_and_put_back() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        let written = app.open().unwrap().markdown.clone();
+        app.edit_notes();
+        let editing = app.editing.as_ref().unwrap();
+        assert_eq!((editing.id.as_str(), editing.edit.text.as_str()), ("roadmap", written.as_str()));
+
+        app.editing.as_mut().unwrap().edit = TextEdit::new("## Decided\n- **Ship** on Friday");
+        app.save_edited_notes();
+        let m = app.open().unwrap();
+        assert!(m.edited && m.markdown.starts_with("## Decided"));
+        assert_eq!(m.doc.sections[0].heading, "Decided", "the page shows the edit");
+        app.filter = TextEdit::new("on friday");
+        app.refilter();
+        assert!(app.hits.contains_key("roadmap"), "search sees the edit");
+
+        app.discard_note_edits();
+        let m = app.open().unwrap();
+        assert!(app.editing.is_none() && !m.edited && m.markdown == written, "put back as written");
+
+        // Moving to another meeting keeps the edit.
+        app.edit_notes();
+        app.editing.as_mut().unwrap().edit = TextEdit::new("- kept");
+        app.select("dana");
+        assert!(app.editing.is_none());
+        assert_eq!(app.meeting("roadmap").unwrap().markdown, "- kept");
+
+        // Writing the notes again closes the editor first.
+        app.select("roadmap");
+        app.edit_notes();
+        app.rewrite_notes("roadmap");
+        assert!(app.editing.is_none() && app.open().unwrap().rewriting);
     }
 
     #[test]

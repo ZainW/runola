@@ -96,6 +96,7 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         dir: None,
         loaded: true,
         kept: false,
+        edited: false,
     }
 }
 

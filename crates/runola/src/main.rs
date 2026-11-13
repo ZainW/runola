@@ -75,6 +75,14 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             tray.set_recording(s.tray_recording);
         }
     }
+    // Edited notes are saved about once a second, as the notepad is.
+    if s.editing.as_ref().is_some_and(|e| e.edit.text != e.saved) {
+        if clock.fract() < 0.12 {
+            s.save_edited_notes();
+        } else {
+            tx.wake_at(clock.ceil());
+        }
+    }
     if !s.title.focused {
         let before = s.selected.clone();
         s.commit_title();
@@ -222,6 +230,16 @@ fn scene_long(s: &mut App) {
     m.transcript = (0..2000).map(|i| app::Turn { at: i as u32 * 3 + 5, ..said[i % said.len()].clone() }).collect();
     (m.seconds, m.minutes) = (6010, 101);
     s.playback = Some(app::Playback { id: "roadmap".into(), position: 5_400.0, playing: true });
+}
+
+/// The finished notes open as Markdown, with a change typed in.
+fn scene_editing(s: &mut App) {
+    scene_after(s);
+    s.edit_notes();
+    if let Some(editing) = &mut s.editing {
+        editing.edit = TextEdit::new(editing.edit.text.replacen("## Pricing", "## Pricing, agreed", 1));
+        editing.edit.focused = true;
+    }
 }
 
 fn scene_no_transcript(s: &mut App) {
@@ -379,6 +397,7 @@ const SCENES: &[Scene] = &[
     ("search", scene_search),
     ("playing", scene_playing),
     ("long", scene_long),
+    ("editing", scene_editing),
     ("renaming", scene_renaming),
     ("renaming-line", scene_renaming_line),
     ("names-changed", scene_names_changed),
@@ -482,6 +501,7 @@ fn main() -> std::process::ExitCode {
         // Closing the window mid-call must not lose the recording.
         .on_quit(|s: &mut App, _: &mut Tx| {
             s.save_pad();
+            s.save_edited_notes();
             s.stop();
         });
     if !headless {
