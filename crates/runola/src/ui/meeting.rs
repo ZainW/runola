@@ -306,6 +306,11 @@ fn facts(s: &App, p: &Pal, m: &Meeting) -> El {
                 .help("Only your notes and the transcript were sent."),
         );
     }
+    for problem in &m.recording_problems {
+        // What went wrong while it recorded stays said, since it explains a gap in the transcript.
+        let short = problem.split(':').next().unwrap_or(problem);
+        r = r.child(chip(p, Some(&I::WARNING), short, p.amber, None, false).help(problem.clone()));
+    }
     r
 }
 

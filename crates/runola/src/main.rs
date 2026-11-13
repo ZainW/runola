@@ -36,6 +36,12 @@ fn setup(s: &mut App, waker: Waker) {
     match Engine::open(waker).and_then(|engine| Ok((engine.meetings()?, engine))) {
         Ok((meetings, engine)) => {
             s.meetings = meetings;
+            // A write-up cut off by quitting, or a recording cut off by a crash, carries on.
+            for id in engine.resume() {
+                if let Some(m) = s.meeting_mut(&id) {
+                    (m.stage, m.problem) = (Stage::Transcribing, None);
+                }
+            }
             s.engine = Some(engine);
             s.transcribes_here = Engine::transcribes_here();
             #[cfg(target_os = "linux")]

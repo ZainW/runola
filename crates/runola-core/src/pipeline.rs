@@ -5,8 +5,8 @@ use anyhow::{Result, bail};
 
 use crate::capture;
 use crate::config::{Config, SttEngine};
-use crate::store::{Meeting, Status};
-use crate::stt::{self, Tracks};
+use crate::store::{Failure, Meeting, Status};
+use crate::stt::{self, Partials, Tracks};
 
 /// What the pipeline is doing, for whoever is watching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,11 +18,28 @@ pub enum Step {
 }
 
 /// Takes a meeting as far as finished notes, skipping what is already done. Only one Runola
-/// works on a meeting at a time: this fails at once if another has it.
+/// works on a meeting at a time: this fails at once, with [`Busy`](crate::store::Busy), if another has it.
+///
+/// A failure is saved with the meeting, so whoever opens it next knows why it has no notes
+/// and whether trying again by itself could help ([`should_resume`]).
 pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
     let _claim = meeting.claim()?;
     // Read again now that it is ours: whoever had it may have moved it on.
     meeting.reload()?;
+    if meeting.meta.failed.is_some() {
+        meeting.modify(|meta| meta.failed = None)?;
+    }
+    let outcome = write_up_claimed(config, meeting, on_step);
+    if let Err(e) = &outcome {
+        let failure = Failure { reason: format!("{e:#}"), lasting: lasting(e) };
+        if let Err(saving) = meeting.modify(|meta| meta.failed = Some(failure)) {
+            log::warn!("couldn't save why \"{}\" wasn't written up: {saving:#}", meeting.meta.title);
+        }
+    }
+    outcome
+}
+
+fn write_up_claimed(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
     if meeting.meta.status == Status::Recording {
         // The recording was cut short. Measure what made it to disk and carry on.
         let recording = capture::recover(meeting.dir())?;
@@ -30,6 +47,7 @@ pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(
             meta.duration_ms = recording.duration.as_millis() as u64;
             meta.mic = recording.mic;
             meta.system = recording.system;
+            meta.problems.extend(recording.problems);
             meta.status = Status::Recorded;
         })?;
     }
@@ -41,6 +59,33 @@ pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(
         notes(config, meeting, on_step)?;
     }
     Ok(())
+}
+
+/// Whether trying the same thing again can't help until something changes: a missing or
+/// refused key, audio Soniox can't read. Not being able to reach a service passes by itself.
+pub fn lasting(error: &anyhow::Error) -> bool {
+    let unreachable = error.downcast_ref::<stt::soniox::Unreachable>().is_some();
+    let offline = matches!(
+        error.downcast_ref::<ureq::Error>(),
+        Some(ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed)
+    );
+    !unreachable && !offline
+}
+
+/// Whether a meeting found on disk should be written up without being asked: it was recorded
+/// (or its recording was cut short) and has no notes yet, nothing is working on it, and it
+/// didn't fail last time for a reason that trying again won't fix. Those wait for someone to
+/// press Try again.
+pub fn should_resume(meeting: &Meeting) -> bool {
+    let meta = &meeting.meta;
+    let unfinished = match meta.status {
+        // What a cut-short recording holds isn't known until it is measured.
+        Status::Recording => true,
+        Status::Recorded => meta.mic.has_audio() || meta.system.has_audio(),
+        Status::Transcribed => true,
+        Status::Enhanced => false,
+    };
+    unfinished && !meta.failed.as_ref().is_some_and(|f| f.lasting) && !meeting.claimed_elsewhere()
 }
 
 /// Writes the finished notes, from the transcript with its speakers as they are named now.
@@ -70,7 +115,8 @@ fn notes(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) 
 }
 
 /// Transcribes a recorded meeting with the engine the settings choose, leaving out a track
-/// that stayed silent. Nothing is saved.
+/// that stayed silent. Only each track's own transcript is saved, as it is done, for a retry
+/// to pick up; the merged one is the caller's to save.
 pub fn transcribe(config: &Config, meeting: &Meeting, on_step: &mut dyn FnMut(Step)) -> Result<stt::Transcript> {
     let (mic, system) = (meeting.mic_track(), meeting.system_track());
     let tracks = Tracks {
@@ -80,15 +126,19 @@ pub fn transcribe(config: &Config, meeting: &Meeting, on_step: &mut dyn FnMut(St
     match config.stt.engine {
         SttEngine::Soniox => {
             on_step(Step::Transcribing);
-            stt::transcribe(&config.soniox()?, &tracks)
+            stt::transcribe(&config.soniox()?, &tracks, meeting)
         }
-        SttEngine::Local => transcribe_here(&tracks, on_step),
+        SttEngine::Local => transcribe_here(&tracks, meeting, on_step),
     }
 }
 
 /// Transcribes on this machine, fetching the models first if this is the first time.
 #[cfg(feature = "local")]
-fn transcribe_here(tracks: &Tracks<'_>, on_step: &mut dyn FnMut(Step)) -> Result<stt::Transcript> {
+fn transcribe_here(
+    tracks: &Tracks<'_>,
+    partials: &dyn Partials,
+    on_step: &mut dyn FnMut(Step),
+) -> Result<stt::Transcript> {
     use stt::local::{Local, models};
     let mut last = None;
     let models = models::ensure(&models::dir()?, &mut |received, total| {
@@ -99,11 +149,11 @@ fn transcribe_here(tracks: &Tracks<'_>, on_step: &mut dyn FnMut(Step)) -> Result
         }
     })?;
     on_step(Step::Transcribing);
-    stt::transcribe(&Local::new(models), tracks)
+    stt::transcribe(&Local::new(models), tracks, partials)
 }
 
 #[cfg(not(feature = "local"))]
-fn transcribe_here(_: &Tracks<'_>, _: &mut dyn FnMut(Step)) -> Result<stt::Transcript> {
+fn transcribe_here(_: &Tracks<'_>, _: &dyn Partials, _: &mut dyn FnMut(Step)) -> Result<stt::Transcript> {
     anyhow::bail!("This build of Runola has no local engine. Choose Soniox in Settings.")
 }
 
@@ -111,21 +161,37 @@ fn transcribe_here(_: &Tracks<'_>, _: &mut dyn FnMut(Step)) -> Result<stt::Trans
 mod tests {
     use super::*;
     use crate::audio::OggOpusWriter;
-    use crate::store::{Library, MIC_TRACK, SYSTEM_TRACK, TrackStats};
+    use crate::store::{Library, MIC_TRACK, Meta, SYSTEM_TRACK, TrackStats};
     use serde_json::json;
     use std::fs::File;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     /// One server playing both Soniox and the notes provider.
     fn services() -> String {
+        services_refusing(Arc::default(), Arc::default())
+    }
+
+    /// The same, refusing the system audio track's upload while `refuse` is set, and noting
+    /// which tracks are uploaded in `uploads`.
+    fn services_refusing(refuse: Arc<AtomicBool>, uploads: Arc<Mutex<Vec<String>>>) -> String {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}/v1", server.server_addr());
         std::thread::spawn(move || {
             for mut request in server.incoming_requests() {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let mut body = Vec::new();
+                let _ = request.as_reader().read_to_end(&mut body);
+                let body = String::from_utf8_lossy(&body).into_owned();
                 let line = format!("{} {}", request.method(), request.url());
+                let track = if body.contains("filename=\"system.ogg\"") { SYSTEM_TRACK } else { MIC_TRACK };
                 let (code, reply) = match line.as_str() {
-                    "POST /v1/files" => (201, json!({"id": "f"})),
+                    "POST /v1/files" if track == SYSTEM_TRACK && refuse.load(Ordering::Relaxed) => {
+                        (400, json!({"message": "Invalid audio file."}))
+                    }
+                    "POST /v1/files" => {
+                        uploads.lock().unwrap().push(track.to_owned());
+                        (201, json!({"id": "f"}))
+                    }
                     "POST /v1/transcriptions" => (201, json!({"id": "t", "status": "queued"})),
                     "GET /v1/transcriptions/t" => (200, json!({"id": "t", "status": "completed"})),
                     "GET /v1/transcriptions/t/transcript" => (
@@ -275,5 +341,79 @@ mod tests {
         assert_eq!(meeting.meta.status, Status::Enhanced);
         assert!(meeting.meta.duration_ms >= 900, "{}", meeting.meta.duration_ms);
         assert!(meeting.meta.mic.has_audio() && meeting.meta.system.has_audio());
+    }
+
+    #[test]
+    fn a_failed_track_is_named_and_the_other_is_kept_for_the_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut meeting = recorded_meeting(&library);
+        meeting.meta.system = TrackStats { peak: 0.4 };
+        meeting.save().unwrap();
+        let (refuse, uploads) = (Arc::new(AtomicBool::new(true)), Arc::default());
+        let config = config(&services_refusing(refuse.clone(), Arc::clone(&uploads)));
+
+        let error = format!("{:#}", write_up(&config, &mut meeting, &mut |_| {}).unwrap_err());
+        assert!(error.starts_with("The system audio track couldn't be transcribed"), "{error}");
+        let failed = library.find("Planning").unwrap().meta.failed.expect("the failure is saved with the meeting");
+        assert_eq!(failed.reason, error);
+        assert!(failed.lasting, "Soniox refused the audio: trying again unchanged won't help");
+        assert!(meeting.dir().join("mic.partial.json").is_file(), "the microphone track is kept");
+
+        refuse.store(false, Ordering::Relaxed);
+        uploads.lock().unwrap().clear();
+        write_up(&config, &mut meeting, &mut |_| {}).unwrap();
+        assert_eq!(*uploads.lock().unwrap(), [SYSTEM_TRACK], "only the track that failed is sent again");
+        assert_eq!((meeting.meta.status, meeting.meta.failed.as_ref()), (Status::Enhanced, None));
+        assert!(!meeting.dir().join("mic.partial.json").exists());
+    }
+
+    #[test]
+    fn a_failure_that_may_pass_is_saved_as_such() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut meeting = recorded_meeting(&library);
+        let mut nobody_there = config(&services());
+        nobody_there.notes.base_url = "http://127.0.0.1:9/v1".into();
+        assert!(write_up(&nobody_there, &mut meeting, &mut |_| {}).is_err());
+        let failed = meeting.meta.failed.clone().unwrap();
+        assert!(!failed.lasting, "{}", failed.reason);
+        assert!(should_resume(&meeting), "so it is tried again at the next launch");
+    }
+
+    #[test]
+    fn only_unfinished_meetings_nobody_else_has_and_that_may_still_work_are_resumed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut n = 0;
+        let mut meeting = |change: &dyn Fn(&mut Meta)| {
+            n += 1;
+            let mut m = library.create("M", format!("2026-11-10T09:{n:02}:00.{n}[UTC]").parse().unwrap()).unwrap();
+            m.meta.status = Status::Recorded;
+            m.meta.mic = TrackStats { peak: 0.4 };
+            change(&mut m.meta);
+            m.save().unwrap();
+            m
+        };
+        let failure = |lasting| Some(Failure { reason: "no".into(), lasting });
+        assert!(should_resume(&meeting(&|_| {})), "recorded, never written up");
+        assert!(should_resume(&meeting(&|m| m.status = Status::Recording)), "a recording cut short");
+        assert!(should_resume(&meeting(&|m| m.status = Status::Transcribed)), "notes still to write");
+        assert!(should_resume(&meeting(&|m| m.failed = failure(false))), "Soniox was down last time");
+        assert!(!should_resume(&meeting(&|m| m.status = Status::Enhanced)), "done");
+        assert!(!should_resume(&meeting(&|m| m.mic = TrackStats::default())), "nothing was heard");
+        assert!(!should_resume(&meeting(&|m| m.failed = failure(true))), "a missing key waits for you");
+
+        // Another Runola (the command line, say) is writing this one up.
+        let busy = meeting(&|_| {});
+        let lock = busy.claim_file().expect("this machine has a runtime folder");
+        let mut other = std::process::Command::new("flock").arg("-n").arg(&lock).args(["sleep", "5"]).spawn().unwrap();
+        let started = std::time::Instant::now();
+        while !busy.claimed_elsewhere() && started.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!should_resume(&busy));
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 }
