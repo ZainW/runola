@@ -17,6 +17,8 @@ ureq = { version = "3", features = ["json"] }
 log = "0.4"
 libc = "0.2"
 memchr = "2"
+# API keys in the Secret Service on Linux and the Keychain on macOS.
+keyring = "4.2"
 sha2 = { version = "0.10", optional = true }
 
 [features]
@@ -24,7 +26,7 @@ default = ["local"]
 # Transcription on this machine, through transcribe.cpp.
 local = ["dep:transcribe-cpp", "dep:sha2"]
 # Use cpal instead of PipeWire on Linux. For testing the path macOS takes.
-cpal-backend = ["dep:cpal"]
+cpal-backend = ["dep:cpal", "dep:rtrb"]
 
 # macOS builds libopus from source (CMake is needed for the on-device engine anyway), so nothing
 # has to be installed first, and runs the on-device engine on the GPU through Metal.
@@ -41,9 +43,11 @@ transcribe-cpp = { version = "=0.4.1", default-features = false, optional = true
 # the `cpal-backend` feature swaps cpal in there too, which is how that code is tested.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 cpal = "0.18"
+rtrb = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", optional = true }
+rtrb = { version = "0.3", optional = true }
 pipewire = { version = "0.10", features = ["v0_3_49"] }
 
 [dev-dependencies]

@@ -1,33 +1,29 @@
 //! The transcript, on its own card beside the meeting: who said what, and when. While the call
 //! is still on, the same card shows that Runola is listening.
 
-use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, row, text};
 use rune_kit::{Kit, Spinner, TextInput};
 
-use crate::app::{App, Meeting, Stage, Turn, Voice};
+use crate::app::{App, Meeting, Stage, Voice};
 use crate::ui::components::{ChromeButton, clock, level_bar, message, rule, voice_disc};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{CARD_RADIUS, MEDIUM, Pal, SEMIBOLD, mono, ui};
 use crate::ui::{actions, meeting};
+use runola_core::search::Needle;
 
 pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let needle = s.find.text.trim().to_lowercase();
-    // Each with its place in the whole transcript, which a filter doesn't change.
-    let turns: Vec<(usize, &Turn)> = m
-        .transcript
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| {
-            needle.is_empty()
-                || t.text.to_lowercase().contains(&needle)
-                || m.voice_name(t.voice).to_lowercase().contains(&needle)
-        })
-        .collect();
+    // Each by its place in the whole transcript, which a filter doesn't change.
+    let shown = shown(m, &needle);
     let count = match (m.transcript.len(), needle.is_empty()) {
         (0, _) => String::new(),
         (n, true) => format!("{n} turns"),
-        (n, false) => format!("{} of {n}", turns.len()),
+        (n, false) => format!("{} of {n}", shown.len()),
     };
     let head = row()
         .key("transcript-head")
@@ -47,12 +43,6 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                 .build(p)
                 .on_press_tx(actions::toggle_transcript),
         );
-    // The line being said right now, while this meeting plays.
-    let playing_turn = s
-        .playback
-        .as_ref()
-        .filter(|playback| playback.id == m.id)
-        .and_then(|playback| m.transcript.iter().rev().find(|t| t.at as f64 <= playback.position).map(|t| t.at));
     let body = match m.stage {
         Stage::Recording => listening(s, p),
         Stage::Transcribing | Stage::Writing => waiting(s, p, k, m),
@@ -61,16 +51,33 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             Some(&I::TRANSCRIPT),
             &["There is no transcript for this meeting."],
         )),
-        _ if turns.is_empty() => el().w_full().grow(1.0).center().child(message(
+        _ if shown.is_empty() => el().w_full().grow(1.0).center().child(message(
             p,
             None,
             &[&format!("Nothing in the transcript matches “{}”", s.find.text.trim())],
         )),
         _ => {
-            let mut rows = col().key("turns").w_full().px(16.0).pt(14.0).pb(16.0).gap(16.0);
-            for (line, t) in turns {
-                rows = rows.child(turn(s, p, k, m, line, t, Some(t.at) == playing_turn));
-            }
+            // Only the turns near the screen are built: a long meeting has thousands.
+            let (id, dark, current) = (m.id.clone(), p.dark, playing_line(s, m));
+            let keys = shown.clone();
+            let version = (m.id.as_str(), m.transcript.as_ptr() as usize, needle.as_str(), shown.len());
+            let rows = col()
+                .key(TURNS)
+                .w_full()
+                .px(16.0)
+                .pt(14.0)
+                .growth(GrowthSpec::default())
+                .virtual_rows_version(version)
+                .virtual_rows(
+                    shown.len(),
+                    ROW_ESTIMATE,
+                    move |_: &App, i| Cow::Owned(turn_key(keys[i])),
+                    move |s: &App, i| {
+                        let (Some(m), Some(&line)) = (s.meeting(&id), shown.get(i)) else { return el() };
+                        let look = crate::ui::look(dark);
+                        turn(s, &look.p, &look.k, m, line, Some(line) == current)
+                    },
+                );
             col()
                 .key(format!("transcript-scroll-{}", m.id))
                 .w_full()
@@ -102,7 +109,95 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     card
 }
 
-fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, t: &Turn, current: bool) -> El {
+/// The list of turns, and how much room a turn is reckoned to take before it is measured.
+const TURNS: &str = "turns";
+const ROW_ESTIMATE: f32 = 78.0;
+
+fn turn_key(line: usize) -> String {
+    format!("turn-{line}")
+}
+
+/// The line being said right now, by its place in the transcript, while this meeting plays.
+pub fn playing_line(s: &App, m: &Meeting) -> Option<usize> {
+    let playback = s.playback.as_ref().filter(|playback| playback.id == m.id)?;
+    m.transcript.partition_point(|t| t.at as f64 <= playback.position).checked_sub(1)
+}
+
+/// Keeps the line being played in sight, once each time playback reaches a new line.
+pub fn follow(s: &mut App, tx: &mut Tx) {
+    let line = s
+        .open()
+        .filter(|_| s.transcript_visible && s.playback.as_ref().is_some_and(|p| p.playing))
+        .and_then(|m| playing_line(s, m));
+    if line.is_some() && line != s.followed {
+        tx.scroll_into_view_in(TURNS, turn_key(line.unwrap_or_default()));
+    }
+    s.followed = line;
+}
+
+/// Which lines of the transcript to show for what is typed in the find box, by position.
+/// The transcript's lines are lowercased once and kept while it stays the same.
+fn shown(m: &Meeting, needle: &str) -> Rc<Vec<usize>> {
+    let names: Vec<String> = m.voices().into_iter().map(|v| m.voice_name(v).to_lowercase()).collect();
+    let key = (m.id.clone(), m.transcript.as_ptr() as usize, m.transcript.len());
+    FOUND.with(|found| {
+        let mut found = found.borrow_mut();
+        let cache = match found.as_mut() {
+            Some(cache) if cache.key == key => cache,
+            _ => found.insert(Found {
+                key,
+                lower: m.transcript.iter().map(|t| t.text.to_lowercase()).collect(),
+                last: None,
+            }),
+        };
+        if let Some((for_needle, for_names, lines)) = &cache.last
+            && for_needle == needle
+            && *for_names == names
+        {
+            return lines.clone();
+        }
+        let finder = Needle::new(needle);
+        let voices = m.voices();
+        let named = |voice: Voice| voices.iter().position(|v| *v == voice).is_some_and(|i| names[i].contains(needle));
+        let lines: Rc<Vec<usize>> = Rc::new(
+            (0..m.transcript.len())
+                .filter(|&i| needle.is_empty() || finder.is_in(&cache.lower[i]) || named(m.transcript[i].voice))
+                .collect(),
+        );
+        cache.last = Some((needle.to_string(), names, lines.clone()));
+        lines
+    })
+}
+
+/// The open transcript's lines lowercased, and the last lines found in them.
+struct Found {
+    key: (String, usize, usize),
+    lower: Vec<String>,
+    last: Option<(String, Vec<String>, Rc<Vec<usize>>)>,
+}
+
+thread_local! {
+    static FOUND: RefCell<Option<Found>> = const { RefCell::new(None) };
+}
+
+/// One turn, built again only when something it shows changes.
+fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool) -> El {
+    let t = &m.transcript[line];
+    let index = match t.voice {
+        Voice::You => None,
+        Voice::Other(i) => Some(i),
+    };
+    let editing = s.renaming.as_ref().filter(|r| Some(r.voice) == index && r.line == Some(line));
+    if editing.is_some() {
+        return turn_row(s, p, k, m, line, current);
+    }
+    let version =
+        (&t.text, t.at, current, m.voice_name(t.voice), m.guess(t.voice).map(|g| &g.name), m.working(), p.dark);
+    memo(turn_key(line), version, || turn_row(s, p, k, m, line, current))
+}
+
+fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool) -> El {
+    let t = &m.transcript[line];
     let index = match t.voice {
         Voice::You => None,
         Voice::Other(i) => Some(i),
@@ -161,9 +256,10 @@ fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, t: &Turn, current: 
                 .on_press(move |s: &mut App| s.play(Some(at)))
         });
     col()
-        .key(format!("turn-{line}"))
+        .key(turn_key(line))
         .w_full()
         .gap(4.0)
+        .pb(16.0)
         .child(who)
         .child(text(t.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.text).wrap().selectable(true).pl(27.0))
 }
@@ -345,4 +441,45 @@ fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
             .child(icon(&I::SEARCH, 12.0).color(p.tertiary))
             .child(input.grow(1.0).shrink().min_w(0.0)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Playback;
+
+    #[test]
+    fn the_line_being_played_is_the_last_one_started() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        let at = |app: &App| playing_line(app, app.open().unwrap());
+        assert_eq!(at(&app), None, "nothing is playing");
+        let first = app.open().unwrap().transcript[0].at as f64;
+        for (position, line) in [(0.0, None), (first, Some(0)), (first + 0.5, Some(0)), (1e9, Some(13))] {
+            app.playback = Some(Playback { id: "roadmap".into(), position, playing: true });
+            assert_eq!(at(&app), line, "at {position}");
+        }
+        app.playback = Some(Playback { id: "dana".into(), position: 1e9, playing: true });
+        assert_eq!(at(&app), None, "another meeting is playing");
+    }
+
+    #[test]
+    fn the_find_box_matches_words_and_names_and_keeps_what_it_found() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        let m = app.open().unwrap();
+        assert_eq!(shown(m, "").len(), m.transcript.len());
+        let found = shown(m, "discount");
+        assert_eq!(*found, [9, 10]);
+        assert!(Rc::ptr_eq(&found, &shown(m, "discount")), "asked again, it is the same list");
+        let by_name = shown(m, "priya");
+        assert!(by_name.iter().all(
+            |&i| m.transcript[i].voice == Voice::Other(0) || m.transcript[i].text.to_lowercase().contains("priya")
+        ));
+        assert!(!by_name.is_empty());
+        // Naming a voice is noticed though the transcript is the same.
+        app.accept_guess(2);
+        let m = app.open().unwrap();
+        assert!(shown(m, "jonas").iter().any(|&i| m.transcript[i].voice == Voice::Other(2)));
+    }
 }

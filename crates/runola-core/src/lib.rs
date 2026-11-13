@@ -8,6 +8,8 @@ pub mod capture;
 pub mod config;
 pub mod control;
 pub mod detect;
+pub mod export;
+pub mod keys;
 pub mod notes;
 pub mod paths;
 pub mod pipeline;

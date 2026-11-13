@@ -1,7 +1,9 @@
 //! The real thing behind the window: the library on disk, recording, writing meetings up in
 //! the background, and noticing when a call starts. Everything here goes through `runola-core`.
 
+use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -22,6 +24,8 @@ use crate::doc;
 pub enum Update {
     Step(String, Step),
     Finished(String, Result<(), String>),
+    /// Another Runola (the command line, an assistant) got to the meeting first.
+    Elsewhere(String),
 }
 
 /// A recording in progress.
@@ -32,6 +36,8 @@ pub struct Recording {
     pub system: f32,
     /// Things that have gone wrong without ending it.
     pub problems: Vec<String>,
+    /// The audio can no longer be saved, so it has to be stopped; why is among the problems.
+    pub failed: bool,
 }
 
 /// What call detection noticed.
@@ -50,6 +56,8 @@ pub struct Stopped {
     pub problems: Vec<String>,
     /// Neither track heard anything, so there is nothing to write up.
     pub silent: bool,
+    /// Silent with no notes either, so the meeting's folder was removed.
+    pub discarded: bool,
 }
 
 pub struct Engine {
@@ -62,6 +70,9 @@ pub struct Engine {
     player: Option<(String, Player)>,
     updates_tx: Sender<Update>,
     updates_rx: Receiver<Update>,
+    /// The meetings this process is writing up, or will once those before them are done. A
+    /// second start of one of them is let go: it would only find the meeting claimed.
+    working: Arc<Mutex<HashSet<String>>>,
     waker: Waker,
     mic_events: Receiver<MicEvent>,
     /// Kept alive so detection keeps running. `None` where it isn't available.
@@ -73,7 +84,6 @@ impl Engine {
     pub fn open(waker: Waker) -> Result<Engine> {
         let config = Config::load()?;
         let library = Library::open(config.library_dir()?)?;
-        let (updates_tx, updates_rx) = channel();
         let (mic_tx, mic_events) = channel();
         let wake = waker.clone();
         // Detection is a convenience: without it you start recordings yourself.
@@ -82,18 +92,25 @@ impl Engine {
             wake();
         })
         .ok();
-        Ok(Engine {
+        Ok(Engine { _watcher: watcher, mic_events, ..Engine::on(library, waker) })
+    }
+
+    /// An engine on `library` that notices no calls.
+    fn on(library: Library, waker: Waker) -> Engine {
+        let (updates_tx, updates_rx) = channel();
+        Engine {
             library,
             capture: None,
             claim: None,
             player: None,
             updates_tx,
             updates_rx,
+            working: Arc::default(),
             waker,
-            mic_events,
-            _watcher: watcher,
+            mic_events: channel().1,
+            _watcher: None,
             detector: MeetingDetector::default(),
-        })
+        }
     }
 
     /// Every meeting, newest first, without its notes or transcript.
@@ -196,6 +213,7 @@ impl Engine {
             mic: meter(levels.mic),
             system: meter(levels.system),
             problems: capture.problems(),
+            failed: capture.failed(),
         })
     }
 
@@ -206,50 +224,89 @@ impl Engine {
         let recording = capture.stop();
         // Let go either way, so the write-up (or a retry) can claim it.
         self.claim = None;
-        let recording = recording?;
         let mut on_disk = self.find(id)?;
+        // Your notes are saved whatever became of the audio.
+        let recording = match recording {
+            Ok(recording) => recording,
+            Err(e) => {
+                on_disk.set_notes(notes)?;
+                return Err(e);
+            }
+        };
+        let silent = !recording.mic.has_audio() && !recording.system.has_audio();
+        if silent && notes.trim().is_empty() {
+            // Started and stopped with nothing said or written: keeping it would only be clutter.
+            std::fs::remove_dir_all(on_disk.dir()).context("removing the empty meeting")?;
+            return Ok(Stopped { problems: recording.problems, silent, discarded: true });
+        }
         on_disk.set_notes(notes)?;
         on_disk.modify(|meta| {
             meta.duration_ms = recording.duration.as_millis() as u64;
             meta.mic = recording.mic;
             meta.system = recording.system;
+            meta.problems = recording.problems.clone();
             meta.status = Status::Recorded;
         })?;
-        let silent = !recording.mic.has_audio() && !recording.system.has_audio();
         if !silent {
             self.write_up(id);
         }
-        Ok(Stopped { problems: recording.problems, silent })
+        Ok(Stopped { problems: recording.problems, silent, discarded: false })
     }
 
     /// Writes a meeting up on another thread. Progress and the outcome arrive as [`Update`]s.
-    pub fn write_up(&self, id: &str) {
-        self.in_background(id, pipeline::write_up);
+    /// Does nothing if this process is already writing it up.
+    pub fn write_up(&self, id: &str) -> bool {
+        self.in_background(id, |meeting, on_step| pipeline::write_up(&Config::load()?, meeting, on_step))
     }
 
     /// Writes a meeting's notes again, with its speakers' names as they are now, on another thread.
     pub fn rewrite_notes(&self, id: &str) {
-        self.in_background(id, pipeline::write_notes);
+        self.in_background(id, |meeting, on_step| pipeline::write_notes(&Config::load()?, meeting, on_step));
     }
 
-    fn in_background(&self, id: &str, job: Job) {
-        let dir = self.library.root().join(id);
-        let (tx, waker, id) = (self.updates_tx.clone(), self.waker.clone(), id.to_string());
+    /// Writes up, one after another, the meetings left unfinished last time: a write-up cut
+    /// off by quitting, a recording cut off by a crash, a failure that may have passed. Not
+    /// those another Runola is working on, nor those that failed for a reason that needs you,
+    /// such as a missing key. Returns the ones it took on.
+    pub fn resume(&self) -> Vec<String> {
+        self.resume_with(|meeting, on_step| pipeline::write_up(&Config::load()?, meeting, on_step))
+    }
+
+    fn resume_with(&self, job: Job) -> Vec<String> {
+        let Ok(meetings) = self.library.meetings() else { return Vec::new() };
+        let mut ids: Vec<String> = meetings.iter().filter(|m| pipeline::should_resume(m)).map(|m| m.id()).collect();
+        // Oldest first: the order they were recorded in.
+        ids.reverse();
+        ids.retain(|id| self.take_on(id));
+        if ids.is_empty() {
+            return ids;
+        }
+        let (root, tx, waker, working) =
+            (self.library.root().to_path_buf(), self.updates_tx.clone(), self.waker.clone(), self.working.clone());
+        let queued = ids.clone();
+        // One at a time: on this machine each write-up wants every core and gigabytes of memory.
         std::thread::spawn(move || {
-            let (steps, wake, step_id) = (tx.clone(), waker.clone(), id.clone());
-            let run = || -> Result<()> {
-                // Read afresh each time, so a key just added in Settings is used.
-                let config = Config::load()?;
-                let mut meeting = store::Meeting::load(&dir)?;
-                job(&config, &mut meeting, &mut |step| {
-                    let _ = steps.send(Update::Step(step_id.clone(), step));
-                    wake();
-                })
-            };
-            let outcome = run().map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Update::Finished(id, outcome));
-            waker();
+            for id in queued {
+                run(&root, &id, job, &tx, &waker, &working);
+            }
         });
+        ids
+    }
+
+    /// Marks a meeting as this process's to write up, unless it already is.
+    fn take_on(&self, id: &str) -> bool {
+        self.working.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id.to_string())
+    }
+
+    fn in_background(&self, id: &str, job: Job) -> bool {
+        if !self.take_on(id) {
+            return false;
+        }
+        let (root, tx, waker, working) =
+            (self.library.root().to_path_buf(), self.updates_tx.clone(), self.waker.clone(), self.working.clone());
+        let id = id.to_string();
+        std::thread::spawn(move || run(&root, &id, job, &tx, &waker, &working));
+        true
     }
 
     /// Whether the settings say to transcribe on this machine.
@@ -307,6 +364,11 @@ impl Engine {
         self.find(id)?.set_notes(notes)
     }
 
+    /// Saves the finished notes as edited by hand, or puts back the ones written.
+    pub fn save_enhanced(&self, id: &str, markdown: &str, edited: bool) -> Result<()> {
+        self.find(id)?.edit_enhanced(markdown, edited)
+    }
+
     /// Renames a meeting, which moves its folder. Returns its new id and cleaned-up title.
     pub fn rename(&mut self, id: &str, title: &str) -> Result<(String, String)> {
         let mut on_disk = self.find(id)?;
@@ -332,6 +394,11 @@ impl Engine {
 
     pub fn keep_from_assistants(&self, id: &str, keep: bool) -> Result<()> {
         self.find(id)?.set_keep_from_assistants(keep)
+    }
+
+    /// The kind of meeting its notes are written for; `None` follows Settings.
+    pub fn set_template(&self, id: &str, template: Option<&str>) -> Result<()> {
+        self.find(id)?.set_template(template)
     }
 
     /// Throws away a meeting's transcript and finished notes, so it can be written up again.
@@ -381,8 +448,34 @@ fn load_from(root: &std::path::Path, m: &mut Meeting) {
     }
 }
 
-/// Something done to a meeting on disk, reporting its steps as it goes.
-type Job = fn(&Config, &mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
+/// Something done to a meeting on disk, reporting its steps as it goes. It reads the settings
+/// itself, afresh each time, so a key just added in Settings is used.
+type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
+
+/// Does `job` to a meeting the caller has taken on, here and now, and says how it went.
+fn run(
+    root: &std::path::Path,
+    id: &str,
+    job: Job,
+    tx: &Sender<Update>,
+    waker: &Waker,
+    working: &Mutex<HashSet<String>>,
+) {
+    let outcome = (|| -> Result<()> {
+        let mut meeting = store::Meeting::load(root.join(id))?;
+        job(&mut meeting, &mut |step| {
+            let _ = tx.send(Update::Step(id.to_string(), step));
+            waker();
+        })
+    })();
+    working.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(id);
+    let update = match outcome {
+        Err(e) if e.is::<store::Busy>() => Update::Elsewhere(id.to_string()),
+        outcome => Update::Finished(id.to_string(), outcome.map_err(|e| format!("{e:#}"))),
+    };
+    let _ = tx.send(update);
+    waker();
+}
 
 /// A linear level as a meter position: -48 dB to 0 dB across the bar.
 fn meter(level: f32) -> f32 {
@@ -416,6 +509,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         Status::Recorded | Status::Transcribed => (Stage::Unfinished, false),
         Status::Enhanced => (Stage::Done, false),
     };
+    let problem = m.meta.failed.as_ref().filter(|_| stage == Stage::Unfinished).map(|f| f.reason.clone());
     Meeting {
         id: m.id(),
         title: m.meta.title.clone(),
@@ -439,11 +533,14 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         heard_by: m.meta.transcribed_with.as_deref().map(engine_name),
         written_by: m.meta.enhanced_with.clone(),
         unread: false,
-        problem: None,
+        problem,
+        recording_problems: m.meta.problems.clone(),
         downloading: None,
         dir: Some(m.dir().to_path_buf()),
         loaded: false,
         kept: m.meta.keep_from_assistants,
+        template: m.meta.template.clone(),
+        edited: m.meta.notes_edited,
     }
 }
 
@@ -549,6 +646,75 @@ mod tests {
         let on_disk = library.create("Standup", at("2026-11-10T09:00:00[UTC]")).unwrap();
         let m = summary(&on_disk, &at("2026-11-10T15:00:00[UTC]"));
         assert_eq!((m.stage, m.interrupted), (Stage::Unfinished, true));
+    }
+
+    /// Write-ups done by the tests below, in order, and a gate that holds them until opened.
+    static DONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn note_it(meeting: &mut store::Meeting, _: &mut dyn FnMut(Step)) -> Result<()> {
+        let _wait = GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        DONE.lock().unwrap().push(meeting.meta.title.clone());
+        Ok(())
+    }
+
+    fn finished(engine: &Engine, how_many: usize) -> Vec<String> {
+        let started = Instant::now();
+        let mut ids = Vec::new();
+        while ids.len() < how_many && started.elapsed() < std::time::Duration::from_secs(5) {
+            ids.extend(engine.updates().into_iter().filter_map(|u| match u {
+                Update::Finished(id, _) => Some(id),
+                _ => None,
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ids
+    }
+
+    #[test]
+    fn on_launch_unfinished_meetings_are_written_up_oldest_first_and_only_once() {
+        let (_tmp, library) = library();
+        let make = |title: &str, minute: u32, status: Status| {
+            let mut m = library.create(title, at(&format!("2026-11-10T09:{minute:02}:00.77[UTC]"))).unwrap();
+            m.meta.status = status;
+            m.meta.mic = store::TrackStats { peak: 0.5 };
+            m.save().unwrap();
+            m
+        };
+        make("Cut short", 3, Status::Recording);
+        let first = make("Recorded", 1, Status::Recorded);
+        make("Half done", 2, Status::Transcribed);
+        make("Done", 4, Status::Enhanced);
+        let mut keyless = make("No key", 5, Status::Recorded);
+        keyless.meta.failed = Some(store::Failure { reason: "needs an API key".into(), lasting: true });
+        keyless.save().unwrap();
+
+        let engine = Engine::on(library, Arc::new(|| {}));
+        let gate = GATE.lock().unwrap();
+        let queued = engine.resume_with(note_it);
+        assert_eq!(queued.len(), 3, "{queued:?}");
+        assert!(!engine.in_background(&first.id(), note_it), "a meeting waiting its turn isn't started twice");
+        drop(gate);
+        assert_eq!(finished(&engine, 3), queued);
+        let done = DONE.lock().unwrap().clone();
+        let ours: Vec<&String> =
+            done.iter().filter(|t| ["Recorded", "Half done", "Cut short"].contains(&t.as_str())).collect();
+        assert_eq!(ours, ["Recorded", "Half done", "Cut short"], "one after another, oldest first");
+    }
+
+    #[test]
+    fn a_second_write_up_while_the_first_runs_is_let_go() {
+        let (_tmp, library) = library();
+        let m = library.create("Twice", at("2026-11-10T09:00:00.31[UTC]")).unwrap();
+        let engine = Engine::on(library, Arc::new(|| {}));
+        let gate = GATE.lock().unwrap();
+        assert!(engine.in_background(&m.id(), note_it));
+        assert!(!engine.in_background(&m.id(), note_it), "already under way");
+        drop(gate);
+        assert_eq!(finished(&engine, 1), [m.id()]);
+        assert!(engine.updates().is_empty(), "and nothing more is reported");
+        assert!(engine.in_background(&m.id(), note_it), "once done, it can be written up again");
+        assert_eq!(finished(&engine, 1), [m.id()]);
     }
 
     #[test]

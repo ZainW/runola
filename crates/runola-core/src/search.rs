@@ -23,9 +23,13 @@ impl Snippet {
     /// The words around the first place `needle` (lowercase) appears in `text`, on the line it
     /// is on, with `who:` before them when it is something a speaker said.
     pub fn around(text: &str, needle: &str, who: Option<&str>) -> Option<Snippet> {
+        // Most text doesn't have the words: plain ASCII is ruled out without copying it.
+        if text.is_ascii() && needle.is_ascii() && !text.contains("**") && !contains_ascii_lowered(text, needle) {
+            return None;
+        }
         // Bold markup isn't shown, so it's taken out before searching: then no `**` can sit
         // half inside a match and leave the match pointing past the end of the text.
-        let text = text.replace("**", "");
+        let text = unbold(text);
         let lower = text.to_lowercase();
         let at = lower.find(needle)?;
         let chars: Vec<char> = text.chars().collect();
@@ -58,6 +62,74 @@ impl Snippet {
         let hit: String = chars[start..end].iter().collect();
         let after: String = chars[end..line_end].iter().take(Self::LENGTH).collect();
         Some(Snippet { hit: (before.len(), before.len() + hit.len()), text: format!("{before}{hit}{after}") })
+    }
+}
+
+/// `text` without its `**` bold markers, copied only when it has some.
+fn unbold(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains("**") { text.replace("**", "").into() } else { text.into() }
+}
+
+/// Whether ASCII `text` holds `needle` (lowercase) in any case.
+fn contains_ascii_lowered(text: &str, needle: &str) -> bool {
+    let (text, needle) = (text.as_bytes(), needle.as_bytes());
+    needle.is_empty() || text.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Some texts of one meeting, lowercased once and without bold markers, to look for words in
+/// on every keystroke. A match says which text it is in; [`Snippet::around`] then shows it.
+#[derive(Clone, Debug, Default)]
+pub struct Index {
+    /// The texts one after another, each ended by a newline, which no needle holds.
+    lower: String,
+    /// Where each text ends in `lower`.
+    ends: Vec<usize>,
+}
+
+impl Index {
+    pub fn new<'a>(texts: impl IntoIterator<Item = &'a str>) -> Index {
+        let mut index = Index::default();
+        for text in texts {
+            index.lower.push_str(&unbold(text).to_lowercase());
+            index.lower.push('\n');
+            index.ends.push(index.lower.len());
+        }
+        index
+    }
+
+    /// Which text, by position, has the first match of `needle`.
+    pub fn find(&self, needle: &Needle) -> Option<usize> {
+        let at = needle.finder.find(self.lower.as_bytes())?;
+        Some(self.ends.partition_point(|end| *end <= at))
+    }
+
+    /// How much text it holds, in bytes.
+    pub fn len(&self) -> usize {
+        self.lower.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lower.is_empty()
+    }
+}
+
+/// What a search looks for, prepared once for every [`Index`] it is run against.
+pub struct Needle {
+    pub text: String,
+    finder: memchr::memmem::Finder<'static>,
+}
+
+impl Needle {
+    /// `text` as typed: it is trimmed and lowercased here.
+    pub fn new(text: &str) -> Needle {
+        let text = text.trim().to_lowercase();
+        let finder = memchr::memmem::Finder::new(text.as_bytes()).into_owned();
+        Needle { text, finder }
+    }
+
+    /// Whether lowercase `text` holds it.
+    pub fn is_in(&self, text: &str) -> bool {
+        self.finder.find(text.as_bytes()).is_some()
     }
 }
 
@@ -205,6 +277,37 @@ mod tests {
         // "İ" is two characters once lowercased, which must not push the match off the end.
         let found = Snippet::around("İşte bu İstanbul", "l", None).unwrap();
         assert_eq!((found.text.as_str(), &found.text[found.hit.0..found.hit.1]), ("İşte bu İstanbul", "l"));
+    }
+
+    #[test]
+    fn an_index_finds_what_a_snippet_finds_and_says_where() {
+        let texts = ["- **Ship** it on FRIDAY", "", "Straße und Müller", "nothing", "İstanbul office"];
+        let index = Index::new(texts);
+        let find = |words: &str| index.find(&Needle::new(words));
+        assert_eq!(find("  friday "), Some(0), "trimmed and in any case");
+        assert_eq!(find("ship it"), Some(0), "bold markers are not in the way");
+        assert_eq!(find("**"), None, "and are not text");
+        assert_eq!(find("müller"), Some(2));
+        assert_eq!(find("i\u{307}stanbul"), Some(4), "lowercased as to_lowercase does");
+        assert_eq!(find("friday\nstraße"), None, "never across two texts");
+        assert_eq!(find("zebra"), None);
+        // Whatever the index finds, a snippet of that text shows.
+        for words in ["friday", "ship it", "müller", "office", "nothing"] {
+            let needle = Needle::new(words);
+            let at = index.find(&needle).unwrap();
+            let snippet = Snippet::around(texts[at], &needle.text, None).unwrap();
+            assert_eq!(snippet.text[snippet.hit.0..snippet.hit.1].to_lowercase(), needle.text);
+        }
+        assert!(Index::new([]).find(&Needle::new("a")).is_none());
+    }
+
+    #[test]
+    fn plain_text_without_the_words_is_ruled_out_the_same() {
+        for (text, needle) in [("Ship IT", "ship it"), ("ship", "ships"), ("a **b**c", "bc"), ("", "x"), ("x", "")] {
+            let quick = contains_ascii_lowered(text, needle) || text.contains("**");
+            let slow = unbold(text).to_lowercase().contains(needle);
+            assert!(quick || !slow, "{text:?} holds {needle:?}");
+        }
     }
 
     #[test]

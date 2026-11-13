@@ -15,8 +15,10 @@ ffmpeg -v error -y -f lavfi -i "sine=frequency=440:duration=30" -af volume=4 -ac
 sink=runola-real-test
 module=$(pactl load-module module-null-sink sink_name="$sink" sink_properties=device.description="$sink")
 player=""
+mic_module=""
 cleanup() {
     [ -n "$player" ] && kill "$player" 2>/dev/null || true
+    [ -n "$mic_module" ] && pactl unload-module "$mic_module" 2>/dev/null || true
     pactl unload-module "$module" || true
 }
 trap cleanup EXIT
@@ -34,6 +36,24 @@ pw-play --target "$sink" "$work/tone.wav" &
 player=$!
 sleep 0.5
 
+# Capture on its own, through both backends, from a stand-in microphone: the sink's monitor
+# under a source's name, since cpal records only from sources. Nothing plays into it.
+mic="$sink-mic"
+mic_module=$(pactl load-module module-remap-source master="$sink.monitor" source_name="$mic" source_properties=device.description="$mic")
+sleep 0.5
+PIPEWIRE_NODE="$mic" cargo test "$@" -p runola-core -- --ignored --nocapture a_real_recording_hears
+PIPEWIRE_NODE="$mic" cargo test "$@" -p runola-core --features cpal-backend -- --ignored --nocapture a_real_recording_hears
+
+# The stand-in microphone goes away three seconds into a recording pinned to it.
+cargo test "$@" -p runola-core --no-run
+RUNOLA_TEST_MIC="$mic" cargo test "$@" -p runola-core -- --ignored --nocapture a_chosen_microphone_that_goes_away &
+recording=$!
+sleep 3
+pactl unload-module "$mic_module"
+mic_module=""
+wait "$recording"
+
+RUNOLA_KEYRING=off \
 XDG_CONFIG_HOME="$work/runola-real-test-config" \
 XDG_DATA_HOME="$work/runola-real-test-data" \
 RUNOLA_LIBRARY="$work/library" \

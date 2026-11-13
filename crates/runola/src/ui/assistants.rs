@@ -554,6 +554,7 @@ mod tests {
             notes_url: TextEdit::new(""),
             notes_model: TextEdit::new(""),
             notes_key: TextEdit::new(""),
+            notes: Default::default(),
             local: false,
             microphone: None,
             microphones: vec![],

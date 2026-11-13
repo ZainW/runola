@@ -17,18 +17,71 @@ use super::{Engine, Piece, Utterance, group};
 pub const DEFAULT_BASE_URL: &str = "https://api.soniox.com/v1";
 pub const DEFAULT_MODEL: &str = "stt-async-v6";
 
-/// Soniox caps a file at 300 minutes; a transcription never takes this long.
+/// Soniox takes files of up to 300 minutes. Longer tracks go in parts of at most this, which
+/// leaves room for a track whose length is read a little short.
+const LONGEST_FILE: Duration = Duration::from_secs(290 * 60);
+/// A transcription never takes this long, even of the longest file.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(60 * 60);
 /// How many checks in a row may go unanswered before the transcription is given up on. Each
-/// waits twice as long as the last, which is about two minutes in all.
+/// waits about twice as long as the last, starting at 4 s: about two minutes in all.
 const CHECKS_TO_REPEAT: u32 = 5;
+/// How many times a request Soniox didn't answer (or answered "busy") is made again.
+const REQUESTS_TO_REPEAT: u32 = 4;
+/// The first wait before a request is made again. Each one after waits about twice as long.
+const FIRST_WAIT: Duration = Duration::from_secs(2);
+/// No wait is longer than this, whatever Soniox asks for.
+const LONGEST_WAIT: Duration = Duration::from_secs(120);
 
 enum Check {
     Answered(Status),
-    Unreachable(anyhow::Error),
+    /// No answer, and how long Soniox asked to be left alone, if it did.
+    Unreachable(anyhow::Error, Option<Duration>),
 }
 /// A transcript runs to megabytes of tokens for a long meeting.
 const MAX_TRANSCRIPT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Soniox couldn't be reached, or said it was too busy, for longer than it was worth waiting.
+/// Unlike a refused key, this may well pass by itself.
+#[derive(Debug)]
+pub struct Unreachable;
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Soniox couldn't be reached")
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+/// Whether a request is worth making again, given how the last try went.
+fn worth_repeating(status: Option<u16>) -> bool {
+    match status {
+        // No answer at all: the network, a timeout, a dropped connection.
+        None => true,
+        Some(code) => matches!(code, 408 | 429) || (500..600).contains(&code),
+    }
+}
+
+/// How long to wait before try number `attempt` (from 1) is made again: twice as long each
+/// time from `first`, plus up to a quarter more at random, so many clients that failed together
+/// don't all come back together.
+fn backoff(first: Duration, attempt: u32) -> Duration {
+    let nominal = first.saturating_mul(1 << attempt.saturating_sub(1).min(16)).min(LONGEST_WAIT);
+    nominal + nominal.mul_f64(jitter() * 0.25)
+}
+
+/// A number from 0 to 1 that differs from call to call. Good enough to spread retries out.
+fn jitter() -> f64 {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let mixed = (u64::from(nanos) ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (mixed >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// What a `Retry-After` header asks for, when it gives seconds.
+fn retry_after(response: &ureq::http::Response<ureq::Body>) -> Option<Duration> {
+    let seconds: u64 = response.headers().get("retry-after")?.to_str().ok()?.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds).min(LONGEST_WAIT))
+}
 
 pub struct Soniox {
     agent: Agent,
@@ -37,6 +90,7 @@ pub struct Soniox {
     model: String,
     language_hints: Vec<String>,
     poll_every: Duration,
+    first_wait: Duration,
 }
 
 impl Soniox {
@@ -55,6 +109,7 @@ impl Soniox {
             model: DEFAULT_MODEL.to_owned(),
             language_hints: Vec::new(),
             poll_every: Duration::from_secs(2),
+            first_wait: FIRST_WAIT,
         }
     }
 
@@ -77,6 +132,36 @@ impl Soniox {
     pub fn poll_every(mut self, interval: Duration) -> Self {
         self.poll_every = interval;
         self
+    }
+
+    /// The first wait before a request that failed in passing is made again.
+    pub fn first_wait(mut self, wait: Duration) -> Self {
+        self.first_wait = wait;
+        self
+    }
+
+    /// Makes a request, and makes it again (waiting longer each time) while Soniox can't be
+    /// reached or says it is busy. Any other answer, success or not, is returned as it is.
+    fn send(
+        &self,
+        doing: &str,
+        request: impl Fn() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (why, asked) = match request() {
+                Ok(response) if !worth_repeating(Some(response.status().as_u16())) => return Ok(response),
+                Ok(response) => (anyhow::anyhow!("HTTP {}", response.status()), retry_after(&response)),
+                Err(e) => (anyhow::Error::new(e), None),
+            };
+            if attempt > REQUESTS_TO_REPEAT {
+                return Err(why.context(Unreachable).context(doing.to_owned()));
+            }
+            let wait = asked.unwrap_or_else(|| backoff(self.first_wait, attempt));
+            log::warn!("{doing}: {why:#}; trying again in {:.0} s", wait.as_secs_f32());
+            sleep(wait);
+        }
     }
 
     fn auth(&self) -> String {
@@ -104,14 +189,15 @@ impl Soniox {
         body.extend_from_slice(&bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let response = self
-            .agent
-            .post(self.url("files"))
-            .header("Authorization", self.auth())
-            .content_type(format!("multipart/form-data; boundary={boundary}"))
-            .send(&body[..])
-            .context("uploading audio to Soniox")?;
-        let file: Created = read_json(response, "uploading audio to Soniox")?;
+        let doing = "uploading audio to Soniox";
+        let response = self.send(doing, || {
+            self.agent
+                .post(self.url("files"))
+                .header("Authorization", self.auth())
+                .content_type(format!("multipart/form-data; boundary={boundary}"))
+                .send(&body[..])
+        })?;
+        let file: Created = read_json(response, doing)?;
         Ok(file.id)
     }
 
@@ -124,13 +210,11 @@ impl Soniox {
         if !self.language_hints.is_empty() {
             request["language_hints"] = json!(self.language_hints);
         }
-        let response = self
-            .agent
-            .post(self.url("transcriptions"))
-            .header("Authorization", self.auth())
-            .send_json(&request)
-            .context("starting Soniox transcription")?;
-        let created: Created = read_json(response, "starting Soniox transcription")?;
+        let doing = "starting Soniox transcription";
+        let response = self.send(doing, || {
+            self.agent.post(self.url("transcriptions")).header("Authorization", self.auth()).send_json(&request)
+        })?;
+        let created: Created = read_json(response, doing)?;
         Ok(created.id)
     }
 
@@ -142,13 +226,13 @@ impl Soniox {
                 Check::Answered(status) => status,
                 // The transcription carries on at Soniox whether or not it can be reached, and
                 // giving up deletes it, so a check that fails in passing is made again.
-                Check::Unreachable(why) if failed < CHECKS_TO_REPEAT => {
+                Check::Unreachable(why, asked) if failed < CHECKS_TO_REPEAT => {
                     failed += 1;
                     log::warn!("{why:#}; checking again");
-                    sleep(self.poll_every * (1 << failed));
+                    sleep(asked.unwrap_or_else(|| backoff(self.first_wait * 2, failed)));
                     continue;
                 }
-                Check::Unreachable(why) => return Err(why),
+                Check::Unreachable(why, _) => return Err(why.context(Unreachable)),
             };
             failed = 0;
             match status.status.as_str() {
@@ -171,34 +255,48 @@ impl Soniox {
         let request = self.agent.get(self.url(&format!("transcriptions/{id}"))).header("Authorization", self.auth());
         let response = match request.call() {
             Ok(response) => response,
-            Err(e) => return Ok(Check::Unreachable(anyhow::Error::new(e).context(doing))),
+            Err(e) => return Ok(Check::Unreachable(anyhow::Error::new(e).context(doing), None)),
         };
         let status = response.status();
-        if status.is_server_error() || status.as_u16() == 429 {
-            return Ok(Check::Unreachable(anyhow::anyhow!("{doing}: HTTP {status}")));
+        if worth_repeating(Some(status.as_u16())) {
+            return Ok(Check::Unreachable(anyhow::anyhow!("{doing}: HTTP {status}"), retry_after(&response)));
         }
         Ok(Check::Answered(read_json(response, doing)?))
     }
 
+    /// Fetches a finished transcript. A long one is tens of megabytes, so a connection that
+    /// drops part-way through is fetched again too.
     fn fetch(&self, id: &str) -> Result<Vec<Token>> {
-        let response = self
-            .agent
-            .get(self.url(&format!("transcriptions/{id}/transcript")))
-            .header("Authorization", self.auth())
-            .call()
-            .context("fetching Soniox transcript")?;
-        let transcript: TranscriptBody = read_json(response, "fetching Soniox transcript")?;
-        Ok(transcript.tokens)
+        let doing = "fetching Soniox transcript";
+        let url = self.url(&format!("transcriptions/{id}/transcript"));
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let response = self.send(doing, || self.agent.get(&url).header("Authorization", self.auth()).call())?;
+            match read_json::<TranscriptBody>(response, doing) {
+                Ok(transcript) => return Ok(transcript.tokens),
+                Err(e) if attempt <= REQUESTS_TO_REPEAT && cut_off(&e) => {
+                    let wait = backoff(self.first_wait, attempt);
+                    log::warn!("{e:#}; trying again in {:.0} s", wait.as_secs_f32());
+                    sleep(wait);
+                }
+                Err(e) if cut_off(&e) => return Err(e.context(Unreachable)),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
-    /// Removes something uploaded to Soniox. Left alone it would sit there for
-    /// thirty days, so a failure is worth a warning but not a lost transcript.
+    /// Removes something uploaded to Soniox, trying again while Soniox is busy. Left alone it
+    /// would sit there for thirty days, so a failure is worth a warning but not a lost transcript.
     fn delete(&self, path: &str) {
-        let outcome = self.agent.delete(self.url(path)).header("Authorization", self.auth()).call();
+        let url = self.url(path);
+        let outcome =
+            self.send("deleting from Soniox", || self.agent.delete(&url).header("Authorization", self.auth()).call());
         match outcome {
-            Ok(response) if response.status().is_success() => {}
+            // Already gone is as good as deleted.
+            Ok(response) if response.status().is_success() || response.status().as_u16() == 404 => {}
             Ok(response) => log::warn!("could not delete {path} from Soniox: HTTP {}", response.status()),
-            Err(e) => log::warn!("could not delete {path} from Soniox: {e}"),
+            Err(e) => log::warn!("could not delete {path} from Soniox: {e:#}"),
         }
     }
 }
@@ -206,6 +304,10 @@ impl Soniox {
 impl Engine for Soniox {
     fn name(&self) -> String {
         format!("soniox:{}", self.model)
+    }
+
+    fn longest_track(&self) -> Option<Duration> {
+        Some(LONGEST_FILE)
     }
 
     fn transcribe_track(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>> {
@@ -245,6 +347,11 @@ struct Token {
     end_ms: u64,
     speaker: Option<String>,
     is_audio_event: Option<bool>,
+}
+
+/// Whether reading an answer failed because the connection went, not because of what it said.
+fn cut_off(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<ureq::Error>(), Some(ureq::Error::Io(_) | ureq::Error::Timeout(_)))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(mut response: ureq::http::Response<ureq::Body>, doing: &str) -> Result<T> {
@@ -381,7 +488,11 @@ mod tests {
     #[test]
     fn full_exchange_uploads_polls_fetches_and_cleans_up() {
         let (base, seen) = fake_soniox(vec!["queued", "processing", "completed"]);
-        let engine = Soniox::new("secret").base_url(base).language_hints(vec!["en".into()]).poll_every(Duration::ZERO);
+        let engine = Soniox::new("secret")
+            .base_url(base)
+            .language_hints(vec!["en".into()])
+            .poll_every(Duration::ZERO)
+            .first_wait(Duration::ZERO);
         let audio = audio_file();
 
         let got = engine.transcribe_track(audio.path(), true).unwrap();
@@ -414,7 +525,7 @@ mod tests {
     #[test]
     fn a_check_that_goes_unanswered_is_made_again() {
         let (base, _) = fake_soniox(vec!["processing", "busy", "busy", "completed"]);
-        let engine = Soniox::new("secret").base_url(base).poll_every(Duration::ZERO);
+        let engine = Soniox::new("secret").base_url(base).poll_every(Duration::ZERO).first_wait(Duration::ZERO);
         let got = engine.transcribe_track(audio_file().path(), false).unwrap();
         assert_eq!(got[0].text, "Hi there.");
     }
@@ -422,7 +533,7 @@ mod tests {
     #[test]
     fn soniox_staying_unreachable_is_an_error_in_the_end() {
         let (base, seen) = fake_soniox(vec!["busy"; 6]);
-        let engine = Soniox::new("secret").base_url(base).poll_every(Duration::ZERO);
+        let engine = Soniox::new("secret").base_url(base).poll_every(Duration::ZERO).first_wait(Duration::ZERO);
         let error = engine.transcribe_track(audio_file().path(), false).unwrap_err();
         assert!(format!("{error:#}").contains("503"), "{error:#}");
         assert!(seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE /v1/files/file-1")), "still cleaned up");
@@ -431,7 +542,7 @@ mod tests {
     #[test]
     fn a_failed_transcription_reports_why_and_still_cleans_up() {
         let (base, seen) = fake_soniox(vec!["processing", "error"]);
-        let engine = Soniox::new("secret").base_url(base).poll_every(Duration::ZERO);
+        let engine = Soniox::new("secret").base_url(base).poll_every(Duration::ZERO).first_wait(Duration::ZERO);
         let audio = audio_file();
 
         let error = engine.transcribe_track(audio.path(), false).unwrap_err();
@@ -439,5 +550,130 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(seen.iter().any(|l| l.starts_with("DELETE /v1/transcriptions/tr-1")));
         assert!(seen.iter().any(|l| l.starts_with("DELETE /v1/files/file-1")));
+    }
+
+    /// Soniox having a bad day: each request line answers with the failures queued for it, in
+    /// order, and then as Soniox normally would. A failure is a status and a `Retry-After`.
+    fn flaky_soniox(failures: Vec<(&'static str, u16, Option<&'static str>)>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", server.server_addr());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            let mut failures = failures;
+            for mut request in server.incoming_requests() {
+                let _ = request.as_reader().read_to_end(&mut Vec::new());
+                let line = format!("{} {}", request.method(), request.url());
+                log.lock().unwrap().push(line.clone());
+                if let Some(at) = failures.iter().position(|(l, _, _)| *l == line) {
+                    let (_, code, after) = failures.remove(at);
+                    let mut response = tiny_http::Response::from_string("{}").with_status_code(code);
+                    if let Some(after) = after {
+                        response.add_header(tiny_http::Header::from_bytes("Retry-After", after).unwrap());
+                    }
+                    let _ = request.respond(response);
+                    continue;
+                }
+                let (code, reply) = match line.as_str() {
+                    "POST /v1/files" => (201, json!({"id": "file-1"})),
+                    "POST /v1/transcriptions" => (201, json!({"id": "tr-1", "status": "queued"})),
+                    "GET /v1/transcriptions/tr-1" => (200, json!({"id": "tr-1", "status": "completed"})),
+                    "GET /v1/transcriptions/tr-1/transcript" => (
+                        200,
+                        json!({"id": "tr-1", "text": "Hi.", "tokens": [
+                            {"text": "Hi.", "start_ms": 10, "end_ms": 90, "confidence": 0.95, "speaker": "1"},
+                        ]}),
+                    ),
+                    _ if line.starts_with("DELETE ") => (204, json!(null)),
+                    _ => (404, json!({"message": "not found"})),
+                };
+                let text = if code == 204 { String::new() } else { reply.to_string() };
+                let _ = request.respond(tiny_http::Response::from_string(text).with_status_code(code));
+            }
+        });
+        (base, seen)
+    }
+
+    fn patient(base: String) -> Soniox {
+        Soniox::new("secret").base_url(base).poll_every(Duration::ZERO).first_wait(Duration::ZERO)
+    }
+
+    fn count(seen: &Mutex<Vec<String>>, line: &str) -> usize {
+        seen.lock().unwrap().iter().filter(|l| *l == line).count()
+    }
+
+    #[test]
+    fn requests_soniox_was_too_busy_for_are_made_again() {
+        let (base, seen) = flaky_soniox(vec![
+            ("POST /v1/files", 503, None),
+            ("POST /v1/files", 429, Some("1")),
+            ("POST /v1/transcriptions", 502, None),
+            ("POST /v1/transcriptions", 408, None),
+            ("GET /v1/transcriptions/tr-1/transcript", 500, None),
+        ]);
+        let started = Instant::now();
+        let got = patient(base).transcribe_track(audio_file().path(), false).unwrap();
+        assert_eq!(got[0].text, "Hi.");
+        assert!(started.elapsed() >= Duration::from_secs(1), "Soniox asked for a second's wait, and got it");
+        assert_eq!(count(&seen, "POST /v1/files"), 3);
+        assert_eq!(count(&seen, "POST /v1/transcriptions"), 3);
+        assert_eq!(count(&seen, "GET /v1/transcriptions/tr-1/transcript"), 2);
+        assert_eq!(count(&seen, "DELETE /v1/files/file-1"), 1, "and cleaned up after");
+    }
+
+    #[test]
+    fn a_refused_request_is_not_made_again_and_what_was_uploaded_is_deleted() {
+        let (base, seen) = flaky_soniox(vec![("POST /v1/transcriptions", 400, None)]);
+        let error = patient(base).transcribe_track(audio_file().path(), false).unwrap_err();
+        assert!(format!("{error:#}").contains("HTTP 400"), "{error:#}");
+        assert!(crate::pipeline::lasting(&error), "trying again unchanged won't help");
+        assert_eq!(count(&seen, "POST /v1/transcriptions"), 1);
+        assert_eq!(count(&seen, "DELETE /v1/files/file-1"), 1);
+    }
+
+    #[test]
+    fn soniox_staying_busy_is_given_up_on_as_something_that_may_pass() {
+        let (base, seen) = flaky_soniox(vec![("POST /v1/files", 503, None); 8]);
+        let error = patient(base).transcribe_track(audio_file().path(), false).unwrap_err();
+        assert_eq!(count(&seen, "POST /v1/files"), 1 + REQUESTS_TO_REPEAT as usize);
+        assert!(error.downcast_ref::<Unreachable>().is_some(), "{error:#}");
+        assert!(!crate::pipeline::lasting(&error), "a later try may get through");
+    }
+
+    #[test]
+    fn no_soniox_at_all_may_pass_too() {
+        let engine = Soniox::new("secret").base_url("http://127.0.0.1:9/v1").first_wait(Duration::ZERO);
+        let error = engine.transcribe_track(audio_file().path(), false).unwrap_err();
+        assert!(!crate::pipeline::lasting(&error), "{error:#}");
+    }
+
+    #[test]
+    fn a_failed_delete_is_tried_again() {
+        let (base, seen) = flaky_soniox(vec![("DELETE /v1/files/file-1", 503, None)]);
+        patient(base).transcribe_track(audio_file().path(), false).unwrap();
+        assert_eq!(count(&seen, "DELETE /v1/files/file-1"), 2);
+    }
+
+    #[test]
+    fn waits_grow_and_unanswered_checks_are_given_about_two_minutes() {
+        for attempt in 1..=6 {
+            let wait = backoff(Duration::from_secs(1), attempt);
+            let nominal = Duration::from_secs(1 << (attempt - 1));
+            assert!(wait >= nominal && wait <= nominal.mul_f64(1.25), "{attempt}: {wait:?}");
+        }
+        assert!(backoff(Duration::from_secs(1), 30) <= LONGEST_WAIT.mul_f64(1.25), "never longer than the cap");
+        let checks: Duration = (1..=CHECKS_TO_REPEAT).map(|n| backoff(FIRST_WAIT * 2, n)).sum();
+        assert!((Duration::from_secs(110)..Duration::from_secs(160)).contains(&checks), "{checks:?}");
+    }
+
+    #[test]
+    fn only_busy_and_unanswered_requests_are_made_again() {
+        for code in [408, 429, 500, 502, 503, 504] {
+            assert!(worth_repeating(Some(code)), "{code}");
+        }
+        for code in [200, 201, 400, 401, 402, 403, 404, 413, 422] {
+            assert!(!worth_repeating(Some(code)), "{code}");
+        }
+        assert!(worth_repeating(None), "no answer at all");
     }
 }

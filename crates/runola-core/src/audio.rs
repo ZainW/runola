@@ -134,6 +134,11 @@ impl<W: Write> OggOpusWriter<W> {
         self.pushed
     }
 
+    /// Where the stream is going, to sync it to disk say. Writing to it directly would corrupt it.
+    pub fn sink(&mut self) -> &mut W {
+        self.ogg.inner_mut()
+    }
+
     pub fn push(&mut self, samples: &[f32]) -> Result<()> {
         self.pushed += samples.len() as u64;
         self.buffer.extend_from_slice(samples);
@@ -238,33 +243,102 @@ fn next_packet<R: Read + Seek>(reader: &mut PacketReader<R>) -> Result<Option<og
     }
 }
 
-/// Decodes a mono Ogg Opus stream to 48 kHz samples.
-pub fn decode_ogg_opus<R: Read + Seek>(input: R) -> Result<Vec<f32>> {
-    let mut reader = PacketReader::new(input);
+/// Reads the two header packets, returning the pre-skip.
+fn read_headers<R: Read + Seek>(reader: &mut PacketReader<R>) -> Result<u64> {
     let head = reader.read_packet()?.context("empty Ogg stream")?;
     ensure!(head.data.starts_with(b"OpusHead") && head.data.len() >= 19, "not an Ogg Opus stream");
     ensure!(head.data[9] == 1, "expected a mono track, found {} channels", head.data[9]);
-    let pre_skip = u16::from_le_bytes([head.data[10], head.data[11]]) as usize;
     reader.read_packet()?.context("missing OpusTags packet")?;
+    Ok(u16::from_le_bytes([head.data[10], head.data[11]]) as u64)
+}
 
+/// How a streaming decode went.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Decoded {
+    /// Samples handed out.
+    pub samples: u64,
+    /// Why decoding stopped before the end of the stream, if it did. Everything before the
+    /// damage was still handed out.
+    pub damage: Option<String>,
+}
+
+/// Samples handed to the callback at a time, about a second.
+const CHUNK: usize = 48_000;
+
+/// Decodes a mono Ogg Opus stream to 48 kHz samples a chunk at a time, so a long track never
+/// has to be in memory at once. `each` gets the samples in order, in chunks of about a second.
+///
+/// A stream cut off by a crash ends at its last whole page. A damaged page ends the stream
+/// there: what came before it is kept, and [`Decoded::damage`] says what went wrong. Only a
+/// stream that isn't Ogg Opus at all is an error.
+pub fn decode_ogg_opus_chunks<R: Read + Seek>(input: R, mut each: impl FnMut(&[f32])) -> Result<Decoded> {
+    let mut reader = PacketReader::new(input);
+    let pre_skip = read_headers(&mut reader)?;
+    let mut skip = pre_skip;
     let mut decoder = Decoder::new()?;
-    let mut samples = Vec::new();
     let mut frame = vec![0f32; MAX_FRAME];
-    let mut last_granule = 0;
-    while let Some(packet) = next_packet(&mut reader)? {
-        let n = decoder.decode(&packet.data, &mut frame)?;
-        samples.extend_from_slice(&frame[..n]);
-        last_granule = packet.absgp_page();
+    // The final page's granule trims the encoder's padding off the end, which is less than a
+    // packet, so the last `MAX_FRAME` samples are held back until the end is known.
+    let mut pending = Vec::with_capacity(CHUNK + 2 * MAX_FRAME);
+    let mut decoded = Decoded::default();
+    let mut end = u64::MAX;
+    loop {
+        let packet = match next_packet(&mut reader) {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(e) => {
+                decoded.damage = Some(format!("{e:#}"));
+                break;
+            }
+        };
+        let n = match decoder.decode(&packet.data, &mut frame) {
+            Ok(n) => n,
+            Err(e) => {
+                decoded.damage = Some(format!("{e:#}"));
+                break;
+            }
+        };
+        let skipped = (skip as usize).min(n);
+        skip -= skipped as u64;
+        pending.extend_from_slice(&frame[skipped..n]);
+        // Granules count the pre-skip too.
+        end = packet.absgp_page();
+        if pending.len() >= CHUNK + MAX_FRAME {
+            let ready = pending.len() - MAX_FRAME;
+            each(&pending[..ready]);
+            decoded.samples += ready as u64;
+            pending.drain(..ready);
+        }
     }
-    // A stream cut off by a crash has no trimming granule; keep what decoded.
-    let end = (last_granule as usize).min(samples.len());
-    let start = pre_skip.min(end);
-    Ok(samples[start..end].to_vec())
+    // A stream cut off by a crash has no trimming granule; it keeps all that decoded.
+    let keep = end.saturating_sub(pre_skip).saturating_sub(decoded.samples);
+    pending.truncate(keep.min(pending.len() as u64) as usize);
+    if !pending.is_empty() {
+        each(&pending);
+        decoded.samples += pending.len() as u64;
+    }
+    Ok(decoded)
+}
+/// Decodes a mono Ogg Opus stream to 48 kHz samples, all at once. Damage part-way is logged
+/// and what came before it kept; [`decode_ogg_opus_chunks`] says so to the caller instead.
+pub fn decode_ogg_opus<R: Read + Seek>(input: R) -> Result<Vec<f32>> {
+    let mut samples = Vec::new();
+    let decoded = decode_ogg_opus_chunks(input, |chunk| samples.extend_from_slice(chunk))?;
+    if let Some(damage) = decoded.damage {
+        log::warn!("audio damaged after {} samples, kept what came before: {damage}", decoded.samples);
+    }
+    Ok(samples)
 }
 
 pub fn read_ogg_opus(path: &Path) -> Result<Vec<f32>> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     decode_ogg_opus(std::io::BufReader::new(file)).with_context(|| format!("decoding {}", path.display()))
+}
+
+/// [`decode_ogg_opus_chunks`] on a file.
+pub fn read_ogg_opus_chunks(path: &Path, each: impl FnMut(&[f32])) -> Result<Decoded> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    decode_ogg_opus_chunks(std::io::BufReader::new(file), each).with_context(|| format!("decoding {}", path.display()))
 }
 
 /// Changes a stream's sample rate as it arrives, by drawing straight lines between samples.
@@ -338,12 +412,62 @@ unsafe impl Send for Decoder {}
 /// time its output is heard.
 const PRE_ROLL: u64 = 3840;
 
+/// Where a page starts in the file, and how many samples (counting the pre-skip) the packets
+/// before it decode to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PageStart {
+    offset: u64,
+    before: u64,
+}
+
+/// Lists the pages from `offset` on that start with a whole packet, reading only their headers.
+/// Stops quietly at the end of the file, or at a page cut short or damaged.
+fn index_pages<R: Read + Seek>(mut file: R, offset: u64) -> std::io::Result<Vec<PageStart>> {
+    let mut pages = Vec::new();
+    let length = file.seek(std::io::SeekFrom::End(0))?;
+    let mut at = offset;
+    let mut before = 0;
+    file.seek(std::io::SeekFrom::Start(at))?;
+    let mut header = [0u8; 27];
+    let mut segments = [0u8; 255];
+    loop {
+        if file.read_exact(&mut header).is_err() || &header[..4] != b"OggS" {
+            break;
+        }
+        let count = header[26] as usize;
+        if file.read_exact(&mut segments[..count]).is_err() {
+            break;
+        }
+        let body: u64 = segments[..count].iter().map(|&s| s as u64).sum();
+        let next = at + 27 + count as u64 + body;
+        if next > length {
+            break;
+        }
+        // A page that continues a packet from the one before can't be started from.
+        if header[5] & 1 == 0 {
+            pages.push(PageStart { offset: at, before });
+        }
+        let granule = u64::from_le_bytes(header[6..14].try_into().unwrap());
+        // -1 means no packet ends on this page.
+        if granule != u64::MAX {
+            before = granule;
+        }
+        at = next;
+        file.seek(std::io::SeekFrom::Start(at))?;
+    }
+    Ok(pages)
+}
+
 /// Reads a track a little at a time, from any point in it, for playback.
 pub struct TrackReader {
     path: std::path::PathBuf,
     reader: PacketReader<std::io::BufReader<std::fs::File>>,
     decoder: Decoder,
     pre_skip: u64,
+    /// Where the audio pages start, read the first time the track is sought in.
+    pages: Option<Vec<PageStart>>,
+    /// Where the first audio page starts, just after the headers.
+    audio_offset: u64,
     /// Decoded samples still to throw away before the next one that counts.
     discard: u64,
     ready: std::collections::VecDeque<f32>,
@@ -354,12 +478,18 @@ pub struct TrackReader {
 
 impl TrackReader {
     pub fn open(path: &Path) -> Result<Self> {
-        let (reader, pre_skip) = Self::start(path)?;
+        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut reader = PacketReader::new(std::io::BufReader::new(file));
+        let pre_skip = read_headers(&mut reader).with_context(|| format!("reading {}", path.display()))?;
+        // Both headers end their pages, so the audio starts on a page of its own.
+        let audio_offset = reader.get_mut().stream_position()?;
         Ok(Self {
             path: path.to_path_buf(),
             reader,
             decoder: Decoder::new()?,
             pre_skip,
+            pages: None,
+            audio_offset,
             discard: pre_skip,
             ready: Default::default(),
             position: 0,
@@ -367,43 +497,34 @@ impl TrackReader {
         })
     }
 
-    /// Opens the file and reads past its two header packets.
-    fn start(path: &Path) -> Result<(PacketReader<std::io::BufReader<std::fs::File>>, u64)> {
-        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let mut reader = PacketReader::new(std::io::BufReader::new(file));
-        let head = reader.read_packet()?.with_context(|| format!("{} is empty", path.display()))?;
-        ensure!(
-            head.data.starts_with(b"OpusHead") && head.data.len() >= 19,
-            "{} is not an Ogg Opus file",
-            path.display()
-        );
-        ensure!(head.data[9] == 1, "{} is not a mono track", path.display());
-        reader.read_packet()?.with_context(|| format!("{} has no OpusTags packet", path.display()))?;
-        Ok((reader, u16::from_le_bytes([head.data[10], head.data[11]]) as u64))
-    }
-
     /// The index of the next sample `read` will hand out.
     pub fn position(&self) -> u64 {
         self.position
     }
 
-    /// Moves to `sample`. Packets before it are counted, not decoded, so this is quick anywhere
-    /// in a long recording.
+    /// Moves to `sample`. The pages are indexed by their headers the first time, so after that
+    /// this finds its page by bisecting and decodes at most a page's worth of packets.
     pub fn seek(&mut self, sample: u64) -> Result<()> {
-        let (reader, pre_skip) = Self::start(&self.path)?;
-        (self.reader, self.pre_skip, self.decoder) = (reader, pre_skip, Decoder::new()?);
+        if self.pages.is_none() {
+            let file = std::fs::File::open(&self.path).with_context(|| format!("opening {}", self.path.display()))?;
+            self.pages = Some(index_pages(std::io::BufReader::new(file), self.audio_offset)?);
+        }
+        let pages = self.pages.as_deref().unwrap_or_default();
+        self.decoder = Decoder::new()?;
         self.ready.clear();
         self.position = sample;
         // Positions in the stream count the pre-skip samples too.
-        let target = sample + pre_skip;
-        let mut at = 0u64;
+        let target = sample + self.pre_skip;
+        let start_from = target.saturating_sub(PRE_ROLL);
+        // The last page that starts at or before where decoding has to begin.
+        let page = pages.partition_point(|page| page.before <= start_from).checked_sub(1).map(|i| pages[i]);
+        let PageStart { offset, before } = page.unwrap_or(PageStart { offset: self.audio_offset, before: 0 });
+        self.reader.seek_bytes(std::io::SeekFrom::Start(offset))?;
+        let mut at = before;
         while let Some(packet) = next_packet(&mut self.reader)? {
-            let length = unsafe {
-                sys::opus_packet_get_nb_samples(packet.data.as_ptr(), packet.data.len() as i32, SAMPLE_RATE as i32)
-            };
-            check(length, "reading an Opus packet's length")?;
-            if at + length as u64 + PRE_ROLL <= target {
-                at += length as u64;
+            let length = packet_samples(&packet.data)?;
+            if at + length + PRE_ROLL <= target {
+                at += length;
                 continue;
             }
             self.discard = target.saturating_sub(at);
@@ -436,6 +557,13 @@ impl TrackReader {
         self.position += n as u64;
         Ok(n)
     }
+}
+
+/// How many samples an Opus packet decodes to, without decoding it.
+fn packet_samples(packet: &[u8]) -> Result<u64> {
+    let length = unsafe { sys::opus_packet_get_nb_samples(packet.as_ptr(), packet.len() as i32, SAMPLE_RATE as i32) };
+    check(length, "reading an Opus packet's length")?;
+    Ok(length as u64)
 }
 
 #[cfg(test)]
@@ -544,6 +672,93 @@ mod tests {
         assert!(rms(&half_second) < 0.01);
         reader.seek(10_000_000).unwrap();
         assert_eq!(reader.read(&mut half_second).unwrap(), 0);
+    }
+
+    /// Opus bytes of `input`, finished or cut off as a crash leaves them.
+    fn encoded(input: &[f32], finish: bool) -> Vec<u8> {
+        let mut writer = OggOpusWriter::new(Cursor::new(Vec::new()), 32_000).unwrap();
+        writer.push(input).unwrap();
+        if finish { writer.finish().unwrap().into_inner() } else { writer.ogg.into_inner().into_inner() }
+    }
+
+    #[test]
+    fn decoding_in_chunks_gives_the_same_audio_as_all_at_once() {
+        let bytes = encoded(&tone(5 * 48_000 + 123), true);
+        let whole = decode_ogg_opus(Cursor::new(bytes.clone())).unwrap();
+        let mut chunks = Vec::new();
+        let mut pieces = Vec::new();
+        let decoded = decode_ogg_opus_chunks(Cursor::new(bytes), |chunk| {
+            chunks.push(chunk.len());
+            pieces.extend_from_slice(chunk);
+        })
+        .unwrap();
+        assert_eq!(pieces, whole);
+        assert_eq!(decoded, Decoded { samples: whole.len() as u64, damage: None });
+        assert!(chunks.len() > 3 && chunks.iter().all(|&n| n <= CHUNK + 2 * MAX_FRAME), "{chunks:?}");
+    }
+
+    #[test]
+    fn a_damaged_page_ends_the_stream_and_keeps_what_came_before() {
+        let mut bytes = encoded(&tone(6 * 48_000), true);
+        // Spoil a byte in the middle of the file: that page fails its checksum.
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        let pages = index_pages(Cursor::new(bytes.clone()), 0).unwrap();
+        let spoiled = pages[pages.partition_point(|page| page.offset <= middle as u64) - 1];
+        let pre_skip = read_headers(&mut PacketReader::new(Cursor::new(bytes.clone()))).unwrap();
+        let mut kept = 0;
+        let decoded = decode_ogg_opus_chunks(Cursor::new(bytes.clone()), |chunk| kept += chunk.len()).unwrap();
+        assert!(decoded.damage.is_some());
+        assert_eq!(decoded.samples, kept as u64);
+        assert!(spoiled.before >= 2 * 48_000, "{spoiled:?}");
+        assert_eq!(kept as u64, spoiled.before - pre_skip, "every page before the spoiled one survives");
+        // All at once, the same audio comes back rather than an error.
+        assert_eq!(decode_ogg_opus(Cursor::new(bytes)).unwrap().len(), kept);
+    }
+
+    #[test]
+    fn a_stream_that_is_not_opus_is_still_an_error() {
+        assert!(decode_ogg_opus_chunks(Cursor::new(b"not audio at all".to_vec()), |_| ()).is_err());
+        assert!(decode_ogg_opus_chunks(Cursor::new(Vec::new()), |_| ()).is_err());
+    }
+
+    #[test]
+    fn the_page_index_stops_at_a_page_cut_short() {
+        let mut bytes = encoded(&tone(5 * 48_000), false);
+        let whole = index_pages(Cursor::new(bytes.clone()), 0).unwrap();
+        bytes.truncate(bytes.len() - 10);
+        let cut = index_pages(Cursor::new(bytes), 0).unwrap();
+        assert_eq!(cut.len(), whole.len() - 1);
+        assert_eq!(cut[..], whole[..cut.len()]);
+        assert!(whole.windows(2).all(|w| w[0].offset < w[1].offset && w[0].before <= w[1].before));
+    }
+
+    #[test]
+    fn seeking_through_the_index_matches_walking_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.ogg");
+        let mut writer = OggOpusWriter::new(std::fs::File::create(&path).unwrap(), 32_000).unwrap();
+        // A minute that changes all the time, so landing a packet off would show.
+        let audio: Vec<f32> =
+            (0..60 * 48_000).map(|i| ((i as f32 * 0.37).sin() * (i as f32 * 0.0011).cos()) * 0.4).collect();
+        writer.push(&audio).unwrap();
+        writer.finish().unwrap();
+
+        let mut indexed = TrackReader::open(&path).unwrap();
+        let mut walking = TrackReader::open(&path).unwrap();
+        let (mut a, mut b) = (vec![0f32; 4000], vec![0f32; 4000]);
+        for at in [0, 1, 959, 960, 3840, 3841, 48_000, 1_000_003, 2_000_000, 59 * 48_000, 60 * 48_000 - 10, 70 * 48_000]
+        {
+            indexed.seek(at).unwrap();
+            // No index: the seek walks every packet from the first.
+            walking.pages = Some(Vec::new());
+            walking.seek(at).unwrap();
+            let (n, m) = (indexed.read(&mut a).unwrap(), walking.read(&mut b).unwrap());
+            assert_eq!(n, m, "at {at}");
+            assert_eq!(a[..n], b[..m], "at {at}");
+            assert_eq!(indexed.position(), at + n as u64);
+        }
+        assert!(indexed.pages.as_ref().unwrap().len() > 50);
     }
 
     #[test]

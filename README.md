@@ -104,8 +104,25 @@ Transcription has two engines, chosen in Settings:
   on macOS); after that a meeting transcribes many times faster than it
   ran. It tells at most four voices apart.
 
-Either way your microphone is "You" and everyone else comes from the system audio. Notes are
-written by a model of your choosing from text only: your notes and the transcript.
+Either way your microphone is "You" and everyone else comes from the system audio.
+
+## Who writes the notes
+
+Notes are written from text only, your notes and the transcript, by one of these, chosen in
+Settings → Notes or with `runola setup`:
+
+- **OpenCode on this computer**: the OpenCode you already run, with any model it is signed in
+  to. Runola never starts it; it finds the running one and asks it. With nothing else set up
+  and OpenCode running, this is the default, and needs no key.
+- **LM Studio** or **Ollama**: a model server on this computer, so nothing leaves it. No key.
+  Settings lists the models it has, and warns when one reads too little for a long meeting.
+- **OpenCode Zen**, **OpenCode Go**, or any other OpenAI-compatible endpoint, with a key.
+
+A transcript longer than the model reads is written up in parts, then put together. Notes can
+be written for a kind of meeting (1:1, standup, interview, customer call, lecture), in Settings
+for all meetings, from a meeting's More menu for one, or with `runola write-up --template
+standup`. Your own kinds are Markdown files in `~/.config/runola/templates/`, whose text is
+added to the instructions. More in [docs/notes.md](docs/notes.md).
 
 ## The app
 
@@ -113,7 +130,8 @@ written by a model of your choosing from text only: your notes and the transcrip
 cargo run -p runola        # your library, recording for real
 ```
 
-Add a Soniox key and a notes key in Settings (Ctrl+,) or through the environment variables below.
+Add a Soniox key in Settings (Ctrl+,), and choose who writes the notes there, or use the
+environment variables below.
 A meeting that fails to write up keeps its recording and can be retried.
 
 ### Without the window
@@ -170,6 +188,7 @@ The app is also the command line: `runola <command>`. `runola help` lists the co
 runola record "Weekly sync"    # Ctrl-C stops; the notes follow
 runola show                    # the latest meeting's notes and transcript
 runola search pricing          # titles, notes and what was said
+runola export last -o notes.md # notes as Markdown (--format txt|json, --transcript)
 runola speaker last s1 Priya   # name a voice
 runola doctor                  # check everything, and say how to fix what won't work
 ```
@@ -177,12 +196,17 @@ runola doctor                  # check everything, and say how to fix what won't
 A meeting is `last`, its id, its folder name, or part of the folder name. Reading commands
 take `--json`. While Runola runs, recording and writing up happen in it, so the window shows
 them; on a machine with no desktop, `runola record` records by itself. Keys come from
-`runola keys set soniox` (typed or piped, never an argument) or the environment:
+`runola keys set soniox` (typed or piped, never an argument) or the environment, which wins:
 
 ```sh
 export SONIOX_API_KEY=…      # transcription
-export OPENCODE_API_KEY=…    # notes, through OpenCode Zen by default
+export OPENCODE_API_KEY=…    # notes, through OpenCode Zen or Go
 ```
+
+Saved keys go in the system keyring (the Secret Service on Linux, the Keychain on macOS), never
+the settings file. Keys an older Runola left in the file move there the first time it is read.
+Where there is no keyring (a headless Linux box, or `RUNOLA_KEYRING=off`) they stay in the
+settings file, which only you can read, and `runola doctor` says so.
 
 `runola-cli` is the old name for the same commands and goes away in the next release.
 
@@ -219,6 +243,8 @@ Meetings are plain folders under `~/Documents/Runola`. Settings live in
 language_hints = ["en"]
 
 [notes]
-base_url = "https://opencode.ai/inference/openai/v1"
-model = "glm-5.3"
+provider = "endpoint"                  # or "opencode": the OpenCode running here
+base_url = "http://localhost:1234/v1"  # LM Studio; Ollama is http://localhost:11434/v1
+model = "qwen3-8b"
+template = "standup"
 ```

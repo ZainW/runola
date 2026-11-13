@@ -4,10 +4,16 @@
 //!
 //! Devices deliver whatever rate, channel count and sample type they like; everything is
 //! brought to mono 48 kHz before it leaves this file.
+//!
+//! The device's callback runs on a realtime thread, where allocating or taking a lock can make
+//! the system drop audio. It only copies samples into a ring buffer made in advance; the
+//! capture thread empties it every few milliseconds and does the rest.
 
-use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -15,6 +21,11 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample, SupportedStreamConfig}
 
 use super::{Backend, Event, Microphone, Track};
 use crate::audio::{Resampler, SAMPLE_RATE};
+
+/// How often the ring buffers are emptied.
+const DRAIN_EVERY: Duration = Duration::from_millis(10);
+/// How much audio a ring buffer holds, enough for the capture thread to fall well behind.
+const BUFFERED: Duration = Duration::from_secs(2);
 
 struct Streams {
     stop: Sender<()>,
@@ -66,16 +77,25 @@ pub(super) fn start(events: Sender<Event>, microphone: Option<&str>) -> Result<B
                 }
             }
             let _ = ready_tx.send(outcome);
-            // Hold the streams until told to stop.
-            let _ = stopped.recv();
-            drop((mic, system));
+            let mut drains: Vec<Drain> = Vec::new();
+            let mut streams = Vec::new();
+            for (stream, drain) in [mic, system].into_iter().flatten() {
+                streams.push(stream);
+                drains.push(drain);
+            }
+            // Hold the streams until told to stop, passing their audio on as it comes.
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(DRAIN_EVERY) {
+                drains.iter_mut().for_each(Drain::drain);
+            }
+            drop(streams);
+            drains.iter_mut().for_each(Drain::drain);
         })
         .context("starting the capture thread")?;
     ready_rx.recv().map_err(|_| anyhow!("the capture thread ended before it was ready"))??;
     Ok(Box::new(Streams { stop, thread }))
 }
 
-fn open_microphone(host: &cpal::Host, wanted: Option<&str>, events: &Sender<Event>) -> Result<cpal::Stream> {
+fn open_microphone(host: &cpal::Host, wanted: Option<&str>, events: &Sender<Event>) -> Result<(cpal::Stream, Drain)> {
     let chosen = wanted.and_then(|id| {
         host.input_devices().ok()?.find(|device| device.id().is_ok_and(|found| found.to_string() == id))
     });
@@ -90,7 +110,7 @@ fn open_microphone(host: &cpal::Host, wanted: Option<&str>, events: &Sender<Even
 
 /// Opens the default output as an input. Where the system supports it, that records what the
 /// output plays.
-fn open_system(host: &cpal::Host, events: &Sender<Event>) -> Result<cpal::Stream> {
+fn open_system(host: &cpal::Host, events: &Sender<Event>) -> Result<(cpal::Stream, Drain)> {
     let device = host.default_output_device().context("no audio output was found")?;
     // Opening an output as an input only means "record what it plays" when the device has no
     // input of its own. A headset or audio interface that is both would hand over its
@@ -111,8 +131,8 @@ fn listen(
     config: SupportedStreamConfig,
     track: Track,
     events: Sender<Event>,
-) -> Result<cpal::Stream> {
-    let stream = match config.sample_format() {
+) -> Result<(cpal::Stream, Drain)> {
+    let (stream, drain) = match config.sample_format() {
         SampleFormat::F32 => build::<f32>(device, &config, track, events),
         SampleFormat::I16 => build::<i16>(device, &config, track, events),
         SampleFormat::I32 => build::<i32>(device, &config, track, events),
@@ -120,7 +140,7 @@ fn listen(
         other => bail!("{} delivers {other:?} samples, which Runola can't read", name_of(device)),
     }?;
     stream.play().with_context(|| format!("starting {}", name_of(device)))?;
-    Ok(stream)
+    Ok((stream, drain))
 }
 
 fn build<T>(
@@ -128,7 +148,7 @@ fn build<T>(
     config: &SupportedStreamConfig,
     track: Track,
     events: Sender<Event>,
-) -> Result<cpal::Stream>
+) -> Result<(cpal::Stream, Drain)>
 where
     T: SizedSample,
     f32: FromSample<T>,
@@ -137,20 +157,69 @@ where
         Track::Mic => "The microphone",
         Track::System => "System audio",
     };
-    let mut feed = Feed {
-        channels: config.channels().max(1) as usize,
-        resampler: Resampler::new(config.sample_rate(), SAMPLE_RATE),
-        track,
-        events: events.clone(),
-    };
-    let on_audio =
-        move |data: &[T], _: &cpal::InputCallbackInfo| feed.push(data.iter().map(|sample| f32::from_sample(*sample)));
+    let channels = config.channels().max(1) as usize;
+    let feed =
+        Feed { channels, resampler: Resampler::new(config.sample_rate(), SAMPLE_RATE), track, events: events.clone() };
+    let capacity = (config.sample_rate() as f64 * BUFFERED.as_secs_f64()) as usize * channels;
+    let (mut on_audio, drain) = ring::<T>(capacity, feed);
     let on_error = move |e: cpal::Error| {
         let _ = events.send(Event::Problem(format!("{what} is not being recorded: {e}")));
     };
-    device
-        .build_input_stream(config.config(), on_audio, on_error, None)
-        .with_context(|| format!("opening {}", name_of(device)))
+    let stream = device
+        .build_input_stream(
+            config.config(),
+            move |data: &[T], _: &cpal::InputCallbackInfo| on_audio(data),
+            on_error,
+            None,
+        )
+        .with_context(|| format!("opening {}", name_of(device)))?;
+    Ok((stream, drain))
+}
+
+/// A ring buffer of `capacity` samples: the callback that fills it from the device's
+/// realtime thread, and the [`Drain`] that empties it into `feed`. The callback never
+/// allocates or blocks; when the buffer is full it drops what doesn't fit, whole frames only.
+fn ring<T>(capacity: usize, feed: Feed) -> (impl FnMut(&[T]) + Send + 'static, Drain)
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(capacity);
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let channels = feed.channels;
+    let on_audio = {
+        let overflowed = overflowed.clone();
+        move |data: &[T]| {
+            let fits = data.len().min(producer.slots() / channels * channels);
+            if fits < data.len() {
+                overflowed.store(true, Ordering::Relaxed);
+            }
+            if let Ok(chunk) = producer.write_chunk_uninit(fits) {
+                chunk.fill_from_iter(data[..fits].iter().map(|sample| f32::from_sample(*sample)));
+            }
+        }
+    };
+    (on_audio, Drain { consumer, feed, overflowed })
+}
+
+/// Takes what a device's callback left in its ring buffer and passes it on.
+struct Drain {
+    consumer: rtrb::Consumer<f32>,
+    feed: Feed,
+    overflowed: Arc<AtomicBool>,
+}
+
+impl Drain {
+    fn drain(&mut self) {
+        if self.overflowed.swap(false, Ordering::Relaxed) {
+            // The gap is filled with silence when the next audio arrives late.
+            log::warn!("capture fell behind its device and dropped some audio");
+        }
+        let Ok(chunk) = self.consumer.read_chunk(self.consumer.slots()) else { return };
+        let (first, second) = chunk.as_slices();
+        self.feed.push(first.iter().chain(second).copied());
+        chunk.commit_all();
+    }
 }
 
 /// Turns a device's frames into mono 48 kHz chunks.
@@ -168,6 +237,9 @@ impl Feed {
         while let Some(first) = interleaved.next() {
             let frame = first + interleaved.by_ref().take(self.channels - 1).sum::<f32>();
             self.resampler.push(frame / self.channels as f32, &mut samples);
+        }
+        if samples.is_empty() {
+            return;
         }
         // The receiver only goes away once recording has stopped.
         let _ = self.events.send(Event::Audio { track: self.track, at: Instant::now(), samples });
@@ -189,5 +261,33 @@ mod tests {
         assert_eq!(track, Track::Mic);
         assert!((47_990..=48_010).contains(&samples.len()), "44.1 kHz in, 48 kHz out: {}", samples.len());
         assert!(samples[100..].iter().all(|s| (s - 0.25).abs() < 1e-4), "the two channels are averaged");
+    }
+
+    #[test]
+    fn the_ring_buffer_passes_whole_frames_on_and_drops_what_does_not_fit() {
+        let (tx, rx) = mpsc::channel();
+        let feed =
+            Feed { channels: 2, resampler: Resampler::new(48_000, SAMPLE_RATE), track: Track::System, events: tx };
+        let (mut on_audio, mut drain) = ring::<i16>(1001, feed);
+        // Two callbacks' worth of stereo, as a device would deliver it: left loud, right silent.
+        let callback: Vec<i16> = (0..400).map(|i| if i % 2 == 0 { i16::MAX / 2 } else { 0 }).collect();
+        on_audio(&callback);
+        on_audio(&callback);
+        drain.drain();
+        let Ok(Event::Audio { samples, .. }) = rx.try_recv() else { panic!("audio was sent") };
+        assert_eq!(samples.len(), 400, "two callbacks of 200 frames");
+        assert!(samples[10..].iter().all(|s| (s - 0.25).abs() < 1e-3), "{:?}", &samples[..20]);
+
+        // Three more don't fit in what is left: the third is cut to whole frames.
+        for _ in 0..3 {
+            on_audio(&callback);
+        }
+        assert!(drain.overflowed.load(Ordering::Relaxed));
+        drain.drain();
+        let Ok(Event::Audio { samples, .. }) = rx.try_recv() else { panic!("audio was sent") };
+        assert_eq!(samples.len(), 500, "1001 samples of room hold 500 frames");
+        assert!(samples.iter().all(|s| (s - 0.25).abs() < 1e-3), "frames stay aligned");
+        drain.drain();
+        assert!(rx.try_recv().is_err(), "nothing is sent for an empty buffer");
     }
 }

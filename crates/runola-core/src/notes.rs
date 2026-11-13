@@ -1,18 +1,27 @@
-//! Turning rough notes plus a transcript into finished notes, through any
-//! provider that speaks the OpenAI chat completions protocol.
+//! Turning rough notes plus a transcript into finished notes, through the OpenCode running on
+//! this computer or any provider that speaks the OpenAI chat completions protocol (a model
+//! server here, such as Ollama or LM Studio, included).
 //!
 //! Only text is sent: the notes, the transcript and the speaker names.
 
+pub mod local;
+pub mod opencode;
+pub mod templates;
+
 use std::fmt::Write as _;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use ureq::Agent;
 
 use crate::store::Meeting;
 use crate::stt::Transcript;
+use templates::Template;
 
 /// OpenCode Zen, pay as you go.
 pub const ZEN_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
@@ -20,6 +29,11 @@ pub const ZEN_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
 pub const GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 /// Served over chat completions by both Zen and Go.
 pub const DEFAULT_MODEL: &str = "glm-5.3";
+/// Kept free of the transcript in a model's context: the instructions and the answer.
+pub const RESERVED_TOKENS: u64 = 3000;
+/// The context assumed for a model that said the transcript was too long without saying
+/// how long it may be.
+const FALLBACK_CONTEXT: u64 = 16_000;
 
 const SYSTEM_PROMPT: &str = "\
 You turn a person's rough meeting notes and the meeting transcript into the notes they wish they had written.
@@ -34,33 +48,212 @@ Rules:
 - If anything was agreed or assigned, end with a `## Action items` section, one bullet each, owner first when there is one.
 - Match the language of the notes and transcript. Be brief: a reader should finish in under two minutes.";
 
+/// For one part of a transcript too long to send whole.
+const PART_PROMPT: &str = "\
+You take notes on one part of a long meeting transcript. The notes from every part are put together afterwards into the finished meeting notes, so keep everything that matters.
+
+Rules:
+- Write plain bullet points in the order things were said, each starting with the time it was said, as in `- [12:04] …`.
+- Keep decisions, numbers, names, dates, commitments, open questions, and anything agreed or assigned, with who it was assigned to.
+- The person's own notes are given only to show what mattered to them: keep the detail behind them. Don't copy them in.
+- Use only what the transcript says. Attribute by name only when the transcript names the speaker.
+- No headings, no bold, no preamble.";
+
+/// For notes on parts that are still too long together.
+const CONDENSE_PROMPT: &str = "\
+You merge notes taken on consecutive parts of one meeting into a single, shorter set of notes.
+
+Rules:
+- Keep plain bullet points in time order, each starting with its time, as in `- [12:04] …`.
+- Keep every decision, number, name, date, commitment and open question; drop repetition and small talk.
+- No headings, no bold, no preamble.";
+
+/// What can write notes on this computer right now.
+#[derive(Debug, Clone)]
+pub struct Found {
+    /// The running OpenCode's version and models, or why there is none.
+    pub opencode: Result<(String, opencode::Catalog), String>,
+    /// The model servers running here.
+    pub servers: Vec<local::Server>,
+}
+
+impl Found {
+    pub fn server(&self, preset: local::Preset) -> Option<&local::Server> {
+        self.servers.iter().find(|s| s.preset == preset)
+    }
+}
+
+/// Looks for OpenCode, LM Studio and Ollama, all at once. Takes a couple of seconds at most.
+pub fn discover() -> Found {
+    let opencode = std::thread::spawn(|| {
+        let service = opencode::find().map_err(|missing| missing.message().to_owned())?;
+        let catalog = service.catalog().map_err(|e| format!("{e:#}"))?;
+        Ok((service.version, catalog))
+    });
+    let servers: Vec<_> =
+        local::Preset::LOCAL.into_iter().map(|preset| std::thread::spawn(move || local::probe(preset))).collect();
+    Found {
+        opencode: opencode.join().unwrap_or_else(|_| Err("looking for OpenCode failed".into())),
+        servers: servers.into_iter().filter_map(|probe| probe.join().ok().flatten()).collect(),
+    }
+}
+
+/// The notes model couldn't be reached, or stayed busy, for every try. Unlike a refused key
+/// or a missing model, this may well pass by itself.
+#[derive(Debug)]
+pub struct Unavailable(String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// What went wrong with one request, and whether it is worth another.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// Rate limited, a server error, or the network: try again, after `wait` when the
+    /// provider said how long.
+    Retry {
+        why: String,
+        wait: Option<Duration>,
+    },
+    /// The prompt is longer than the model reads.
+    TooLong(String),
+    Fatal(anyhow::Error),
+}
+
+/// Whether a provider's error says the prompt didn't fit.
+pub(crate) fn context_overflow(message: &str) -> bool {
+    let m = message.to_lowercase();
+    (m.contains("context")
+        && ["length", "window", "exceed", "too long", "maximum", "overflow"].iter().any(|w| m.contains(w)))
+        || m.contains("too many tokens")
+        || m.contains("prompt is too long")
+}
+
+enum Backend {
+    /// An OpenAI-compatible endpoint.
+    Chat { agent: Agent, base_url: String, api_key: String, model: String },
+    /// The OpenCode running on this computer. `model` is `(provider, id)`, or `None` for its
+    /// own default.
+    OpenCode { service: opencode::Service, model: Option<(String, String)> },
+}
+
+/// How often to try, and how long to wait between tries.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    attempts: u32,
+    /// The first wait; each next one is three times as long.
+    backoff: Duration,
+    /// Asked to wait longer than this, it gives up and says so.
+    longest: Duration,
+}
+
+/// How long a streamed answer may go quiet: before its first word, while a slow model reads the
+/// prompt, and after.
+#[derive(Debug, Clone, Copy)]
+struct Idle {
+    first: Duration,
+    between: Duration,
+}
+
 pub struct Writer {
-    agent: Agent,
-    base_url: String,
-    api_key: String,
-    model: String,
+    backend: Backend,
+    /// The model as notes record it.
+    label: String,
+    /// Tokens the model reads at most, when known.
+    context: Option<u64>,
+    /// The template meetings use unless they choose their own.
+    template: String,
+    templates_dir: Option<PathBuf>,
+    retry: Retry,
+    idle: Idle,
 }
 
 impl Writer {
+    /// Any OpenAI-compatible endpoint. An empty key sends none, as a server on this computer
+    /// expects.
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>, model: impl Into<String>) -> Self {
         let agent = Agent::config_builder()
             .http_status_as_error(false)
             // OpenCode asks clients to identify themselves instead of sending an SDK default.
             .user_agent(concat!("runola/", env!("CARGO_PKG_VERSION")))
             .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_global(Some(Duration::from_secs(5 * 60)))
+            // Answers stream in; `Idle` decides when one has stalled. This only bounds the worst case.
+            .timeout_global(Some(Duration::from_secs(60 * 60)))
             .build()
             .into();
+        let model = model.into();
+        Self::with(
+            Backend::Chat {
+                agent,
+                base_url: base_url.into().trim_end_matches('/').to_owned(),
+                api_key: api_key.into(),
+                model: model.clone(),
+            },
+            model,
+        )
+    }
+
+    /// The OpenCode running on this computer, with `model`, or its own default when `None`.
+    /// `default` is that default as its catalog names it, for the record and its context.
+    pub fn opencode(
+        service: opencode::Service,
+        model: Option<&opencode::Model>,
+        default: Option<&opencode::Model>,
+    ) -> Self {
+        let named = model.or(default);
+        let label = named.map_or_else(|| "OpenCode's default model".to_owned(), opencode::Model::key);
+        let context = named.and_then(|m| m.context);
+        let model = model.map(|m| (m.provider.clone(), m.id.clone()));
+        Self::with(Backend::OpenCode { service, model }, label).context(context)
+    }
+
+    fn with(backend: Backend, label: String) -> Self {
         Self {
-            agent,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
-            api_key: api_key.into(),
-            model: model.into(),
+            backend,
+            label,
+            context: None,
+            template: templates::GENERAL.to_owned(),
+            templates_dir: templates::dir(),
+            retry: Retry { attempts: 4, backoff: Duration::from_secs(2), longest: Duration::from_secs(120) },
+            idle: Idle { first: Duration::from_secs(10 * 60), between: Duration::from_secs(2 * 60) },
         }
     }
 
+    /// Tokens the model reads at most. A transcript longer than that is written up in parts.
+    pub fn context(mut self, tokens: Option<u64>) -> Self {
+        self.context = tokens;
+        self
+    }
+
+    /// The template for meetings that don't choose one.
+    pub fn template(mut self, id: &str) -> Self {
+        self.template = id.to_owned();
+        self
+    }
+
+    pub fn templates_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.templates_dir = dir;
+        self
+    }
+
     pub fn model(&self) -> &str {
-        &self.model
+        &self.label
+    }
+
+    /// The template a meeting's notes are written for: its own choice, else the default, else
+    /// General when that one has gone.
+    pub fn template_for(&self, meeting: &Meeting) -> Template {
+        let dir = self.templates_dir.as_deref();
+        let wanted = meeting.meta.template.as_deref().unwrap_or(&self.template);
+        templates::find(wanted, dir).unwrap_or_else(|| {
+            log::warn!("No notes template \"{wanted}\"; writing general notes");
+            templates::find(templates::GENERAL, None).expect("General is built in")
+        })
     }
 
     /// Writes finished notes for a meeting. Works without a transcript's worth
@@ -70,37 +263,251 @@ impl Writer {
         if transcript.segments.is_empty() {
             bail!("the transcript is empty, so there is nothing to write notes from");
         }
-        let prompt = prompt(meeting, &meeting.notes()?, &transcript);
-        let request = json!({
-            "model": self.model,
-            "stream": false,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-        });
-        let mut response = self
-            .agent
-            .post(format!("{}/chat/completions", self.base_url))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .send_json(&request)
-            .with_context(|| format!("asking {} for notes", self.model))?;
-        let status = response.status();
-        if !status.is_success() {
-            let detail: String = response.body_mut().read_to_string().unwrap_or_default().chars().take(400).collect();
-            match status.as_u16() {
-                401 | 403 => bail!("the notes provider rejected the API key (HTTP {status}) {detail}"),
-                404 => bail!("the notes provider has no model \"{}\" at {} {detail}", self.model, self.base_url),
-                _ => bail!("the notes provider answered HTTP {status} {detail}"),
+        let system = templates::system_prompt(SYSTEM_PROMPT, &self.template_for(meeting));
+        let header = header(meeting, &meeting.notes()?);
+        let lines = render_transcript(meeting, &transcript);
+        let whole = || format!("{header}\n<transcript>\n{lines}</transcript>\n");
+        let text = match self.context {
+            Some(context) if tokens(&system) + tokens(&header) + tokens(&lines) > budget(context) => {
+                self.in_parts(context, &system, &header, &lines)?
+            }
+            known => match self.complete(&system, &whole()) {
+                Err(Failure::TooLong(why)) if known.is_none() => {
+                    log::warn!("{why}; writing the notes in parts");
+                    self.in_parts(FALLBACK_CONTEXT, &system, &header, &lines)?
+                }
+                Err(Failure::TooLong(why)) => bail!("{why}"),
+                other => other.map_err(|f| self.failed(f))?,
+            },
+        };
+        Ok(format!("{text}\n"))
+    }
+
+    /// Notes from a transcript too long to send whole: notes on each part, merged until they
+    /// fit, then the finished notes from those, by the same rules.
+    fn in_parts(&self, context: u64, system: &str, header: &str, lines: &str) -> Result<String> {
+        let room = budget(context).saturating_sub(tokens(PART_PROMPT) + tokens(header) + 50).max(500);
+        let chunks = split(lines, room);
+        let count = chunks.len();
+        let mut parts = Vec::with_capacity(count);
+        for (i, chunk) in chunks.iter().enumerate() {
+            let prompt = format!(
+                "{header}\nPart {} of {count} of the transcript:\n<transcript_part>\n{chunk}</transcript_part>\n",
+                i + 1
+            );
+            parts.push(self.complete(PART_PROMPT, &prompt).map_err(|f| self.failed(f))?);
+        }
+        let fits = |parts: &[String]| {
+            tokens(system) + tokens(header) + parts.iter().map(|p| tokens(p)).sum::<u64>() <= budget(context)
+        };
+        while !fits(&parts) {
+            let groups = split(&parts.join("\n\n"), budget(context).saturating_sub(tokens(CONDENSE_PROMPT)).max(500));
+            if groups.len() >= parts.len() {
+                bail!("the transcript is too long for {}, even in parts; choose a model that reads more", self.label);
+            }
+            parts = groups
+                .iter()
+                .map(|group| {
+                    self.complete(CONDENSE_PROMPT, &format!("<part_notes>\n{group}</part_notes>\n"))
+                        .map_err(|f| self.failed(f))
+                })
+                .collect::<Result<_>>()?;
+        }
+        let prompt = format!(
+            "{header}\n<transcript_notes>\nThe transcript was too long to send whole, so these are notes taken from it part by part, in order, with the time each thing was said. Treat them as the transcript.\n\n{}\n</transcript_notes>\n",
+            parts.join("\n\n")
+        );
+        self.complete(system, &prompt).map_err(|f| self.failed(f))
+    }
+
+    fn failed(&self, failure: Failure) -> anyhow::Error {
+        match failure {
+            Failure::Retry { why, .. } => {
+                anyhow::Error::new(Unavailable(format!("{why} (tried {} times)", self.retry.attempts)))
+            }
+            Failure::TooLong(why) => anyhow!("{why}"),
+            Failure::Fatal(e) => e,
+        }
+    }
+
+    /// One answer, tried again on rate limits, server errors and dropped connections.
+    fn complete(&self, system: &str, user: &str) -> Result<String, Failure> {
+        let mut attempt = 1;
+        loop {
+            let result = match &self.backend {
+                Backend::Chat { agent, base_url, api_key, model } => {
+                    self.chat(agent, base_url, api_key, model, system, user)
+                }
+                // The generate route takes one prompt and no system role, so the instructions lead.
+                Backend::OpenCode { service, model } => service.generate(
+                    &format!("{system}\n\n---\n\n{user}"),
+                    model.as_ref().map(|(provider, id)| (provider.as_str(), id.as_str())),
+                ),
+            };
+            match result {
+                Ok(text) => {
+                    let text = strip_fence(text.trim());
+                    if text.is_empty() {
+                        return Err(Failure::Fatal(anyhow!("{} returned no notes", self.label)));
+                    }
+                    return Ok(text.to_owned());
+                }
+                Err(Failure::Retry { why, wait }) if attempt < self.retry.attempts => {
+                    let wait = wait.unwrap_or(self.retry.backoff * 3u32.pow(attempt - 1));
+                    if wait > self.retry.longest {
+                        return Err(Failure::Fatal(anyhow!(
+                            "{why}; it asked to wait {} seconds, so try again later",
+                            wait.as_secs()
+                        )));
+                    }
+                    log::warn!("{why}; trying again in {:.0}s", wait.as_secs_f32());
+                    std::thread::sleep(wait);
+                    attempt += 1;
+                }
+                Err(failure) => return Err(failure),
             }
         }
-        let completion: Completion = response.body_mut().read_json().context("reading the notes provider's answer")?;
-        let text = completion.choices.into_iter().next().and_then(|c| c.message.content).unwrap_or_default();
-        let text = strip_fence(text.trim());
-        if text.is_empty() {
-            bail!("{} returned no notes", self.model);
+    }
+
+    fn chat(
+        &self,
+        agent: &Agent,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        system: &str,
+        user: &str,
+    ) -> Result<String, Failure> {
+        let request = json!({
+            "model": model,
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        });
+        let mut post = agent.post(format!("{base_url}/chat/completions"));
+        if !api_key.is_empty() {
+            post = post.header("Authorization", format!("Bearer {api_key}"));
         }
-        Ok(format!("{text}\n"))
+        let mut response = match post.send_json(&request) {
+            Ok(response) => response,
+            Err(e) => return Err(Failure::Retry { why: format!("asking {model} for notes: {e}"), wait: None }),
+        };
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let wait = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            let detail: String = response.body_mut().read_to_string().unwrap_or_default().chars().take(400).collect();
+            return Err(match status {
+                401 | 403 if api_key.is_empty() => Failure::Fatal(anyhow!(
+                    "the notes model needs an API key: {base_url} answered HTTP {status} without one {detail}"
+                )),
+                401 | 403 => {
+                    Failure::Fatal(anyhow!("the notes provider rejected the API key (HTTP {status}) {detail}"))
+                }
+                404 => Failure::Fatal(anyhow!("the notes provider has no model \"{model}\" at {base_url} {detail}")),
+                429 => Failure::Retry { why: format!("the notes provider is rate limiting (HTTP 429) {detail}"), wait },
+                500.. => Failure::Retry { why: format!("the notes provider answered HTTP {status} {detail}"), wait },
+                _ if context_overflow(&detail) => {
+                    Failure::TooLong(format!("the transcript is longer than {model} reads: {detail}"))
+                }
+                _ => Failure::Fatal(anyhow!("the notes provider answered HTTP {status} {detail}")),
+            });
+        }
+        let streamed = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/event-stream"));
+        let (text, finish) = if streamed {
+            self.read_stream(response.into_body().into_reader(), model)?
+        } else {
+            // A server that ignores `stream` answers all at once.
+            let completion: Completion = response
+                .body_mut()
+                .with_config()
+                .limit(16 << 20)
+                .read_json()
+                .map_err(|e| Failure::Retry { why: format!("reading {model}'s answer: {e}"), wait: None })?;
+            let choice = completion.choices.into_iter().next();
+            let finish = choice.as_ref().and_then(|c| c.finish_reason.clone());
+            (choice.and_then(|c| c.message.content).unwrap_or_default(), finish)
+        };
+        if finish.as_deref() == Some("length") {
+            return Err(Failure::Fatal(anyhow!(
+                "{model} ran out of room before the notes were finished, so they weren't saved. Choose a model that reads more, or give it a longer context."
+            )));
+        }
+        Ok(text)
+    }
+
+    /// Reads a server-sent event stream of chat completion chunks to the end, giving up when it
+    /// goes quiet for too long. Returns the text and why it finished.
+    fn read_stream(
+        &self,
+        body: impl std::io::Read + Send + 'static,
+        model: &str,
+    ) -> Result<(String, Option<String>), Failure> {
+        let (tx, rx) = mpsc::channel();
+        // The reader blocks; a stalled one is left behind, and the agent's own deadline ends it.
+        std::thread::spawn(move || {
+            for line in BufReader::new(body).lines() {
+                let stop = line.is_err();
+                if tx.send(line).is_err() || stop {
+                    return;
+                }
+            }
+        });
+        let (mut text, mut finish, mut heard) = (String::new(), None, false);
+        loop {
+            let wait = if heard { self.idle.between } else { self.idle.first };
+            let line = match rx.recv_timeout(wait) {
+                Ok(Ok(line)) => line,
+                Ok(Err(e)) => {
+                    return Err(Failure::Retry { why: format!("the connection to {model} broke: {e}"), wait: None });
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(Failure::Fatal(anyhow!(
+                        "{model} stopped answering for {} seconds, so the notes weren't saved",
+                        wait.as_secs()
+                    )));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) if finish.is_some() => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Failure::Retry {
+                        why: format!("{model} closed the connection before the notes were finished"),
+                        wait: None,
+                    });
+                }
+            };
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+            heard = true;
+            if data == "[DONE]" {
+                break;
+            }
+            let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
+            if let Some(error) = chunk.get("error") {
+                let message = error["message"].as_str().map_or_else(|| error.to_string(), str::to_owned);
+                return Err(if context_overflow(&message) {
+                    Failure::TooLong(format!("the transcript is longer than {model} reads: {message}"))
+                } else {
+                    Failure::Fatal(anyhow!("{model} failed: {message}"))
+                });
+            }
+            let choice = &chunk["choices"][0];
+            if let Some(piece) = choice["delta"]["content"].as_str() {
+                text.push_str(piece);
+            }
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                finish = Some(reason.to_owned());
+            }
+        }
+        Ok((text, finish))
     }
 }
 
@@ -112,11 +519,51 @@ struct Completion {
 #[derive(Deserialize)]
 struct Choice {
     message: Message,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Message {
     content: Option<String>,
+}
+
+/// Roughly how many tokens a text takes. Errs high, so a part never overflows.
+fn tokens(text: &str) -> u64 {
+    text.len() as u64 / 3 + 1
+}
+
+/// The tokens left for the prompt once the answer has room.
+fn budget(context: u64) -> u64 {
+    context.saturating_sub((context / 4).min(8192))
+}
+
+/// Splits text at line ends into pieces of at most `room` tokens. A line longer than that is
+/// cut at a character boundary.
+fn split(text: &str, room: u64) -> Vec<String> {
+    let max = (room * 3) as usize;
+    let mut pieces = vec![String::new()];
+    for line in text.split_inclusive('\n') {
+        let mut line = line;
+        while !line.is_empty() {
+            let last = pieces.last_mut().expect("never empty");
+            if last.len() + line.len() <= max {
+                last.push_str(line);
+                break;
+            }
+            if last.is_empty() {
+                let mut cut = max.min(line.len());
+                while !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                last.push_str(&line[..cut]);
+                line = &line[cut..];
+            }
+            pieces.push(String::new());
+        }
+    }
+    pieces.retain(|p| !p.is_empty());
+    pieces
 }
 
 /// Some models wrap the whole answer in a Markdown code fence.
@@ -129,13 +576,13 @@ fn strip_fence(text: &str) -> &str {
     }
 }
 
-fn prompt(meeting: &Meeting, notes: &str, transcript: &Transcript) -> String {
+/// The meeting, its date and the person's own notes.
+fn header(meeting: &Meeting, notes: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Meeting: {}", meeting.meta.title);
     let _ = writeln!(out, "Date: {}", meeting.meta.started_at.strftime("%A, %B %-d, %Y"));
     let notes = notes.trim();
     let _ = writeln!(out, "\n<my_notes>\n{}\n</my_notes>", if notes.is_empty() { "(none taken)" } else { notes });
-    let _ = writeln!(out, "\n<transcript>\n{}</transcript>", render_transcript(meeting, transcript));
     out
 }
 
@@ -150,90 +597,4 @@ pub fn render_transcript(meeting: &Meeting, transcript: &Transcript) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::store::Library;
-    use crate::stt::Segment;
-    use std::sync::mpsc;
-
-    fn meeting_with(notes: &str, segments: Vec<Segment>) -> (tempfile::TempDir, Meeting) {
-        let tmp = tempfile::tempdir().unwrap();
-        let library = Library::open(tmp.path()).unwrap();
-        let mut meeting = library.create("Launch review", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
-        meeting.set_notes(notes).unwrap();
-        meeting.set_transcript(&Transcript { engine: "test".into(), segments }).unwrap();
-        (tmp, meeting)
-    }
-
-    fn segment(speaker: &str, start_ms: u64, text: &str) -> Segment {
-        Segment { speaker: speaker.into(), start_ms, end_ms: start_ms + 1000, text: text.into() }
-    }
-
-    /// Answers one chat completion request and hands back what it was sent.
-    fn provider(
-        status: u16,
-        reply: serde_json::Value,
-    ) -> (String, mpsc::Receiver<(String, String, serde_json::Value)>) {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let base = format!("http://{}/v1/", server.server_addr());
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut request = server.recv().unwrap();
-            let mut body = String::new();
-            request.as_reader().read_to_string(&mut body).unwrap();
-            let auth =
-                request.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.to_string()).unwrap();
-            tx.send((request.url().to_owned(), auth, serde_json::from_str(&body).unwrap())).unwrap();
-            request.respond(tiny_http::Response::from_string(reply.to_string()).with_status_code(status)).unwrap();
-        });
-        (base, rx)
-    }
-
-    #[test]
-    fn sends_notes_and_named_transcript_and_returns_the_markdown() {
-        let (_tmp, mut meeting) = meeting_with(
-            "- pricing??\n- launch date",
-            vec![segment("you", 0, "Where did we land on pricing?"), segment("s1", 754_000, "Twelve dollars a seat.")],
-        );
-        meeting.rename_speaker("s1", "Priya").unwrap();
-        let reply = json!({"choices": [{"message": {"role": "assistant", "content": "```markdown\n## Pricing\n- $12 a seat\n```"}}]});
-        let (base, sent) = provider(200, reply);
-
-        let notes = Writer::new(base, "key-123", "glm-5.3").enhance(&meeting).unwrap();
-        assert_eq!(notes, "## Pricing\n- $12 a seat\n");
-
-        let (url, auth, request) = sent.recv().unwrap();
-        assert_eq!(url, "/v1/chat/completions");
-        assert_eq!(auth, "Bearer key-123");
-        assert_eq!(request["model"], "glm-5.3");
-        let user = request["messages"][1]["content"].as_str().unwrap();
-        assert!(user.contains("Meeting: Launch review"));
-        assert!(user.contains("<my_notes>\n- pricing??\n- launch date\n</my_notes>"));
-        assert!(user.contains("[00:00] You: Where did we land on pricing?"));
-        assert!(user.contains("[12:34] Priya: Twelve dollars a seat."));
-    }
-
-    #[test]
-    fn a_rejected_key_says_so() {
-        let (_tmp, meeting) = meeting_with("", vec![segment("s1", 0, "Hello.")]);
-        let (base, _sent) = provider(401, json!({"error": {"message": "invalid api key"}}));
-        let error = Writer::new(base, "bad", "glm-5.3").enhance(&meeting).unwrap_err().to_string();
-        assert!(error.contains("rejected the API key"), "{error}");
-    }
-
-    #[test]
-    fn no_transcript_means_no_request() {
-        let tmp = tempfile::tempdir().unwrap();
-        let meeting =
-            Library::open(tmp.path()).unwrap().create("Empty", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
-        let error = Writer::new("http://127.0.0.1:9", "k", "m").enhance(&meeting).unwrap_err().to_string();
-        assert!(error.contains("no transcript"), "{error}");
-    }
-
-    #[test]
-    fn only_a_whole_answer_fence_is_stripped() {
-        assert_eq!(strip_fence("```\n## A\n```"), "## A");
-        assert_eq!(strip_fence("## A\n```sh\nls\n```"), "## A\n```sh\nls\n```");
-        assert_eq!(strip_fence("plain"), "plain");
-    }
-}
+mod tests;
