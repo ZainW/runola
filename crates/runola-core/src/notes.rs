@@ -98,6 +98,19 @@ pub fn discover() -> Found {
     }
 }
 
+/// The notes model couldn't be reached, or stayed busy, for every try. Unlike a refused key
+/// or a missing model, this may well pass by itself.
+#[derive(Debug)]
+pub struct Unavailable(String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
 /// What went wrong with one request, and whether it is worth another.
 #[derive(Debug)]
 pub(crate) enum Failure {
@@ -309,7 +322,9 @@ impl Writer {
 
     fn failed(&self, failure: Failure) -> anyhow::Error {
         match failure {
-            Failure::Retry { why, .. } => anyhow!("{why} (tried {} times)", self.retry.attempts),
+            Failure::Retry { why, .. } => {
+                anyhow::Error::new(Unavailable(format!("{why} (tried {} times)", self.retry.attempts)))
+            }
             Failure::TooLong(why) => anyhow!("{why}"),
             Failure::Fatal(e) => e,
         }

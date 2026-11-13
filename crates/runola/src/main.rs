@@ -69,7 +69,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     } else if let Some((_, until)) = &s.toast {
         tx.wake_at(*until);
     }
-    changed |= s.refilter();
+    match s.search_due(clock) {
+        Ok(()) => changed |= s.refilter(),
+        Err(at) => tx.wake_at(at),
+    }
     changed |= ui::settings::poll(s, tx);
     // The tray shows whether a recording is on.
     #[cfg(target_os = "linux")]
@@ -79,23 +82,39 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             tray.set_recording(s.tray_recording);
         }
     }
+    // Edited notes are saved about once a second, as the notepad is.
+    if s.editing.as_ref().is_some_and(|e| e.edit.text != e.saved) {
+        if clock.fract() < 0.12 {
+            s.save_edited_notes();
+        } else {
+            tx.wake_at(clock.ceil());
+        }
+    }
     if !s.title.focused {
         let before = s.selected.clone();
         s.commit_title();
         changed |= before != s.selected;
     }
-    if s.engine.is_some() { changed | poll_engine(s, clock, tx) } else { changed | poll_made_up(s, clock, tx) }
+    changed |= if s.engine.is_some() { poll_engine(s, clock, tx) } else { poll_made_up(s, clock, tx) };
+    ui::transcript::follow(s, tx);
+    changed
 }
 
 /// The real library: read the recorder, save the notepad, and land background news.
 fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let Some(engine) = &mut s.engine else { return false };
+    // Meters, the clock and the playhead move ten times a second while there is a window to
+    // show them in. Hidden in the tray, a look once a second keeps the state current; news
+    // from the background wakes the app by itself.
+    let showing = desktop::window_showing();
+    let tick = Duration::from_millis(if showing { 100 } else { 1000 });
     if let (Some(recording), Some(live)) = (engine.recording(), &mut s.live) {
+        let problems_changed = live.problems != recording.problems;
         (live.base, live.since, live.mic, live.system) = (recording.seconds, clock, recording.mic, recording.system);
         live.problems = recording.problems;
-        tx.wake_after(Duration::from_millis(100));
-        changed = true;
+        tx.wake_after(tick);
+        changed = showing || problems_changed;
         if recording.failed {
             // The disk filled up, say: keep what was saved and write it up.
             s.stop();
@@ -103,10 +122,10 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     if let (Some((position, playing)), Some(playback)) = (engine.playback(), &mut s.playback) {
-        changed |= playing || playback.playing;
+        changed |= (playing || playback.playing) && (showing || playing != playback.playing);
         (playback.position, playback.playing) = (position, playing);
         if playing {
-            tx.wake_after(Duration::from_millis(100));
+            tx.wake_after(tick);
         }
     }
     let updates = engine.updates();
@@ -213,6 +232,26 @@ fn scene_search(s: &mut App) {
 fn scene_playing(s: &mut App) {
     scene_after(s);
     s.playback = Some(app::Playback { id: "roadmap".into(), position: 760.0, playing: true });
+}
+
+/// A two-hour meeting of 2,000 turns, playing near the end.
+fn scene_long(s: &mut App) {
+    scene_after(s);
+    let m = s.meeting_mut("roadmap").expect("the roadmap meeting is in the library");
+    let said = m.transcript.clone();
+    m.transcript = (0..2000).map(|i| app::Turn { at: i as u32 * 3 + 5, ..said[i % said.len()].clone() }).collect();
+    (m.seconds, m.minutes) = (6010, 101);
+    s.playback = Some(app::Playback { id: "roadmap".into(), position: 5_400.0, playing: true });
+}
+
+/// The finished notes open as Markdown, with a change typed in.
+fn scene_editing(s: &mut App) {
+    scene_after(s);
+    s.edit_notes();
+    if let Some(editing) = &mut s.editing {
+        editing.edit = TextEdit::new(editing.edit.text.replacen("## Pricing", "## Pricing, agreed", 1));
+        editing.edit.focused = true;
+    }
 }
 
 fn scene_no_transcript(s: &mut App) {
@@ -406,6 +445,8 @@ const SCENES: &[Scene] = &[
     ("find", scene_find),
     ("search", scene_search),
     ("playing", scene_playing),
+    ("long", scene_long),
+    ("editing", scene_editing),
     ("renaming", scene_renaming),
     ("renaming-line", scene_renaming_line),
     ("names-changed", scene_names_changed),
@@ -513,6 +554,7 @@ fn main() -> std::process::ExitCode {
         // Closing the window mid-call must not lose the recording.
         .on_quit(|s: &mut App, _: &mut Tx| {
             s.save_pad();
+            s.save_edited_notes();
             s.stop();
         });
     if !headless {

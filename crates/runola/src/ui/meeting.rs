@@ -23,6 +23,7 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         }
         Stage::Unfinished => col().w_full().gap(22.0).child(unfinished(p, m)).child(own_notes(p, &m.notes, false)),
         Stage::Done => match s.tab {
+            NotesTab::Enhanced if s.editing.as_ref().is_some_and(|e| e.id == m.id) => notes_editor(s, p, k),
             NotesTab::Enhanced if !m.doc.is_empty() => enhanced(p, &m.doc),
             NotesTab::Enhanced => el().w_full().pt(24.0).center().child(message(
                 p,
@@ -249,9 +250,9 @@ fn outdated_names(p: &Pal, k: &Kit, m: &Meeting) -> El {
                     .color(p.text)
                     .single_line(),
             )
-            .on_press(|s: &mut App| {
+            .on_press_tx(|s: &mut App, tx: &mut Tx| {
                 if let Some(id) = s.selected.clone() {
-                    s.rewrite_notes(&id);
+                    actions::unless_edited(s, tx, &id, "rewrite-notes", App::rewrite_notes);
                 }
             }),
     )
@@ -302,8 +303,15 @@ fn facts(s: &App, p: &Pal, m: &Meeting) -> El {
     }
     if let Some(wrote) = &m.written_by {
         r = r.child(
-            chip(p, Some(&I::PEN), &format!("Notes by {wrote}"), p.secondary, None, false)
-                .help("Only your notes and the transcript were sent."),
+            chip(
+                p,
+                Some(&I::PEN),
+                &format!("Notes by {wrote}{}", if m.edited { ", edited" } else { "" }),
+                p.secondary,
+                None,
+                false,
+            )
+            .help("Only your notes and the transcript were sent."),
         );
     }
     for problem in &m.recording_problems {
@@ -399,6 +407,18 @@ fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                 .on_press_tx(move |s: &mut App, tx: &mut Tx| actions::set_tab(s, tx, tab)),
         );
     }
+    let editing = s.editing.as_ref().is_some_and(|e| e.id == m.id);
+    if done && s.tab == NotesTab::Enhanced && !editing && !m.markdown.trim().is_empty() {
+        r = r.child(el().grow(1.0)).child(
+            ChromeButton::new("edit-notes", "Edit")
+                .icon(&I::PEN, 12.0)
+                .style(Chrome::Text)
+                .hint(keys("⌘E"))
+                .enabled(!m.working())
+                .build(p)
+                .on_press_tx(actions::edit_notes),
+        );
+    }
     col().w_full().pt(26.0).child(r).child(rule(p))
 }
 
@@ -416,6 +436,72 @@ fn pad(s: &App, p: &Pal, k: &Kit) -> El {
         .on_edit(|s: &mut App| &mut s.pad)
         // In a notepad, Return starts a new line; Rune's fields submit on it by default.
         .on_submit(|s: &mut App, _: &mut Tx| s.pad.insert("\n"))
+}
+
+/// The finished notes as Markdown, to change by hand. Changes are saved as you type.
+fn notes_editor(s: &App, p: &Pal, k: &Kit) -> El {
+    let Some(editing) = &s.editing else { return el() };
+    let changed = editing.edit.text != editing.before;
+    let bar = row()
+        .key("editing-bar")
+        .w_full()
+        .max_w(READING_WIDTH)
+        .gap(8.0)
+        .pb(12.0)
+        .center_y()
+        .child(
+            text("Markdown. Words in **bold** read as your own; changes save as you type.")
+                .font(ui(12.0, 400.0))
+                .color(p.secondary)
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            ChromeButton::new("discard-edits", "Undo changes")
+                .style(Chrome::Text)
+                .enabled(changed)
+                .build(p)
+                .help("Put the notes back as they were before editing")
+                .on_press_tx(actions::discard_note_edits),
+        )
+        .child(
+            action_button(p, "done-editing", Some(&I::CHECK), "Done", true, true)
+                .help("Done  Esc")
+                .on_press_tx(actions::finish_editing_notes),
+        );
+    let field = text_input(&editing.edit, mono(13.0, 400.0).lines(1.65))
+        .key("notes-editor")
+        .label("Finished notes, in Markdown")
+        .w_full()
+        .min_h(320.0)
+        .color(p.text)
+        .placeholder("The notes are empty.", p.tertiary)
+        .caret(p.text, k.selection())
+        .on_edit(|s: &mut App| &mut s.editing.as_mut().expect("notes are being edited").edit)
+        .on_submit(|s: &mut App, _: &mut Tx| {
+            if let Some(editing) = &mut s.editing {
+                editing.edit.insert("\n");
+            }
+        })
+        .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let done = ev.key == rune::Key::Escape;
+            if done {
+                actions::finish_editing_notes(s, tx);
+            }
+            done
+        });
+    let well = el()
+        .key("notes-well")
+        .w_full()
+        .max_w(READING_WIDTH)
+        .padding(14.0)
+        .radius(10.0)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .child(field);
+    col().key("notes-editing").w_full().child(bar).child(well)
 }
 
 /// A line of the finished notes. Your own words stay in full ink; what the transcript added

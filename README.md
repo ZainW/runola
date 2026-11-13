@@ -188,6 +188,7 @@ The app is also the command line: `runola <command>`. `runola help` lists the co
 runola record "Weekly sync"    # Ctrl-C stops; the notes follow
 runola show                    # the latest meeting's notes and transcript
 runola search pricing          # titles, notes and what was said
+runola export last -o notes.md # notes as Markdown (--format txt|json, --transcript)
 runola speaker last s1 Priya   # name a voice
 runola doctor                  # check everything, and say how to fix what won't work
 ```

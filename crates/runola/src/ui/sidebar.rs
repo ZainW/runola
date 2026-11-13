@@ -1,7 +1,10 @@
 //! The library: start a meeting, filter, and the meetings grouped by day.
 
 use rune::text::Span;
-use rune::{El, ScrollSpec, Tx, col, el, icon, rich, row, text};
+use std::borrow::Cow;
+use std::rc::Rc;
+
+use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, rich, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::app::{App, Meeting, Stage};
@@ -145,7 +148,7 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
 fn list(s: &App, p: &Pal) -> El {
     let meetings = s.visible();
     if meetings.is_empty() {
-        let line = if s.filter.text.trim().is_empty() {
+        let line = if s.meetings.is_empty() || s.filter.text.trim().is_empty() {
             "No meetings yet. Start one, or join a call and Runola will offer to record it.".to_string()
         } else {
             format!("Nothing matches “{}”", s.filter.text.trim())
@@ -156,15 +159,34 @@ fn list(s: &App, p: &Pal) -> El {
             &[&line],
         ));
     }
-    let mut rows = col().key("rows").w_full().pb(8.0);
+    // A day's heading, or a meeting by id. Only the lines near the screen are built.
+    let mut lines: Vec<Line> = Vec::new();
     let mut day = "";
     for m in meetings {
         if m.day != day {
             day = m.day;
-            rows = rows.child(section_header(p, day));
+            lines.push(Line::Day(day));
         }
-        rows = rows.child(library_row(s, p, m));
+        lines.push(Line::Meeting(m.id.clone()));
     }
+    let lines = Rc::new(lines);
+    let (keys, dark) = (lines.clone(), p.dark);
+    let rows =
+        col().key("rows").w_full().pb(8.0).growth(GrowthSpec::default()).virtual_rows_version(&*lines).virtual_rows(
+            lines.len(),
+            62.0,
+            move |_: &App, i| match &keys[i] {
+                Line::Day(day) => Cow::Owned(format!("h-{day}")),
+                Line::Meeting(id) => Cow::Owned(id.clone()),
+            },
+            move |s: &App, i| {
+                let p = &crate::ui::look(dark).p;
+                match &lines[i] {
+                    Line::Day(day) => section_header(p, day),
+                    Line::Meeting(id) => s.meeting(id).map_or_else(el, |m| library_row(s, p, m)),
+                }
+            },
+        );
     col()
         .key("library")
         // Filtering and new meetings change the list in place, without rows growing or fading.
@@ -205,7 +227,25 @@ fn section_header(p: &Pal, title: &str) -> El {
         .child(text(title.to_string()).font(ui(11.5, MEDIUM)).color(p.tertiary).single_line())
 }
 
+#[derive(Hash)]
+enum Line {
+    Day(&'static str),
+    Meeting(String),
+}
+
+/// A meeting in the list, built again only when something it shows changes.
 fn library_row(s: &App, p: &Pal, m: &Meeting) -> El {
+    let live = s.is_recording(&m.id);
+    let version = (
+        (&m.title, &m.when, m.minutes, m.stage as u8, m.interrupted, m.unread, m.has_you),
+        (m.others.len(), m.others.first(), s.selected.as_deref() == Some(m.id.as_str())),
+        (live, live.then(|| s.elapsed()), s.hits.get(&m.id).and_then(Option::as_ref).map(|f| (&f.text, f.hit))),
+        p.dark,
+    );
+    memo(m.id.clone(), version, || meeting_row(s, p, m))
+}
+
+fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
     let selected = s.selected.as_deref() == Some(m.id.as_str());
     let live = s.is_recording(&m.id);
     let title_row = row()
@@ -256,7 +296,7 @@ fn library_row(s: &App, p: &Pal, m: &Meeting) -> El {
         meta = meta.child(icon(&I::WARNING, 11.0).color(p.amber).help(why));
     }
     let mut body = col().gap(4.0).grow(1.0).shrink().min_w(0.0).child(title_row).child(meta);
-    if let Some(Some(found)) = s.hits.get(&m.id).filter(|_| !s.filter.text.trim().is_empty()) {
+    if let Some(Some(found)) = s.hits.get(&m.id) {
         // Why this meeting matched, with the match itself in full ink.
         let spans = vec![Span::new(found.hit.0, found.hit.1).color(p.text).weight(MEDIUM)];
         body = body

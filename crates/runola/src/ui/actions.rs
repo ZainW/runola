@@ -53,10 +53,96 @@ pub fn toggle_play(s: &mut App, _: &mut Tx) {
     s.toggle_play();
 }
 
+/// Copies the open meeting's notes as Markdown, under its title and date.
 pub fn copy_notes(s: &mut App, tx: &mut Tx) {
-    let Some(markdown) = s.open().map(|m| m.markdown.clone()).filter(|text| !text.trim().is_empty()) else { return };
-    tx.copy(markdown);
+    let Some(m) = s.open().filter(|m| !m.markdown.trim().is_empty()) else { return };
+    tx.copy(m.export(false).markdown());
     s.say("Notes copied");
+}
+
+/// Copies the notes and then the transcript, as one Markdown document.
+pub fn copy_notes_and_transcript(s: &mut App, tx: &mut Tx) {
+    let Some(m) = s.open() else { return };
+    tx.copy(m.export(true).markdown());
+    s.say("Notes and transcript copied");
+}
+
+/// Saves the open meeting's notes and transcript as a Markdown file, where you choose. Without
+/// a save dialog it goes in the meeting's folder, and says so.
+pub fn save_markdown(s: &mut App, tx: &mut Tx) {
+    let Some(m) = s.open() else { return };
+    let export = m.export(true);
+    let (name, folder) = (export.file_name("md"), m.dir.clone());
+    let markdown = export.markdown();
+    let options = rune::FileDialogOptions {
+        title: "Save as Markdown".into(),
+        directory: downloads(),
+        file_name: Some(name.clone()),
+        ..Default::default()
+    }
+    .filter("Markdown", &["md"]);
+    tx.save_file(options, move |s: &mut App, picked, _| {
+        let path = match picked {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(_) => match &folder {
+                Some(folder) => folder.join(&name),
+                None => return s.say("This meeting is made up, so there is nowhere to save it."),
+            },
+        };
+        match std::fs::write(&path, &markdown) {
+            Ok(()) => s.say(format!("Saved to {}", path.display())),
+            Err(e) => s.say(format!("Couldn’t save {}: {e}", path.display())),
+        }
+    });
+}
+
+/// The Downloads folder, where a save dialog starts.
+fn downloads() -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    Some(home.join("Downloads")).filter(|dir| dir.is_dir())
+}
+
+/// Opens the open meeting's finished notes for editing.
+pub fn edit_notes(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.tab = NotesTab::Enhanced;
+    s.edit_notes();
+    if s.editing.is_some() {
+        tx.focus("notes-editor", true);
+    }
+}
+
+pub fn finish_editing_notes(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.finish_editing_notes();
+    tx.blur();
+}
+
+pub fn discard_note_edits(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.discard_note_edits();
+}
+
+/// Does `replace`, which writes the meeting's notes afresh, after asking first if you edited
+/// them by hand. The menu opens from `anchor`.
+pub fn unless_edited(s: &mut App, tx: &mut Tx, id: &str, anchor: &str, replace: impl Fn(&mut App, &str) + 'static) {
+    if !s.meeting(id).is_some_and(|m| m.edited) {
+        return replace(s, id);
+    }
+    let menu = PopupMenu::new()
+        .item(
+            PopupItem::new("edited", "You edited these notes. Writing them again replaces your edits.").enabled(false),
+        )
+        .separator()
+        .item(PopupItem::new("replace", "Replace My Edits"))
+        .item(PopupItem::new("keep", "Keep My Edits"));
+    let id = id.to_string();
+    tx.popup_menu(menu, anchor, move |s: &mut App, picked, _| {
+        if picked == Some("replace") {
+            replace(s, &id);
+        }
+    });
 }
 
 /// Opens the meeting's folder in the file manager.
@@ -76,8 +162,14 @@ pub fn more(s: &mut App, tx: &mut Tx) {
     let id = m.id.clone();
     let idle = !m.working() && !s.is_recording(&id);
     let kept = m.kept;
+    let (has_notes, has_transcript) = (!m.markdown.trim().is_empty(), !m.transcript.is_empty());
     let menu = PopupMenu::new()
-        .item(PopupItem::new("copy-transcript", "Copy Transcript").enabled(!m.transcript.is_empty()))
+        .item(PopupItem::new("copy-notes", "Copy Notes").enabled(has_notes))
+        .item(PopupItem::new("copy-both", "Copy Notes and Transcript").enabled(has_notes || has_transcript))
+        .item(PopupItem::new("copy-transcript", "Copy Transcript").enabled(has_transcript))
+        .item(PopupItem::new("save", "Save as Markdown…").enabled(has_notes || has_transcript))
+        .item(PopupItem::new("folder", "Show in Folder").enabled(m.dir.is_some()))
+        .separator()
         .item(PopupItem::new("again", "Write Up Again").enabled(idle && m.stage == Stage::Done))
         .item(PopupItem::new("template", "Notes For…").enabled(idle))
         .separator()
@@ -85,13 +177,17 @@ pub fn more(s: &mut App, tx: &mut Tx) {
         .separator()
         .item(PopupItem::new("trash", "Move to Trash").enabled(idle));
     tx.popup_menu(menu, "more", move |s: &mut App, picked, tx| match picked {
+        Some("copy-notes") => copy_notes(s, tx),
+        Some("copy-both") => copy_notes_and_transcript(s, tx),
+        Some("save") => save_markdown(s, tx),
+        Some("folder") => show_in_folder(s, tx),
         Some("copy-transcript") => {
             if let Some(text) = s.transcript_text() {
                 tx.copy(text);
                 s.say("Transcript copied");
             }
         }
-        Some("again") => s.write_up_again(&id),
+        Some("again") => unless_edited(s, tx, &id, "more", App::write_up_again),
         Some("template") => pick_meeting_template(s, tx),
         Some("keep") => s.keep_from_assistants(&id, !kept),
         Some("trash") => s.trash(&id),
@@ -309,11 +405,11 @@ fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
         menu =
             menu.item(PopupItem::new(t.id.clone(), t.name.clone()).checked(chosen.as_deref() == Some(t.id.as_str())));
     }
-    tx.popup_menu(menu, "more", move |s: &mut App, picked, _| {
+    tx.popup_menu(menu, "more", move |s: &mut App, picked, tx| {
         let Some(picked) = picked else { return };
         let template = (picked != SETTINGS_TEMPLATE).then(|| picked.to_string());
         if template != chosen {
-            s.set_template(&id, template);
+            unless_edited(s, tx, &id, "more", move |s: &mut App, id: &str| s.set_template(id, template.clone()));
         }
     });
 }
@@ -392,6 +488,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "\\" => toggle_sidebar(s, tx),
         "1" => set_tab(s, tx, NotesTab::Enhanced),
         "2" => set_tab(s, tx, NotesTab::Mine),
+        "e" if s.editing.is_none() => edit_notes(s, tx),
         _ => return false,
     }
     true

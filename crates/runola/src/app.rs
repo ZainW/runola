@@ -14,6 +14,7 @@ use runola_core::stt::{Segment, YOU};
 
 use crate::engine::{Engine, Update};
 pub use runola_core::search::Snippet;
+use runola_core::search::{Index, Needle};
 
 /// Who said a line: you (the microphone), or one of the voices on the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +115,8 @@ pub struct Meeting {
     pub kept: bool,
     /// The kind of meeting its notes are written for, by template id; `None` follows Settings.
     pub template: Option<String>,
+    /// The finished notes were changed by hand since they were written.
+    pub edited: bool,
 }
 
 impl Meeting {
@@ -180,17 +183,59 @@ impl Meeting {
         self.rewriting || matches!(self.stage, Stage::Transcribing | Stage::Writing)
     }
 
-    /// Looks for `needle` (lowercase) in the meeting. A match in the title needs no
-    /// explaining; a match anywhere else comes with the words around it.
-    pub fn find(&self, needle: &str) -> Option<Option<Snippet>> {
-        if self.title.to_lowercase().contains(needle) {
+    /// Looks for `needle` in the meeting, searching its texts through `index`. A match in the
+    /// title needs no explaining; a match anywhere else comes with the words around it.
+    pub fn find(&self, index: &Index, needle: &Needle) -> Option<Option<Snippet>> {
+        if self.title.to_lowercase().contains(&needle.text) {
             return Some(None);
         }
-        let said = self.transcript.iter().map(|t| (Some(self.voice_name(t.voice)), t.text.as_str()));
-        let written = [self.notes.as_str(), self.markdown.as_str()].into_iter().map(|text| (None, text));
-        written.chain(said).find_map(|(who, text)| Snippet::around(text, needle, who.as_deref())).map(Some)
+        let snippet = match index.find(needle)? {
+            0 => self.notes.lines().find_map(|line| Snippet::around(line, &needle.text, None)),
+            1 => self.markdown.lines().find_map(|line| Snippet::around(line, &needle.text, None)),
+            n => {
+                let t = self.transcript.get(n - 2)?;
+                Snippet::around(&t.text, &needle.text, Some(&self.voice_name(t.voice)))
+            }
+        };
+        snippet.map(Some)
+    }
+
+    /// The meeting as a document to copy or save, with what was said if `transcript`.
+    pub fn export(&self, transcript: bool) -> runola_core::export::Export {
+        let line = |t: &Turn| runola_core::export::Line {
+            at_ms: t.at as u64 * 1000,
+            name: self.voice_name(t.voice),
+            text: t.text.clone(),
+        };
+        runola_core::export::Export {
+            title: self.title.clone(),
+            date: self.date.clone(),
+            minutes: self.minutes as u64,
+            notes: self.markdown.clone(),
+            mine: self.notes.clone(),
+            transcript: transcript.then(|| self.transcript.iter().map(line).collect()),
+        }
+    }
+
+    /// The texts [`Meeting::find`] searches, in the order it reports them: your notes, the
+    /// finished notes, then each line of the transcript.
+    pub fn index(&self) -> Index {
+        Index::new(
+            [self.notes.as_str(), self.markdown.as_str()]
+                .into_iter()
+                .chain(self.transcript.iter().map(|t| t.text.as_str())),
+        )
+    }
+
+    /// Changes whenever the texts [`Meeting::index`] reads are replaced.
+    fn stamp(&self) -> Stamp {
+        let text = |s: &String| (s.as_ptr() as usize, s.len());
+        let last = self.transcript.last().map_or((0, 0), |t| text(&t.text));
+        (text(&self.notes), text(&self.markdown), self.transcript.len(), last)
     }
 }
+
+pub type Stamp = ((usize, usize), (usize, usize), usize, (usize, usize));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NotesTab {
@@ -219,6 +264,16 @@ impl Renaming {
         edit.focused = true;
         Renaming { voice, edit, line }
     }
+}
+
+/// The finished notes of a meeting being edited, as Markdown.
+pub struct NotesEdit {
+    pub id: String,
+    pub edit: TextEdit,
+    /// The text last saved, and the notes as they were before editing began.
+    pub saved: String,
+    pub before: String,
+    pub was_edited: bool,
 }
 
 /// A recording in progress.
@@ -389,10 +444,17 @@ pub struct App {
     /// What the filter found, by meeting, and the filter text it was found for.
     pub hits: std::collections::HashMap<String, Option<Snippet>>,
     pub filtered_for: Option<String>,
+    /// What the filter last read, and on the frame clock when: a search waits for a pause in typing.
+    pub typed: Option<(String, f64)>,
+    /// Each searched meeting's texts, lowercased, and what they were made from.
+    pub indexes: std::collections::HashMap<String, (Stamp, Index)>,
     pub find: TextEdit,
+    /// The transcript line last scrolled to while the recording played.
+    pub followed: Option<usize>,
     /// The notepad of the meeting being recorded, and the text last saved from it.
     pub pad: TextEdit,
     pub pad_saved: String,
+    pub editing: Option<NotesEdit>,
     /// The open meeting's title, as being edited.
     pub title: TextEdit,
     pub renaming: Option<Renaming>,
@@ -435,9 +497,13 @@ impl Default for App {
             filter: TextEdit::new(""),
             hits: Default::default(),
             filtered_for: None,
+            typed: None,
+            indexes: Default::default(),
             find: TextEdit::new(""),
+            followed: None,
             pad: TextEdit::new(""),
             pad_saved: String::new(),
+            editing: None,
             title: TextEdit::new(""),
             renaming: None,
             offer: None,
@@ -470,6 +536,9 @@ impl App {
 
     pub fn select(&mut self, id: &str) {
         self.commit_title();
+        if self.editing.as_ref().is_some_and(|e| e.id != id) {
+            self.finish_editing_notes();
+        }
         if self.selected.as_deref() != Some(id) {
             // The player belongs to the meeting on screen.
             self.close_player();
@@ -489,31 +558,117 @@ impl App {
     }
 
     /// Meetings the sidebar's filter matches, newest first: by title, notes or anything said.
+    /// While a search waits for typing to pause, the list stays as the last search left it.
     pub fn visible(&self) -> Vec<&Meeting> {
-        let filtering = !self.filter.text.trim().is_empty();
+        let filtering = self.filtered_for.as_deref().is_some_and(|f| !f.is_empty());
         self.meetings.iter().filter(|m| !filtering || self.hits.contains_key(&m.id)).collect()
+    }
+
+    /// How long typing in the filter has to pause before it searches, in seconds.
+    const TYPING_PAUSE: f64 = 0.1;
+
+    /// Whether the filter should search now, at `clock`, or else when to look again. Clearing
+    /// it, and meetings changing under it, search at once; typing waits for a pause.
+    pub fn search_due(&mut self, clock: f64) -> Result<(), f64> {
+        let text = self.filter.text.trim().to_lowercase();
+        let typing = self.filtered_for.as_deref().is_some_and(|before| before != text) && !text.is_empty();
+        if !typing {
+            self.typed = None;
+            return Ok(());
+        }
+        let since = match &self.typed {
+            Some((seen, since)) if *seen == text => *since,
+            _ => {
+                self.typed = Some((text, clock));
+                clock
+            }
+        };
+        let due = since + Self::TYPING_PAUSE;
+        if clock >= due { Ok(()) } else { Err(due) }
     }
 
     /// Searches again if the filter's text, or the meetings, changed since the last search.
     /// Returns whether it did.
     pub fn refilter(&mut self) -> bool {
-        let needle = self.filter.text.trim().to_lowercase();
-        if self.filtered_for.as_deref() == Some(needle.as_str()) {
+        let needle = Needle::new(&self.filter.text);
+        if self.filtered_for.as_deref() == Some(needle.text.as_str()) {
             return false;
         }
-        self.hits.clear();
-        if !needle.is_empty() {
+        // Typing on narrows the search: what didn't hold the shorter words can't hold these,
+        // unless what a meeting says has changed since.
+        let changed = self.index_loaded();
+        let narrowing = !changed
+            && self.filtered_for.as_deref().is_some_and(|before| !before.is_empty() && needle.text.contains(before));
+        let before = std::mem::take(&mut self.hits);
+        let candidate = |m: &Meeting| !narrowing || before.contains_key(&m.id);
+        if !needle.text.is_empty() {
             // A meeting is read in full the first time a search may find something in it; one
             // whose files can't contain the words is passed over (its title is in memory).
             if let Some(engine) = &self.engine {
-                let unread: Vec<String> = self.meetings.iter().filter(|m| !m.loaded).map(|m| m.id.clone()).collect();
-                let wanted = engine.might_say(unread, &needle);
-                engine.load_all(self.meetings.iter_mut().filter(|m| wanted.contains(&m.id)).collect());
+                let unread: Vec<String> =
+                    self.meetings.iter().filter(|m| !m.loaded && candidate(m)).map(|m| m.id.clone()).collect();
+                if !unread.is_empty() {
+                    let wanted = engine.might_say(unread, &needle.text);
+                    engine.load_all(self.meetings.iter_mut().filter(|m| wanted.contains(&m.id)).collect());
+                }
             }
-            self.hits = self.meetings.iter().filter_map(|m| Some((m.id.clone(), m.find(&needle)?))).collect();
+            self.index_loaded();
+            let (empty, indexes) = (Index::default(), &self.indexes);
+            let find = |m: &&Meeting| {
+                let index = indexes.get(&m.id).filter(|_| m.loaded).map_or(&empty, |(_, index)| index);
+                Some((m.id.clone(), m.find(index, &needle)?))
+            };
+            let candidates: Vec<&Meeting> = self.meetings.iter().filter(|m| candidate(m)).collect();
+            // A few meetings at a time on every core: a word in none of them reads them all.
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let chunk = candidates.len().div_ceil(threads).max(32);
+            self.hits = std::thread::scope(|scope| {
+                let find = &find;
+                let workers: Vec<_> = candidates
+                    .chunks(chunk)
+                    .map(|part| scope.spawn(move || part.iter().filter_map(find).collect::<Vec<_>>()))
+                    .collect();
+                workers.into_iter().flat_map(|w| w.join().expect("a search thread panicked")).collect()
+            });
         }
-        self.filtered_for = Some(needle);
+        self.filtered_for = Some(needle.text);
         true
+    }
+
+    /// Indexes the meetings read in full that are new to it or whose texts changed, on every
+    /// core at once: the first search reads hundreds. Returns whether any had changed.
+    fn index_loaded(&mut self) -> bool {
+        let indexes = &self.indexes;
+        let mut changed = false;
+        let stale: Vec<&Meeting> = self
+            .meetings
+            .iter()
+            .filter(|m| {
+                let stale = m.loaded && indexes.get(&m.id).is_none_or(|(stamp, _)| *stamp != m.stamp());
+                changed |= stale && indexes.contains_key(&m.id);
+                stale
+            })
+            .collect();
+        if stale.is_empty() {
+            return false;
+        }
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let chunk = stale.len().div_ceil(threads).max(8);
+        let built: Vec<(String, (Stamp, Index))> = std::thread::scope(|scope| {
+            let workers: Vec<_> = stale
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || part.iter().map(|m| (m.id.clone(), (m.stamp(), m.index()))).collect::<Vec<_>>())
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("an indexing thread panicked")).collect()
+        });
+        self.indexes.extend(built);
+        if self.indexes.len() > self.meetings.len() {
+            let ids: std::collections::HashSet<&str> = self.meetings.iter().map(|m| m.id.as_str()).collect();
+            self.indexes.retain(|id, _| ids.contains(id.as_str()));
+        }
+        changed
     }
 
     /// Seconds recorded so far.
@@ -766,6 +921,7 @@ impl App {
 
     /// Writes a finished meeting up from scratch: a new transcript, then new notes.
     pub fn write_up_again(&mut self, id: &str) {
+        self.stop_editing(id);
         if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.forget_write_up(id)) {
             return self.say(format!("Couldn’t start over: {e:#}"));
         }
@@ -966,6 +1122,7 @@ impl App {
     /// Writes the open meeting's notes again from the transcript as it is now named, keeping
     /// the transcript itself.
     pub fn rewrite_notes(&mut self, id: &str) {
+        self.stop_editing(id);
         let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
         if m.working() || m.stage != Stage::Done {
             return;
@@ -978,6 +1135,71 @@ impl App {
             Some(engine) => engine.rewrite_notes(id),
             None => self.stage_ends = Some(self.now + 1.6),
         }
+    }
+
+    /// Opens the open meeting's finished notes for editing, as Markdown.
+    pub fn edit_notes(&mut self) {
+        let Some(m) = self.open().filter(|m| m.stage == Stage::Done && !m.working()) else { return };
+        let mut edit = TextEdit::new(m.markdown.clone());
+        edit.focused = true;
+        let (saved, before, was_edited) = (m.markdown.clone(), m.markdown.clone(), m.edited);
+        self.editing = Some(NotesEdit { id: m.id.clone(), edit, saved, before, was_edited });
+    }
+
+    /// Saves the notes being edited if they changed since they were last saved.
+    pub fn save_edited_notes(&mut self) {
+        let Some(editing) = &self.editing else { return };
+        if editing.edit.text == editing.saved {
+            return;
+        }
+        let (id, text) = (editing.id.clone(), editing.edit.text.clone());
+        if let Err(e) = self.set_markdown(&id, &text, true) {
+            return self.say(format!("Couldn’t save the notes: {e:#}"));
+        }
+        if let Some(editing) = &mut self.editing {
+            editing.saved = text;
+        }
+    }
+
+    /// Saves the notes being edited and stops editing them.
+    pub fn finish_editing_notes(&mut self) {
+        self.save_edited_notes();
+        if self.editing.as_ref().is_none_or(|e| e.edit.text == e.saved) {
+            self.editing = None;
+        }
+    }
+
+    /// Saves and closes the editor if it holds this meeting's notes, which are about to be replaced.
+    fn stop_editing(&mut self, id: &str) {
+        if self.editing.as_ref().is_some_and(|e| e.id == id) {
+            self.save_edited_notes();
+            self.editing = None;
+        }
+    }
+
+    /// Stops editing and puts the notes back as they were before.
+    pub fn discard_note_edits(&mut self) {
+        let Some(editing) = self.editing.take() else { return };
+        if editing.saved == editing.before {
+            return;
+        }
+        if let Err(e) = self.set_markdown(&editing.id, &editing.before, editing.was_edited) {
+            self.say(format!("Couldn’t put the notes back: {e:#}"));
+        }
+    }
+
+    /// Replaces a meeting's finished notes, on disk and on screen.
+    fn set_markdown(&mut self, id: &str, markdown: &str, edited: bool) -> anyhow::Result<()> {
+        if let Some(engine) = &self.engine {
+            engine.save_enhanced(id, markdown, edited)?;
+        }
+        if let Some(m) = self.meeting_mut(id) {
+            m.markdown = markdown.to_string();
+            m.doc = crate::doc::parse(markdown);
+            m.edited = edited;
+        }
+        self.filtered_for = None;
+        Ok(())
     }
 
     /// Saves the notepad if it changed since it was last saved.
@@ -1149,6 +1371,118 @@ mod tests {
         app.filter = TextEdit::new("");
         app.refilter();
         assert_eq!(app.visible().len(), app.meetings.len());
+    }
+
+    #[test]
+    fn finished_notes_can_be_edited_saved_and_put_back() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        let written = app.open().unwrap().markdown.clone();
+        app.edit_notes();
+        let editing = app.editing.as_ref().unwrap();
+        assert_eq!((editing.id.as_str(), editing.edit.text.as_str()), ("roadmap", written.as_str()));
+
+        app.editing.as_mut().unwrap().edit = TextEdit::new("## Decided\n- **Ship** on Friday");
+        app.save_edited_notes();
+        let m = app.open().unwrap();
+        assert!(m.edited && m.markdown.starts_with("## Decided"));
+        assert_eq!(m.doc.sections[0].heading, "Decided", "the page shows the edit");
+        app.filter = TextEdit::new("on friday");
+        app.refilter();
+        assert!(app.hits.contains_key("roadmap"), "search sees the edit");
+
+        app.discard_note_edits();
+        let m = app.open().unwrap();
+        assert!(app.editing.is_none() && !m.edited && m.markdown == written, "put back as written");
+
+        // Moving to another meeting keeps the edit.
+        app.edit_notes();
+        app.editing.as_mut().unwrap().edit = TextEdit::new("- kept");
+        app.select("dana");
+        assert!(app.editing.is_none());
+        assert_eq!(app.meeting("roadmap").unwrap().markdown, "- kept");
+
+        // Writing the notes again closes the editor first.
+        app.select("roadmap");
+        app.edit_notes();
+        app.rewrite_notes("roadmap");
+        assert!(app.editing.is_none() && app.open().unwrap().rewriting);
+    }
+
+    #[test]
+    fn a_meeting_exports_with_its_title_date_and_names_as_shown() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        app.accept_guess(2);
+        let m = app.open().unwrap();
+        let notes = m.export(false).markdown();
+        assert!(notes.starts_with(&format!("# {}\n\n{} · 47 min\n\n## Pricing\n", m.title, m.date)), "{notes}");
+        assert!(!notes.contains("## Transcript"));
+        let both = m.export(true).markdown();
+        assert!(both.contains("\n## Transcript\n\n**[00:42] Priya Raman:** Okay"), "{both}");
+        assert!(both.contains("**[13:02] Jonas:** Could the pilot"), "voices as they are named now");
+        assert_eq!(m.export(true).file_name("md"), format!("{}.md", m.title));
+    }
+
+    #[test]
+    fn typing_narrows_the_search_without_losing_anything() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        for word in ["pricing", "Speaker", "the pilot", "SSO", "seats", "**"] {
+            for end in 1..=word.len() {
+                app.filter = TextEdit::new(&word[..end]);
+                app.refilter();
+            }
+            let mut fresh = App { meetings: crate::fixtures::library(), ..App::default() };
+            fresh.filter = TextEdit::new(word);
+            fresh.refilter();
+            assert_eq!(app.hits, fresh.hits, "typing {word:?} a letter at a time finds what it does at once");
+            app.filter = TextEdit::new("");
+            app.refilter();
+        }
+    }
+
+    #[test]
+    fn search_sees_meetings_change() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.filter = TextEdit::new("twenty seats");
+        app.refilter();
+        assert!(app.hits["roadmap"].as_ref().unwrap().text.starts_with("Speaker 3: "));
+        // A voice named since: the snippet says who, though what was said is the same.
+        app.select("roadmap");
+        app.accept_guess(2);
+        app.refilter();
+        assert!(app.hits["roadmap"].as_ref().unwrap().text.starts_with("Jonas: "), "{:?}", app.hits["roadmap"]);
+
+        // Notes replaced in place, the way a write-up lands, are searched as they are now.
+        app.filter = TextEdit::new("zebra");
+        app.refilter();
+        assert!(app.hits.is_empty());
+        app.meeting_mut("dana").unwrap().markdown = "## Zoo\n- The **zebra** crossing".into();
+        app.filtered_for = None;
+        app.refilter();
+        let found = app.hits["dana"].clone().unwrap();
+        assert_eq!((found.text.as_str(), &found.text[found.hit.0..found.hit.1]), ("- The zebra crossing", "zebra"));
+    }
+
+    #[test]
+    fn typing_in_the_filter_searches_once_it_pauses() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.refilter();
+        assert_eq!(app.search_due(1.0), Ok(()), "nothing typed");
+        app.filter = TextEdit::new("disc");
+        assert_eq!(app.search_due(10.0), Err(10.1));
+        assert_eq!(app.visible().len(), app.meetings.len(), "the list stays as it was meanwhile");
+        app.filter = TextEdit::new("discount");
+        assert_eq!(app.search_due(10.05), Err(10.15), "another key starts the wait again");
+        assert_eq!(app.search_due(10.2), Ok(()));
+        app.refilter();
+        assert_eq!(app.visible().len(), 1);
+        app.filter = TextEdit::new("");
+        assert_eq!(app.search_due(10.25), Ok(()), "clearing it shows everything at once");
+        app.filter = TextEdit::new("discount");
+        app.refilter();
+        app.filtered_for = None;
+        assert_eq!(app.search_due(10.3), Ok(()), "meetings that changed under it are searched again at once");
     }
 
     /// The whole real path, minus the window: record through PipeWire, stop, and let the
@@ -1387,5 +1721,34 @@ mod tests {
         let id = app.meetings[0].id.clone();
         app.meetings[0].loaded = false;
         time("open a meeting", &mut || app.select(&id));
+
+        // Typing into the filter once everything it needs is in memory: each keystroke searches.
+        for word in ["pricing", "zebra crossing", "hamburg needs saml"] {
+            app.filter = TextEdit::new("");
+            app.refilter();
+            let mut worst = 0.0f64;
+            let mut total = 0.0;
+            for end in 1..=word.len() {
+                app.filter = TextEdit::new(&word[..end]);
+                let started = Instant::now();
+                app.refilter();
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                (worst, total) = (worst.max(ms), total + ms);
+            }
+            let mean = total / word.len() as f64;
+            println!("window     typing \"{word}\": mean {mean:>6.2} ms, worst {worst:>6.2} ms per keystroke");
+        }
+        // Backspacing can't narrow the search, so each keystroke looks through everything.
+        let word = "hamburg needs saml zebra";
+        let (mut worst, mut total) = (0.0f64, 0.0);
+        for end in (1..word.len()).rev() {
+            app.filter = TextEdit::new(&word[..end]);
+            let started = Instant::now();
+            app.refilter();
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            (worst, total) = (worst.max(ms), total + ms);
+        }
+        let mean = total / (word.len() - 1) as f64;
+        println!("window     backspacing \"{word}\": mean {mean:>6.2} ms, worst {worst:>6.2} ms per keystroke");
     }
 }

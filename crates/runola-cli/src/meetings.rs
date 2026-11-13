@@ -518,6 +518,67 @@ pub fn show(query: &str, part: Part, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The formats `export` writes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
+pub enum Format {
+    Md,
+    Txt,
+    Json,
+}
+
+#[derive(Serialize)]
+struct ExportJson {
+    #[serde(flatten)]
+    detail: api::Detail,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript: Option<Vec<Line>>,
+}
+
+/// A meeting's notes, and its transcript if asked, in `format`: printed, or written to `output`.
+pub fn export(query: &str, format: Format, transcript: bool, output: Option<&std::path::Path>) -> Result<()> {
+    let (_, library) = open_library()?;
+    let meeting = find(&library, query)?;
+    let out = exported(&meeting, format, transcript)?;
+    match output {
+        Some(path) => {
+            std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
+            eprintln!("Wrote {}", tilde(path));
+        }
+        // A reader that stops early, such as `head`, is not a failure.
+        None => match std::io::stdout().lock().write_all(out.as_bytes()) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.into()),
+            _ => {}
+        },
+    }
+    Ok(())
+}
+
+fn exported(meeting: &Meeting, format: Format, transcript: bool) -> Result<String> {
+    if format == Format::Json {
+        let lines = match transcript {
+            true => Some(
+                meeting
+                    .transcript()?
+                    .iter()
+                    .flat_map(|t| &t.segments)
+                    .map(|s| Line {
+                        at: api::clock(s.start_ms),
+                        at_ms: s.start_ms,
+                        speaker: s.speaker.clone(),
+                        name: meeting.speaker_name(&s.speaker),
+                        text: s.text.clone(),
+                    })
+                    .collect(),
+            ),
+            false => None,
+        };
+        let out = ExportJson { detail: api::detail(meeting)?, transcript: lines };
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&out)?));
+    }
+    let export = runola_core::export::Export::of(meeting, transcript)?;
+    Ok(if format == Format::Md { export.markdown() } else { export.text() })
+}
+
 // MARK: Writing up
 
 fn progress(step: Step) {
@@ -734,6 +795,34 @@ pub fn watch() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_meeting_exports_in_each_format() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut m = library.create("Pricing call", "2026-11-10T14:00:00[UTC]".parse().unwrap()).unwrap();
+        m.set_enhanced("## Pricing\n- **$12** a seat", "model").unwrap();
+        let said = runola_core::stt::Segment {
+            speaker: "s1".into(),
+            start_ms: 42_000,
+            end_ms: 43_000,
+            text: "Twelve.".into(),
+        };
+        m.set_transcript(&runola_core::stt::Transcript { engine: "test".into(), segments: vec![said] }).unwrap();
+        m.rename_speaker("s1", "Priya").unwrap();
+
+        let md = exported(&m, Format::Md, false).unwrap();
+        assert!(md.starts_with("# Pricing call\n\nTue 10 Nov 2026 · 14:00\n\n## Pricing\n- **$12** a seat"), "{md}");
+        assert!(!md.contains("Transcript"));
+        assert!(exported(&m, Format::Md, true).unwrap().ends_with("**[00:42] Priya:** Twelve.\n"));
+        let txt = exported(&m, Format::Txt, true).unwrap();
+        assert!(txt.contains("- $12 a seat") && txt.ends_with("[00:42] Priya: Twelve.\n"), "{txt}");
+        let json: serde_json::Value = serde_json::from_str(&exported(&m, Format::Json, true).unwrap()).unwrap();
+        assert_eq!(json["title"], "Pricing call");
+        assert_eq!(json["transcript"][0]["name"], "Priya");
+        let json: serde_json::Value = serde_json::from_str(&exported(&m, Format::Json, false).unwrap()).unwrap();
+        assert!(json.get("transcript").is_none());
+    }
 
     #[test]
     fn since_takes_spans_and_dates() {

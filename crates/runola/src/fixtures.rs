@@ -98,6 +98,7 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         kept: false,
         recording_problems: Vec::new(),
         template: None,
+        edited: false,
     }
 }
 

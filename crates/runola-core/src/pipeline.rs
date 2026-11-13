@@ -64,7 +64,8 @@ fn write_up_claimed(config: &Config, meeting: &mut Meeting, on_step: &mut dyn Fn
 /// Whether trying the same thing again can't help until something changes: a missing or
 /// refused key, audio Soniox can't read. Not being able to reach a service passes by itself.
 pub fn lasting(error: &anyhow::Error) -> bool {
-    let unreachable = error.downcast_ref::<stt::soniox::Unreachable>().is_some();
+    let unreachable = error.downcast_ref::<stt::soniox::Unreachable>().is_some()
+        || error.downcast_ref::<crate::notes::Unavailable>().is_some();
     let offline = matches!(
         error.downcast_ref::<ureq::Error>(),
         Some(ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed)
