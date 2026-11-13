@@ -102,6 +102,8 @@ pub struct Meeting {
     pub unread: bool,
     /// Why writing it up last failed.
     pub problem: Option<String>,
+    /// What went wrong while it was recorded, such as a track that couldn't be read back.
+    pub recording_problems: Vec<String>,
     /// How far the local engine's models have downloaded, in percent, while they are being fetched.
     pub downloading: Option<u8>,
     /// Where it lives on disk. `None` for made-up meetings.
@@ -611,13 +613,19 @@ impl App {
         }
     }
 
-    /// Starts (or retries) writing up a meeting that has audio but no notes.
+    /// Starts (or retries) writing up a meeting that has audio but no notes. Asking again while
+    /// it is under way does nothing.
     pub fn write_up(&mut self, id: &str) {
         let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
+        if m.working() {
+            return;
+        }
         m.problem = None;
         m.stage = Stage::Transcribing;
         match &self.engine {
-            Some(engine) => engine.write_up(id),
+            Some(engine) => {
+                engine.write_up(id);
+            }
             None => self.stage_ends = Some(self.now + 1.6),
         }
     }
@@ -644,6 +652,20 @@ impl App {
                         Step::Writing => (Stage::Writing, None),
                     };
                 }
+            }
+            Update::Elsewhere(id) => {
+                let Some(engine) = &self.engine else { return };
+                let fresh = engine.reload(&id);
+                let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
+                if let Ok(fresh) = fresh {
+                    let (day, when) = (m.day, m.when.clone());
+                    *m = Meeting { day, when, ..fresh };
+                }
+                if m.stage != Stage::Done {
+                    m.stage = Stage::Unfinished;
+                    m.problem = Some("Another Runola (the command line, or an assistant) is writing it up.".into());
+                }
+                self.filtered_for = None;
             }
             Update::Finished(id, outcome) => {
                 let Some(engine) = &self.engine else { return };
@@ -991,6 +1013,22 @@ mod tests {
         app.trash("dana");
         assert_eq!(app.meetings.len(), before - 1);
         assert!(app.meeting("dana").is_none() && app.selected.is_none());
+    }
+
+    #[test]
+    fn asking_again_while_a_meeting_is_written_up_changes_nothing() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.write_up("retro");
+        assert_eq!(app.meeting("retro").unwrap().stage, Stage::Transcribing);
+        let ends = app.stage_ends;
+        app.now = 1.0;
+        app.advance();
+        assert_eq!(app.meeting("retro").unwrap().stage, Stage::Transcribing, "not yet");
+        app.write_up("retro");
+        assert_eq!(app.stage_ends, ends, "the write-up under way carries on as it was");
+        app.now = 1.7;
+        app.advance();
+        assert_eq!(app.meeting("retro").unwrap().stage, Stage::Writing, "and was not started over");
     }
 
     #[test]

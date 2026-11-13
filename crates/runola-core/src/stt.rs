@@ -6,10 +6,14 @@ pub mod local;
 pub mod soniox;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::audio::{OggOpusWriter, SAMPLE_RATE, TrackReader};
+use crate::store::{MIC_TRACK, SYSTEM_TRACK};
 
 /// Speaker id for everything said into the microphone during a call.
 pub const YOU: &str = "you";
@@ -45,7 +49,7 @@ impl Transcript {
 
 /// One run of speech from a single track, labelled by the engine's own
 /// speaker ids, which mean nothing outside that track.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Utterance {
     pub speaker: String,
     pub start_ms: u64,
@@ -62,8 +66,57 @@ pub trait Engine: Sync {
         true
     }
 
+    /// The longest track the engine takes in one go. Longer ones are cut into parts.
+    fn longest_track(&self) -> Option<Duration> {
+        None
+    }
+
     /// Transcribes one mono track, separating speakers when `diarize` is set.
     fn transcribe_track(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>>;
+}
+
+/// One of a meeting's two tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Track {
+    Mic,
+    System,
+}
+
+impl Track {
+    pub fn file(self) -> &'static str {
+        match self {
+            Track::Mic => MIC_TRACK,
+            Track::System => SYSTEM_TRACK,
+        }
+    }
+
+    fn named(self) -> &'static str {
+        match self {
+            Track::Mic => "the microphone track",
+            Track::System => "the system audio track",
+        }
+    }
+}
+
+/// Where each track's transcript is kept the moment it is done, so a failure on one track
+/// doesn't throw away the other, and a retry only does what is left.
+pub trait Partials: Sync {
+    /// A track transcribed earlier by `engine`, the same way.
+    fn load(&self, track: Track, engine: &str, diarize: bool) -> Option<Vec<Utterance>>;
+    fn save(&self, track: Track, engine: &str, diarize: bool, utterances: &[Utterance]) -> Result<()>;
+}
+
+/// Keeps nothing: every track is transcribed afresh.
+pub struct NoPartials;
+
+impl Partials for NoPartials {
+    fn load(&self, _: Track, _: &str, _: bool) -> Option<Vec<Utterance>> {
+        None
+    }
+
+    fn save(&self, _: Track, _: &str, _: bool, _: &[Utterance]) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The tracks of one meeting. A silent track is passed as `None`.
@@ -77,25 +130,156 @@ pub struct Tracks<'a> {
 /// With both tracks live it was a call: the microphone is you and the system
 /// track is diarized into the other participants, both sent at once. With only
 /// one track it was a room (or a recording played back), so that track is
-/// diarized on its own.
-pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>) -> Result<Transcript> {
+/// diarized on its own. Each track is kept in `partials` as soon as it is done, and
+/// one found there already is not transcribed again.
+pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>, partials: &dyn Partials) -> Result<Transcript> {
+    let name = engine.name();
+    let one = |track: Track, audio: &Path, diarize: bool| -> Result<Vec<Utterance>> {
+        if let Some(done) = partials.load(track, &name, diarize) {
+            return Ok(done);
+        }
+        let heard = in_parts(engine, audio, diarize)?;
+        if let Err(e) = partials.save(track, &name, diarize, &heard) {
+            log::warn!("{} was transcribed but couldn't be kept for a retry: {e:#}", track.named());
+        }
+        Ok(heard)
+    };
+    let failed = |track: Track| format!("{} couldn't be transcribed", capitalised(track.named()));
     let segments = match (tracks.mic, tracks.system) {
         (None, None) => bail!("both tracks are silent, so there is nothing to transcribe"),
-        (Some(room), None) | (None, Some(room)) => number_speakers(engine.transcribe_track(room, true)?),
-        (Some(mic), Some(system)) if !engine.parallel() => {
-            let others = engine.transcribe_track(system, true)?;
-            merge_call(engine.transcribe_track(mic, false)?, others)
-        }
+        (Some(room), None) => number_speakers(one(Track::Mic, room, true).with_context(|| failed(Track::Mic))?),
+        (None, Some(room)) => number_speakers(one(Track::System, room, true).with_context(|| failed(Track::System))?),
         (Some(mic), Some(system)) => {
-            let (others, you) = std::thread::scope(|scope| {
-                let others = scope.spawn(|| engine.transcribe_track(system, true));
-                let you = engine.transcribe_track(mic, false);
-                (others.join().expect("transcription thread panicked"), you)
-            });
-            merge_call(you?, others?)
+            let (others, you) = if engine.parallel() {
+                std::thread::scope(|scope| {
+                    let others = scope.spawn(|| one(Track::System, system, true));
+                    let you = one(Track::Mic, mic, false);
+                    (others.join().expect("transcription thread panicked"), you)
+                })
+            } else {
+                (one(Track::System, system, true), one(Track::Mic, mic, false))
+            };
+            let kept = |done: Track| format!("({} was, and is kept for the next try)", done.named());
+            match (you, others) {
+                (Ok(you), Ok(others)) => merge_call(you, others),
+                (Err(e), Ok(_)) => return Err(e.context(format!("{} {}", failed(Track::Mic), kept(Track::System)))),
+                (Ok(_), Err(e)) => return Err(e.context(format!("{} {}", failed(Track::System), kept(Track::Mic)))),
+                (Err(mic), Err(system)) => {
+                    return Err(system.context(format!(
+                        "Neither track could be transcribed. The microphone track: {mic:#}. The system audio track"
+                    )));
+                }
+            }
         }
     };
-    Ok(Transcript { engine: engine.name(), segments })
+    Ok(Transcript { engine: name, segments })
+}
+
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// Transcribes a track, in parts if it is longer than the engine takes, with each part's
+/// times moved to where it falls in the track.
+///
+/// Speakers can't be matched between parts, so in a diarized track each part's voices are
+/// counted as new ones: a five-hour meeting may list the same person twice, but never puts one
+/// person's words in another's mouth.
+fn in_parts(engine: &dyn Engine, audio: &Path, diarize: bool) -> Result<Vec<Utterance>> {
+    let Some(longest) = engine.longest_track() else { return engine.transcribe_track(audio, diarize) };
+    let longest = (longest.as_millis() as u64 * SAMPLE_RATE as u64 / 1000).max(1);
+    let length = track_samples(audio)?;
+    if length <= longest {
+        return engine.transcribe_track(audio, diarize);
+    }
+    let parts = split(audio, length, longest)?;
+    let mut out = Vec::new();
+    let mut outcome = Ok(());
+    for (i, part) in parts.iter().enumerate() {
+        match engine.transcribe_track(&part.path, diarize) {
+            Ok(heard) => out.extend(heard.into_iter().map(|u| Utterance {
+                speaker: if diarize { format!("{}-{}", i + 1, u.speaker) } else { u.speaker },
+                start_ms: u.start_ms + part.offset_ms,
+                end_ms: u.end_ms + part.offset_ms,
+                text: u.text,
+            })),
+            Err(e) => {
+                outcome = Err(e.context(format!("part {} of {}", i + 1, parts.len())));
+                break;
+            }
+        }
+    }
+    for part in &parts {
+        if let Err(e) = std::fs::remove_file(&part.path) {
+            log::warn!("couldn't remove {}: {e}", part.path.display());
+        }
+    }
+    outcome.map(|()| out)
+}
+
+struct Part {
+    path: PathBuf,
+    offset_ms: u64,
+}
+
+/// Cuts a track into parts of equal length, none longer than `longest` samples, as Ogg Opus
+/// files beside it. They are encoded again, as recorded, so each is a track of its own.
+fn split(audio: &Path, length: u64, longest: u64) -> Result<Vec<Part>> {
+    let count = length.div_ceil(longest);
+    let each = length.div_ceil(count);
+    let mut reader = TrackReader::open(audio)?;
+    let stem = audio.file_stem().unwrap_or_default().to_string_lossy();
+    let mut parts = Vec::new();
+    let mut block = vec![0f32; SAMPLE_RATE as usize];
+    for i in 0..count {
+        // Hidden and beside the track, so it is as private as the recording itself.
+        let path = audio.with_file_name(format!(".{stem}.part{}.ogg", i + 1));
+        let offset_ms = reader.position() * 1000 / SAMPLE_RATE as u64;
+        let file = std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+        parts.push(Part { path, offset_ms });
+        let mut writer = OggOpusWriter::new(std::io::BufWriter::new(file), RECORDED_BITRATE)?;
+        let mut left = each;
+        while left > 0 {
+            let want = (left as usize).min(block.len());
+            let got = reader.read(&mut block[..want])?;
+            if got == 0 {
+                break;
+            }
+            writer.push(&block[..got])?;
+            left -= got as u64;
+        }
+        writer.finish()?.into_inner().map_err(|e| e.into_error()).context("writing a part of a long track")?;
+    }
+    Ok(parts)
+}
+
+/// The bitrate tracks are recorded at, so parts cut from them lose nothing more.
+const RECORDED_BITRATE: i32 = 32_000;
+
+/// How many samples an Ogg Opus track holds, from its headers, without decoding it: the
+/// last page says how far in it ends.
+fn track_samples(audio: &Path) -> Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(audio).with_context(|| format!("opening {}", audio.display()))?;
+    let mut head = [0u8; 512];
+    let n = file.read(&mut head)?;
+    let head = &head[..n];
+    let opus = memchr::memmem::find(head, b"OpusHead").context("not an Ogg Opus track")?;
+    let pre_skip = head.get(opus + 10..opus + 12).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as u64);
+    // A page is at most about 64 KiB, so the last whole page header is in the last 128 KiB.
+    let size = file.metadata()?.len();
+    let from = size.saturating_sub(128 * 1024);
+    file.seek(SeekFrom::Start(from))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    let granule = memchr::memmem::rfind_iter(&tail, b"OggS")
+        .filter_map(|at| tail.get(at + 6..at + 14))
+        .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
+        // A page where no packet ends says -1; the headers say 0.
+        .find(|granule| *granule != u64::MAX && *granule != 0)
+        .unwrap_or(0);
+    Ok(granule.saturating_sub(pre_skip))
 }
 
 /// A word, or a piece of one, as an engine reports it. `text` carries its own leading space,
@@ -235,7 +419,7 @@ mod tests {
 
     fn run(engine: &Scripted, mic: bool, system: bool) -> Vec<(String, String)> {
         let tracks = Tracks { mic: mic.then_some(Path::new("mic")), system: system.then_some(Path::new("system")) };
-        let transcript = transcribe(engine, &tracks).unwrap();
+        let transcript = transcribe(engine, &tracks, &NoPartials).unwrap();
         transcript.segments.into_iter().map(|s| (s.speaker, s.text)).collect()
     }
 
@@ -321,6 +505,140 @@ mod tests {
     fn two_silent_tracks_are_an_error() {
         let engine = Scripted { mic: vec![], system: vec![], calls: Mutex::default() };
         let tracks = Tracks { mic: None, system: None };
-        assert!(transcribe(&engine, &tracks).is_err());
+        assert!(transcribe(&engine, &tracks, &NoPartials).is_err());
+    }
+
+    /// Keeps partials in memory, as the meeting folder would.
+    #[derive(Default)]
+    struct Kept(Mutex<BTreeMap<String, Vec<Utterance>>>);
+
+    impl Partials for Kept {
+        fn load(&self, track: Track, engine: &str, diarize: bool) -> Option<Vec<Utterance>> {
+            self.0.lock().unwrap().get(&format!("{track:?} {engine} {diarize}")).cloned()
+        }
+
+        fn save(&self, track: Track, engine: &str, diarize: bool, utterances: &[Utterance]) -> Result<()> {
+            self.0.lock().unwrap().insert(format!("{track:?} {engine} {diarize}"), utterances.to_vec());
+            Ok(())
+        }
+    }
+
+    /// Fails the tracks it is told to, and transcribes the rest.
+    struct Flaky {
+        failing: Mutex<Vec<&'static str>>,
+        calls: Mutex<Vec<String>>,
+        parallel: bool,
+    }
+
+    impl Engine for Flaky {
+        fn name(&self) -> String {
+            "flaky".into()
+        }
+
+        fn parallel(&self) -> bool {
+            self.parallel
+        }
+
+        fn transcribe_track(&self, audio: &Path, _: bool) -> Result<Vec<Utterance>> {
+            let name = audio.to_string_lossy().into_owned();
+            self.calls.lock().unwrap().push(name.clone());
+            if self.failing.lock().unwrap().contains(&name.as_str()) {
+                bail!("HTTP 500 for {name}");
+            }
+            Ok(vec![said("1", if name == "mic" { 0 } else { 5000 }, 6000, &format!("Hello from {name}."))])
+        }
+    }
+
+    #[test]
+    fn a_track_that_failed_does_not_cost_the_other_and_a_retry_does_only_what_is_left() {
+        for parallel in [true, false] {
+            let engine = Flaky { failing: Mutex::new(vec!["system"]), calls: Mutex::default(), parallel };
+            let kept = Kept::default();
+            let tracks = Tracks { mic: Some(Path::new("mic")), system: Some(Path::new("system")) };
+
+            let error = format!("{:#}", transcribe(&engine, &tracks, &kept).unwrap_err());
+            assert!(
+                error.starts_with("The system audio track couldn't be transcribed (the microphone track was"),
+                "says which track failed: {error}"
+            );
+            assert!(error.contains("HTTP 500 for system"), "{error}");
+            assert!(kept.load(Track::Mic, "flaky", false).is_some(), "the microphone track was kept");
+
+            engine.failing.lock().unwrap().clear();
+            engine.calls.lock().unwrap().clear();
+            let transcript = transcribe(&engine, &tracks, &kept).unwrap();
+            assert_eq!(*engine.calls.lock().unwrap(), ["system"], "only the track that failed is done again");
+            let speakers: Vec<&str> = transcript.segments.iter().map(|s| s.speaker.as_str()).collect();
+            assert_eq!(speakers, [YOU, "s1"]);
+        }
+    }
+
+    #[test]
+    fn when_both_tracks_fail_both_reasons_are_given() {
+        let engine = Flaky { failing: Mutex::new(vec!["mic", "system"]), calls: Mutex::default(), parallel: true };
+        let tracks = Tracks { mic: Some(Path::new("mic")), system: Some(Path::new("system")) };
+        let error = format!("{:#}", transcribe(&engine, &tracks, &NoPartials).unwrap_err());
+        assert!(error.starts_with("Neither track could be transcribed"), "{error}");
+        assert!(error.contains("HTTP 500 for mic") && error.contains("HTTP 500 for system"), "{error}");
+    }
+
+    #[test]
+    fn a_partial_from_another_engine_or_for_another_use_is_not_reused() {
+        let kept = Kept::default();
+        kept.save(Track::Mic, "other", true, &[said("1", 0, 10, "Old.")]).unwrap();
+        let engine = Flaky { failing: Mutex::default(), calls: Mutex::default(), parallel: true };
+        let tracks = Tracks { mic: Some(Path::new("mic")), system: None };
+        transcribe(&engine, &tracks, &kept).unwrap();
+        assert_eq!(*engine.calls.lock().unwrap(), ["mic"]);
+    }
+
+    /// Takes a second of audio at a time, and says how long each part it was given is.
+    struct Short {
+        parts: Mutex<Vec<(String, usize)>>,
+    }
+
+    impl Engine for Short {
+        fn name(&self) -> String {
+            "short".into()
+        }
+
+        fn longest_track(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
+        fn transcribe_track(&self, audio: &Path, _: bool) -> Result<Vec<Utterance>> {
+            let samples = crate::audio::read_ogg_opus(audio)?.len();
+            let name = audio.file_name().unwrap().to_string_lossy().into_owned();
+            self.parts.lock().unwrap().push((name, samples));
+            Ok(vec![said("1", 100, 300, "Part.")])
+        }
+    }
+
+    #[test]
+    fn a_track_too_long_for_the_engine_goes_in_parts_put_back_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(MIC_TRACK);
+        let length = SAMPLE_RATE as usize * 5 / 2;
+        let mut writer = OggOpusWriter::new(std::fs::File::create(&path).unwrap(), RECORDED_BITRATE).unwrap();
+        writer.push(&(0..length).map(|i| (i as f32 * 0.05).sin() * 0.3).collect::<Vec<_>>()).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(track_samples(&path).unwrap(), length as u64, "read from the headers alone");
+
+        let engine = Short { parts: Mutex::default() };
+        let tracks = Tracks { mic: Some(&path), system: None };
+        let transcript = transcribe(&engine, &tracks, &NoPartials).unwrap();
+
+        let parts = engine.parts.lock().unwrap().clone();
+        assert_eq!(
+            parts.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            [".mic.part1.ogg", ".mic.part2.ogg", ".mic.part3.ogg"]
+        );
+        assert!(parts.iter().all(|(_, n)| *n == length / 3), "three equal parts of under a second: {parts:?}");
+        let starts: Vec<u64> = transcript.segments.iter().map(|s| s.start_ms).collect();
+        assert_eq!(starts, [100, 933, 1766], "each part's times moved to where it falls");
+        let speakers: Vec<&str> = transcript.segments.iter().map(|s| s.speaker.as_str()).collect();
+        assert_eq!(speakers, ["s1", "s2", "s3"], "voices in different parts are not taken to be the same");
+        let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, [MIC_TRACK], "the parts are removed");
     }
 }

@@ -6,47 +6,60 @@ pub mod models;
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use transcribe_cpp::{DiarizeOptions, Model, RunOptions, SpeakerSegment};
 
 use super::{Engine, Piece, Utterance, group};
-use crate::audio::{SPEECH_RATE, read_ogg_opus, to_speech_rate};
+use crate::audio::{SAMPLE_RATE, SPEECH_RATE, TrackReader, to_speech_rate};
 
 /// One slice of level-measuring, 30 ms.
 const FRAME: usize = SPEECH_RATE as usize * 30 / 1000;
 /// The longest stretch handed to the recogniser at once.
 const MAX_CHUNK: usize = SPEECH_RATE as usize * 45;
 
+/// Transcribes on this machine. One is made per meeting: the models it loads stay loaded for
+/// both tracks and go when it does, so they don't hold on to memory between meetings.
 pub struct Local {
     recogniser: PathBuf,
     diarizer: PathBuf,
+    loaded: Mutex<Loaded>,
+}
+
+#[derive(Default)]
+struct Loaded {
+    recogniser: Option<Model>,
+    diarizer: Option<Model>,
 }
 
 impl Local {
     pub fn new(models: models::Paths) -> Self {
-        Self { recogniser: models.recogniser, diarizer: models.diarizer }
-    }
-}
-
-impl Engine for Local {
-    fn name(&self) -> String {
-        format!("local:{}", models::RECOGNISER.name)
+        Self { recogniser: models.recogniser, diarizer: models.diarizer, loaded: Mutex::default() }
     }
 
-    fn parallel(&self) -> bool {
-        false
+    /// A model, loaded the first time it is asked for. Loading takes seconds and hundreds of
+    /// megabytes, so it is done once per meeting, not once per track.
+    fn model(&self, which: fn(&mut Loaded) -> &mut Option<Model>, path: &Path) -> Result<Model> {
+        let mut loaded = self.loaded.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = which(&mut loaded);
+        if slot.is_none() {
+            quiet_the_library();
+            *slot = Some(Model::load(path)?);
+        }
+        Ok(slot.clone().expect("loaded above"))
     }
 
-    fn transcribe_track(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>> {
-        let pcm = to_speech_rate(&read_ogg_opus(audio)?);
+    fn transcribe_here(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>> {
+        let pcm = speech_audio(audio)?;
         let chunks = chunks(&pcm, &speech_regions(&pcm));
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
-        quiet_the_library();
-        let mut session =
-            Model::load(&self.recogniser).and_then(|m| m.session()).context("loading the transcription model")?;
+        let mut session = self
+            .model(|l| &mut l.recogniser, &self.recogniser)
+            .and_then(|m| Ok(m.session()?))
+            .context("loading the transcription model")?;
         let mut words = Vec::new();
         for chunk in chunks {
             let offset_ms = samples_to_ms(chunk.start);
@@ -66,9 +79,15 @@ impl Engine for Local {
             }));
         }
         drop(session);
+        // The whole track goes to the speaker model in one run, which is how it keeps track of
+        // who is who: it works through the audio a chunk at a time itself, carrying the voices
+        // it has heard so far. Cutting the track up here would number the voices afresh in
+        // every piece. What it costs is the track at 16 kHz, 230 MB an hour, held meanwhile.
         let turns = if diarize {
-            let mut session =
-                Model::load(&self.diarizer).and_then(|m| m.diarize_session()).context("loading the speaker model")?;
+            let mut session = self
+                .model(|l| &mut l.diarizer, &self.diarizer)
+                .and_then(|m| Ok(m.diarize_session()?))
+                .context("loading the speaker model")?;
             session.run(&pcm, &DiarizeOptions::default()).context("telling the speakers apart")?
         } else {
             Vec::new()
@@ -79,6 +98,108 @@ impl Engine for Local {
             start_ms: w.start_ms,
             end_ms: w.end_ms,
         })))
+    }
+}
+
+impl Engine for Local {
+    fn name(&self) -> String {
+        format!("local:{}", models::RECOGNISER.name)
+    }
+
+    fn parallel(&self) -> bool {
+        false
+    }
+
+    /// Runs on a thread of its own at low priority: a long meeting keeps every core busy for
+    /// minutes, and whatever you are doing meanwhile comes first.
+    fn transcribe_track(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>> {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("runola-transcribe".into())
+                .spawn_scoped(scope, || {
+                    lower_priority();
+                    self.transcribe_here(audio, diarize)
+                })
+                .context("starting the transcription thread")?
+                .join()
+                .map_err(|_| anyhow!("the transcription thread panicked"))?
+        })
+    }
+}
+
+/// Makes the calling thread, and the threads it starts from now on, give way to everything
+/// else on the machine.
+fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux a nice value belongs to one thread, and threads it starts inherit it.
+        let tid = unsafe { libc::gettid() };
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, 10) } != 0 {
+            log::warn!("couldn't lower the transcription's priority: {}", std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
+/// A track at the rate the models listen at. It is decoded a few seconds at a time and
+/// brought down to 16 kHz as it goes, so the 48 kHz audio (690 MB an hour) is never held whole.
+///
+/// The playback reader decodes in pieces already. A streaming decoder made for this in
+/// `audio` can take its place: only this function reads the file.
+fn speech_audio(path: &Path) -> Result<Vec<f32>> {
+    let mut reader = TrackReader::open(path)?;
+    let mut block = vec![0f32; SAMPLE_RATE as usize * 10];
+    let mut resampler = Downsampler::default();
+    let mut out = Vec::new();
+    loop {
+        let n = reader.read(&mut block).with_context(|| format!("decoding {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        resampler.push(&block[..n], &mut out);
+    }
+    resampler.finish(&mut out);
+    Ok(out)
+}
+
+/// [`to_speech_rate`] a block at a time, with the same result as on the whole track: each block
+/// is filtered with enough of its neighbours on either side that the filter never notices the seam.
+struct Downsampler {
+    /// Samples not yet turned into output, after `EDGE` samples of what came before.
+    held: Vec<f32>,
+}
+
+impl Downsampler {
+    /// Half the filter's length or more, and a whole number of output samples.
+    const EDGE: usize = 33;
+    const EDGE_OUT: usize = Self::EDGE / 3;
+
+    fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) {
+        self.held.extend_from_slice(samples);
+        let ready = self.held.len().saturating_sub(2 * Self::EDGE) / 3;
+        if ready == 0 {
+            return;
+        }
+        let used = 3 * ready;
+        let filtered = to_speech_rate(&self.held[..used + 2 * Self::EDGE]);
+        out.extend_from_slice(&filtered[Self::EDGE_OUT..Self::EDGE_OUT + ready]);
+        self.held.drain(..used);
+    }
+
+    /// The rest, where the track's end counts as silence, as it does for the whole track.
+    fn finish(self, out: &mut Vec<f32>) {
+        let filtered = to_speech_rate(&self.held);
+        out.extend_from_slice(filtered.get(Self::EDGE_OUT..).unwrap_or_default());
+    }
+}
+
+impl Default for Downsampler {
+    /// Before the track starts there is silence, as there is for the whole track.
+    fn default() -> Self {
+        Self { held: vec![0.0; Self::EDGE] }
     }
 }
 
@@ -276,6 +397,41 @@ mod tests {
         speakers.dedup();
         assert_eq!(speakers.len(), 2, "two voices: {speakers:?}");
         assert!(talk.iter().map(|u| u.text.len()).sum::<usize>() > 100, "and they said something");
+    }
+
+    #[test]
+    fn bringing_a_track_down_a_block_at_a_time_matches_doing_it_whole() {
+        let track: Vec<f32> = (0..100_003).map(|i| (i as f32 * 0.37).sin() * (i as f32 * 0.0011).cos() * 0.5).collect();
+        for block in [1, 64, 7_777, 480_000] {
+            let mut down = Downsampler::default();
+            let mut out = Vec::new();
+            for part in track.chunks(block) {
+                down.push(part, &mut out);
+            }
+            down.finish(&mut out);
+            assert_eq!(out, to_speech_rate(&track), "in blocks of {block}");
+        }
+    }
+
+    #[test]
+    fn a_track_is_read_at_the_rate_the_models_listen_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mic.ogg");
+        let track: Vec<f32> = (0..SAMPLE_RATE as usize * 25).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let mut writer = crate::audio::OggOpusWriter::new(std::fs::File::create(&path).unwrap(), 32_000).unwrap();
+        writer.push(&track).unwrap();
+        writer.finish().unwrap();
+        let whole = to_speech_rate(&crate::audio::read_ogg_opus(&path).unwrap());
+        let streamed = speech_audio(&path).unwrap();
+        // The whole-file decoder trims the encoder's padding off the end; the reader doesn't.
+        assert!(
+            streamed.len() >= whole.len() && streamed.len() - whole.len() < 400,
+            "{} vs {}",
+            streamed.len(),
+            whole.len()
+        );
+        let close = whole.iter().zip(&streamed).take(whole.len() - 20).all(|(a, b)| (a - b).abs() < 1e-6);
+        assert!(close, "the same audio");
     }
 
     #[test]
