@@ -296,7 +296,10 @@ fn record_here(title: &str, seconds: Option<u64>) -> Result<()> {
     eprintln!("Recording into {}", tilde(meeting.dir()));
     eprintln!("Press Ctrl-C to stop.");
     let limit = seconds.map(Duration::from_secs);
-    while INTERRUPTS.load(Ordering::Relaxed) == 0 && limit.is_none_or(|limit| capture.elapsed() < limit) {
+    while INTERRUPTS.load(Ordering::Relaxed) == 0
+        && !capture.failed()
+        && limit.is_none_or(|limit| capture.elapsed() < limit)
+    {
         let (elapsed, levels) = (capture.elapsed().as_secs(), capture.levels());
         eprint!(
             "\r{:02}:{:02}  mic {}  system {} ",

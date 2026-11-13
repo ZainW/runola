@@ -32,6 +32,8 @@ pub struct Recording {
     pub system: f32,
     /// Things that have gone wrong without ending it.
     pub problems: Vec<String>,
+    /// The audio can no longer be saved, so it has to be stopped; why is among the problems.
+    pub failed: bool,
 }
 
 /// What call detection noticed.
@@ -50,6 +52,8 @@ pub struct Stopped {
     pub problems: Vec<String>,
     /// Neither track heard anything, so there is nothing to write up.
     pub silent: bool,
+    /// Silent with no notes either, so the meeting's folder was removed.
+    pub discarded: bool,
 }
 
 pub struct Engine {
@@ -196,6 +200,7 @@ impl Engine {
             mic: meter(levels.mic),
             system: meter(levels.system),
             problems: capture.problems(),
+            failed: capture.failed(),
         })
     }
 
@@ -208,6 +213,12 @@ impl Engine {
         self.claim = None;
         let recording = recording?;
         let mut on_disk = self.find(id)?;
+        let silent = !recording.mic.has_audio() && !recording.system.has_audio();
+        if silent && notes.trim().is_empty() {
+            // Started and stopped with nothing said or written: keeping it would only be clutter.
+            std::fs::remove_dir_all(on_disk.dir()).context("removing the empty meeting")?;
+            return Ok(Stopped { problems: recording.problems, silent, discarded: true });
+        }
         on_disk.set_notes(notes)?;
         on_disk.modify(|meta| {
             meta.duration_ms = recording.duration.as_millis() as u64;
@@ -215,11 +226,10 @@ impl Engine {
             meta.system = recording.system;
             meta.status = Status::Recorded;
         })?;
-        let silent = !recording.mic.has_audio() && !recording.system.has_audio();
         if !silent {
             self.write_up(id);
         }
-        Ok(Stopped { problems: recording.problems, silent })
+        Ok(Stopped { problems: recording.problems, silent, discarded: false })
     }
 
     /// Writes a meeting up on another thread. Progress and the outcome arrive as [`Update`]s.

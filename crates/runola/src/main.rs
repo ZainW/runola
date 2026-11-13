@@ -89,6 +89,11 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         live.problems = recording.problems;
         tx.wake_after(Duration::from_millis(100));
         changed = true;
+        if recording.failed {
+            // The disk filled up, say: keep what was saved and write it up.
+            s.stop();
+            return true;
+        }
     }
     if let (Some((position, playing)), Some(playback)) = (engine.playback(), &mut s.playback) {
         changed |= playing || playback.playing;

@@ -579,6 +579,16 @@ impl App {
         let seconds = (live.base + (self.now - live.since).max(0.0)) as u32;
         let notes = self.pad.text.clone();
         let outcome = self.engine.as_mut().map(|engine| engine.stop(&live.id, &notes));
+        if let Some(Ok(stopped)) = &outcome
+            && stopped.discarded
+        {
+            self.meetings.retain(|m| m.id != live.id);
+            if self.selected.as_deref() == Some(live.id.as_str()) {
+                self.selected = None;
+            }
+            self.filtered_for = None;
+            return self.say("Nothing was recorded, so the meeting wasn’t kept.");
+        }
         let now = self.now;
         let mut warnings = Vec::new();
         let Some(m) = self.meeting_mut(&live.id) else { return };
