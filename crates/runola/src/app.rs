@@ -110,6 +110,8 @@ pub struct Meeting {
     pub loaded: bool,
     /// Kept from assistants: they can't see it at all.
     pub kept: bool,
+    /// The kind of meeting its notes are written for, by template id; `None` follows Settings.
+    pub template: Option<String>,
 }
 
 impl Meeting {
@@ -319,6 +321,7 @@ pub struct SettingsDraft {
     pub notes_url: TextEdit,
     pub notes_model: TextEdit,
     pub notes_key: TextEdit,
+    pub notes: NotesDraft,
     /// Transcribe on this machine instead of with Soniox.
     pub local: bool,
     /// The microphone to record from, by id. `None` is the system's default.
@@ -327,6 +330,37 @@ pub struct SettingsDraft {
     pub microphones: Vec<(String, String)>,
     /// Why saving failed, if it did.
     pub problem: Option<String>,
+}
+
+/// Who writes the notes, as the Notes page offers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotesVia {
+    /// The OpenCode running on this computer.
+    #[default]
+    OpenCode,
+    /// An OpenAI-compatible endpoint: a model server here, a cloud preset, or your own.
+    Endpoint(runola_core::notes::local::Preset),
+}
+
+/// The Notes page, besides its text fields.
+#[derive(Default)]
+pub struct NotesDraft {
+    pub via: NotesVia,
+    /// The settings choose no one, so who writes follows what is running here. Saving keeps it
+    /// that way unless you pick.
+    pub auto: bool,
+    /// You picked who writes, or a model, since the sheet opened.
+    pub picked: bool,
+    /// The OpenCode model as `provider/model`; empty for its own default.
+    pub opencode_model: String,
+    /// What is running here; `None` while still looking.
+    pub found: Option<runola_core::notes::Found>,
+    pub looking: Option<std::sync::mpsc::Receiver<runola_core::notes::Found>>,
+    /// The kind of meeting notes are written for, by id, and every kind as (id, name).
+    pub template: String,
+    pub templates: Vec<(String, String)>,
+    /// There is no keyring, so keys are saved in the settings file.
+    pub no_keyring: bool,
 }
 
 pub struct App {
@@ -731,6 +765,19 @@ impl App {
         } else {
             "Assistants can see this meeting again"
         });
+    }
+
+    /// Chooses the kind of meeting the notes are written for, and writes finished notes again
+    /// for it.
+    pub fn set_template(&mut self, id: &str, template: Option<String>) {
+        if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.set_template(id, template.as_deref())) {
+            return self.say(format!("Couldn’t change that: {e:#}"));
+        }
+        let Some(m) = self.meeting_mut(id) else { return };
+        m.template = template;
+        if m.stage == Stage::Done && !m.markdown.is_empty() {
+            self.rewrite_notes(id);
+        }
     }
 
     /// Moves a meeting to the trash. Not while it is being recorded or written up.

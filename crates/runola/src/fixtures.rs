@@ -96,6 +96,7 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         dir: None,
         loaded: true,
         kept: false,
+        template: None,
     }
 }
 
@@ -192,6 +193,47 @@ pub fn library() -> Vec<Meeting> {
         standup,
         retro,
     ]
+}
+
+/// The Notes page with OpenCode and LM Studio running here, as found on a typical machine.
+pub fn notes() -> crate::app::NotesDraft {
+    use runola_core::notes::local::{LocalModel, Preset, Server};
+    use runola_core::notes::opencode::{Catalog, Model};
+    let model = |provider: &str, id: &str, name: &str| Model {
+        provider: provider.into(),
+        id: id.into(),
+        name: name.into(),
+        context: Some(1_000_000),
+    };
+    let catalog = Catalog {
+        default: Some(model("opencode", "iceman-free", "Iceman Free")),
+        models: vec![
+            model("opencode", "iceman-free", "Iceman Free"),
+            model("opencode-go", "glm-5.3-flash", "GLM 5.3 Flash"),
+            model("opencode-go", "kimi-k3.1-pro", "Kimi K3.1 Pro"),
+            model("openai", "gpt-6.1-sol", "GPT-6.1 Sol"),
+        ],
+    };
+    let lm_studio = Server {
+        preset: Preset::LmStudio,
+        base_url: Preset::LmStudio.base_url().into(),
+        models: vec![
+            LocalModel { id: "qwen3-8b".into(), context: Some(4096) },
+            LocalModel { id: "gemma-4-12b".into(), context: Some(131_072) },
+        ],
+    };
+    let templates = runola_core::notes::templates::all(None).into_iter().map(|t| (t.id, t.name)).collect();
+    crate::app::NotesDraft {
+        via: crate::app::NotesVia::OpenCode,
+        auto: false,
+        picked: false,
+        opencode_model: String::new(),
+        found: Some(runola_core::notes::Found { opencode: Ok(("2.2.5".into(), catalog)), servers: vec![lm_studio] }),
+        looking: None,
+        template: runola_core::notes::templates::GENERAL.into(),
+        templates,
+        no_keyring: false,
+    }
 }
 
 /// Microphones for the settings sheet, as (id, name).

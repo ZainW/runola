@@ -250,6 +250,7 @@ mod tests {
         let mut no_notes_key = config(&base);
         no_notes_key.notes.api_key.clear();
 
+        no_notes_key.notes.base_url = "https://llm.example.com/v1".into();
         let error = write_up(&no_notes_key, &mut meeting, &mut |_| {}).unwrap_err();
         assert!(error.to_string().contains("notes model needs an API key"), "{error}");
         assert_eq!(meeting.meta.status, Status::Transcribed, "the transcript was kept");

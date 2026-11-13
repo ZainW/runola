@@ -1,9 +1,15 @@
-//! The settings sheet: the two services Runola talks to, and what each one is sent.
+//! The settings sheet: the services Runola talks to, and what each one is sent.
 
-use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
+use std::sync::mpsc::TryRecvError;
+use std::time::Duration;
+
+use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
+use runola_core::config::{Config, NotesProvider};
+use runola_core::notes::local::{self, Preset};
+use runola_core::notes::templates;
 
-use crate::app::{App, Page, SettingsDraft};
+use crate::app::{App, NotesDraft, NotesVia, Page, SettingsDraft};
 use crate::ui::components::{Chrome, ChromeButton, action_button, rule};
 use crate::ui::icons as I;
 use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, serif, shade, ui};
@@ -87,6 +93,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
                         key: "soniox-key",
                         secret: true,
                         note: soniox_env.then_some(from_env),
+                        hint: draft.notes.no_keyring.then_some(NO_KEYRING),
                     },
                     &draft.soniox_key,
                     |s| &mut s.soniox_key,
@@ -94,34 +101,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             ],
         )
     };
-    let notes = section(
-        p,
-        "Notes",
-        "Only your notes and the transcript are sent, never audio. Any OpenAI-compatible endpoint works, including one on this machine.",
-        vec![
-            field(
-                p,
-                k,
-                Field { label: "Endpoint", key: "notes-url", secret: false, note: None },
-                &draft.notes_url,
-                |s| &mut s.notes_url,
-            ),
-            field(
-                p,
-                k,
-                Field { label: "Model", key: "notes-model", secret: false, note: None },
-                &draft.notes_model,
-                |s| &mut s.notes_model,
-            ),
-            field(
-                p,
-                k,
-                Field { label: "API key", key: "notes-key", secret: true, note: notes_env.then_some(from_env) },
-                &draft.notes_key,
-                |s| &mut s.notes_key,
-            ),
-        ],
-    );
+    let notes = notes_page(p, k, draft, notes_env.then_some(from_env));
     let mut footer = row().w_full().pt(18.0).gap(12.0).center_y();
     footer =
         match (&draft.problem, &s.engine) {
@@ -254,6 +234,8 @@ struct Field<'a> {
     secret: bool,
     /// A caution shown under it.
     note: Option<&'a str>,
+    /// A quieter remark under it, when there is no caution.
+    hint: Option<&'a str>,
 }
 
 fn field(
@@ -278,6 +260,292 @@ fn field(
         .child(input.build(k));
     if let Some(note) = f.note {
         c = c.child(text(note.to_string()).font(ui(11.5, 400.0)).color(p.amber).wrap());
+    } else if let Some(hint) = f.hint {
+        c = c.child(text(hint.to_string()).font(ui(11.5, 400.0)).color(p.tertiary).wrap());
     }
     c
+}
+
+// MARK: Notes
+
+const NO_KEYRING: &str =
+    "This computer has no keyring, so the key is saved in the settings file, which only you can read.";
+
+/// What the Notes page starts from: the settings, and a look for what is running here, which
+/// lands a moment later through [`poll`].
+pub fn notes_opening(config: &Config) -> NotesDraft {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(runola_core::notes::discover());
+    });
+    let auto = config.notes_unconfigured();
+    let via = match config.notes.provider {
+        Some(NotesProvider::Opencode) => NotesVia::OpenCode,
+        // Settled once the look finishes: OpenCode if it runs.
+        None if auto => NotesVia::OpenCode,
+        _ => NotesVia::Endpoint(Preset::of(&config.notes.base_url)),
+    };
+    NotesDraft {
+        via,
+        auto,
+        picked: false,
+        opencode_model: config.notes.opencode_model.clone(),
+        found: None,
+        looking: Some(rx),
+        template: config.notes.template.clone(),
+        templates: templates::all(templates::dir().as_deref()).into_iter().map(|t| (t.id, t.name)).collect(),
+        no_keyring: runola_core::keys::available(runola_core::keys::system()).is_err(),
+    }
+}
+
+/// Lands the look for what is running here, once it is done. Says whether anything changed.
+pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    let Some(draft) = &mut s.settings else { return false };
+    let Some(looking) = &draft.notes.looking else { return false };
+    let found = match looking.try_recv() {
+        Ok(found) => found,
+        Err(TryRecvError::Empty) => {
+            tx.wake_after(Duration::from_millis(150));
+            return false;
+        }
+        Err(TryRecvError::Disconnected) => {
+            draft.notes.looking = None;
+            return true;
+        }
+    };
+    let notes = &mut draft.notes;
+    if notes.auto && !notes.picked && found.opencode.is_err() {
+        notes.via = NotesVia::Endpoint(Preset::of(&draft.notes_url.text));
+    }
+    notes.found = Some(found);
+    notes.looking = None;
+    true
+}
+
+/// What the Notes page calls who writes.
+pub fn via_name(via: NotesVia) -> &'static str {
+    match via {
+        NotesVia::OpenCode => "OpenCode on this computer",
+        NotesVia::Endpoint(preset) => preset.name(),
+    }
+}
+
+/// Whether who writes is running, once that is known.
+fn running(p: &Pal, notes: &NotesDraft, via: NotesVia) -> Option<(String, Color)> {
+    let found = notes.found.as_ref()?;
+    let up = match via {
+        NotesVia::OpenCode => found.opencode.is_ok(),
+        NotesVia::Endpoint(preset) if preset.is_local() => found.server(preset).is_some(),
+        NotesVia::Endpoint(_) => return None,
+    };
+    Some(if up { ("Running".into(), p.green) } else { ("Not running".into(), p.tertiary) })
+}
+
+/// A button that opens a menu of choices, showing the current one.
+fn picker(
+    p: &Pal,
+    key: &str,
+    label: &str,
+    value: String,
+    status: Option<(String, Color)>,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let mut r = row()
+        .key(key.to_string())
+        .role("button")
+        .label(format!("{label}: {value}"))
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(7.0)
+        .fill(p.paper)
+        .border(1.0, p.line)
+        .hover(p.hover)
+        .press(p.hover)
+        .child(text(value).font(ui(13.0, 400.0)).color(p.text).single_line().truncate().grow(1.0).shrink().min_w(0.0));
+    if let Some((status, color)) = status {
+        r = r.child(text(status).font(ui(12.0, 400.0)).color(color).single_line());
+    }
+    r.child(icon(&I::CHEVRON_UP_DOWN, 11.0).color(p.tertiary)).on_press_tx(press)
+}
+
+/// A control with its label above and a remark under it.
+fn labelled(p: &Pal, label: &str, control: El, remark: Option<(String, Color)>) -> El {
+    let mut c =
+        col().w_full().gap(5.0).child(text(label.to_string()).font(ui(12.0, MEDIUM)).color(p.text)).child(control);
+    if let Some((remark, color)) = remark {
+        c = c.child(text(remark).font(ui(11.5, 400.0)).color(color).wrap());
+    }
+    c
+}
+
+fn remark(words: String, color: Color) -> El {
+    text(words).font(ui(12.0, 400.0)).color(color).wrap()
+}
+
+fn notes_page(p: &Pal, k: &Kit, draft: &SettingsDraft, from_env: Option<&'static str>) -> El {
+    let n = &draft.notes;
+    let mut fields = vec![labelled(
+        p,
+        "Written by",
+        picker(
+            p,
+            "notes-via",
+            "Written by",
+            via_name(n.via).into(),
+            running(p, n, n.via),
+            crate::ui::actions::pick_notes_via,
+        ),
+        None,
+    )];
+    let key_hint = n.no_keyring.then_some(NO_KEYRING);
+    let model_field = |key: &'static str| {
+        field(p, k, Field { label: "Model", key, secret: false, note: None, hint: None }, &draft.notes_model, |s| {
+            &mut s.notes_model
+        })
+    };
+    let about = match n.via {
+        NotesVia::OpenCode => {
+            match n.found.as_ref().map(|f| &f.opencode) {
+                Some(Ok((_, catalog))) => {
+                    let value = match n.opencode_model.as_str() {
+                        "" => match &catalog.default {
+                            Some(default) => format!("OpenCode’s default ({})", default.name),
+                            None => "OpenCode’s default".into(),
+                        },
+                        key => catalog
+                            .find(key)
+                            .map_or_else(|| key.to_string(), |m| format!("{} · {}", m.name, m.provider)),
+                    };
+                    let missing = !n.opencode_model.is_empty() && catalog.find(&n.opencode_model).is_none();
+                    fields.push(labelled(
+                        p,
+                        "Model",
+                        picker(p, "notes-model", "Model", value, None, crate::ui::actions::pick_notes_model),
+                        missing.then(|| ("OpenCode doesn’t offer this model now. Choose another.".into(), p.amber)),
+                    ));
+                }
+                Some(Err(why)) => fields.push(remark(
+                    format!(
+                        "{}. Runola never starts it: open OpenCode, and its models show here.",
+                        capitalised(why).replace('\'', "’")
+                    ),
+                    p.amber,
+                )),
+                None => fields.push(remark("Looking for OpenCode…".into(), p.tertiary)),
+            }
+            "Written by the OpenCode running on this computer, with a model it is signed in to. Only your notes and the transcript are sent, never audio. Open OpenCode before a meeting ends."
+                .to_string()
+        }
+        NotesVia::Endpoint(preset) if preset.is_local() => {
+            let server = n.found.as_ref().and_then(|f| f.server(preset));
+            match server {
+                Some(server) if !server.models.is_empty() => {
+                    let chosen = server.model(draft.notes_model.text.trim());
+                    let value = chosen.map_or_else(|| "Choose a model".to_string(), |m| m.id.clone());
+                    let warning = chosen.and_then(|m| m.context).and_then(local::too_small).map(|minutes| {
+                        (
+                            format!(
+                                "This model reads about {minutes} minutes of talk at once. Longer meetings are written in parts, which loses detail: give it a longer context in {}.",
+                                preset.name()
+                            ),
+                            p.amber,
+                        )
+                    });
+                    fields.push(labelled(
+                        p,
+                        "Model",
+                        picker(p, "notes-model", "Model", value, None, crate::ui::actions::pick_notes_model),
+                        warning,
+                    ));
+                }
+                Some(_) => fields.push(remark(
+                    format!("{} is running but has no models. Download one in {}.", preset.name(), preset.name()),
+                    p.amber,
+                )),
+                None if n.found.is_some() => {
+                    let start = match preset {
+                        Preset::LmStudio => "Start its server (Developer → Start Server, or `lms server start`)",
+                        _ => "Start it (`ollama serve`)",
+                    };
+                    fields.push(remark(
+                        format!(
+                            "{} isn’t running at {}. {start}, and its models show here.",
+                            preset.name(),
+                            preset.base_url().trim_start_matches("http://").trim_end_matches("/v1")
+                        ),
+                        p.amber,
+                    ));
+                    fields.push(model_field("notes-model-typed"));
+                }
+                None => fields.push(remark(format!("Looking for {}…", preset.name()), p.tertiary)),
+            }
+            format!("Written on this computer by {}. Nothing leaves it.", preset.name())
+        }
+        NotesVia::Endpoint(preset) => {
+            let here = local::is_loopback(&draft.notes_url.text);
+            if preset == Preset::Custom {
+                fields.push(field(
+                    p,
+                    k,
+                    Field { label: "Endpoint", key: "notes-url", secret: false, note: None, hint: None },
+                    &draft.notes_url,
+                    |s| &mut s.notes_url,
+                ));
+            }
+            fields.push(model_field("notes-model"));
+            fields.push(field(
+                p,
+                k,
+                Field {
+                    label: if here { "API key (not needed on this computer)" } else { "API key" },
+                    key: "notes-key",
+                    secret: true,
+                    note: from_env,
+                    hint: key_hint,
+                },
+                &draft.notes_key,
+                |s| &mut s.notes_key,
+            ));
+            match preset {
+                Preset::Custom if here => "Written by the model server at this address on this computer. Nothing leaves it.".into(),
+                Preset::Custom => "Only your notes and the transcript are sent to this endpoint, never audio. Any OpenAI-compatible endpoint works.".into(),
+                _ => format!("Only your notes and the transcript are sent to {}, never audio.", preset.name()),
+            }
+        }
+    };
+    let template = n
+        .templates
+        .iter()
+        .find(|(id, _)| *id == n.template)
+        .map_or_else(|| n.template.clone(), |(_, name)| name.clone());
+    let folder = templates::dir().map_or_else(|| "the templates folder".to_string(), |dir| tilde(&dir));
+    fields.push(labelled(
+        p,
+        "Written for",
+        picker(p, "notes-template", "Written for", template, None, crate::ui::actions::pick_template),
+        Some((
+            format!("The kind of meeting, unless one chooses its own from its More menu. Add your own kinds as Markdown files in {folder}."),
+            p.tertiary,
+        )),
+    ));
+    section(p, "Notes", &about, fields)
+}
+
+fn tilde(path: &std::path::Path) -> String {
+    match dirs_home().and_then(|home| path.strip_prefix(home).ok().map(|rest| rest.to_path_buf())) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+fn dirs_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(std::path::PathBuf::from)
+}
+
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }

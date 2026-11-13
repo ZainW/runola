@@ -78,6 +78,9 @@ pub struct Meta {
     /// Left out of everything assistants can see, search included.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_from_assistants: bool,
+    /// The kind of meeting the notes are written for, when it isn't the one Settings chooses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +117,7 @@ impl Library {
                 enhanced_with: None,
                 enhanced_names: None,
                 keep_from_assistants: false,
+                template: None,
             },
         };
         meeting.save()?;
@@ -462,6 +466,11 @@ impl Meeting {
 
     pub fn set_keep_from_assistants(&mut self, keep: bool) -> Result<()> {
         self.modify(|meta| meta.keep_from_assistants = keep)
+    }
+
+    /// The notes template for this meeting; `None` follows Settings.
+    pub fn set_template(&mut self, template: Option<&str>) -> Result<()> {
+        self.modify(|meta| meta.template = template.map(str::to_owned))
     }
 
     /// Throws away the transcript and the finished notes, leaving the recording and your own

@@ -143,12 +143,19 @@ enum Command {
         /// Start over: a new transcript, then new notes.
         #[arg(long)]
         again: bool,
+        /// The kind of meeting to write the notes for, kept with it (`runola setup` lists them);
+        /// `default` follows the settings. Notes already written are written again.
+        #[arg(long)]
+        template: Option<String>,
     },
     /// Write the notes again from the transcript, with speakers as they are named now.
     #[command(alias = "enhance")]
     RewriteNotes {
         #[arg(default_value = "last")]
         meeting: String,
+        /// The kind of meeting to write the notes for, kept with it; `default` follows the settings.
+        #[arg(long)]
+        template: Option<String>,
     },
     /// Transcribe a meeting again, keeping its notes.
     Transcribe {
@@ -252,8 +259,8 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Show { meeting, notes, mine, transcript, json } => {
             meetings::show(&meeting, meetings::Part::pick(notes, mine, transcript), json.json)
         }
-        Command::WriteUp { meeting, again } => meetings::write_up(&meeting, again),
-        Command::RewriteNotes { meeting } => meetings::rewrite_notes(&meeting),
+        Command::WriteUp { meeting, again, template } => meetings::write_up(&meeting, again, template.as_deref()),
+        Command::RewriteNotes { meeting, template } => meetings::rewrite_notes(&meeting, template.as_deref()),
         Command::Transcribe { meeting } => meetings::transcribe(&meeting),
         Command::Speaker { meeting, id, name } => meetings::speaker(&meeting, &id, &name.join(" ")),
         Command::Title { meeting, title } => meetings::title(&meeting, &title.join(" ")),

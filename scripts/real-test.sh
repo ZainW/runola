@@ -34,6 +34,7 @@ pw-play --target "$sink" "$work/tone.wav" &
 player=$!
 sleep 0.5
 
+RUNOLA_KEYRING=off \
 XDG_CONFIG_HOME="$work/runola-real-test-config" \
 XDG_DATA_HOME="$work/runola-real-test-data" \
 RUNOLA_LIBRARY="$work/library" \

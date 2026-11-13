@@ -547,7 +547,35 @@ fn in_service_or_here(
     show(&meeting.id(), Part::All, false)
 }
 
-pub fn write_up(query: &str, again: bool) -> Result<()> {
+/// Keeps `--template` with the meeting. Says whether it has notes already.
+fn choose_template(query: &str, template: Option<&str>) -> Result<bool> {
+    use runola_core::notes::templates;
+    let (_, library) = open_library()?;
+    let mut meeting = find(&library, query)?;
+    if let Some(wanted) = template {
+        let id = match wanted {
+            "default" => None,
+            _ => Some(
+                templates::find(wanted, templates::dir().as_deref())
+                    .with_context(|| {
+                        let known: Vec<String> =
+                            templates::all(templates::dir().as_deref()).into_iter().map(|t| t.id).collect();
+                        format!("there is no notes template \"{wanted}\"; there are {}", known.join(", "))
+                    })?
+                    .id,
+            ),
+        };
+        let _claim = meeting.claim()?;
+        meeting.reload()?;
+        meeting.set_template(id.as_deref())?;
+    }
+    Ok(meeting.enhanced()?.is_some())
+}
+
+pub fn write_up(query: &str, again: bool, template: Option<&str>) -> Result<()> {
+    if choose_template(query, template)? && template.is_some() && !again {
+        return rewrite_notes(query, None);
+    }
     in_service_or_here(
         query,
         |meeting| Request::WriteUp { meeting, again },
@@ -563,7 +591,8 @@ pub fn write_up(query: &str, again: bool) -> Result<()> {
     )
 }
 
-pub fn rewrite_notes(query: &str) -> Result<()> {
+pub fn rewrite_notes(query: &str, template: Option<&str>) -> Result<()> {
+    choose_template(query, template)?;
     in_service_or_here(
         query,
         |meeting| Request::RewriteNotes { meeting },
