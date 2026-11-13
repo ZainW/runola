@@ -143,15 +143,8 @@ fn prompt(meeting: &Meeting, notes: &str, transcript: &Transcript) -> String {
 pub fn render_transcript(meeting: &Meeting, transcript: &Transcript) -> String {
     let mut out = String::new();
     for segment in &transcript.segments {
-        let seconds = segment.start_ms / 1000;
-        let _ = writeln!(
-            out,
-            "[{:02}:{:02}] {}: {}",
-            seconds / 60,
-            seconds % 60,
-            meeting.speaker_name(&segment.speaker),
-            segment.text
-        );
+        let at = crate::api::clock(segment.start_ms);
+        let _ = writeln!(out, "[{at}] {}: {}", meeting.speaker_name(&segment.speaker), segment.text);
     }
     out
 }

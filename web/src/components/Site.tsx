@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex'
-import { Link } from '@tanstack/react-router'
+import { Link, useRouterState } from '@tanstack/react-router'
 import { color, font, media, radius } from '../tokens.stylex'
 import { ButtonLink } from './ui'
 
@@ -65,6 +65,7 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'ease',
   },
+  navCurrent: { color: color.text },
   headerAction: { marginInlineStart: { default: 'auto', [media.roomy]: 0 } },
   footer: {
     display: 'grid',
@@ -101,6 +102,7 @@ function Wordmark() {
 }
 
 export function SiteHeader() {
+  const path = useRouterState({ select: (state) => state.location.pathname })
   return (
     <header {...stylex.props(styles.header)}>
       <Wordmark />
@@ -119,6 +121,9 @@ export function SiteHeader() {
         </Link>
         <Link to="/" hash="files" {...stylex.props(styles.navLink)}>
           Files
+        </Link>
+        <Link to="/assistants" {...stylex.props(styles.navLink, path === '/assistants' && styles.navCurrent)}>
+          Assistants
         </Link>
       </nav>
       <span {...stylex.props(styles.headerAction)}>

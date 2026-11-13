@@ -1,0 +1,716 @@
+//! The commands about meetings: recording, listing, searching, reading, writing up, naming.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use jiff::Zoned;
+use runola_core::api;
+use runola_core::capture::Capture;
+use runola_core::config::Config;
+use runola_core::control::{Origin, Request};
+use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
+use runola_core::pipeline::{self, Step};
+use runola_core::store::{DEFAULT_TITLE, Library, Meeting, Status};
+use serde::Serialize;
+
+use crate::term::{self, shell_quote, tilde};
+use crate::{Coded, exit, service};
+
+pub fn open_library() -> Result<(Config, Library)> {
+    let config = Config::load()?;
+    let library = Library::open(config.library_dir()?)?;
+    Ok((config, library))
+}
+
+/// Finds a meeting, ending with [`exit::NOT_FOUND`] when none or several match.
+pub fn find(library: &Library, query: &str) -> Result<Meeting> {
+    library.find(query).map_err(|e| Coded::new(exit::NOT_FOUND, format!("{e:#}")).into())
+}
+
+fn you() -> Option<Origin> {
+    Some(Origin::you("the command line"))
+}
+
+/// Ctrl-C presses so far. The first stops a recording; the second stops waiting.
+static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+
+fn listen_for_ctrl_c() -> Result<()> {
+    static SET: std::sync::Once = std::sync::Once::new();
+    let mut result = Ok(());
+    SET.call_once(|| {
+        result = ctrlc::set_handler(|| {
+            INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+        })
+        .context("listening for Ctrl-C");
+    });
+    result
+}
+
+fn when(m: &Meeting) -> String {
+    m.meta.started_at.strftime("%a %-d %b %H:%M").to_string()
+}
+
+fn length(m: &Meeting) -> String {
+    let seconds = m.meta.duration_ms / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn state(m: &Meeting) -> &'static str {
+    match m.meta.status {
+        Status::Recording => "recording, or cut short",
+        Status::Recorded => "not written up",
+        Status::Transcribed => "transcribed, no notes",
+        Status::Enhanced if m.notes_predate_names() => "notes predate names",
+        Status::Enhanced => "notes ready",
+    }
+}
+
+// MARK: Status
+
+#[derive(Serialize)]
+struct StatusJson {
+    version: &'static str,
+    library: String,
+    meetings: usize,
+    latest: Option<api::Summary>,
+    running: bool,
+    service: Option<runola_core::control::Status>,
+    assistants: AssistantsJson,
+    set_up: bool,
+}
+
+#[derive(Serialize)]
+struct AssistantsJson {
+    enabled: bool,
+    access: Vec<&'static str>,
+    connected: Vec<String>,
+}
+
+pub fn status(json: bool) -> Result<()> {
+    let set_up = Config::path().is_ok_and(|path| path.is_file());
+    let (config, library) = open_library()?;
+    let meetings = library.meetings()?;
+    let service = service::status();
+    let connected: Vec<String> = crate::clients::connected().into_iter().map(|c| c.name().to_string()).collect();
+    let access: Vec<&str> = config.assistants.access.iter().map(|a| a.name()).collect();
+    if json {
+        let out = StatusJson {
+            version: env!("CARGO_PKG_VERSION"),
+            library: library.root().display().to_string(),
+            meetings: meetings.len(),
+            latest: meetings.first().map(api::summary),
+            running: service.is_some(),
+            service,
+            assistants: AssistantsJson { enabled: config.assistants.enabled, access, connected },
+            set_up,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    println!("Runola {}", env!("CARGO_PKG_VERSION"));
+    let count = match meetings.len() {
+        1 => "1 meeting".to_string(),
+        n => format!("{n} meetings"),
+    };
+    println!("  Library     {} · {count}", tilde(library.root()));
+    if let Some(m) = meetings.first() {
+        println!("  Latest      {} · {} · {}", m.meta.title, when(m), state(m));
+    }
+    let running = match &service {
+        None => "not running".to_string(),
+        Some(status) => match &status.recording {
+            Some(r) => format!("recording \"{}\" for {}", r.title, api::clock(r.seconds * 1000)),
+            None if !status.working.is_empty() => format!("writing up {}", status.working.len()),
+            None => "running".to_string(),
+        },
+    };
+    println!("  Runola      {running}");
+    let assistants = if config.assistants.enabled {
+        let who = if connected.is_empty() { "none connected".to_string() } else { connected.join(", ") };
+        format!("{} · {who}", access.join(", "))
+    } else {
+        "off".to_string()
+    };
+    println!("  Assistants  {assistants}");
+    println!();
+    if !set_up {
+        println!("Runola isn't set up yet: run `runola setup` (a couple of minutes), or open the app.");
+    } else if meetings.is_empty() {
+        println!("  runola record \"Weekly sync\"   record your first meeting");
+    } else {
+        println!("  runola record [title]   record a meeting");
+        println!("  runola show             read the latest notes");
+    }
+    println!("  runola help             everything else");
+    Ok(())
+}
+
+// MARK: Recording
+
+pub fn toggle() -> Result<()> {
+    service::ensure()?;
+    let reply = service::call(&Request::Toggle { origin: you() })?;
+    let recording = service::status().is_some_and(|s| s.recording.is_some());
+    let what = reply.meeting.unwrap_or_default();
+    println!("{} {what}", if recording { "Recording" } else { "Stopped; writing up" });
+    Ok(())
+}
+
+pub fn start(title: Option<String>) -> Result<()> {
+    service::ensure()?;
+    let reply = service::call(&Request::Start { title, origin: you() })?;
+    println!("Recording {}", reply.meeting.unwrap_or_default());
+    Ok(())
+}
+
+pub fn stop() -> Result<()> {
+    let reply = service::call(&Request::Stop { origin: you() }).map_err(|e| match e.downcast_ref::<Coded>() {
+        Some(coded) if coded.code == exit::NO_SERVICE => {
+            Coded::new(exit::NO_SERVICE, "Runola isn't running, so nothing is being recorded").into()
+        }
+        _ => e,
+    })?;
+    println!("Stopped {}; Runola is writing it up.", reply.meeting.unwrap_or_default());
+    Ok(())
+}
+
+pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Result<()> {
+    listen_for_ctrl_c()?;
+    if let Err(e) = service::ensure() {
+        // Without a desktop there is no service; record here, as a plain program would.
+        eprintln!("{e:#}");
+        eprintln!("Recording here instead.");
+        return record_here(title.as_deref().unwrap_or(DEFAULT_TITLE), seconds);
+    }
+    let reply = service::call(&Request::Start { title, origin: you() })?;
+    let mut folder = reply.meeting.context("Runola didn't say which meeting it is recording")?;
+    eprintln!("Recording \"{folder}\". Press Ctrl-C to stop.");
+    let limit = seconds.map(|s| s.saturating_mul(1000));
+    let mut missed = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        // Only one meeting records at a time, so this is ours, even if it was renamed meanwhile.
+        // Runola not answering once is not the recording ending.
+        let status = match service::status() {
+            Some(status) => {
+                missed = 0;
+                status
+            }
+            None if missed < 10 => {
+                missed += 1;
+                continue;
+            }
+            None => bail!("Runola stopped answering while recording"),
+        };
+        let Some(recording) = status.recording else {
+            eprintln!();
+            eprintln!("The recording was stopped in Runola.");
+            break;
+        };
+        folder = recording.meeting.clone();
+        eprint!(
+            "\r{}  mic {}  system {} ",
+            api::clock(recording.seconds * 1000),
+            bar(recording.mic),
+            bar(recording.system)
+        );
+        std::io::stderr().flush().ok();
+        if INTERRUPTS.load(Ordering::Relaxed) > 0 || limit.is_some_and(|limit| recording.seconds * 1000 >= limit) {
+            eprintln!();
+            service::call(&Request::Stop { origin: you() })?;
+            break;
+        }
+    }
+    if no_wait {
+        println!("{folder}");
+        eprintln!("Runola is writing it up. `runola show {}` when it's done.", shell_quote(&folder));
+        return Ok(());
+    }
+    eprintln!("Writing it up. Ctrl-C leaves it to Runola.");
+    let interrupts = INTERRUPTS.load(Ordering::Relaxed);
+    wait_for(&folder, interrupts)?;
+    let (_, library) = open_library()?;
+    show(&folder_in(&library, &folder)?.id(), Part::All, false)
+}
+
+/// A meter position, 0 to 1, as a bar.
+fn bar(position: f32) -> String {
+    const WIDTH: usize = 12;
+    let filled = (position.clamp(0.0, 1.0) * WIDTH as f32).round() as usize;
+    format!("[{}{}]", "#".repeat(filled), " ".repeat(WIDTH - filled))
+}
+
+/// The meeting in a folder, found again by name (the service may have renamed it).
+fn folder_in(library: &Library, folder: &str) -> Result<Meeting> {
+    find(library, folder)
+}
+
+/// Waits while the service writes a meeting up, showing what it is doing. Ctrl-C (one more
+/// than `interrupts`) stops waiting and leaves the work running.
+fn wait_for(folder: &str, interrupts: usize) -> Result<()> {
+    let mut said = String::new();
+    loop {
+        if INTERRUPTS.load(Ordering::Relaxed) > interrupts {
+            eprintln!("\nStill writing it up in Runola. `runola show {}` when it's done.", shell_quote(folder));
+            std::process::exit(0);
+        }
+        let status = service::status().context("Runola stopped while writing the meeting up")?;
+        if let Some(problem) = status.problems.iter().find(|p| p.meeting == folder) {
+            eprintln!();
+            bail!("{} wasn't written up: {}", folder, problem.message);
+        }
+        match status.working.iter().find(|job| job.meeting == folder) {
+            Some(job) => {
+                if job.step != said {
+                    eprint!("\r{:40}\r{}…", "", job.step);
+                    std::io::stderr().flush().ok();
+                    said = job.step.clone();
+                }
+            }
+            None => {
+                eprintln!();
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Records in this process, for a machine with no desktop to run Runola on.
+fn record_here(title: &str, seconds: Option<u64>) -> Result<()> {
+    let (config, library) = open_library()?;
+    let mut meeting = library.create(title, Zoned::now())?;
+    let claim = meeting.claim()?;
+    let capture = match Capture::start(meeting.dir(), config.capture.microphone.as_deref()) {
+        Ok(capture) => capture,
+        Err(e) => {
+            // Nothing was recorded, so the folder made a moment ago would only be clutter.
+            drop(claim);
+            let _ = std::fs::remove_dir_all(meeting.dir());
+            return Err(e);
+        }
+    };
+    eprintln!("Recording into {}", tilde(meeting.dir()));
+    eprintln!("Press Ctrl-C to stop.");
+    let limit = seconds.map(Duration::from_secs);
+    while INTERRUPTS.load(Ordering::Relaxed) == 0 && limit.is_none_or(|limit| capture.elapsed() < limit) {
+        let (elapsed, levels) = (capture.elapsed().as_secs(), capture.levels());
+        eprint!(
+            "\r{:02}:{:02}  mic {}  system {} ",
+            elapsed / 60,
+            elapsed % 60,
+            term::meter(levels.mic),
+            term::meter(levels.system)
+        );
+        std::io::stderr().flush().ok();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!();
+    let recording = capture.stop()?;
+    meeting.modify(|meta| {
+        meta.duration_ms = recording.duration.as_millis() as u64;
+        meta.mic = recording.mic;
+        meta.system = recording.system;
+        meta.status = Status::Recorded;
+    })?;
+    drop(claim);
+    for problem in &recording.problems {
+        eprintln!("warning: {problem}");
+    }
+    if !recording.mic.has_audio() && !recording.system.has_audio() {
+        eprintln!("warning: both tracks are silent");
+    }
+    println!("{}", meeting.id());
+    eprintln!("Write it up with `runola write-up {}`.", shell_quote(&meeting.id()));
+    Ok(())
+}
+
+// MARK: Reading
+
+/// When a `--since` starts: `7d`, `2w`, `24h`, or a date.
+pub fn since(text: &str, now: &Zoned) -> Result<jiff::Timestamp> {
+    let text = text.trim();
+    let number = |suffix: char| text.strip_suffix(suffix).and_then(|n| n.trim().parse::<i64>().ok());
+    let span = if let Some(n) = number('h') {
+        Some(jiff::Span::new().try_hours(n))
+    } else if let Some(n) = number('d') {
+        Some(jiff::Span::new().try_days(n))
+    } else {
+        number('w').map(|n| jiff::Span::new().try_weeks(n))
+    };
+    if let Some(span) = span {
+        let far = || anyhow::anyhow!("\"{text}\" is further back than Runola can count");
+        return Ok(now.checked_sub(span.map_err(|_| far())?).map_err(|_| far())?.timestamp());
+    }
+    let date: jiff::civil::Date =
+        text.parse().with_context(|| format!("\"{text}\" isn't a time: use 7d, 2w, 24h or a date like 2026-11-01"))?;
+    Ok(date.to_zoned(now.time_zone().clone())?.timestamp())
+}
+
+pub fn list(since_text: Option<&str>, limit: usize, json: bool) -> Result<()> {
+    let (_, library) = open_library()?;
+    let from = since_text.map(|text| since(text, &Zoned::now())).transpose()?;
+    let meetings: Vec<Meeting> = library
+        .meetings()?
+        .into_iter()
+        .filter(|m| from.is_none_or(|from| m.meta.started_at.timestamp() >= from))
+        .take(limit)
+        .collect();
+    if json {
+        let out: Vec<api::Summary> = meetings.iter().map(api::summary).collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if meetings.is_empty() {
+        match from {
+            Some(_) => println!("No meetings since then."),
+            None => println!("No meetings in {} yet. Record one with `runola record`.", tilde(library.root())),
+        }
+    }
+    for m in &meetings {
+        println!("{}  {:>6}  {:<22}  {}", when(m), length(m), state(m), m.meta.title);
+    }
+    Ok(())
+}
+
+pub fn search(query: &str, limit: usize, json: bool) -> Result<()> {
+    let (_, library) = open_library()?;
+    let meetings = library.meetings()?;
+    let hits: Vec<(Meeting, runola_core::search::Hit)> =
+        runola_core::search::find_in_all(&meetings, query, limit, limit)?
+            .into_iter()
+            .map(|(at, hit)| (meetings[at].clone(), hit))
+            .collect();
+    if json {
+        let out: Vec<api::SearchHit> = hits.into_iter().map(|(m, hit)| api::search_hit(&m, hit)).collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if hits.is_empty() {
+        println!("Nothing matches \"{}\".", query.trim());
+        return Ok(());
+    }
+    let mut last = String::new();
+    for (m, hit) in hits {
+        if m.id() != last {
+            if !last.is_empty() {
+                println!();
+            }
+            println!("{} · {}", m.meta.title, when(&m));
+            last = m.id();
+        }
+        let at = hit.at_ms.map(|ms| format!("[{}] ", api::clock(ms))).unwrap_or_default();
+        let place = match hit.place {
+            runola_core::search::Place::Title => "title",
+            runola_core::search::Place::MyNotes => "your notes",
+            runola_core::search::Place::Notes => "notes",
+            runola_core::search::Place::Transcript => "said",
+        };
+        match hit.snippet {
+            Some(snippet) => println!("  {place:<10} {at}{}", snippet.text),
+            None => println!("  {place:<10} {}", m.meta.title),
+        }
+    }
+    Ok(())
+}
+
+/// What `show` prints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    All,
+    Notes,
+    Mine,
+    Transcript,
+}
+
+impl Part {
+    pub fn pick(notes: bool, mine: bool, transcript: bool) -> Part {
+        match (notes, mine, transcript) {
+            (true, _, _) => Part::Notes,
+            (_, true, _) => Part::Mine,
+            (_, _, true) => Part::Transcript,
+            _ => Part::All,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ShowJson {
+    #[serde(flatten)]
+    detail: api::Detail,
+    transcript: Vec<Line>,
+}
+
+#[derive(Serialize)]
+struct Line {
+    at: String,
+    at_ms: u64,
+    speaker: String,
+    name: String,
+    text: String,
+}
+
+pub fn show(query: &str, part: Part, json: bool) -> Result<()> {
+    let (_, library) = open_library()?;
+    let meeting = find(&library, query)?;
+    let transcript = meeting.transcript()?;
+    if json {
+        let lines = transcript.iter().flat_map(|t| &t.segments).map(|s| Line {
+            at: api::clock(s.start_ms),
+            at_ms: s.start_ms,
+            speaker: s.speaker.clone(),
+            name: meeting.speaker_name(&s.speaker),
+            text: s.text.clone(),
+        });
+        let out = ShowJson { detail: api::detail(&meeting)?, transcript: lines.collect() };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    let id = shell_quote(&meeting.id());
+    if part == Part::All {
+        println!("# {}\n", meeting.meta.title);
+    }
+    if matches!(part, Part::All | Part::Notes) {
+        match meeting.enhanced()? {
+            Some(notes) => println!("{}\n", notes.trim_end()),
+            None if part == Part::Notes => println!("No notes yet. Write them with `runola write-up {id}`."),
+            None => {}
+        }
+    }
+    if part == Part::Mine {
+        let mine = meeting.notes()?;
+        println!("{}", if mine.trim().is_empty() { "You took no notes." } else { mine.trim_end() });
+    }
+    if matches!(part, Part::All | Part::Transcript) {
+        match &transcript {
+            Some(transcript) => print!("{}", runola_core::notes::render_transcript(&meeting, transcript)),
+            None => println!("Not transcribed yet. Run `runola write-up {id}`."),
+        }
+    }
+    if part == Part::All
+        && let Some(transcript) = &transcript
+    {
+        // Who the unnamed voices might be, with the command that names them.
+        let guesses = runola_core::speakers::guess_names(&transcript.segments, &meeting.meta.speakers);
+        if !guesses.is_empty() {
+            println!();
+        }
+        for (speaker, guess) in guesses {
+            println!(
+                "{} might be {}: {} said \"{}\"\n  runola speaker {id} {speaker} {}",
+                meeting.speaker_name(&speaker),
+                guess.name,
+                meeting.speaker_name(&guess.said_by),
+                guess.line,
+                shell_quote(&guess.name)
+            );
+        }
+        if meeting.notes_predate_names() {
+            println!("\nThe notes were written before the speakers were named: `runola rewrite-notes {id}`.");
+        }
+    }
+    Ok(())
+}
+
+// MARK: Writing up
+
+fn progress(step: Step) {
+    match step {
+        Step::Downloading(percent) => eprint!("\rDownloading the transcription models… {percent}% "),
+        Step::Transcribing => eprintln!("Transcribing…"),
+        Step::Writing => eprintln!("Writing notes…"),
+    }
+}
+
+/// Asks the running Runola to do it, so the window shows it, and waits; with no Runola
+/// running, does it here.
+fn in_service_or_here(
+    query: &str,
+    request: impl FnOnce(String) -> Request,
+    here: impl FnOnce(&Config, &mut Meeting) -> Result<()>,
+) -> Result<()> {
+    let (config, library) = open_library()?;
+    let mut meeting = find(&library, query)?;
+    if crate::service::status().is_some() {
+        listen_for_ctrl_c()?;
+        let folder = meeting.id();
+        if service::call(&request(folder.clone()))?.started {
+            eprintln!("Runola is on it. Ctrl-C stops waiting.");
+            wait_for(&folder, INTERRUPTS.load(Ordering::Relaxed))?;
+        }
+        return show(&folder, Part::All, false);
+    }
+    here(&config, &mut meeting)?;
+    show(&meeting.id(), Part::All, false)
+}
+
+pub fn write_up(query: &str, again: bool) -> Result<()> {
+    in_service_or_here(
+        query,
+        |meeting| Request::WriteUp { meeting, again },
+        |config, meeting| {
+            if again {
+                // Claimed for the moment it is cleared, so no one else is writing it up.
+                let claim = meeting.claim()?;
+                meeting.forget_write_up()?;
+                drop(claim);
+            }
+            pipeline::write_up(config, meeting, &mut progress)
+        },
+    )
+}
+
+pub fn rewrite_notes(query: &str) -> Result<()> {
+    in_service_or_here(
+        query,
+        |meeting| Request::RewriteNotes { meeting },
+        |config, meeting| pipeline::write_notes(config, meeting, &mut progress),
+    )
+}
+
+pub fn transcribe(query: &str) -> Result<()> {
+    let (config, library) = open_library()?;
+    let mut meeting = find(&library, query)?;
+    let started = Instant::now();
+    pipeline::transcribe_and_save(&config, &mut meeting, &mut progress)?;
+    service::changed(&meeting.id());
+    let transcript = meeting
+        .transcript()?
+        .unwrap_or_else(|| runola_core::stt::Transcript { engine: String::new(), segments: vec![] });
+    eprintln!("{} lines in {:.0}s", transcript.segments.len(), started.elapsed().as_secs_f32());
+    print!("{}", runola_core::notes::render_transcript(&meeting, &transcript));
+    Ok(())
+}
+
+// MARK: Changing
+
+pub fn speaker(query: &str, id: &str, name: &str) -> Result<()> {
+    let (_, library) = open_library()?;
+    let mut meeting = find(&library, query)?;
+    let known = meeting.transcript()?.is_some_and(|t| t.segments.iter().any(|s| s.speaker == id));
+    if !known {
+        bail!(
+            "{} has no speaker \"{id}\"; `runola show {}` lists them",
+            meeting.meta.title,
+            shell_quote(&meeting.id())
+        );
+    }
+    meeting.rename_speaker(id, name)?;
+    service::changed(&meeting.id());
+    println!("{id} is now {}", meeting.speaker_name(id));
+    if meeting.notes_predate_names() {
+        println!("The notes still use the old name: `runola rewrite-notes {}`.", shell_quote(&meeting.id()));
+    }
+    Ok(())
+}
+
+pub fn title(query: &str, title: &str) -> Result<()> {
+    let (_, library) = open_library()?;
+    let mut meeting = find(&library, query)?;
+    if service::status().is_some() {
+        let reply = service::call(&Request::SetTitle { meeting: meeting.id(), title: title.to_string() })?;
+        println!("{}", reply.meeting.unwrap_or_default());
+        return Ok(());
+    }
+    meeting.set_title(title)?;
+    println!("{}", meeting.id());
+    Ok(())
+}
+
+pub fn hide(query: &str, keep: bool) -> Result<()> {
+    let (_, library) = open_library()?;
+    let mut meeting = find(&library, query)?;
+    meeting.set_keep_from_assistants(keep)?;
+    service::changed(&meeting.id());
+    println!(
+        "{} {}",
+        meeting.meta.title,
+        if keep { "is kept from assistants" } else { "can be seen by assistants again" }
+    );
+    Ok(())
+}
+
+pub fn open(query: &str) -> Result<()> {
+    let (_, library) = open_library()?;
+    let meeting = find(&library, query)?;
+    service::ensure()?;
+    service::call(&Request::Show { meeting: Some(meeting.id()) })?;
+    Ok(())
+}
+
+// MARK: Devices
+
+#[derive(Serialize)]
+struct MicrophoneJson {
+    id: Option<String>,
+    name: String,
+    chosen: bool,
+}
+
+pub fn microphones(json: bool) -> Result<()> {
+    let config = Config::load()?;
+    let chosen = config.capture.microphone.as_deref();
+    let mut all = vec![MicrophoneJson { id: None, name: "System default".into(), chosen: chosen.is_none() }];
+    for microphone in runola_core::capture::microphones()? {
+        all.push(MicrophoneJson {
+            chosen: chosen == Some(microphone.id.as_str()),
+            id: Some(microphone.id),
+            name: microphone.name,
+        });
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&all)?);
+        return Ok(());
+    }
+    for m in all {
+        println!("{} {}    {}", if m.chosen { "*" } else { " " }, m.name, m.id.unwrap_or_default());
+    }
+    Ok(())
+}
+
+pub fn watch() -> Result<()> {
+    listen_for_ctrl_c()?;
+    let (tx, rx) = mpsc::channel();
+    let watcher = Watcher::start(move |event| {
+        let _ = tx.send(event);
+    })?;
+    eprintln!("Watching for apps using the microphone. Press Ctrl-C to stop.");
+    let mut detector = MeetingDetector::default();
+    while INTERRUPTS.load(Ordering::Relaxed) == 0 {
+        if let Ok(event) = rx.recv_timeout(Duration::from_millis(250)) {
+            match &event {
+                MicEvent::Opened(user) => println!("opened  {}", user.app),
+                MicEvent::Closed(user) => println!("closed  {}", user.app),
+            }
+            let was_in_meeting = detector.in_meeting();
+            detector.handle(event, Instant::now());
+            if was_in_meeting && !detector.in_meeting() {
+                println!("meeting over");
+            }
+        }
+        if let Some(user) = detector.poll(Instant::now()) {
+            println!("meeting detected in {}", user.app);
+        }
+    }
+    watcher.stop();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn since_takes_spans_and_dates() {
+        let now: Zoned = "2026-11-12T12:00:00[UTC]".parse().unwrap();
+        assert_eq!(since("7d", &now).unwrap(), "2026-11-05T12:00:00Z".parse().unwrap());
+        assert_eq!(since("2w", &now).unwrap(), "2026-10-29T12:00:00Z".parse().unwrap());
+        assert_eq!(since("24h", &now).unwrap(), "2026-11-11T12:00:00Z".parse().unwrap());
+        assert_eq!(since("2026-11-01", &now).unwrap(), "2026-11-01T00:00:00Z".parse().unwrap());
+        assert!(since("last tuesday", &now).is_err());
+        assert!(since("99999999d", &now).is_err(), "too far back is an error, not a crash");
+    }
+}

@@ -9,6 +9,7 @@ description = "Runola: a meeting notepad that records and writes up the call, dr
 rune = { git = "https://github.com/anomalyco/rune", rev = "dbd9335bd59b479d5f894c36d49648a725c6213d" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "dbd9335bd59b479d5f894c36d49648a725c6213d" }
 runola-core = { path = "../runola-core", default-features = false }
+runola-cli = { path = "../runola-cli", default-features = false }
 jiff = "0.2"
 anyhow.workspace = true
 log = "0.4"
@@ -17,7 +18,7 @@ trash = "5"
 [features]
 default = ["local"]
 # Transcription on this machine. Needs CMake and a C++ compiler to build.
-local = ["runola-core/local"]
+local = ["runola-core/local", "runola-cli/local"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }

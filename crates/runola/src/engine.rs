@@ -56,6 +56,8 @@ pub struct Engine {
     library: Library,
     /// The recording in progress, and the meeting it belongs to.
     capture: Option<(String, Capture)>,
+    /// Held while recording, so no other Runola writes the meeting up underneath it.
+    claim: Option<store::Claim>,
     /// The meeting being played back.
     player: Option<(String, Player)>,
     updates_tx: Sender<Update>,
@@ -83,6 +85,7 @@ impl Engine {
         Ok(Engine {
             library,
             capture: None,
+            claim: None,
             player: None,
             updates_tx,
             updates_rx,
@@ -103,46 +106,78 @@ impl Engine {
         store::Meeting::load(self.library.root().join(id))
     }
 
+    /// The folder of the meeting someone outside the window means: `last`, an id, a folder
+    /// name, or part of one. Never anything outside the library.
+    pub fn resolve(&self, query: &str) -> Result<String> {
+        Ok(self.library.find(query)?.id())
+    }
+
     /// Reads a meeting's notes and transcript from disk.
     pub fn load(&self, m: &mut Meeting) {
-        m.loaded = true;
-        let mut read = || -> Result<()> {
-            let on_disk = self.find(&m.id)?;
-            m.notes = on_disk.notes()?;
-            m.markdown = on_disk.enhanced()?.unwrap_or_default();
-            m.doc = doc::parse(&m.markdown);
-            match on_disk.transcript()? {
-                Some(transcript) => place_voices(m, &on_disk, &transcript),
-                None => m.transcript.clear(),
+        load_from(self.library.root(), m);
+    }
+
+    /// Reads several meetings in full, on every core at once: a search may need hundreds.
+    pub fn load_all(&self, meetings: Vec<&mut Meeting>) {
+        let root = self.library.root();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let mut meetings = meetings;
+        let chunk = meetings.len().div_ceil(threads).max(8);
+        std::thread::scope(|scope| {
+            for part in meetings.chunks_mut(chunk) {
+                scope.spawn(move || part.iter_mut().for_each(|m| load_from(root, m)));
             }
-            Ok(())
-        };
-        if let Err(e) = read() {
-            m.problem = Some(format!("This meeting couldn’t be read: {e:#}"));
-        }
+        });
     }
 
     /// A meeting as it now is on disk, read in full.
     pub fn reload(&self, id: &str) -> Result<Meeting> {
         let mut m = summary(&self.find(id)?, &Zoned::now());
         self.load(&mut m);
+        m.guess_names();
         Ok(m)
+    }
+
+    /// Which of these meetings may say `needle` (lowercase) in their notes or transcript,
+    /// judged from their files without reading them in full, on every core at once.
+    pub fn might_say(&self, ids: Vec<String>, needle: &str) -> std::collections::HashSet<String> {
+        let root = self.library.root().to_path_buf();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let chunk = ids.len().div_ceil(threads).max(16);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = ids
+                .chunks(chunk)
+                .map(|part| {
+                    let root = &root;
+                    scope.spawn(move || {
+                        part.iter()
+                            .filter(|id| {
+                                store::Meeting::load(root.join(id))
+                                    .map_or(true, |m| runola_core::search::might_contain(&m, needle))
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+        })
     }
 
     /// Creates a meeting and starts recording into it.
     pub fn start(&mut self) -> Result<Meeting> {
         let now = Zoned::now();
         let on_disk = self.library.create(DEFAULT_TITLE, now.clone())?;
+        // Nothing was recorded, so the folder made a moment ago would only be clutter.
+        let discard = |e: anyhow::Error| {
+            let _ = std::fs::remove_dir_all(on_disk.dir());
+            e
+        };
+        let claim = on_disk.claim().map_err(discard)?;
         // Read afresh each time, so a microphone just chosen in Settings is the one used.
         let microphone = Config::load().ok().and_then(|config| config.capture.microphone);
-        let capture = match Capture::start(on_disk.dir(), microphone.as_deref()) {
-            Ok(capture) => capture,
-            Err(e) => {
-                // Nothing was recorded, so the folder made a moment ago would only be clutter.
-                let _ = std::fs::remove_dir_all(on_disk.dir());
-                return Err(e);
-            }
-        };
+        let capture = Capture::start(on_disk.dir(), microphone.as_deref()).map_err(discard)?;
+        self.claim = Some(claim);
         let mut m = summary(&on_disk, &now);
         m.stage = Stage::Recording;
         m.interrupted = false;
@@ -168,14 +203,18 @@ impl Engine {
     pub fn stop(&mut self, id: &str, notes: &str) -> Result<Stopped> {
         let (_, capture) = self.capture.take().context("nothing is being recorded")?;
         // Stopped before anything else can fail: a capture that is only dropped keeps recording.
-        let recording = capture.stop()?;
+        let recording = capture.stop();
+        // Let go either way, so the write-up (or a retry) can claim it.
+        self.claim = None;
+        let recording = recording?;
         let mut on_disk = self.find(id)?;
         on_disk.set_notes(notes)?;
-        on_disk.meta.duration_ms = recording.duration.as_millis() as u64;
-        on_disk.meta.mic = recording.mic;
-        on_disk.meta.system = recording.system;
-        on_disk.meta.status = Status::Recorded;
-        on_disk.save()?;
+        on_disk.modify(|meta| {
+            meta.duration_ms = recording.duration.as_millis() as u64;
+            meta.mic = recording.mic;
+            meta.system = recording.system;
+            meta.status = Status::Recorded;
+        })?;
         let silent = !recording.mic.has_audio() && !recording.system.has_audio();
         if !silent {
             self.write_up(id);
@@ -271,7 +310,12 @@ impl Engine {
     /// Renames a meeting, which moves its folder. Returns its new id and cleaned-up title.
     pub fn rename(&mut self, id: &str, title: &str) -> Result<(String, String)> {
         let mut on_disk = self.find(id)?;
-        on_disk.set_title(title)?;
+        // The meeting being recorded is already claimed, by this engine.
+        let recording = self.capture.as_ref().is_some_and(|(recording, _)| recording == id);
+        match (&self.claim, recording) {
+            (Some(claim), true) => on_disk.retitle_claimed(title, claim)?,
+            _ => on_disk.set_title(title)?,
+        }
         let renamed = (on_disk.id(), on_disk.meta.title.clone());
         if let Some((recording, _)) = self.capture.as_mut().filter(|(recording, _)| recording == id) {
             *recording = renamed.0.clone();
@@ -286,17 +330,54 @@ impl Engine {
         Ok(on_disk.notes_predate_names())
     }
 
+    pub fn keep_from_assistants(&self, id: &str, keep: bool) -> Result<()> {
+        self.find(id)?.set_keep_from_assistants(keep)
+    }
+
     /// Throws away a meeting's transcript and finished notes, so it can be written up again.
     pub fn forget_write_up(&self, id: &str) -> Result<()> {
-        self.find(id)?.forget_write_up()
+        let mut on_disk = self.find(id)?;
+        // Not while someone else is writing it up: their transcript would land on the clean slate.
+        let claim = on_disk.claim()?;
+        on_disk.forget_write_up()?;
+        drop(claim);
+        Ok(())
+    }
+
+    /// Whether another Runola (the command line, an assistant) is recording or writing this
+    /// meeting up.
+    pub fn busy_elsewhere(&self, id: &str) -> bool {
+        self.find(id).is_ok_and(|m| m.claimed_elsewhere())
     }
 
     /// Moves a meeting's folder to the trash, where it can still be recovered.
     pub fn trash(&mut self, id: &str) -> Result<()> {
+        if self.busy_elsewhere(id) {
+            anyhow::bail!("it is being recorded or written up elsewhere");
+        }
         if self.player.as_ref().is_some_and(|(playing, _)| playing == id) {
             self.player = None;
         }
         trash::delete(self.library.root().join(id)).context("moving the meeting to the trash")
+    }
+}
+
+/// Reads a meeting's notes and transcript from the library at `root`.
+fn load_from(root: &std::path::Path, m: &mut Meeting) {
+    m.loaded = true;
+    let mut read = || -> Result<()> {
+        let on_disk = store::Meeting::load(root.join(&m.id))?;
+        m.notes = on_disk.notes()?;
+        m.markdown = on_disk.enhanced()?.unwrap_or_default();
+        m.doc = doc::parse(&m.markdown);
+        match on_disk.transcript()? {
+            Some(transcript) => place_voices(m, &on_disk, &transcript),
+            None => m.transcript.clear(),
+        }
+        Ok(())
+    };
+    if let Err(e) = read() {
+        m.problem = Some(format!("This meeting couldn’t be read: {e:#}"));
     }
 }
 
@@ -362,6 +443,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         downloading: None,
         dir: Some(m.dir().to_path_buf()),
         loaded: false,
+        kept: m.meta.keep_from_assistants,
     }
 }
 
@@ -394,7 +476,8 @@ fn place_voices(m: &mut Meeting, on_disk: &store::Meeting, transcript: &Transcri
         .map(|s| Turn { at: (s.start_ms / 1000) as u32, voice: Voice::of(&s.speaker), text: s.text.clone() })
         .collect();
     m.said = transcript.segments.clone();
-    m.guess_names();
+    // Who the voices might be is worked out when the meeting is opened (`App::select`), not
+    // here: searching loads every meeting, and guessing is the costly part of loading one.
 }
 
 #[cfg(test)]

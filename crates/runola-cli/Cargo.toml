@@ -3,15 +3,33 @@ name = "runola-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Command-line driver for runola-core: record, transcribe, enhance."
+description = "Runola's command line and MCP server. The app runs it as `runola <command>`."
+
+[lib]
+name = "runola_cli"
+path = "src/lib.rs"
+
+# The old name, kept for one release. It is the same command line as `runola <command>`.
+[[bin]]
+name = "runola-cli"
+path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 ctrlc = "3"
-runola-core = { path = "../runola-core", default-features = false }
+dirs = "7"
 jiff = "0.2"
+libc = "0.2"
 log = "0.4"
+runola-core = { path = "../runola-core", default-features = false }
+tempfile = "3"
+toml = "1"
+toml_edit = "0.23"
+ureq = "3"
 
 [features]
 default = ["local"]

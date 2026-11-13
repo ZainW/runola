@@ -41,7 +41,9 @@ const NEARBY: f32 = 0.5;
 /// goes to one voice at most, the one the transcript points at most strongly, and a single
 /// clear mention is enough. `named` holds the names already given, which are not offered again.
 pub fn guess_names(segments: &[Segment], named: &BTreeMap<String, String>) -> BTreeMap<String, Guess> {
-    let lowercase = lowercase_words(segments);
+    // Every line split into words once, for both passes below.
+    let said: Vec<Vec<Word<'_>>> = segments.iter().map(|s| words(&s.text)).collect();
+    let lowercase = lowercase_words(&said);
     let given: HashSet<String> = named.values().map(|name| name.trim().to_lowercase()).collect();
     let mut votes: HashMap<(String, String), Vote> = HashMap::new();
     let mut cast = |speaker: &str, mention: &Mention, weight: f32, segment: &Segment| {
@@ -61,7 +63,7 @@ pub fn guess_names(segments: &[Segment], named: &BTreeMap<String, String>) -> BT
         }
     };
     for (i, segment) in segments.iter().enumerate() {
-        for mention in mentions(&segment.text, &lowercase) {
+        for mention in mentions(&said[i], &lowercase) {
             if let Some(weight) = mention.introduced {
                 cast(&segment.speaker, &mention, weight, segment);
                 continue;
@@ -147,7 +149,7 @@ fn words(text: &str) -> Vec<Word<'_>> {
             let after = &token[token.find(bare).expect("trimmed from the token") + bare.len()..];
             Some(Word {
                 bare,
-                lower: bare.to_lowercase().replace('’', "'"),
+                lower: lowercase(bare),
                 comma: after.contains(','),
                 stop: after.contains(['.', '!', '?', ';', ':']),
             })
@@ -155,14 +157,22 @@ fn words(text: &str) -> Vec<Word<'_>> {
         .collect()
 }
 
+/// A word in lowercase, with a typographic apostrophe made plain so "I’m" is "i'm".
+fn lowercase(word: &str) -> String {
+    if word.is_ascii() {
+        return word.to_ascii_lowercase();
+    }
+    let lower = word.to_lowercase();
+    if lower.contains('’') { lower.replace('’', "'") } else { lower }
+}
+
 /// Every word the transcript ever says in lowercase. A capitalised word found here as well is
 /// most likely starting a sentence, not naming anyone: "Great", "Right", "Sure".
-fn lowercase_words(segments: &[Segment]) -> HashSet<String> {
-    segments
-        .iter()
-        .flat_map(|s| words(&s.text))
+fn lowercase_words<'a>(said: &'a [Vec<Word<'a>>]) -> HashSet<&'a str> {
+    said.iter()
+        .flatten()
         .filter(|w| w.bare.chars().next().is_some_and(char::is_lowercase))
-        .map(|w| w.lower)
+        .map(|w| w.lower.as_str())
         .collect()
 }
 
@@ -189,6 +199,12 @@ const INTRODUCTIONS: &[&[&str]] = &[&["my", "name", "is"], &["my", "name's"], &[
 /// What people often say before their own name, but also before much else. Only counted as
 /// they start to speak: "Hi, this is Glenn", "Hey, it's Dana", "Morning, I'm Corin".
 const MAYBE_INTRODUCTIONS: &[&[&str]] = &[&["i'm"], &["i", "am"], &["this", "is"], &["it's"]];
+
+/// The first word of every phrase above, so a word that starts none is passed over quickly.
+const PHRASE_STARTS: &[&str] = &[
+    "hi", "hey", "hello", "morning", "good", "evening", "welcome", "bye", "see", "nice", "over", "go", "sorry",
+    "thanks", "thank", "cheers", "great", "my", "call", "i'm", "i", "this", "it's",
+];
 
 /// Capitalised words that are not anybody's name.
 const NOT_NAMES: &[&str] = &[
@@ -344,8 +360,7 @@ const NOT_NAMES: &[&str] = &[
 ];
 
 /// The names one line says, and how it says them.
-fn mentions(text: &str, lowercase: &HashSet<String>) -> Vec<Mention> {
-    let words = words(text);
+fn mentions(words: &[Word<'_>], lowercase: &HashSet<&str>) -> Vec<Mention> {
     let mut found: Vec<Mention> = Vec::new();
     let mut push = |mention: Mention| {
         if !found.iter().any(|m| m.name.eq_ignore_ascii_case(&mention.name)) {
@@ -361,6 +376,10 @@ fn mentions(text: &str, lowercase: &HashSet<String>) -> Vec<Mention> {
             && words[at..at + phrase.len()].iter().all(|w| !w.stop)
     };
     for at in 0..words.len() {
+        // Most words start no phrase at all; looking at each list is the costly part.
+        if !PHRASE_STARTS.contains(&words[at].lower.as_str()) {
+            continue;
+        }
         for (phrases, introduced, thanks) in [
             (INTRODUCTIONS, Some(NAMED), false),
             (MAYBE_INTRODUCTIONS, Some(INTRODUCED), false),
@@ -374,7 +393,7 @@ fn mentions(text: &str, lowercase: &HashSet<String>) -> Vec<Mention> {
                 if std::ptr::eq(phrases, MAYBE_INTRODUCTIONS) && into_sentence(at) > 2 {
                     continue;
                 }
-                if let Some(name) = name_at(&words, at + phrase.len(), lowercase, false) {
+                if let Some(name) = name_at(words, at + phrase.len(), lowercase, false) {
                     push(Mention { name, introduced, thanks });
                 }
             }
@@ -382,9 +401,9 @@ fn mentions(text: &str, lowercase: &HashSet<String>) -> Vec<Mention> {
     }
     // "Glenn, can you take that?" and "What do you think, Glenn?"
     for at in 0..words.len() {
-        if into_sentence(at) == 0
-            && words[at].comma
-            && let Some(name) = name_at(&words, at, lowercase, true)
+        if words[at].comma
+            && into_sentence(at) == 0
+            && let Some(name) = name_at(words, at, lowercase, true)
         {
             push(Mention { name, introduced: None, thanks: false });
         }
@@ -392,7 +411,7 @@ fn mentions(text: &str, lowercase: &HashSet<String>) -> Vec<Mention> {
     for at in 1..words.len() {
         if words[at - 1].comma
             && words[at].stop
-            && let Some(name) = name_at(&words, at, lowercase, true)
+            && let Some(name) = name_at(words, at, lowercase, true)
         {
             push(Mention { name, introduced: None, thanks: false });
         }
@@ -402,7 +421,7 @@ fn mentions(text: &str, lowercase: &HashSet<String>) -> Vec<Mention> {
         && words[1].lower == "here"
         && words[0].capitalised()
         && !words[0].comma
-        && let Some(name) = name_at(&words, 0, lowercase, true)
+        && let Some(name) = name_at(words, 0, lowercase, true)
     {
         push(Mention { name, introduced: Some(NAMED), thanks: false });
     }
@@ -412,19 +431,19 @@ fn mentions(text: &str, lowercase: &HashSet<String>) -> Vec<Mention> {
 /// The name starting at `at`, if there is one: one or two capitalised words. `strict` is for
 /// places where a capital may only mean a sentence starts, so a word seen lowercase elsewhere
 /// doesn't count either.
-fn name_at(words: &[Word<'_>], at: usize, lowercase: &HashSet<String>, strict: bool) -> Option<String> {
+fn name_at(words: &[Word<'_>], at: usize, lowercase: &HashSet<&str>, strict: bool) -> Option<String> {
     let is_name = |w: &Word<'_>| {
         w.capitalised()
             && w.bare.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'))
             && w.bare.chars().count() >= 2
             && !NOT_NAMES.contains(&w.lower.as_str())
-            && !(strict && lowercase.contains(&w.lower))
+            && !(strict && lowercase.contains(w.lower.as_str()))
     };
     let first = words.get(at).filter(|w| is_name(w))?;
     let mut name = first.bare.to_owned();
     if !first.comma
         && !first.stop
-        && let Some(second) = words.get(at + 1).filter(|w| is_name(w) && !lowercase.contains(&w.lower))
+        && let Some(second) = words.get(at + 1).filter(|w| is_name(w) && !lowercase.contains(w.lower.as_str()))
     {
         name = format!("{name} {}", second.bare);
     }
@@ -548,5 +567,14 @@ mod tests {
             said("s3", 5, "Hey, it's Dana, sorry I'm late."),
         ];
         assert_eq!(names(&transcript), pairs(&[("s3", "Dana")]));
+    }
+
+    #[test]
+    fn every_phrase_starts_with_a_word_that_is_looked_at() {
+        for list in [GREETINGS, THANKS, INTRODUCTIONS, MAYBE_INTRODUCTIONS] {
+            for phrase in list {
+                assert!(PHRASE_STARTS.contains(&phrase[0]), "\"{}\" would never be tried", phrase.join(" "));
+            }
+        }
     }
 }

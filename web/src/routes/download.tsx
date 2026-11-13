@@ -245,6 +245,10 @@ function Released({ release }: { release: Release }) {
           <li>
             Bind <Code>runola --toggle</Code> to a key to start and stop a recording without opening the window.
           </li>
+          <li>
+            To ask Claude Code, Codex or Cursor about your meetings, see{' '}
+            <TextLink to="/assistants">Runola in your assistant</TextLink>.
+          </li>
         </ul>
       </section>
 

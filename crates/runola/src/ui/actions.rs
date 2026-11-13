@@ -74,9 +74,12 @@ pub fn more(s: &mut App, tx: &mut Tx) {
     let Some(m) = s.open() else { return };
     let id = m.id.clone();
     let idle = !m.working() && !s.is_recording(&id);
+    let kept = m.kept;
     let menu = PopupMenu::new()
         .item(PopupItem::new("copy-transcript", "Copy Transcript").enabled(!m.transcript.is_empty()))
         .item(PopupItem::new("again", "Write Up Again").enabled(idle && m.stage == Stage::Done))
+        .separator()
+        .item(PopupItem::new("keep", "Keep from Assistants").checked(kept))
         .separator()
         .item(PopupItem::new("trash", "Move to Trash").enabled(idle));
     tx.popup_menu(menu, "more", move |s: &mut App, picked, tx| match picked {
@@ -87,6 +90,7 @@ pub fn more(s: &mut App, tx: &mut Tx) {
             }
         }
         Some("again") => s.write_up_again(&id),
+        Some("keep") => s.keep_from_assistants(&id, !kept),
         Some("trash") => s.trash(&id),
         _ => {}
     });
@@ -119,7 +123,19 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         }
         None => crate::fixtures::microphones(),
     };
+    let opening = match &s.engine {
+        Some(_) => crate::ui::assistants::opening(&config),
+        None => crate::fixtures::assistants(),
+    };
     s.settings = Some(SettingsDraft {
+        page: crate::app::Page::Recording,
+        assistants: opening.assistants,
+        access: opening.access,
+        clients: opening.clients,
+        other: false,
+        activity: opening.activity,
+        autostart: opening.autostart,
+        cli: opening.cli,
         soniox_key: TextEdit::new(config.stt.soniox.api_key),
         notes_url: TextEdit::new(config.notes.base_url),
         notes_model: TextEdit::new(config.notes.model),

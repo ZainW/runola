@@ -95,6 +95,7 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         downloading: None,
         dir: None,
         loaded: true,
+        kept: false,
     }
 }
 
@@ -113,6 +114,38 @@ fn said(turns: &[Turn]) -> Vec<runola_core::stt::Segment> {
 }
 
 /// A meeting that has just started.
+/// What Settings shows about assistants in headless scenes: Claude Code connected, Codex and
+/// Cursor found, and VS Code, whose settings file has comments, waiting to be pasted into.
+pub fn assistants() -> crate::ui::assistants::Opening {
+    use crate::app::{ClientRow, Link};
+    use runola_cli::clients::Client;
+    let row = |client, link| ClientRow { client, found: true, link };
+    crate::ui::assistants::Opening {
+        assistants: true,
+        access: [runola_core::assistants::Access::Read].into(),
+        clients: vec![
+            row(Client::ClaudeCode, Link::On),
+            row(Client::Codex, Link::Off),
+            row(Client::Cursor, Link::Off),
+            row(
+                Client::VsCode,
+                Link::ByHand {
+                    file: "~/.config/Code/User/mcp.json".into(),
+                    snippet: "{\n  \"servers\": {\n    \"runola\": {\n      \"type\": \"stdio\",\n      \"command\": \"/home/you/.local/bin/runola\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}".into(),
+                    why: "~/.config/Code/User/mcp.json isn’t plain JSON (comments, perhaps)".into(),
+                },
+            ),
+        ],
+        activity: vec![
+            ("Claude Code read Q1 roadmap review and pricing follow-up with Priya, Marcus and the Hamburg team".into(), "Tue 14:03".into()),
+            ("Claude Code searched your meetings".into(), "Tue 14:02".into()),
+            ("Codex named a speaker in Standup, which wasn’t allowed".into(), "Mon 09:41".into()),
+        ],
+        autostart: false,
+        cli: Some(false),
+    }
+}
+
 pub fn blank(id: String) -> Meeting {
     brief(&id, "Untitled meeting", "Today", "now", 0, Stage::Recording)
 }

@@ -275,6 +275,14 @@ fn listening(s: &App, p: &Pal) -> El {
                 .color(p.secondary)
                 .wrap(),
         );
+    if let Some(by) = live.and_then(|l| l.started_by.clone()) {
+        c = c.child(
+            text(format!("{by} started this recording. Stop it whenever you like."))
+                .font(ui(12.0, 400.0))
+                .color(p.amber)
+                .wrap(),
+        );
+    }
     if let Some(source) = live.and_then(|l| l.source.clone()) {
         c = c.child(
             text(format!("Started because {source} opened the microphone."))

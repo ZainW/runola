@@ -1,7 +1,7 @@
 //! Writing a meeting up: from audio on disk to a transcript to finished notes. Each step
 //! saves its result, so a failure part-way can be picked up from where it stopped.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::capture;
 use crate::config::{Config, SttEngine};
@@ -17,23 +17,28 @@ pub enum Step {
     Writing,
 }
 
-/// Takes a meeting as far as finished notes, skipping what is already done.
+/// Takes a meeting as far as finished notes, skipping what is already done. Only one Runola
+/// works on a meeting at a time: this fails at once if another has it.
 pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
+    let _claim = meeting.claim()?;
+    // Read again now that it is ours: whoever had it may have moved it on.
+    meeting.reload()?;
     if meeting.meta.status == Status::Recording {
         // The recording was cut short. Measure what made it to disk and carry on.
         let recording = capture::recover(meeting.dir())?;
-        meeting.meta.duration_ms = recording.duration.as_millis() as u64;
-        meeting.meta.mic = recording.mic;
-        meeting.meta.system = recording.system;
-        meeting.meta.status = Status::Recorded;
-        meeting.save()?;
+        meeting.modify(|meta| {
+            meta.duration_ms = recording.duration.as_millis() as u64;
+            meta.mic = recording.mic;
+            meta.system = recording.system;
+            meta.status = Status::Recorded;
+        })?;
     }
     if meeting.transcript()?.is_none() {
         let transcript = transcribe(config, meeting, on_step)?;
         meeting.set_transcript(&transcript)?;
     }
     if meeting.enhanced()?.is_none() {
-        write_notes(config, meeting, on_step)?;
+        notes(config, meeting, on_step)?;
     }
     Ok(())
 }
@@ -41,6 +46,23 @@ pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(
 /// Writes the finished notes, from the transcript with its speakers as they are named now.
 /// Notes already there are replaced only once the new ones have arrived.
 pub fn write_notes(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
+    let _claim = meeting.claim()?;
+    meeting.reload()?;
+    notes(config, meeting, on_step)
+}
+
+/// Transcribes a meeting and saves the transcript, replacing any it had.
+pub fn transcribe_and_save(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
+    let _claim = meeting.claim()?;
+    meeting.reload()?;
+    if meeting.meta.status == Status::Recording {
+        bail!("\"{}\" is still recording, or its recording was interrupted; write it up instead", meeting.meta.title);
+    }
+    let transcript = transcribe(config, meeting, on_step)?;
+    meeting.set_transcript(&transcript)
+}
+
+fn notes(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
     on_step(Step::Writing);
     let writer = config.notes_writer()?;
     let notes = writer.enhance(meeting)?;

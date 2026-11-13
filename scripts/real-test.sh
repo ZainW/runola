@@ -38,7 +38,7 @@ XDG_CONFIG_HOME="$work/runola-real-test-config" \
 XDG_DATA_HOME="$work/runola-real-test-data" \
 RUNOLA_LIBRARY="$work/library" \
 PIPEWIRE_NODE="$sink" \
-    cargo test "$@" -p runola -- --ignored --nocapture a_real_meeting
+    cargo test "$@" -p runola -- --ignored --nocapture --test-threads=1 a_real_meeting
 
 # The local engine on real speech. Needs its models (690 MB, fetched once into target/models)
 # and transcribe.cpp's sample clips, converted to the format Runola records in.

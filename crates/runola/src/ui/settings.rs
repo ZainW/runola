@@ -3,10 +3,10 @@
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
 
-use crate::app::{App, SettingsDraft};
-use crate::ui::components::{Chrome, ChromeButton, action_button};
+use crate::app::{App, Page, SettingsDraft};
+use crate::ui::components::{Chrome, ChromeButton, action_button, rule};
 use crate::ui::icons as I;
-use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, serif, shade, ui};
+use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, serif, shade, ui};
 
 /// The scrim and the sheet, as layers over the window.
 pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
@@ -135,23 +135,79 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         action_button(p, "settings-done", None, "Done", true, true).on_press_tx(crate::ui::actions::close_settings),
     );
 
+    let page: Vec<El> = match draft.page {
+        Page::Recording => vec![recording],
+        Page::Transcription => vec![transcription],
+        Page::Notes => vec![notes],
+        Page::Assistants => crate::ui::assistants::assistants_page(p, k, draft),
+        Page::CommandLine => crate::ui::assistants::command_line_page(p, k, draft),
+    };
+    let mut content = col()
+        .key(format!("settings-page-{:?}", draft.page))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(24.0)
+        .pt(20.0)
+        .pb(24.0)
+        .gap(22.0);
+    for part in page {
+        content = content.child(part);
+    }
+    let connected = draft.clients.iter().filter(|r| r.link == crate::app::Link::On).count();
+    let mut nav = col().key("settings-nav").w(180.0).h_full().px(8.0).py(12.0).gap(2.0).fill(p.paper);
+    for each in Page::ALL {
+        let current = each == draft.page;
+        let mut item = row()
+            .key(format!("settings-nav-{each:?}"))
+            .role("tab")
+            .label(each.title().to_string())
+            .checked(current)
+            .position_in_set(Page::ALL.iter().position(|p| *p == each).unwrap_or(0) + 1, Page::ALL.len())
+            .w_full()
+            .h(30.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(7.0)
+            .child(
+                text(each.title().to_string())
+                    // One weight, so choosing a page never shifts its name; colour says which.
+                    .font(ui(12.5, 400.0))
+                    .color(if current { p.text } else { p.secondary })
+                    .grow(1.0),
+            );
+        if each == Page::Assistants && draft.assistants && connected > 0 {
+            item = item.child(text(connected.to_string()).font(mono(11.0, 400.0)).color(p.tertiary));
+        }
+        item = if current { item.fill(p.selected) } else { item.hover(p.hover).press(p.hover) };
+        nav = nav.child(item.on_press(move |s: &mut App| {
+            if let Some(d) = &mut s.settings {
+                d.page = each;
+            }
+        }));
+    }
+
     let body = col()
         .key("settings")
         .role("dialog")
         .label("Settings")
-        .w(480.0)
-        // Shrinks to fit the window; the sections scroll inside.
+        .w(760.0)
+        .h(620.0)
+        // Shrinks to fit the window; each page scrolls inside.
         .shrink()
         .min_h(0.0)
-        .padding(24.0)
         .radius(12.0)
         .fill(p.elevated)
         .border(1.0, p.line)
         .shadow(12.0, 40.0, shade(if p.dark { 0.5 } else { 0.18 }))
+        .clip_rounded(12.0)
         .child(
             row()
                 .w_full()
-                .pb(18.0)
+                .px(24.0)
+                .pt(20.0)
+                .pb(16.0)
                 .center_y()
                 .child(text("Settings").font(serif(22.0, SEMIBOLD)).color(p.text))
                 .child(el().grow(1.0))
@@ -162,19 +218,18 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
                         .on_press_tx(crate::ui::actions::close_settings),
                 ),
         )
+        .child(rule(p))
         .child(
-            col()
-                .key("settings-sections")
-                .w_full()
-                .shrink()
-                .min_h(0.0)
-                .gap(22.0)
-                .child(recording)
-                .child(transcription)
-                .child(notes)
-                .scroll(ScrollSpec { stick_bottom: false }),
+            row().w_full().grow(1.0).min_h(0.0).child(nav).child(el().w(1.0).h_full().fill(p.line)).child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .h_full()
+                    .child(content.scroll(ScrollSpec { stick_bottom: false }))
+                    .child(footer.px(24.0).pt(0.0).pb(20.0)),
+            ),
         )
-        .child(footer)
         .modal_tx(true, |s: &mut App, tx: &mut Tx| crate::ui::actions::close_settings(s, tx));
     vec![
         el().key("settings-scrim").absolute(0.0, 0.0).w_full().h_full().fill(shade(0.25)).a11y_hidden(),
@@ -182,12 +237,9 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
     ]
 }
 
+/// A page: its title and what it's for, then its fields.
 fn section(p: &Pal, title: &str, about: &str, fields: Vec<El>) -> El {
-    let mut c = col()
-        .w_full()
-        .gap(10.0)
-        .child(text(title.to_uppercase()).font(ui(10.5, SEMIBOLD).tracking(0.6)).color(p.tertiary))
-        .child(text(about.to_string()).font(ui(12.5, 400.0)).color(p.secondary).wrap());
+    let mut c = col().w_full().gap(12.0).child(crate::ui::assistants::heading(p, title, about));
     for f in fields {
         c = c.child(f);
     }

@@ -13,6 +13,7 @@ use runola_core::speakers::{self, Guess};
 use runola_core::stt::{Segment, YOU};
 
 use crate::engine::{Engine, Update};
+pub use runola_core::search::Snippet;
 
 /// Who said a line: you (the microphone), or one of the voices on the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +108,8 @@ pub struct Meeting {
     pub dir: Option<PathBuf>,
     /// Whether notes and transcript have been read from disk yet.
     pub loaded: bool,
+    /// Kept from assistants: they can't see it at all.
+    pub kept: bool,
 }
 
 impl Meeting {
@@ -185,58 +188,6 @@ impl Meeting {
     }
 }
 
-/// A few words around a search match, and where the match sits in them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Snippet {
-    pub text: String,
-    /// The byte range of the match within `text`.
-    pub hit: (usize, usize),
-}
-
-impl Snippet {
-    /// How much is shown before the match, in characters.
-    const LEAD: usize = 18;
-    const LENGTH: usize = 90;
-
-    fn around(text: &str, needle: &str, who: Option<&str>) -> Option<Snippet> {
-        let lower = text.to_lowercase();
-        let at = lower.find(needle)?;
-        let chars: Vec<char> = text.chars().collect();
-        // Lowercasing can change how many bytes a letter takes, and even how many letters it is
-        // ("İ" becomes two), so the match is located by where each character ends once lowered.
-        let mut lowered = 0;
-        let ends: Vec<usize> = chars
-            .iter()
-            .map(|c| {
-                lowered += c.to_lowercase().map(char::len_utf8).sum::<usize>();
-                lowered
-            })
-            .collect();
-        let start = ends.partition_point(|end| *end <= at);
-        let end = (ends.partition_point(|end| *end < at + needle.len()) + 1).min(chars.len());
-        // The words shown stay on the line the match is on.
-        let line_start = chars[..start].iter().rposition(|c| *c == '\n').map_or(0, |newline| newline + 1);
-        let line_end = chars[end..].iter().position(|c| *c == '\n').map_or(chars.len(), |newline| end + newline);
-        let from = match start.saturating_sub(Self::LEAD) {
-            cut if cut <= line_start => line_start,
-            // Start on a word, not in the middle of one.
-            cut => chars[cut..start].iter().position(|c| c.is_whitespace()).map_or(cut, |space| cut + space + 1),
-        };
-        let lead = if from > line_start { "…" } else { "" };
-        let before = format!(
-            "{}{lead}{}",
-            who.map(|w| format!("{w}: ")).unwrap_or_default(),
-            chars[from..start].iter().collect::<String>()
-        );
-        let hit: String = chars[start..end].iter().collect();
-        let after: String = chars[end..line_end].iter().take(Self::LENGTH).collect();
-        let text = format!("{before}{hit}{after}").replace("**", "");
-        // Markup was only ever outside the match, so it shifts the match left by what was removed before it.
-        let removed = before.len() - before.replace("**", "").len();
-        Some(Snippet { hit: (before.len() - removed, before.len() - removed + hit.len()), text })
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NotesTab {
     #[default]
@@ -282,6 +233,8 @@ pub struct Live {
     pub problems: Vec<String>,
     /// The call this recording was started for has ended: offer to stop.
     pub call_ended: bool,
+    /// An assistant that started it, which the window says.
+    pub started_by: Option<String>,
 }
 
 /// A recording being played back.
@@ -293,8 +246,75 @@ pub struct Playback {
     pub playing: bool,
 }
 
-/// The settings sheet's fields. Keys are kept as typed; nothing is saved until Done.
+/// The pages of the settings sheet, down its sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Recording,
+    Transcription,
+    Notes,
+    Assistants,
+    CommandLine,
+}
+
+impl Page {
+    pub const ALL: [Page; 5] = [Page::Recording, Page::Transcription, Page::Notes, Page::Assistants, Page::CommandLine];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::Recording => "Recording",
+            Page::Transcription => "Transcription",
+            Page::Notes => "Notes",
+            Page::Assistants => "Assistants",
+            Page::CommandLine => "Command line",
+        }
+    }
+}
+
+/// Where Runola stands with one assistant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    Off,
+    /// Being connected, or disconnected, right now.
+    Working {
+        connecting: bool,
+    },
+    On,
+    /// Set up by hand, outside Runola, which therefore leaves it alone.
+    ByHandDone,
+    /// Its settings file wouldn't be edited safely, so this is to be pasted in by hand.
+    ByHand {
+        file: String,
+        snippet: String,
+        why: String,
+    },
+    Failed(String),
+}
+
+/// An assistant on this computer, or one Runola connected that has since gone.
+#[derive(Clone, Debug)]
+pub struct ClientRow {
+    pub client: runola_cli::clients::Client,
+    pub found: bool,
+    pub link: Link,
+}
+
+/// The settings sheet's fields. Recording, transcription and notes are kept as typed and saved
+/// on Done; the assistants and command line pages act as you click, as their buttons say.
 pub struct SettingsDraft {
+    pub page: Page,
+    /// Whether assistants may use Runola, and what they may do.
+    pub assistants: bool,
+    pub access: std::collections::BTreeSet<runola_core::assistants::Access>,
+    pub clients: Vec<ClientRow>,
+    /// Whether the setup for an assistant Runola doesn't know is showing.
+    pub other: bool,
+    /// The last few things assistants did, as (what, when).
+    pub activity: Vec<(String, String)>,
+    /// Start at login with no window.
+    pub autostart: bool,
+    /// `runola` on the PATH, when Runola can be the one to put it there; `None` when something
+    /// else (the installer) already did.
+    pub cli: Option<bool>,
     pub soniox_key: TextEdit,
     pub notes_url: TextEdit,
     pub notes_model: TextEdit,
@@ -427,6 +447,7 @@ impl App {
             if let (Some(engine), false) = (engine, m.loaded) {
                 engine.load(m);
             }
+            m.guess_names();
             self.title = TextEdit::new(m.title.clone());
         }
     }
@@ -446,9 +467,12 @@ impl App {
         }
         self.hits.clear();
         if !needle.is_empty() {
-            // Searching reads every meeting once; after that they are in memory.
+            // A meeting is read in full the first time a search may find something in it; one
+            // whose files can't contain the words is passed over (its title is in memory).
             if let Some(engine) = &self.engine {
-                self.meetings.iter_mut().filter(|m| !m.loaded).for_each(|m| engine.load(m));
+                let unread: Vec<String> = self.meetings.iter().filter(|m| !m.loaded).map(|m| m.id.clone()).collect();
+                let wanted = engine.might_say(unread, &needle);
+                engine.load_all(self.meetings.iter_mut().filter(|m| wanted.contains(&m.id)).collect());
             }
             self.hits = self.meetings.iter().filter_map(|m| Some((m.id.clone(), m.find(&needle)?))).collect();
         }
@@ -544,6 +568,7 @@ impl App {
             source,
             problems: Vec::new(),
             call_ended: false,
+            started_by: None,
         });
         self.select(&id);
     }
@@ -693,6 +718,21 @@ impl App {
         self.write_up(id);
     }
 
+    /// Keeps a meeting from assistants, or lets them see it again.
+    pub fn keep_from_assistants(&mut self, id: &str, keep: bool) {
+        if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.keep_from_assistants(id, keep)) {
+            return self.say(format!("Couldn’t change that: {e:#}"));
+        }
+        if let Some(m) = self.meeting_mut(id) {
+            m.kept = keep;
+        }
+        self.say(if keep {
+            "Assistants can’t see this meeting now"
+        } else {
+            "Assistants can see this meeting again"
+        });
+    }
+
     /// Moves a meeting to the trash. Not while it is being recorded or written up.
     pub fn trash(&mut self, id: &str) {
         let Some(m) = self.meeting(id) else { return };
@@ -767,36 +807,40 @@ impl App {
             self.title = TextEdit::new(current);
             return;
         }
-        let renamed = match &mut self.engine {
-            Some(engine) => engine.rename(&id, &title),
-            None => Ok((id.clone(), title)),
-        };
         // Whatever happens, the field ends up showing the saved title. Left showing something
         // else (a title saved without its colon, or one that couldn't be saved) it would count
         // as an unsaved edit and be committed again on every poll.
-        match renamed {
-            Ok((new_id, title)) => {
-                if self.title.text.trim() != title {
-                    self.title = TextEdit::new(title.clone());
-                }
-                if let Some(m) = self.meeting_mut(&id) {
-                    m.title = title;
-                    m.id = new_id.clone();
-                    if let Some(dir) = &mut m.dir {
-                        dir.set_file_name(&new_id);
-                    }
-                }
-                if let Some(live) = self.live.as_mut().filter(|l| l.id == id) {
-                    live.id = new_id.clone();
-                }
-                self.selected = Some(new_id);
-                self.filtered_for = None;
-            }
-            Err(e) => {
-                self.title = TextEdit::new(current);
-                self.say(format!("Couldn’t rename the meeting: {e:#}"));
+        if let Err(e) = self.retitle(&id, &title) {
+            self.title = TextEdit::new(current);
+            self.say(format!("Couldn’t rename the meeting: {e:#}"));
+        }
+    }
+
+    /// Renames a meeting, which moves its folder, and follows it in the window. Returns its new
+    /// folder name.
+    pub fn retitle(&mut self, id: &str, title: &str) -> anyhow::Result<String> {
+        let (new_id, title) = match &mut self.engine {
+            Some(engine) => engine.rename(id, title)?,
+            None => (id.to_string(), title.trim().to_string()),
+        };
+        if let Some(m) = self.meeting_mut(id) {
+            m.title = title.clone();
+            m.id = new_id.clone();
+            if let Some(dir) = &mut m.dir {
+                dir.set_file_name(&new_id);
             }
         }
+        if let Some(live) = self.live.as_mut().filter(|l| l.id == id) {
+            live.id = new_id.clone();
+        }
+        if self.selected.as_deref() == Some(id) {
+            self.selected = Some(new_id.clone());
+            if self.title.text.trim() != title {
+                self.title = TextEdit::new(title);
+            }
+        }
+        self.filtered_for = None;
+        Ok(new_id)
     }
 
     /// Gives the voice being renamed its new name.
@@ -1012,18 +1056,6 @@ mod tests {
         assert_eq!(app.visible().len(), app.meetings.len());
     }
 
-    #[test]
-    fn a_snippet_survives_markup_accents_and_case() {
-        let found =
-            Snippet::around("## Pricing\n- **$12 per seat** für Müller, ANNUAL only\n- next", "müller", None).unwrap();
-        assert_eq!(&found.text[found.hit.0..found.hit.1], "Müller");
-        assert_eq!(found.text, "…per seat für Müller, ANNUAL only");
-        assert_eq!(Snippet::around("nothing here", "absent", None), None);
-        // "İ" is two characters once lowercased, which must not push the match off the end.
-        let found = Snippet::around("İşte bu İstanbul", "l", None).unwrap();
-        assert_eq!((found.text.as_str(), &found.text[found.hit.0..found.hit.1]), ("İşte bu İstanbul", "l"));
-    }
-
     /// The whole real path, minus the window: record through PipeWire, stop, and let the
     /// background write-up run. `scripts/real-test.sh` sets up a silent sink to record from
     /// and a private config folder, then runs this.
@@ -1154,5 +1186,111 @@ mod tests {
         );
         reopened.trash(&id);
         assert!(!dir.exists() && reopened.meetings.is_empty(), "{:?}", reopened.toast);
+    }
+
+    /// The same real path, driven as the command line, a hotkey and assistants drive it: by the
+    /// requests the control socket carries. `scripts/real-test.sh` runs this after the test above.
+    #[test]
+    #[ignore = "records real audio; run scripts/real-test.sh"]
+    fn a_real_meeting_driven_from_outside() {
+        use runola_core::control::Origin;
+        let config_home = std::env::var("XDG_CONFIG_HOME").unwrap_or_default();
+        assert!(
+            config_home.contains("runola-real-test"),
+            "refusing to touch a real config folder: run scripts/real-test.sh"
+        );
+        let base = services();
+        let mut config = runola_core::config::Config::default();
+        (config.stt.soniox.api_key, config.stt.soniox.base_url) = ("s".into(), base.clone());
+        (config.notes.api_key, config.notes.base_url) = ("n".into(), base);
+        config.save().unwrap();
+
+        let engine = Engine::open(Arc::new(|| {})).unwrap();
+        let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        let started = app.service_start(Some("Pricing call".into()), Some(Origin::assistant("Claude Code")));
+        assert!(started.ok, "{started:?}");
+        let id = started.meeting.unwrap();
+        assert!(id.ends_with("Pricing call"), "named as asked: {id}");
+        let status = app.service_status();
+        let recording = status.recording.unwrap();
+        assert_eq!((recording.meeting.as_str(), recording.started_by.as_deref()), (id.as_str(), Some("Claude Code")));
+        assert!(!app.service_start(None, None).ok, "one recording at a time");
+        app.pad = TextEdit::new("ship friday");
+        app.save_pad();
+        assert!(!app.service_write_up(&id, false).ok, "not while it records");
+
+        // While it records, no other Runola can write it up.
+        let library = runola_core::store::Library::open(std::env::var("RUNOLA_LIBRARY").unwrap()).unwrap();
+        assert!(library.find(&id).unwrap().claim().is_err(), "the recording holds the meeting");
+
+        std::thread::sleep(Duration::from_millis(2500));
+        let stopped = app.service_stop(Some(Origin::you("the command line")));
+        assert_eq!(stopped.meeting.as_deref(), Some(id.as_str()), "{stopped:?}");
+        assert!(app.service_status().working.iter().any(|job| job.meeting == id), "writing up");
+        let begun = Instant::now();
+        while app.meeting(&id).unwrap().working() && begun.elapsed() < Duration::from_secs(30) {
+            for update in app.engine.as_ref().unwrap().updates() {
+                app.apply(update);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let status = app.service_status();
+        assert!(status.working.is_empty() && status.problems.is_empty(), "{:?}", status.problems);
+        assert_eq!(app.meeting(&id).unwrap().stage, Stage::Done);
+
+        // Retitled from outside, it moves, keeps its id, and the window follows it.
+        let uid = library.find(&id).unwrap().uid();
+        let renamed = app.service_retitle(&uid, "Pricing, agreed").meeting.unwrap();
+        assert!(renamed.ends_with("Pricing, agreed") && app.meeting(&renamed).is_some(), "{renamed}");
+        assert_eq!(library.find(&uid).unwrap().id(), renamed);
+
+        // Named on disk by someone else, then shown as it is.
+        library.find(&uid).unwrap().rename_speaker("s1", "Priya").unwrap();
+        assert!(app.service_changed(&uid).ok);
+        app.select(&renamed);
+        assert_eq!(app.open().unwrap().voice_name(Voice::Other(0)), "Priya");
+
+        // A meeting made outside the window since it last looked is found.
+        let made = library.create("Made elsewhere", jiff::Zoned::now()).unwrap();
+        assert!(app.service_show(&made.id()).ok && app.selected.as_deref() == Some(made.id().as_str()));
+        assert!(!app.service_write_up("no meeting is called this", false).ok);
+        assert!(!app.service_stop(None).ok, "nothing is recording");
+
+        assert!(std::env::var("XDG_DATA_HOME").is_ok_and(|home| home.contains("runola-real-test")));
+        for id in [renamed, made.id()] {
+            app.trash(&id);
+        }
+        assert!(app.meetings.is_empty(), "{:?}", app.toast);
+    }
+
+    /// How long the window takes to open a large library and search it for the first time.
+    /// `cargo run --release -p runola-cli --example bench -- --make <dir>` writes the library;
+    /// run this with `RUNOLA_LIBRARY=<dir>` and a throwaway `XDG_CONFIG_HOME`.
+    #[test]
+    #[ignore = "times the window against a library made by the bench example"]
+    fn first_search_of_a_large_library() {
+        let library = std::env::var("RUNOLA_LIBRARY").expect("RUNOLA_LIBRARY names a made-up library");
+        assert!(library.contains("bench"), "refusing to time a real library: {library}");
+        let time = |what: &str, f: &mut dyn FnMut()| {
+            let started = Instant::now();
+            f();
+            println!("window     {what:<44} {:>10.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+        };
+        let mut app = App::default();
+        time("open the library", &mut || {
+            let engine = Engine::open(Arc::new(|| {})).unwrap();
+            app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        });
+        for needle in ["zebra", "pricing", "e"] {
+            // Each search starts from a window that has read nothing yet.
+            app.meetings.iter_mut().for_each(|m| m.loaded = false);
+            app.filter = TextEdit::new(needle);
+            time(&format!("first search for \"{needle}\""), &mut || {
+                app.refilter();
+            });
+        }
+        let id = app.meetings[0].id.clone();
+        app.meetings[0].loaded = false;
+        time("open a meeting", &mut || app.select(&id));
     }
 }
