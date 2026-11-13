@@ -126,6 +126,11 @@ impl Needle {
         let finder = memchr::memmem::Finder::new(text.as_bytes()).into_owned();
         Needle { text, finder }
     }
+
+    /// Whether lowercase `text` holds it.
+    pub fn is_in(&self, text: &str) -> bool {
+        self.finder.find(text.as_bytes()).is_some()
+    }
 }
 
 /// Where in a meeting a match was found.

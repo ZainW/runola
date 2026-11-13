@@ -80,7 +80,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.commit_title();
         changed |= before != s.selected;
     }
-    if s.engine.is_some() { changed | poll_engine(s, clock, tx) } else { changed | poll_made_up(s, clock, tx) }
+    changed |= if s.engine.is_some() { poll_engine(s, clock, tx) } else { poll_made_up(s, clock, tx) };
+    ui::transcript::follow(s, tx);
+    changed
 }
 
 /// The real library: read the recorder, save the notepad, and land background news.
@@ -204,6 +206,16 @@ fn scene_search(s: &mut App) {
 fn scene_playing(s: &mut App) {
     scene_after(s);
     s.playback = Some(app::Playback { id: "roadmap".into(), position: 760.0, playing: true });
+}
+
+/// A two-hour meeting of 2,000 turns, playing near the end.
+fn scene_long(s: &mut App) {
+    scene_after(s);
+    let m = s.meeting_mut("roadmap").expect("the roadmap meeting is in the library");
+    let said = m.transcript.clone();
+    m.transcript = (0..2000).map(|i| app::Turn { at: i as u32 * 3 + 5, ..said[i % said.len()].clone() }).collect();
+    (m.seconds, m.minutes) = (6010, 101);
+    s.playback = Some(app::Playback { id: "roadmap".into(), position: 5_400.0, playing: true });
 }
 
 fn scene_no_transcript(s: &mut App) {
@@ -360,6 +372,7 @@ const SCENES: &[Scene] = &[
     ("find", scene_find),
     ("search", scene_search),
     ("playing", scene_playing),
+    ("long", scene_long),
     ("renaming", scene_renaming),
     ("renaming-line", scene_renaming_line),
     ("names-changed", scene_names_changed),

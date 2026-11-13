@@ -197,7 +197,11 @@ impl Meeting {
     /// The texts [`Meeting::find`] searches, in the order it reports them: your notes, the
     /// finished notes, then each line of the transcript.
     pub fn index(&self) -> Index {
-        Index::new([self.notes.as_str(), self.markdown.as_str()].into_iter().chain(self.transcript.iter().map(|t| t.text.as_str())))
+        Index::new(
+            [self.notes.as_str(), self.markdown.as_str()]
+                .into_iter()
+                .chain(self.transcript.iter().map(|t| t.text.as_str())),
+        )
     }
 
     /// Changes whenever the texts [`Meeting::index`] reads are replaced.
@@ -380,6 +384,8 @@ pub struct App {
     /// Each searched meeting's texts, lowercased, and what they were made from.
     pub indexes: std::collections::HashMap<String, (Stamp, Index)>,
     pub find: TextEdit,
+    /// The transcript line last scrolled to while the recording played.
+    pub followed: Option<usize>,
     /// The notepad of the meeting being recorded, and the text last saved from it.
     pub pad: TextEdit,
     pub pad_saved: String,
@@ -428,6 +434,7 @@ impl Default for App {
             typed: None,
             indexes: Default::default(),
             find: TextEdit::new(""),
+            followed: None,
             pad: TextEdit::new(""),
             pad_saved: String::new(),
             title: TextEdit::new(""),
