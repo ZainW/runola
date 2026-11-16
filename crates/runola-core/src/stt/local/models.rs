@@ -247,7 +247,10 @@ fn download(
     match outcome {
         Ok(received) => {
             std::fs::rename(&part, path).with_context(|| format!("moving the model into {}", path.display()))?;
-            crate::fsx::sync_dir(path.parent().unwrap_or(Path::new(".")));
+            // In place, but not known to survive a power cut: no stamp is written, so the next
+            // use checks the file in full.
+            crate::fsx::sync_dir(path.parent().unwrap_or(Path::new(".")))
+                .with_context(|| format!("{} was downloaded, but may not survive a power cut", path.display()))?;
             Ok(received)
         }
         Err(e) => {
@@ -314,6 +317,19 @@ mod tests {
                 .unwrap_err();
         assert!(format!("{error:#}").contains("isn't the file"), "{error:#}");
         assert!(!path.exists() && no_temporary_files(dir.path()));
+    }
+
+    #[test]
+    fn a_model_whose_folder_cant_be_flushed_is_an_error_not_a_stamped_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let body = vec![3; 1000];
+        let url = serve(body.clone(), body.len());
+        crate::fsx::tests::FAIL_DIR_SYNC.with(|fail| fail.set(Some(libc::EIO)));
+        let error = download(&url, &sha256(&body), 1000, &path, STALL, &mut |_, _| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("may not survive a power cut"), "{error:#}");
+        assert!(path.exists(), "the rename had happened, and the error says so");
+        assert!(!stamp_path(dir.path(), &RECOGNISER).exists(), "so it is checked in full next time");
     }
 
     fn no_temporary_files(dir: &Path) -> bool {
