@@ -1,0 +1,81 @@
+# Backend checks: the core library and the command line, on every pull request and push to
+# master, and before every release (release.yml calls this). The window crate isn't built here;
+# its own checks are separate.
+#
+#   linux     format, lints, the backend tests (PipeWire capture), the cpal capture path, and
+#             the local engine's own tests (transcribe.cpp is built from source; the tests that
+#             need real models and audio stay ignored)
+#   macos     the backend tests on Apple silicon, where capture is Core Audio through cpal
+#
+# Tests never reach a real library, key, keyring or service: they use temporary folders,
+# loopback stand-ins and RUNOLA_KEYRING=off, with private runtime and state folders per job.
+name: Backend checks
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUNOLA_KEYRING: "off"
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake clang libclang-dev pkg-config \
+            libpipewire-0.3-dev libopus-dev libasound2-dev
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: backend-linux
+      - name: Private runtime and state folders
+        run: |
+          mkdir -p "$RUNNER_TEMP/run" "$RUNNER_TEMP/state"
+          chmod 700 "$RUNNER_TEMP/run"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/run" >>"$GITHUB_ENV"
+          echo "XDG_STATE_HOME=$RUNNER_TEMP/state" >>"$GITHUB_ENV"
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lints
+        run: cargo clippy --locked -p runola-core -p runola-cli --no-default-features --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked -p runola-core -p runola-cli --no-default-features
+      - name: Tests, cpal capture path
+        run: cargo test --locked -p runola-core --no-default-features --features cpal-backend --lib capture
+      - name: Tests, local engine
+        run: cargo test --locked -p runola-core --lib stt::local
+      - name: Benchmarks build
+        run: cargo build --locked --release --no-default-features -p runola-core --example backend_bench --example after_only -p runola-cli --example mcp_limits
+
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: backend-macos
+      - name: Private state folder
+        run: |
+          mkdir -p "$RUNNER_TEMP/state"
+          echo "XDG_STATE_HOME=$RUNNER_TEMP/state" >>"$GITHUB_ENV"
+      - name: Tests
+        run: cargo test --locked -p runola-core -p runola-cli --no-default-features

@@ -479,3 +479,145 @@ fn real_opencode_writes_short_notes() {
     println!("{notes}");
     assert!(notes.contains("**"), "the person's own words are bold");
 }
+
+#[test]
+fn parts_done_before_a_failure_are_not_paid_for_again() {
+    let (_tmp, meeting) = long_meeting(120);
+    // The third part fails for good the first time round.
+    let failed_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail = failed_once.clone();
+    let (base, sent) = answering(move |sent| {
+        let user = user_prompt(sent);
+        if user.contains("<transcript_notes>") {
+            return Some(completion("## Done"));
+        }
+        if user.contains("Part 3 of") && !fail.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Some(json_reply(400, json!({"error": {"message": "bad request"}})));
+        }
+        Some(completion("- [00:00] a part"))
+    });
+    let writer = quick(Writer::new(base, "k", "m")).context(Some(2400));
+    assert!(writer.enhance(&meeting).is_err());
+    let first: Vec<Sent> = sent.try_iter().collect();
+    assert!(meeting.dir().join(crate::store::NOTES_PARTS).is_file(), "the two parts done are kept");
+
+    assert_eq!(writer.enhance(&meeting).unwrap(), "## Done\n");
+    let again: Vec<Sent> = sent.try_iter().collect();
+    let asked = |requests: &[Sent], part: &str| requests.iter().filter(|r| user_prompt(r).contains(part)).count();
+    assert_eq!((asked(&first, "Part 1 of"), asked(&again, "Part 1 of")), (1, 0), "part 1 isn't asked for twice");
+    assert_eq!(asked(&again, "Part 3 of"), 1, "the failed one is");
+
+    // Saved with the finished notes, they go.
+    let mut saved = meeting.clone();
+    saved.set_enhanced("## Done", "m").unwrap();
+    assert!(!saved.dir().join(crate::store::NOTES_PARTS).exists());
+}
+
+#[test]
+fn parts_kept_from_one_provider_are_not_taken_for_another_with_a_model_of_the_same_name() {
+    let (_tmp, meeting) = long_meeting(120);
+    let parts_then_fail = || {
+        answering(move |sent| {
+            let user = user_prompt(sent);
+            if user.contains("<transcript_notes>") {
+                return Some(completion("## Done"));
+            }
+            if user.contains("Part 3 of") {
+                return Some(json_reply(400, json!({"error": {"message": "bad request"}})));
+            }
+            Some(completion("- [00:00] a part"))
+        })
+    };
+    let (first, _) = parts_then_fail();
+    assert!(quick(Writer::new(first, "k", "m")).context(Some(2400)).enhance(&meeting).is_err());
+    assert!(meeting.dir().join(crate::store::NOTES_PARTS).is_file());
+
+    // Another endpoint, a model there with the same name.
+    let (second, sent) = parts_then_fail();
+    assert!(quick(Writer::new(second, "k", "m")).context(Some(2400)).enhance(&meeting).is_err());
+    let asked: Vec<Sent> = sent.try_iter().collect();
+    assert_eq!(asked.iter().filter(|r| user_prompt(r).contains("Part 1 of")).count(), 1, "asked afresh");
+}
+
+#[test]
+fn a_kept_answers_key_tells_its_fields_apart() {
+    // "ab" + "c" and "a" + "bc" are different requests.
+    let one = crate::fsx::digest("runola notes part v2", &[b"id", b"ab", b"c"]);
+    let two = crate::fsx::digest("runola notes part v2", &[b"id", b"a", b"bc"]);
+    assert_ne!(one, two);
+    assert_ne!(one, crate::fsx::digest("runola stt part v2", &[b"id", b"ab", b"c"]));
+}
+
+#[test]
+fn parts_shrink_when_the_model_counts_more_tokens_than_estimated() {
+    let (_tmp, meeting) = long_meeting(120);
+    // The model reads less than it says: anything over 3000 characters is too long.
+    let (base, sent) = answering(move |sent| {
+        let user = user_prompt(sent);
+        Some(if user.len() > 3000 {
+            json_reply(400, json!({"error": {"message": "This model's maximum context length was exceeded"}}))
+        } else if user.contains("<transcript_notes>") {
+            completion("## Done")
+        } else {
+            completion("- [00:00] a part")
+        })
+    });
+    let writer = quick(Writer::new(base, "k", "m")).context(Some(2400));
+    assert_eq!(writer.enhance(&meeting).unwrap(), "## Done\n");
+    let requests: Vec<Sent> = sent.try_iter().collect();
+    assert!(requests.iter().any(|r| user_prompt(r).len() > 3000), "the first parts were too long");
+    let parts: Vec<&Sent> = requests.iter().filter(|r| user_prompt(r).contains("<transcript_part>")).collect();
+    let last_round = parts.iter().rev().take_while(|r| user_prompt(r).len() <= 3000).count();
+    assert!(last_round >= 3, "then smaller ones got through: {last_round}");
+}
+
+#[test]
+fn notes_too_long_to_leave_room_for_any_transcript_say_so() {
+    let notes = "- my own long notes about everything\n".repeat(400);
+    let (_tmp, meeting) =
+        meeting_with(&notes, (0..50).map(|i| segment("s1", i * 10_000, "Something was said here.")).collect());
+    let (base, sent) = provider(vec![]);
+    let error = quick(Writer::new(base, "k", "m")).context(Some(4000)).enhance(&meeting).unwrap_err();
+    assert!(format!("{error:#}").contains("Shorten your notes"), "{error:#}");
+    assert!(sent.try_iter().next().is_none(), "nothing was sent that couldn't fit");
+}
+
+#[test]
+fn an_endless_stream_line_is_cut_off_without_holding_it() {
+    let (_tmp, meeting) = meeting_with("", vec![segment("s1", 0, "Hi.")]);
+    let body = format!("data: {}\n\ndata: [DONE]\n\n", "x".repeat(MAX_STREAM_LINE + 100));
+    let (base, _) = provider(vec![Reply { status: 200, body, stream: true, retry_after: None, stall: false }]);
+    let error = quick(Writer::new(base, "k", "m")).enhance(&meeting).unwrap_err();
+    assert!(format!("{error:#}").contains("ran past"), "{error:#}");
+}
+
+#[test]
+fn a_cancelled_write_up_stops_while_the_model_is_quiet() {
+    let (_tmp, meeting) = meeting_with("", vec![segment("s1", 0, "Hi.")]);
+    let chunk = json!({"choices": [{"index": 0, "delta": {"content": "Some"}, "finish_reason": null}]});
+    let body = format!("data: {chunk}\n\n");
+    let (base, _) = provider(vec![Reply { status: 200, body, stream: true, retry_after: None, stall: true }]);
+    let cancel = Cancel::default();
+    let writer = Writer {
+        idle: Idle { first: Duration::from_secs(30), between: Duration::from_secs(30) },
+        ..quick(Writer::new(base, "k", "m"))
+    }
+    .cancel(cancel.clone());
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        cancel.cancel();
+    });
+    let started = std::time::Instant::now();
+    let error = writer.enhance(&meeting).unwrap_err();
+    stop.join().unwrap();
+    assert!(error.is::<crate::jobs::Cancelled>(), "{error:#}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
+#[test]
+fn reading_stream_lines_stops_at_the_limit() {
+    let mut input = BufReader::with_capacity(4, std::io::Cursor::new(b"data: a\r\n\nlong line here\nz".to_vec()));
+    assert_eq!(read_line(&mut input, 8).unwrap(), Some("data: a".into()));
+    assert_eq!(read_line(&mut input, 8).unwrap(), Some(String::new()));
+    assert_eq!(read_line(&mut input, 8).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+}

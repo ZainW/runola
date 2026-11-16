@@ -67,21 +67,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dropping_the_guard_closes_the_helpers_input_and_waits_for_it() {
+        use std::io::Read;
+
+        let mut child = Command::new("sh")
+            .args(["-c", "cat >/dev/null; printf released"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut output = child.stdout.take().unwrap();
+        drop(Awake(child));
+        let mut text = String::new();
+        output.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "released", "the helper reached EOF and finished");
+        // SAFETY: waitpid with WNOHANG only checks this specific child; null discards status.
+        assert_eq!(unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD), "the helper was reaped");
+    }
+
+    #[test]
+    #[ignore = "needs a real logind session with permission to inhibit sleep; run scripts/real-test.sh"]
     fn the_lock_is_held_while_recording_and_let_go_after() {
         let held = || {
-            let out = Command::new("systemd-inhibit").arg("--list").output().ok()?;
-            Some(String::from_utf8_lossy(&out.stdout).contains("Recording a test"))
+            let out = Command::new("systemd-inhibit").arg("--list").output().expect("systemd-inhibit is installed");
+            assert!(out.status.success(), "listing inhibitors failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).contains("Recording a test")
         };
-        if held().is_none() {
-            return eprintln!("no systemd-inhibit here: skipping");
-        }
         let awake = Awake::hold("Recording a test").expect("systemd-inhibit starts");
         let started = std::time::Instant::now();
-        while held() != Some(true) && started.elapsed() < std::time::Duration::from_secs(5) {
+        while !held() && started.elapsed() < std::time::Duration::from_secs(5) {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert_eq!(held(), Some(true), "logind lists the lock");
+        assert!(held(), "logind lists the lock");
         drop(awake);
-        assert_eq!(held(), Some(false), "and lets it go");
+        assert!(!held(), "and lets it go");
     }
 }

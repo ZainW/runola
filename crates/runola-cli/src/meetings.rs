@@ -643,14 +643,10 @@ pub fn write_up(query: &str, again: bool, template: Option<&str>) -> Result<()> 
     in_service_or_here(
         query,
         |meeting| Request::WriteUp { meeting, again },
-        |config, meeting| {
-            if again {
-                // Claimed for the moment it is cleared, so no one else is writing it up.
-                let claim = meeting.claim()?;
-                meeting.forget_write_up()?;
-                drop(claim);
-            }
-            pipeline::write_up(config, meeting, &mut progress)
+        |config, meeting| match again {
+            // Held from clearing it to the end, so no one else starts on it in between.
+            true => pipeline::write_up_again(config, meeting, &mut progress, &runola_core::jobs::Cancel::never()),
+            false => pipeline::write_up(config, meeting, &mut progress),
         },
     )
 }

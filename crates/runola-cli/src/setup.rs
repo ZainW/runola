@@ -137,13 +137,12 @@ pub fn keys(command: KeysCommand) -> Result<()> {
             Ok(())
         }
         KeysCommand::Clear { which } => {
-            let mut config = Config::load_file()?;
-            match which {
-                Key::Soniox => config.stt.soniox.api_key.clear(),
-                Key::Notes => config.notes.api_key.clear(),
+            Config::clear_key(secret(which))?;
+            if keys::system().is_off() {
+                println!("Removed the {} from the settings file. The system keyring is disabled.", key_name(which));
+            } else {
+                println!("Forgot the saved {}.", key_name(which));
             }
-            config.save()?;
-            println!("Forgot the saved {}.", key_name(which));
             Ok(())
         }
         KeysCommand::Status => {
@@ -163,12 +162,14 @@ pub fn keys(command: KeysCommand) -> Result<()> {
 }
 
 fn save_key(which: Key, key: &str) -> Result<()> {
-    let mut config = Config::load_file()?;
-    match which {
-        Key::Soniox => config.stt.soniox.api_key = key.trim().to_string(),
-        Key::Notes => config.notes.api_key = key.trim().to_string(),
-    }
-    config.save()
+    Config::update(|config| {
+        match which {
+            Key::Soniox => config.stt.soniox.api_key = key.trim().to_string(),
+            Key::Notes => config.notes.api_key = key.trim().to_string(),
+        }
+        Ok(())
+    })
+    .map(drop)
 }
 
 // MARK: Checks
@@ -504,23 +505,23 @@ fn local_models_present() -> Option<bool> {
 
 pub fn setup(args: SetupArgs) -> Result<()> {
     let interactive = term::interactive() && !args.yes;
+    // What is shown and asked comes from the settings as read now. Each answer is saved on its
+    // own, into the settings as they are on disk then, so a change made elsewhere meanwhile (in
+    // the window, or by an assistant) isn't overwritten with what was read here.
     let mut config = Config::load_file().context("reading the settings")?;
     if !interactive {
-        if let Some(library) = args.library {
-            config.library = Some(library);
-        }
-        if let Some(engine) = args.engine {
-            config.stt.engine = match engine {
-                Engine::Local => SttEngine::Local,
-                Engine::Soniox => SttEngine::Soniox,
-            };
-        }
+        let engine = args.engine.map(|engine| match engine {
+            Engine::Local => SttEngine::Local,
+            Engine::Soniox => SttEngine::Soniox,
+        });
+        let mut notes = None;
         if let Some(via) = args.notes {
             let model = args.notes_model.clone();
+            let mut chosen = NotesChoice::of(&config);
             match via {
                 NotesVia::Opencode => {
-                    config.notes.provider = Some(NotesProvider::Opencode);
-                    config.notes.opencode_model = model.unwrap_or_default();
+                    chosen.provider = Some(NotesProvider::Opencode);
+                    chosen.opencode_model = model.unwrap_or_default();
                 }
                 via => {
                     let preset = match via {
@@ -529,27 +530,47 @@ pub fn setup(args: SetupArgs) -> Result<()> {
                         NotesVia::Zen => Preset::Zen,
                         _ => Preset::Go,
                     };
-                    config.notes.provider = Some(NotesProvider::Endpoint);
-                    config.notes.base_url = preset.base_url().to_string();
+                    chosen.provider = Some(NotesProvider::Endpoint);
+                    chosen.base_url = preset.base_url().to_string();
                     if let Some(model) = model {
-                        config.notes.model = model;
+                        chosen.model = model;
                     } else if let Some(first) = local::probe(preset).and_then(|s| s.models.into_iter().next()) {
-                        config.notes.model = first.id;
+                        chosen.model = first.id;
                     }
                 }
             }
+            notes = Some(chosen);
         } else if let Some(model) = args.notes_model {
+            let mut chosen = NotesChoice::of(&config);
             match config.notes_provider() {
-                NotesProvider::Opencode => config.notes.opencode_model = model,
-                NotesProvider::Endpoint => config.notes.model = model,
+                NotesProvider::Opencode => chosen.opencode_model = model,
+                NotesProvider::Endpoint => chosen.model = model,
             }
+            notes = Some(chosen);
         }
-        if let Some(template) = args.template {
-            config.notes.template = templates::find(&template, templates::dir().as_deref())
-                .with_context(|| format!("there is no notes template \"{template}\""))?
-                .id;
-        }
-        config.save()?;
+        let template = match args.template {
+            Some(template) => Some(
+                templates::find(&template, templates::dir().as_deref())
+                    .with_context(|| format!("there is no notes template \"{template}\""))?
+                    .id,
+            ),
+            None => None,
+        };
+        Config::update(|config| {
+            if let Some(library) = &args.library {
+                config.library = Some(library.clone());
+            }
+            if let Some(engine) = engine {
+                config.stt.engine = engine;
+            }
+            if let Some(notes) = &notes {
+                notes.apply(config);
+            }
+            if let Some(template) = &template {
+                config.notes.template = template.clone();
+            }
+            Ok(())
+        })?;
         println!("Saved {}.", tilde(&Config::path()?));
         return doctor();
     }
@@ -563,10 +584,12 @@ pub fn setup(args: SetupArgs) -> Result<()> {
         .library
         .map(Ok)
         .unwrap_or_else(|| term::ask("   Folder", &tilde(&current)).map(|answer| expand(&answer)))?;
-    if chosen != current {
-        config.library = Some(chosen);
-    }
-    config.save()?;
+    config = Config::update(|config| {
+        if chosen != current {
+            config.library = Some(chosen);
+        }
+        Ok(())
+    })?;
 
     println!("\n2  Your microphone");
     let microphones = runola_core::capture::microphones().unwrap_or_default();
@@ -580,8 +603,11 @@ pub fn setup(args: SetupArgs) -> Result<()> {
         .and_then(|id| options.iter().position(|(_, known)| known == id))
         .unwrap_or(0);
     let picked = term::choose("   Which one is yours?", &shown, current)?;
-    config.capture.microphone = (picked > 0).then(|| options[picked].1.clone());
-    config.save()?;
+    let microphone = (picked > 0).then(|| options[picked].1.clone());
+    config = Config::update(|config| {
+        config.capture.microphone = microphone;
+        Ok(())
+    })?;
     if term::confirm("   Record a few seconds to check it? Nothing is kept.", true)? {
         listen(config.capture.microphone.as_deref());
     }
@@ -593,12 +619,15 @@ pub fn setup(args: SetupArgs) -> Result<()> {
     ];
     let current = usize::from(config.stt.engine == SttEngine::Soniox);
     let default = args.engine.map(|e| matches!(e, Engine::Soniox) as usize).unwrap_or(current);
-    config.stt.engine = if term::choose("   How should meetings be transcribed?", &engines, default)? == 0 {
+    let engine = if term::choose("   How should meetings be transcribed?", &engines, default)? == 0 {
         SttEngine::Local
     } else {
         SttEngine::Soniox
     };
-    config.save()?;
+    config = Config::update(|config| {
+        config.stt.engine = engine;
+        Ok(())
+    })?;
     if config.stt.engine == SttEngine::Soniox {
         ask_key(Key::Soniox, &mut config)?;
     }
@@ -608,7 +637,6 @@ pub fn setup(args: SetupArgs) -> Result<()> {
     eprintln!("   Looking for OpenCode, LM Studio and Ollama…");
     let found = notes::discover();
     choose_notes(&mut config, &found, args.notes)?;
-    config.save()?;
     let all = templates::all(templates::dir().as_deref());
     let shown: Vec<(&str, &str)> = all.iter().map(|t| (t.name.as_str(), if t.custom { "yours" } else { "" })).collect();
     let current = all.iter().position(|t| t.id == config.notes.template).unwrap_or(0);
@@ -621,8 +649,11 @@ pub fn setup(args: SetupArgs) -> Result<()> {
         .unwrap_or(current);
     let picked =
         term::choose("   What kind of meetings are they, mostly? (Each meeting can choose its own.)", &shown, default)?;
-    config.notes.template = all[picked].id.clone();
-    config.save()?;
+    let template = all[picked].id.clone();
+    Config::update(|config| {
+        config.notes.template = template;
+        Ok(())
+    })?;
     if let Some(dir) = templates::dir() {
         println!("   Add your own kinds as Markdown files in {}.", tilde(&dir));
     }
@@ -672,8 +703,54 @@ pub fn setup(args: SetupArgs) -> Result<()> {
     Ok(())
 }
 
-/// Asks who writes the notes, and with which model.
+/// Who writes the notes, and with which model: the settings `runola setup` changes together,
+/// and only these, keys and template aside.
+#[derive(Debug, Clone, PartialEq)]
+struct NotesChoice {
+    provider: Option<NotesProvider>,
+    base_url: String,
+    model: String,
+    opencode_model: String,
+}
+
+impl NotesChoice {
+    fn of(config: &Config) -> NotesChoice {
+        NotesChoice {
+            provider: config.notes.provider,
+            base_url: config.notes.base_url.clone(),
+            model: config.notes.model.clone(),
+            opencode_model: config.notes.opencode_model.clone(),
+        }
+    }
+
+    fn apply(&self, config: &mut Config) {
+        config.notes.provider = self.provider;
+        config.notes.base_url.clone_from(&self.base_url);
+        config.notes.model.clone_from(&self.model);
+        config.notes.opencode_model.clone_from(&self.opencode_model);
+    }
+
+    /// Saves this choice into the settings as they are now, and gives them back.
+    fn save(&self) -> Result<Config> {
+        Config::update(|config| {
+            self.apply(config);
+            Ok(())
+        })
+    }
+}
+
+/// Asks who writes the notes, and with which model, and saves that.
 fn choose_notes(config: &mut Config, found: &Found, wanted: Option<NotesVia>) -> Result<()> {
+    ask_notes(config, found, wanted)?;
+    *config = NotesChoice::of(config).save()?;
+    if config.notes.provider == Some(NotesProvider::Endpoint) && !local::is_loopback(&config.notes.base_url) {
+        ask_key(Key::Notes, config)?;
+    }
+    Ok(())
+}
+
+/// Asks who writes the notes, and with which model, into `config` alone.
+fn ask_notes(config: &mut Config, found: &Found, wanted: Option<NotesVia>) -> Result<()> {
     let running = |preset: Preset| match found.server(preset) {
         Some(server) => format!("running here with {} models; nothing leaves this computer", server.models.len()),
         None => format!("not running now (it would be at {})", host(preset.base_url())),
@@ -756,10 +833,6 @@ fn choose_notes(config: &mut Config, found: &Found, wanted: Option<NotesVia>) ->
             };
             config.notes.model = term::ask("   Model", &current)?;
         }
-    }
-    if !local::is_loopback(&config.notes.base_url) {
-        config.save()?;
-        ask_key(Key::Notes, config)?;
     }
     Ok(())
 }
@@ -873,4 +946,30 @@ pub fn autostart(state: Option<OnOff>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_notes_choice_changes_only_who_writes_them() {
+        let mut chosen = Config::default();
+        chosen.notes.provider = Some(NotesProvider::Endpoint);
+        chosen.notes.base_url = Preset::Ollama.base_url().into();
+        chosen.notes.model = "qwen3".into();
+        let choice = NotesChoice::of(&chosen);
+        // The settings on disk changed elsewhere since setup read them.
+        let mut now = Config::default();
+        now.notes.template = "standup".into();
+        now.notes.api_key = "saved meanwhile".into();
+        now.stt.engine = SttEngine::Local;
+        now.assistants.enabled = true;
+        choice.apply(&mut now);
+        assert_eq!(NotesChoice::of(&now), choice);
+        assert_eq!(now.notes.template, "standup");
+        assert_eq!(now.notes.api_key, "saved meanwhile");
+        assert_eq!(now.stt.engine, SttEngine::Local);
+        assert!(now.assistants.enabled);
+    }
 }

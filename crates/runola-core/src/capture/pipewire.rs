@@ -20,7 +20,7 @@ use pw::properties::properties;
 use pw::spa;
 use pw::stream::{StreamFlags, StreamListener, StreamRc, StreamState};
 
-use super::{Backend, Event, Microphone, Track};
+use super::{Backend, Events, Microphone, Track};
 use crate::audio::SAMPLE_RATE;
 
 /// How long PipeWire has to list its devices.
@@ -46,7 +46,7 @@ impl Backend for PipeWire {
     }
 }
 
-pub(super) fn start(events: Sender<Event>, microphone: Option<&str>) -> Result<Box<dyn Backend>> {
+pub(super) fn start(events: Events, microphone: Option<&str>) -> Result<Box<dyn Backend>> {
     let microphone = microphone.map(str::to_owned);
     let (quit, quit_rx) = pw::channel::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
@@ -71,7 +71,7 @@ pub(super) fn start(events: Sender<Event>, microphone: Option<&str>) -> Result<B
 }
 
 fn run(
-    events: Sender<Event>,
+    events: Events,
     microphone: Option<String>,
     quit: pw::channel::Receiver<()>,
     ready: &Sender<Result<()>>,
@@ -89,8 +89,7 @@ fn run(
     let target = match microphone {
         // A microphone that has been unplugged would leave its stream waiting for ever.
         Some(wanted) if !connection.has_source(&wanted) => {
-            let _ = events
-                .send(Event::Problem("The chosen microphone isn't connected, so the default one is being used".into()));
+            events.problem("The chosen microphone isn't connected, so the default one is being used".into());
             None
         }
         chosen => chosen,
@@ -121,7 +120,7 @@ fn run(
 
 /// What the capture thread keeps between checks on its streams.
 struct Session {
-    events: Sender<Event>,
+    events: Events,
     context: pw::context::ContextRc,
     /// The microphone asked for, until it goes away.
     target: RefCell<Option<String>>,
@@ -156,8 +155,7 @@ impl Session {
     }
 
     fn say(&self, problem: String) {
-        // The receiver only goes away once recording has stopped.
-        let _ = self.events.send(Event::Problem(problem));
+        self.events.problem(problem);
     }
 
     /// Reconnects to PipeWire if it went away, and opens again any stream that broke.
@@ -341,7 +339,7 @@ fn open(
     core: &pw::core::CoreRc,
     track: Track,
     target: Option<&str>,
-    events: Sender<Event>,
+    events: Events,
     health: Rc<Health>,
 ) -> Result<Opened> {
     let name = match track {
@@ -371,14 +369,14 @@ fn open(
         .state_changed(move |_, _, _, new| match new {
             StreamState::Error(reason) => {
                 let problem = format!("{what} is not being recorded: {reason}");
-                let _ = on_state.send(Event::Problem(problem.clone()));
+                on_state.problem(problem.clone());
                 *health.said.borrow_mut() = Some(problem);
                 health.broken.set(true);
             }
             StreamState::Unconnected => health.broken.set(true),
             StreamState::Streaming => {
                 if let Some(problem) = health.said.borrow_mut().take() {
-                    let _ = on_state.send(Event::Fixed(problem));
+                    on_state.fixed(problem);
                 }
                 health.retry.set((Instant::now(), WATCH_EVERY));
             }
@@ -390,10 +388,10 @@ fn open(
             let (offset, size) = (data.chunk().offset() as usize, data.chunk().size() as usize);
             let Some(bytes) = data.data() else { return };
             let end = (offset + size).min(bytes.len());
-            let samples =
-                bytes[offset.min(end)..end].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-            // The receiver only goes away once recording has stopped.
-            let _ = events.send(Event::Audio { track, at: Instant::now(), samples });
+            // Into a buffer the encoder handed back, so steady recording allocates nothing here.
+            let mut samples = events.buffer(track);
+            samples.extend(bytes[offset.min(end)..end].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+            events.audio(track, Instant::now(), samples);
         })
         .register()
         .with_context(|| format!("listening to {name}"))?;

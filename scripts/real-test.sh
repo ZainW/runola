@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Runs the tests that need real audio: playback, then the app's end-to-end path (real PipeWire
+# Runs the tests that need a real desktop: sleep inhibition, playback, then the app's end-to-end path (real PipeWire
 # capture into a throwaway library, written up against local stand-ins for Soniox and the
 # notes model). Nothing is audible: the tone plays
 # into a temporary null sink, and that sink is what gets recorded.
 #   scripts/real-test.sh --release    # flags go to cargo; this tests the build that ships
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# Requires a logind session allowed to acquire idle/sleep inhibitors.
+cargo test "$@" -p runola-core -- --ignored --nocapture the_lock_is_held_while_recording_and_let_go_after
 
 work="$PWD/target/runola-real-test"
 rm -rf "$work"

@@ -18,6 +18,7 @@ use runola_core::api;
 use runola_core::assistants::{self as policy, Access, Policy};
 use runola_core::config::{Config, SttEngine};
 use runola_core::control::{Origin, Request};
+use runola_core::jobs::Cancel;
 use runola_core::store::{Library, Meeting};
 use serde_json::{Value, json};
 
@@ -70,6 +71,21 @@ fn protocol_stdout() -> Result<std::fs::File> {
 
 type Out = Arc<Mutex<dyn Write + Send>>;
 
+/// The name of the threads answering calls.
+const WORKER: &str = "runola-mcp-call";
+
+/// The longest message an assistant may send. Real ones are a few kilobytes; anything near this
+/// is a mistake, and is refused without being held whole in memory.
+const MAX_MESSAGE: usize = 4 << 20;
+/// Calls answered at once. More wait their turn, in order.
+const WORKERS: usize = 8;
+/// Calls waiting for a worker. Past this, a call is answered at once with [`BUSY`] instead of
+/// queued, so reading never stops: a cancellation, a ping or the end of the session is still
+/// seen while every worker is busy, and nothing piles up without bound.
+const WAITING: usize = 64;
+/// The JSON-RPC error a call gets when [`WORKERS`] are busy and [`WAITING`] calls wait.
+const BUSY: i64 = -32000;
+
 struct Server {
     out: Out,
     env: Arc<Env>,
@@ -78,7 +94,16 @@ struct Server {
     client: Mutex<String>,
     /// The tools last listed, to tell the assistant when settings change them.
     listed: Mutex<Option<Vec<String>>>,
-    cancelled: Mutex<BTreeSet<String>>,
+    /// Calls waiting for a worker or being answered, by id, each with a way to stop it.
+    /// Cancelling one that isn't here (finished, or never sent) records nothing.
+    in_flight: Mutex<std::collections::HashMap<String, Cancel>>,
+}
+
+/// A call handed to a worker.
+struct Call {
+    method: String,
+    params: Value,
+    id: Value,
 }
 
 pub fn serve_on(input: impl BufRead, out: Out, narrow: Option<BTreeSet<Access>>, env: Arc<Env>) -> Result<()> {
@@ -88,57 +113,151 @@ pub fn serve_on(input: impl BufRead, out: Out, narrow: Option<BTreeSet<Access>>,
         narrow,
         client: Mutex::new("an assistant".into()),
         listed: Mutex::new(None),
-        cancelled: Mutex::new(BTreeSet::new()),
+        in_flight: Mutex::new(std::collections::HashMap::new()),
     });
-    let mut workers = Vec::new();
-    for line in input.lines() {
-        let line = line.context("reading from the assistant")?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let message: Value = match serde_json::from_str(&line) {
-            Ok(message) => message,
-            Err(e) => {
-                server.send(&json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("not JSON: {e}")}}));
-                continue;
-            }
-        };
-        // Only a request can be answered with the tools as they now are.
-        if message.get("id").is_some() && message.get("method").is_some() {
-            server.tell_if_tools_changed();
-        }
-        let method = message["method"].as_str().unwrap_or_default().to_string();
-        let id = message.get("id").cloned();
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        match (id, method.as_str()) {
-            // A notification: nothing goes back.
-            (None, "notifications/cancelled") => {
-                if let Some(id) = params.get("requestId") {
-                    server.cancelled.lock().unwrap().insert(id.to_string());
-                }
-            }
-            (None, _) => {}
-            // A reply to something this server asked, which it never does.
-            (Some(_), "") => {}
-            (Some(id), "tools/call" | "resources/read") => {
-                let server = server.clone();
-                workers.push(std::thread::spawn(move || {
+    let (queue, calls) = std::sync::mpsc::sync_channel::<Call>(WAITING);
+    let calls = Arc::new(Mutex::new(calls));
+    let workers: Vec<_> = (0..WORKERS)
+        .map(|_| {
+            let (server, calls) = (server.clone(), calls.clone());
+            std::thread::Builder::new().name(WORKER.into()).spawn(move || {
+                loop {
+                    // One worker at a time waits on the queue; the others wait for it.
+                    let next = calls.lock().unwrap().recv();
+                    let Ok(Call { method, params, id }) = next else { return };
+                    if server.is_cancelled(&id) {
+                        server.reply(&id, Ok(Value::Null));
+                        continue;
+                    }
                     let answer = server.guarded(&method, &params, &id);
                     server.reply(&id, answer);
-                }));
+                }
+            })
+        })
+        .collect::<std::io::Result<_>>()
+        .context("starting the workers that answer calls")?;
+    let mut input = input;
+    let outcome = (|| -> Result<()> {
+        while let Some(line) = read_message(&mut input, MAX_MESSAGE).context("reading from the assistant")? {
+            let Ok(line) = line else {
+                server.send(&json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("a message longer than {} MB was skipped", MAX_MESSAGE >> 20)}}));
+                continue;
+            };
+            if line.trim().is_empty() {
+                continue;
             }
-            (Some(id), _) => {
-                let answer = server.guarded(&method, &params, &id);
-                server.reply(&id, answer);
+            let message: Value = match serde_json::from_str(&line) {
+                Ok(message) => message,
+                Err(e) => {
+                    server.send(&json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("not JSON: {e}")}}));
+                    continue;
+                }
+            };
+            // Only a request can be answered with the tools as they now are.
+            if message.get("id").is_some() && message.get("method").is_some() {
+                server.tell_if_tools_changed();
+            }
+            let method = message["method"].as_str().unwrap_or_default().to_string();
+            let id = message.get("id").cloned();
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            match (id, method.as_str()) {
+                // A notification: nothing goes back.
+                (None, "notifications/cancelled") => {
+                    if let Some(id) = params.get("requestId")
+                        && let Some(cancel) = server.in_flight.lock().unwrap().get(&id.to_string())
+                    {
+                        cancel.cancel();
+                    }
+                }
+                (None, _) => {}
+                // A reply to something this server asked, which it never does.
+                (Some(_), "") => {}
+                // An id still in use by a call in flight: answered with an error, leaving that
+                // call, its cancellation and its answer alone.
+                (Some(id), _) if server.in_flight.lock().unwrap().contains_key(&id.to_string()) => {
+                    server.answer(&id, Err(Fault(-32600, "that id is already used by a call still in flight".into())));
+                }
+                (Some(id), "tools/call" | "resources/read") => {
+                    server.in_flight.lock().unwrap().insert(id.to_string(), Cancel::default());
+                    match queue.try_send(Call { method, params, id }) {
+                        Ok(()) => {}
+                        Err(std::sync::mpsc::TrySendError::Full(call)) => {
+                            server.in_flight.lock().unwrap().remove(&call.id.to_string());
+                            server.answer(
+                                &call.id,
+                                Err(Fault(
+                                    BUSY,
+                                    format!(
+                                        "Runola is busy with {} calls; try this one again when one has been answered",
+                                        WORKERS + WAITING
+                                    ),
+                                )),
+                            );
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                            bail!("the workers answering calls stopped")
+                        }
+                    }
+                }
+                (Some(id), _) => {
+                    let answer = server.guarded(&method, &params, &id);
+                    server.answer(&id, answer);
+                }
             }
         }
-        workers.retain(|worker| !worker.is_finished());
-    }
+        Ok(())
+    })();
     // The assistant has gone. Let calls in flight finish, so a write-up isn't cut off halfway.
+    drop(queue);
     for worker in workers {
         let _ = worker.join();
     }
-    Ok(())
+    outcome
+}
+
+/// One line from the assistant, without its line end; `None` at the end. A line longer than
+/// `limit` is read past and discarded, never held, and comes back as `Err(())`.
+fn read_message(input: &mut impl BufRead, limit: usize) -> std::io::Result<Option<Result<String, ()>>> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = match input.fill_buf() {
+            Ok(available) => available,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if line.is_empty() && !too_long {
+                return Ok(None);
+            }
+            break;
+        }
+        let (take, done) = match available.iter().position(|b| *b == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (available.len(), false),
+        };
+        if !too_long {
+            if line.len() + take > limit + 1 {
+                too_long = true;
+                line = Vec::new();
+            } else {
+                line.extend_from_slice(&available[..take]);
+            }
+        }
+        input.consume(take);
+        if done {
+            break;
+        }
+    }
+    if too_long {
+        return Ok(Some(Err(())));
+    }
+    while matches!(line.last(), Some(b'\n' | b'\r')) {
+        line.pop();
+    }
+    String::from_utf8(line)
+        .map(|line| Some(Ok(line)))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// A JSON-RPC error.
@@ -153,11 +272,27 @@ impl Server {
         let _ = out.flush();
     }
 
+    /// Whether the assistant cancelled this call.
+    fn is_cancelled(&self, id: &Value) -> bool {
+        self.in_flight.lock().unwrap().get(&id.to_string()).is_some_and(Cancel::is_cancelled)
+    }
+
+    /// The way to stop this call, while it is in flight.
+    fn cancel_of(&self, id: &Value) -> Cancel {
+        self.in_flight.lock().unwrap().get(&id.to_string()).cloned().unwrap_or_default()
+    }
+
+    /// Answers a call a worker took, and lets its id go. A cancelled call gets no answer.
     fn reply(&self, id: &Value, answer: Result<Value, Fault>) {
-        // A cancelled request gets no answer.
-        if self.cancelled.lock().unwrap().remove(&id.to_string()) {
+        let call = self.in_flight.lock().unwrap().remove(&id.to_string());
+        if call.is_some_and(|cancel| cancel.is_cancelled()) {
             return;
         }
+        self.answer(id, answer);
+    }
+
+    /// Sends an answer, touching nothing in flight.
+    fn answer(&self, id: &Value, answer: Result<Value, Fault>) {
         match answer {
             Ok(result) => self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result})),
             Err(Fault(code, message)) => {
@@ -276,7 +411,7 @@ impl Server {
                 &config,
                 &policy,
                 &mut touched,
-                &Progress { server: self, token: progress, id: id.to_string(), last: std::cell::Cell::new(0) },
+                &Progress { server: self, token: progress, cancel: self.cancel_of(id), last: std::cell::Cell::new(0) },
             ),
             Err(e) => Err(e),
         };
@@ -569,19 +704,28 @@ impl Server {
                         progress.wait_for_service(&folder)?;
                     }
                 } else {
+                    // Done here, so this server's: cancelling the call stops it where stopping is
+                    // clean, keeping what was done for the next try.
                     let mut on_step = |step: runola_core::pipeline::Step| progress.step(step);
-                    if again {
-                        let claim = m.claim()?;
-                        m.forget_write_up()?;
-                        drop(claim);
-                    }
-                    match name {
-                        "rewrite_notes" => runola_core::pipeline::write_notes(config, &mut m, &mut on_step)?,
-                        _ => runola_core::pipeline::write_up(config, &mut m, &mut on_step)?,
+                    let cancel = &progress.cancel;
+                    match (name, again) {
+                        ("rewrite_notes", _) => {
+                            runola_core::pipeline::write_notes_with(config, &mut m, &mut on_step, cancel)?
+                        }
+                        (_, true) => runola_core::pipeline::write_up_again(config, &mut m, &mut on_step, cancel)?,
+                        _ => runola_core::pipeline::write_up_with(config, &mut m, &mut on_step, cancel)?,
                     }
                 }
-                // Read again from its own folder: another meeting could share its id.
+                // That took a while: what the assistant may see is asked again before any of the
+                // meeting goes back. Read again from its own folder: another could share its id.
                 m.reload()?;
+                let (_, now) = self.policy()?;
+                if !(now.allows(Access::WriteUp) && now.allows(Access::Read) && now.shows(&m, &Zoned::now())) {
+                    return Ok(text(
+                        "Written up. Runola's settings changed meanwhile, so assistants can't see this meeting now."
+                            .into(),
+                    ));
+                }
                 Ok(text(format!("Written up.\n\n{}", read_meeting(&m)?)))
             }
             "recording_status" => Ok(structured(recording(self, config, policy))),
@@ -689,7 +833,7 @@ impl Server {
 struct Progress<'a> {
     server: &'a Server,
     token: Value,
-    id: String,
+    cancel: Cancel,
     /// The last progress reported, out of 100: progress only ever goes up.
     last: std::cell::Cell<u64>,
 }
@@ -720,15 +864,21 @@ impl Progress<'_> {
     }
 
     fn cancelled(&self) -> bool {
-        self.server.cancelled.lock().unwrap().contains(&self.id)
+        self.cancel.is_cancelled()
     }
 
-    /// Waits while the running Runola writes a meeting up.
+    /// Waits while the running Runola writes a meeting up. The write-up is Runola's: stopping
+    /// waiting, or assistants being turned off meanwhile, leaves it to carry on.
     fn wait_for_service(&self, folder: &str) -> Result<()> {
         let mut said = String::new();
         loop {
             if self.cancelled() {
                 bail!("stopped waiting; Runola carries on writing it up");
+            }
+            if !self.server.policy().is_ok_and(|(_, policy)| policy.allows(Access::WriteUp)) {
+                bail!(
+                    "Runola's settings changed while it was writing this up, so assistants can't follow it any more; Runola carries on writing it up"
+                );
             }
             let status = crate::service::status().context("Runola stopped while writing the meeting up")?;
             if let Some(problem) = status.problems.iter().find(|p| p.meeting == folder) {

@@ -373,3 +373,251 @@ fn what_an_assistant_sends_cannot_steer_the_terminal_later() {
     let log = std::fs::read_to_string(world.log()).unwrap();
     assert!(!log.contains("\\u001b") && !log.contains("\\u0007"), "{log}");
 }
+
+/// A notes provider that takes its time: `meanwhile` runs when the request arrives, and the
+/// answer follows a moment later.
+fn slow_notes(meanwhile: impl Fn() + Send + 'static) -> String {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", server.server_addr());
+    std::thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            let _ = request.as_reader().read_to_end(&mut Vec::new());
+            meanwhile();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let reply = json!({"choices": [{"message": {"content": "## Rewritten\n- **ship friday**, new"}}]});
+            let _ = request.respond(tiny_http::Response::from_string(reply.to_string()));
+        }
+    });
+    base
+}
+
+fn writing_world(meanwhile: impl Fn(&World) + Send + 'static) -> World {
+    let world = World::new(true, &[Access::Read, Access::WriteUp]);
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let config = world.config.clone();
+    let probe = World { tmp: tempfile::tempdir().unwrap(), config: config.clone() };
+    let base = slow_notes(move || meanwhile(&probe));
+    let mut settings = world.config.lock().unwrap();
+    settings.notes.provider = Some(runola_core::config::NotesProvider::Endpoint);
+    settings.notes.base_url = base;
+    settings.notes.api_key = "k".into();
+    settings.library = Some(root);
+    drop(settings);
+    world
+}
+
+#[test]
+fn a_meeting_kept_from_assistants_while_it_is_written_up_is_not_shown_after() {
+    let world = writing_world(|w| {
+        let root = w.config.lock().unwrap().library.clone().unwrap();
+        Library::open(root)
+            .unwrap()
+            .find("2026-11-10 09.00 Weekly sync")
+            .unwrap()
+            .set_keep_from_assistants(true)
+            .unwrap();
+    });
+    let reply = world.call(None, "rewrite_notes", json!({"meeting": "2026-11-10 09.00 Weekly sync"}));
+    let said = text_of(&reply);
+    assert!(!failed(&reply), "{reply}");
+    assert!(said.contains("can't see this meeting now"), "{said}");
+    assert!(!said.contains("ship friday") && !said.contains("Priya") && !said.contains("Rewritten"), "{said}");
+    // The work itself wasn't thrown away: the notes were written.
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let notes = Library::open(root).unwrap().find("2026-11-10 09.00 Weekly sync").unwrap().enhanced().unwrap().unwrap();
+    assert!(notes.contains("Rewritten"), "{notes}");
+}
+
+#[test]
+fn assistants_turned_off_while_a_meeting_is_written_up_get_none_of_it_back() {
+    let world = writing_world(|w| w.config.lock().unwrap().assistants.enabled = false);
+    let reply = world.call(None, "rewrite_notes", json!({"meeting": "2026-11-10 09.00 Weekly sync"}));
+    let said = text_of(&reply);
+    assert!(said.contains("can't see this meeting now"), "{said}");
+    assert!(!said.contains("ship friday") && !said.contains("Rewritten"), "{said}");
+}
+
+#[test]
+fn an_overlong_message_is_skipped_and_the_next_one_answered() {
+    let world = World::new(true, &[Access::Read]);
+    let huge = format!(
+        "{{\"jsonrpc\": \"2.0\", \"id\": 9, \"method\": \"ping\", \"pad\": \"{}\"}}",
+        "x".repeat(MAX_MESSAGE + 10)
+    );
+    let input = format!("{}\n{huge}\n{}\n", init(), json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}));
+    let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let config = world.config.clone();
+    let env = Env {
+        config: Box::new(move || Ok(config.lock().unwrap().clone())),
+        log: Some(world.log()),
+        use_service: false,
+    };
+    serve_on(std::io::Cursor::new(input), out.clone(), None, Arc::new(env)).unwrap();
+    let replies: Vec<Value> = String::from_utf8(out.lock().unwrap().clone())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(replies.iter().any(|r| r["error"]["code"] == -32700 && r["id"].is_null()), "{replies:?}");
+    assert!(replies.iter().all(|r| r["id"] != 9), "the overlong one is never answered as if read");
+    assert!(replies.iter().any(|r| r["id"] == 2 && r["result"].is_object()), "the next one is");
+}
+
+#[test]
+fn a_cancellation_for_a_call_not_in_flight_is_not_kept() {
+    let world = World::new(true, &[Access::Read]);
+    let cancel = |id: u64| json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}});
+    // Cancelled before it was ever sent; the call that later uses the id is answered.
+    let replies = world.talk(None, &[init(), cancel(2), cancel(77), call(2, "list_meetings", json!({}))]);
+    assert!(replies.iter().any(|r| r["id"] == 2 && !failed(r)), "{replies:?}");
+}
+
+#[test]
+fn many_calls_at_once_are_all_answered_by_a_few_workers() {
+    let world = World::new(true, &[Access::Read]);
+    let mut messages = vec![init()];
+    messages.extend((1..=200).map(|id| call(id, "search_meetings", json!({"query": "pricing"}))));
+    let replies = world.talk(None, &messages);
+    let mut busy = 0;
+    for id in 1..=200 {
+        let reply = replies.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("call {id} was answered"));
+        if reply["error"]["code"] == BUSY {
+            busy += 1;
+        } else {
+            assert!(!failed(reply), "{reply}");
+        }
+    }
+    assert!(busy <= 200 - WORKERS - WAITING, "only what didn't fit is turned away: {busy}");
+}
+
+/// The far end of a pipe the test writes messages into as it goes.
+struct Assistant(std::io::PipeWriter);
+
+impl Assistant {
+    fn send(&mut self, message: &Value) {
+        writeln!(self.0, "{message}").unwrap();
+        self.0.flush().unwrap();
+    }
+}
+
+/// What the server has written so far, a line at a time.
+#[derive(Clone, Default)]
+struct Seen(Arc<Mutex<Vec<u8>>>);
+
+impl Seen {
+    fn replies(&self) -> Vec<Value> {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn wait_for(&self, what: &str, found: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let replies = self.replies();
+            if found(&replies) {
+                return replies;
+            }
+            assert!(std::time::Instant::now() < until, "{what} didn't come back in time: {replies:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+impl Write for Seen {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn with_every_worker_busy_and_the_queue_full_control_messages_still_get_through() {
+    let world = World::new(true, &[Access::Read]);
+    // Calls hold their worker until let go: the settings, read by each call, wait on a gate.
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (config, held, in_workers) = (world.config.clone(), gate.clone(), Arc::new(Mutex::new(0usize)));
+    let busy_workers = in_workers.clone();
+    let env = Env {
+        config: Box::new(move || {
+            if std::thread::current().name() == Some(WORKER) {
+                *busy_workers.lock().unwrap() += 1;
+                let (open, opened) = &*held;
+                let _open = opened.wait_while(open.lock().unwrap(), |open| !*open).unwrap();
+            }
+            Ok(config.lock().unwrap().clone())
+        }),
+        log: Some(world.log()),
+        use_service: false,
+    };
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut assistant = Assistant(writer);
+    let seen = Seen::default();
+    let out: Out = Arc::new(Mutex::new(seen.clone()));
+    let server = std::thread::spawn(move || serve_on(std::io::BufReader::new(reader), out, None, Arc::new(env)));
+    assistant.send(&init());
+    let list = |id: u64| call(id, "list_meetings", json!({}));
+    let taken = 10..10 + (WORKERS + WAITING) as u64;
+    for id in taken.clone() {
+        assistant.send(&list(id));
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while *in_workers.lock().unwrap() < WORKERS {
+        assert!(std::time::Instant::now() < until, "the workers took their calls");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Past what can wait: turned away at once, not read later.
+    for id in 1001..=1010 {
+        assistant.send(&list(id));
+    }
+    seen.wait_for("the busy answers", |r| {
+        (1001..=1010).all(|id| r.iter().any(|r| r["id"] == id && r["error"]["code"] == BUSY))
+    });
+    // A call already in flight keeps its id: one reusing it is refused, and the first isn't
+    // cancelled or answered by it.
+    assistant.send(&list(13));
+    seen.wait_for("the refused duplicate", |r| r.iter().any(|r| r["id"] == 13 && r["error"]["code"] == -32600));
+    // A cancellation of a queued call and a ping are handled while all of that is going on.
+    assistant.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 40}}));
+    assistant.send(&json!({"jsonrpc": "2.0", "id": "p", "method": "ping"}));
+    let replies = seen.wait_for("the ping", |r| r.iter().any(|r| r["id"] == "p"));
+    assert!(
+        replies.iter().all(|r| !taken.contains(&r["id"].as_u64().unwrap_or(0)) || r["id"] == 13),
+        "nothing finished early: {replies:?}"
+    );
+    assert_eq!(*in_workers.lock().unwrap(), WORKERS, "no more threads took calls than there are workers");
+
+    // Let go, the session ends: every call that was taken is answered, once, but the cancelled one.
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    drop(assistant);
+    server.join().unwrap().unwrap();
+    let replies = seen.replies();
+    for id in taken {
+        let answers: Vec<_> = replies.iter().filter(|r| r["id"] == id && r.get("result").is_some()).collect();
+        if id == 40 {
+            assert!(answers.is_empty(), "the cancelled call isn't answered: {answers:?}");
+        } else {
+            assert_eq!(answers.len(), 1, "call {id}: {replies:?}");
+            assert!(!failed(answers[0]), "{}", answers[0]);
+        }
+    }
+}
+
+#[test]
+fn reading_a_line_stops_at_the_limit_and_carries_on_after_it() {
+    let mut input = std::io::BufReader::with_capacity(
+        7,
+        std::io::Cursor::new(b"short\nthis one is far too long\r\nok\nlast".to_vec()),
+    );
+    assert_eq!(read_message(&mut input, 10).unwrap(), Some(Ok("short".into())));
+    assert_eq!(read_message(&mut input, 10).unwrap(), Some(Err(())));
+    assert_eq!(read_message(&mut input, 10).unwrap(), Some(Ok("ok".into())));
+    assert_eq!(read_message(&mut input, 10).unwrap(), Some(Ok("last".into())));
+    assert_eq!(read_message(&mut input, 10).unwrap(), None);
+}

@@ -5,7 +5,8 @@ use anyhow::{Result, bail};
 
 use crate::capture;
 use crate::config::{Config, SttEngine};
-use crate::store::{Failure, Meeting, Status};
+use crate::jobs::{self, Cancel, Cancelled, Kind};
+use crate::store::{Claim, Failure, Meeting, Status};
 use crate::stt::{self, Partials, Tracks};
 
 /// What the pipeline is doing, for whoever is watching.
@@ -23,23 +24,65 @@ pub enum Step {
 /// A failure is saved with the meeting, so whoever opens it next knows why it has no notes
 /// and whether trying again by itself could help ([`should_resume`]).
 pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
-    let _claim = meeting.claim()?;
+    write_up_with(config, meeting, on_step, &Cancel::never())
+}
+
+/// [`write_up`], stopping cleanly where it can once `cancel` is set.
+pub fn write_up_with(
+    config: &Config,
+    meeting: &mut Meeting,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<()> {
+    let claim = meeting.claim()?;
+    write_up_claimed_saving_failure(config, meeting, &claim, on_step, cancel)
+}
+
+/// Throws away a meeting's transcript and notes and writes it up afresh, holding it the whole
+/// time, so nobody else can start on the cleared meeting in between.
+pub fn write_up_again(
+    config: &Config,
+    meeting: &mut Meeting,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<()> {
+    let claim = meeting.claim()?;
+    meeting.reload()?;
+    meeting.forget_write_up()?;
+    write_up_claimed_saving_failure(config, meeting, &claim, on_step, cancel)
+}
+
+fn write_up_claimed_saving_failure(
+    config: &Config,
+    meeting: &mut Meeting,
+    claim: &Claim,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<()> {
     // Read again now that it is ours: whoever had it may have moved it on.
     meeting.reload()?;
     if meeting.meta.failed.is_some() {
         meeting.modify(|meta| meta.failed = None)?;
     }
-    let outcome = write_up_claimed(config, meeting, on_step);
+    let outcome = meeting.reconcile(claim).and_then(|_| write_up_claimed(config, meeting, on_step, cancel));
     if let Err(e) = &outcome {
-        let failure = Failure { reason: format!("{e:#}"), lasting: lasting(e) };
-        if let Err(saving) = meeting.modify(|meta| meta.failed = Some(failure)) {
-            log::warn!("couldn't save why \"{}\" wasn't written up: {saving:#}", meeting.meta.title);
+        // Asked to stop is not a failure to remember: it is picked up again as it was.
+        if !e.is::<Cancelled>() {
+            let failure = Failure { reason: format!("{e:#}"), lasting: lasting(e) };
+            if let Err(saving) = meeting.modify(|meta| meta.failed = Some(failure)) {
+                log::warn!("couldn't save why \"{}\" wasn't written up: {saving:#}", meeting.meta.title);
+            }
         }
     }
     outcome
 }
 
-fn write_up_claimed(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
+fn write_up_claimed(
+    config: &Config,
+    meeting: &mut Meeting,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<()> {
     if meeting.meta.status == Status::Recording {
         // The recording was cut short. Measure what made it to disk and carry on.
         let recording = capture::recover(meeting.dir())?;
@@ -52,11 +95,11 @@ fn write_up_claimed(config: &Config, meeting: &mut Meeting, on_step: &mut dyn Fn
         })?;
     }
     if meeting.transcript()?.is_none() {
-        let transcript = transcribe(config, meeting, on_step)?;
+        let transcript = transcribe_with(config, meeting, on_step, cancel)?;
         meeting.set_transcript(&transcript)?;
     }
     if meeting.enhanced()?.is_none() {
-        notes(config, meeting, on_step)?;
+        notes(config, meeting, on_step, cancel)?;
     }
     Ok(())
 }
@@ -65,7 +108,8 @@ fn write_up_claimed(config: &Config, meeting: &mut Meeting, on_step: &mut dyn Fn
 /// refused key, audio Soniox can't read. Not being able to reach a service passes by itself.
 pub fn lasting(error: &anyhow::Error) -> bool {
     let unreachable = error.downcast_ref::<stt::soniox::Unreachable>().is_some()
-        || error.downcast_ref::<crate::notes::Unavailable>().is_some();
+        || error.downcast_ref::<crate::notes::Unavailable>().is_some()
+        || error.downcast_ref::<Cancelled>().is_some();
     let offline = matches!(
         error.downcast_ref::<ureq::Error>(),
         Some(ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed)
@@ -90,35 +134,64 @@ pub fn should_resume(meeting: &Meeting) -> bool {
 }
 
 /// Writes the finished notes, from the transcript with its speakers as they are named now.
-/// Notes already there are replaced only once the new ones have arrived.
+/// Notes already there are replaced only once the new ones have arrived, and only if nobody
+/// changed them meanwhile.
 pub fn write_notes(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
-    let _claim = meeting.claim()?;
+    write_notes_with(config, meeting, on_step, &Cancel::never())
+}
+
+/// [`write_notes`], stopping cleanly where it can once `cancel` is set.
+pub fn write_notes_with(
+    config: &Config,
+    meeting: &mut Meeting,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<()> {
+    let claim = meeting.claim()?;
     meeting.reload()?;
-    notes(config, meeting, on_step)
+    meeting.reconcile(&claim)?;
+    notes(config, meeting, on_step, cancel)
 }
 
 /// Transcribes a meeting and saves the transcript, replacing any it had.
 pub fn transcribe_and_save(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
-    let _claim = meeting.claim()?;
+    let claim = meeting.claim()?;
     meeting.reload()?;
     if meeting.meta.status == Status::Recording {
         bail!("\"{}\" is still recording, or its recording was interrupted; write it up instead", meeting.meta.title);
     }
-    let transcript = transcribe(config, meeting, on_step)?;
+    meeting.reconcile(&claim)?;
+    let transcript = transcribe_with(config, meeting, on_step, &Cancel::never())?;
     meeting.set_transcript(&transcript)
 }
 
-fn notes(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step)) -> Result<()> {
+fn notes(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step), cancel: &Cancel) -> Result<()> {
+    // What the finished notes were before: if they change while these are written (edited by
+    // hand, say), the edit wins.
+    let before = meeting.enhanced_revision()?;
     on_step(Step::Writing);
-    let writer = config.notes_writer()?;
-    let notes = writer.enhance(meeting)?;
-    meeting.set_enhanced(&notes, writer.model())
+    let writer = config.notes_writer()?.cancel(cancel.clone());
+    let kind = if writer.runs_here() { Kind::Local } else { Kind::Cloud };
+    let notes = {
+        let _slot = jobs::admit(kind, cancel)?;
+        writer.enhance(meeting)?
+    };
+    meeting.set_enhanced_unless_changed(&notes, writer.model(), before)
 }
 
 /// Transcribes a recorded meeting with the engine the settings choose, leaving out a track
 /// that stayed silent. Only each track's own transcript is saved, as it is done, for a retry
 /// to pick up; the merged one is the caller's to save.
 pub fn transcribe(config: &Config, meeting: &Meeting, on_step: &mut dyn FnMut(Step)) -> Result<stt::Transcript> {
+    transcribe_with(config, meeting, on_step, &Cancel::never())
+}
+
+fn transcribe_with(
+    config: &Config,
+    meeting: &Meeting,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<stt::Transcript> {
     let (mic, system) = (meeting.mic_track(), meeting.system_track());
     let tracks = Tracks {
         mic: meeting.meta.mic.has_audio().then_some(mic.as_path()),
@@ -126,10 +199,22 @@ pub fn transcribe(config: &Config, meeting: &Meeting, on_step: &mut dyn FnMut(St
     };
     match config.stt.engine {
         SttEngine::Soniox => {
+            let soniox = config.soniox()?.cancel(cancel.clone());
             on_step(Step::Transcribing);
-            stt::transcribe(&config.soniox()?, &tracks, meeting)
+            let _slot = jobs::admit(Kind::Cloud, cancel)?;
+            // Whatever an earlier run couldn't delete from Soniox goes first.
+            soniox.clean_up_earlier();
+            stt::transcribe(&soniox, &tracks, meeting)
         }
-        SttEngine::Local => transcribe_here(&tracks, meeting, on_step),
+        SttEngine::Local => transcribe_here(&tracks, meeting, on_step, cancel),
+    }
+}
+
+/// Deletes what earlier write-ups left at Soniox because they were cut off, or because deleting
+/// failed then. Quick when there is nothing: it only reads a file.
+pub fn clean_up_remote(config: &Config) {
+    if let Ok(soniox) = config.soniox() {
+        soniox.clean_up_earlier();
     }
 }
 
@@ -139,6 +224,7 @@ fn transcribe_here(
     tracks: &Tracks<'_>,
     partials: &dyn Partials,
     on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
 ) -> Result<stt::Transcript> {
     use stt::local::{Local, models};
     let mut last = None;
@@ -150,11 +236,13 @@ fn transcribe_here(
         }
     })?;
     on_step(Step::Transcribing);
+    // One local job at a time, across every Runola: each wants gigabytes and every core.
+    let _slot = jobs::admit(Kind::Local, cancel)?;
     stt::transcribe(&Local::new(models), tracks, partials)
 }
 
 #[cfg(not(feature = "local"))]
-fn transcribe_here(_: &Tracks<'_>, _: &dyn Partials, _: &mut dyn FnMut(Step)) -> Result<stt::Transcript> {
+fn transcribe_here(_: &Tracks<'_>, _: &dyn Partials, _: &mut dyn FnMut(Step), _: &Cancel) -> Result<stt::Transcript> {
     anyhow::bail!("This build of Runola has no local engine. Choose Soniox in Settings.")
 }
 
@@ -406,7 +494,11 @@ mod tests {
         assert!(!should_resume(&meeting(&|m| m.mic = TrackStats::default())), "nothing was heard");
         assert!(!should_resume(&meeting(&|m| m.failed = failure(true))), "a missing key waits for you");
 
-        // Another Runola (the command line, say) is writing this one up.
+        // Another Runola (the command line, say) is writing this one up. Played by the `flock`
+        // command, which macOS doesn't have.
+        if !cfg!(target_os = "linux") {
+            return;
+        }
         let busy = meeting(&|_| {});
         let lock = busy.claim_file().expect("this machine has a runtime folder");
         let mut other = std::process::Command::new("flock").arg("-n").arg(&lock).args(["sleep", "5"]).spawn().unwrap();
@@ -417,5 +509,67 @@ mod tests {
         assert!(!should_resume(&busy));
         other.kill().unwrap();
         other.wait().unwrap();
+    }
+
+    #[test]
+    fn a_write_up_cut_off_between_saving_and_recording_is_finished_without_paying_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut meeting = recorded_meeting(&library);
+        let uploads = Arc::new(Mutex::new(Vec::new()));
+        let base = services_refusing(Arc::default(), uploads.clone());
+        // A transcript saved, then a crash before meeting.json heard of it.
+        let transcript = transcribe(&config(&base), &meeting, &mut |_| {}).unwrap();
+        uploads.lock().unwrap().clear();
+        crate::store::FAIL_NEXT_MODIFY.with(|fail| fail.set(true));
+        assert!(meeting.set_transcript(&transcript).is_err());
+        assert_eq!(library.find("Planning").unwrap().meta.status, Status::Recorded);
+
+        write_up(&config(&base), &mut meeting, &mut |_| {}).unwrap();
+        assert!(uploads.lock().unwrap().is_empty(), "the transcript on disk was used");
+        let read = library.find("Planning").unwrap();
+        assert_eq!(read.meta.status, Status::Enhanced);
+        assert_eq!(read.meta.transcribed_with.as_deref(), Some(transcript.engine.as_str()));
+    }
+
+    #[test]
+    fn notes_edited_while_new_ones_are_written_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut meeting = recorded_meeting(&library);
+        let base = services();
+        write_up(&config(&base), &mut meeting, &mut |_| {}).unwrap();
+        // The notes are rewritten; the edit lands while the model is writing.
+        let mut editor = library.find("Planning").unwrap();
+        let mut edited = false;
+        let error = write_notes(&config(&base), &mut meeting, &mut |step| {
+            if step == Step::Writing && !std::mem::replace(&mut edited, true) {
+                editor.edit_enhanced("## Mine\n- typed by hand", true).unwrap();
+            }
+        })
+        .unwrap_err();
+        assert!(error.is::<crate::store::Edited>(), "{error:#}");
+        assert!(crate::pipeline::lasting(&error), "not retried by itself");
+        assert_eq!(library.find("Planning").unwrap().enhanced().unwrap().unwrap(), "## Mine\n- typed by hand");
+    }
+
+    #[test]
+    fn writing_up_again_holds_the_meeting_throughout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut meeting = recorded_meeting(&library);
+        let base = services();
+        write_up(&config(&base), &mut meeting, &mut |_| {}).unwrap();
+        let other = library.find("Planning").unwrap();
+        let mut claimed_meanwhile = Vec::new();
+        write_up_again(
+            &config(&base),
+            &mut meeting,
+            &mut |_| claimed_meanwhile.push(other.claim().is_ok()),
+            &Cancel::never(),
+        )
+        .unwrap();
+        assert!(!claimed_meanwhile.is_empty() && claimed_meanwhile.iter().all(|got| !got), "{claimed_meanwhile:?}");
+        assert_eq!(meeting.meta.status, Status::Enhanced);
     }
 }

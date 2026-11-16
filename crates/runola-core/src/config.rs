@@ -116,6 +116,9 @@ impl Default for Notes {
     }
 }
 
+/// For each of [`Secret::ALL`], whether the keyring was seen to hold it.
+type InKeyring = [bool; 2];
+
 /// A key as the settings file holds it.
 pub(crate) fn key_field(config: &Config, secret: Secret) -> &str {
     match secret {
@@ -143,12 +146,14 @@ impl Config {
     }
 
     fn load_from(path: &Path, env: impl Fn(&str) -> Option<String>, keyring: &dyn Keyring) -> Result<Self> {
-        let mut config: Config = match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        config.take_keys(path, keyring);
+        let mut config = Self::read_file(path)?;
+        // Keys still in the file (from before Runola used the keyring) are moved into it, with
+        // the file read again under the settings lock: a key saved meanwhile is never
+        // overwritten by the older one read here.
+        if Secret::ALL.iter().any(|secret| !key_field(&config, *secret).is_empty()) {
+            config = Self::move_keys_to_keyring(path, keyring)?;
+        }
+        Self::fill_from_keyring(&mut config, path, keyring);
         let set = |name: &str| env(name).filter(|value| !value.trim().is_empty());
         for secret in Secret::ALL {
             if let Some(key) = secret.env_names().iter().find_map(|name| set(name)) {
@@ -161,34 +166,68 @@ impl Config {
         Ok(config)
     }
 
-    /// Fills in the keys from the keyring. Keys still in the file (from before Runola used
-    /// the keyring) move into it, and the file is written again without them.
-    fn take_keys(&mut self, path: &Path, keyring: &dyn Keyring) {
-        let mut moved = Vec::new();
+    /// Keys missing from the file, from the keyring.
+    fn fill_from_keyring(config: &mut Config, path: &Path, keyring: &dyn Keyring) {
         for secret in Secret::ALL {
-            let account = keys::account(secret, path);
-            let field = key_field_mut(self, secret);
-            if field.is_empty() {
-                if let Ok(Some(key)) = keyring.get(&account) {
-                    *field = key;
-                }
+            let field = key_field_mut(config, secret);
+            if field.is_empty()
+                && let Ok(Some(key)) = keyring.get(&keys::account(secret, path))
+            {
+                *field = key;
+            }
+        }
+    }
+
+    /// Moves the keys in the settings file into the keyring and out of the file, holding the
+    /// lock every writer holds from reading the file to writing it back, so it can't take
+    /// turns with [`Config::update`] or a save. Gives the settings as read, keys included.
+    /// Where the lock can't be had (a folder that can't be written), nothing moves this time.
+    fn move_keys_to_keyring(path: &Path, keyring: &dyn Keyring) -> Result<Config> {
+        let _held = match Self::hold(path) {
+            Ok(held) => held,
+            Err(e) => {
+                log::warn!("The keys in {} stay there for now: {e:#}", path.display());
+                return Self::read_file(path);
+            }
+        };
+        let config = Self::read_file(path)?;
+        let mut file = config.clone();
+        let mut moved = false;
+        for secret in Secret::ALL {
+            let in_file = key_field(&config, secret);
+            if in_file.is_empty() {
                 continue;
             }
-            match keyring.set(&account, field) {
-                Ok(()) => moved.push(secret),
+            match keyring.set(&keys::account(secret, path), in_file) {
+                Ok(()) => {
+                    key_field_mut(&mut file, secret).clear();
+                    moved = true;
+                }
                 Err(why) => keys::warn_no_keyring(&why),
             }
         }
-        if moved.is_empty() {
-            return;
-        }
-        let mut file = self.clone();
-        for secret in moved {
-            key_field_mut(&mut file, secret).clear();
-        }
-        if let Err(e) = file.write(path) {
+        if moved && let Err(e) = file.write(path) {
             log::warn!("Couldn't take the keys out of {}, which now copies the keyring: {e:#}", path.display());
         }
+        Ok(config)
+    }
+
+    /// The settings file as it is, keys and all, without the keyring or the environment.
+    fn read_file(path: &Path) -> Result<Config> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// The lock every writer of the settings file holds while it reads and writes it.
+    fn hold(path: &Path) -> Result<crate::fsx::Lock> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        crate::fsx::Lock::wait(&path.with_file_name(format!(".{name}.lock")))
     }
 
     /// The config file and the keyring, without the environment on top. This is what settings
@@ -202,13 +241,94 @@ impl Config {
         self.save_to(&Self::path()?, keys::system())
     }
 
+    /// Changes the settings as they are on disk now, with every other Runola that saves them
+    /// kept out meanwhile, so a change made elsewhere since this one was read is not lost.
+    pub fn update(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<Config> {
+        Self::update_at(&Self::path()?, keys::system(), change)
+    }
+
+    /// Removes a saved key. An inaccessible keyring cannot confirm removal; explicitly
+    /// disabling it limits this operation to the settings file.
+    pub fn clear_key(secret: Secret) -> Result<()> {
+        Self::clear_key_at(&Self::path()?, keys::system(), secret)
+    }
+
+    fn clear_key_at(path: &Path, keyring: &dyn Keyring, secret: Secret) -> Result<()> {
+        let _held = Self::hold(path)?;
+        let mut file = Self::read_file(path)?;
+        if !keyring.is_off() {
+            let account = keys::account(secret, path);
+            if let Err(why) = keyring.delete(&account) {
+                match keyring.get(&account) {
+                    Ok(None) => {}
+                    Ok(Some(left)) if left.is_empty() => {}
+                    _ => bail!(
+                        "the {} key couldn't be confirmed removed from the keyring: {}. Unlock the keyring and try again; RUNOLA_KEYRING=off clears only the settings file.",
+                        secret.name(),
+                        why.0
+                    ),
+                }
+            }
+        }
+        key_field_mut(&mut file, secret).clear();
+        file.write(path)
+    }
+
+    fn update_at(path: &Path, keyring: &dyn Keyring, change: impl FnOnce(&mut Config) -> Result<()>) -> Result<Config> {
+        let _held = Self::hold(path)?;
+        let (mut config, in_keyring) = Self::load_from_held(path, keyring)?;
+        change(&mut config)?;
+        config.save_held(path, keyring, in_keyring)?;
+        Ok(config)
+    }
+
+    /// [`Self::load_from`] without the environment, by a caller holding the lock: keys are
+    /// filled in from the keyring, and none is moved. Also says which keys the keyring was
+    /// seen to hold.
+    fn load_from_held(path: &Path, keyring: &dyn Keyring) -> Result<(Config, InKeyring)> {
+        let file = Self::read_file(path)?;
+        let mut config = file.clone();
+        Self::fill_from_keyring(&mut config, path, keyring);
+        let in_keyring = Secret::ALL.map(|s| key_field(&file, s).is_empty() && !key_field(&config, s).is_empty());
+        Ok((config, in_keyring))
+    }
+
     fn save_to(&self, path: &Path, keyring: &dyn Keyring) -> Result<()> {
+        let _held = Self::hold(path)?;
+        let (_, in_keyring) = Self::load_from_held(path, keyring)?;
+        self.save_held(path, keyring, in_keyring)
+    }
+
+    /// Writes the settings, the keys to the keyring where there is one and to the private file
+    /// where there isn't. A key cleared here is removed from the keyring; if it can't be, that
+    /// is an error, since it would otherwise come back the next time the settings are read.
+    ///
+    /// `in_keyring` is which keys the keyring was seen to hold just before, under the same
+    /// lock. A keyring that fails to delete one and then can't be read is in an unknown state:
+    /// that is an error for a key it was seen to hold, since it may well still be there. One
+    /// that couldn't be read at all, before or now, had nothing Runola could read back either,
+    /// so it is taken as no keyring, as a computer without one always is.
+    fn save_held(&self, path: &Path, keyring: &dyn Keyring, in_keyring: InKeyring) -> Result<()> {
         let mut file = self.clone();
-        for secret in Secret::ALL {
+        for (n, secret) in Secret::ALL.into_iter().enumerate() {
             let account = keys::account(secret, path);
             let key = key_field(self, secret);
             if key.is_empty() {
-                let _ = keyring.delete(&account);
+                if let Err(why) = keyring.delete(&account) {
+                    match keyring.get(&account) {
+                        Ok(Some(left)) if !left.is_empty() => {
+                            bail!("the {} key couldn't be removed from the keyring: {}", secret.name(), why.0)
+                        }
+                        Ok(_) => {}
+                        Err(unknown) if in_keyring[n] && !keyring.is_off() => bail!(
+                            "the {} key couldn't be removed from the keyring ({}), and the keyring can't now be read to tell whether it is still there ({}). Unlock the keyring and try again.",
+                            secret.name(),
+                            why.0,
+                            unknown.0
+                        ),
+                        Err(_) => {}
+                    }
+                }
                 continue;
             }
             let stored = match keyring.get(&account) {
@@ -223,26 +343,14 @@ impl Config {
         file.write(path)
     }
 
+    /// Writes the file whole, through a temporary file of its own that is private from the
+    /// moment it exists: without a keyring the settings hold API keys.
     fn write(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let text = toml::to_string_pretty(self).context("writing settings as TOML")?;
-        // Written to a temp file first, which is private from the moment it exists: without a
-        // keyring the config holds API keys.
-        let tmp = path.with_extension("tmp");
-        let _ = std::fs::remove_file(&tmp);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        std::io::Write::write_all(&mut file, text.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
-        drop(file);
-        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        crate::fsx::write_atomic(path, text.as_bytes(), true)
     }
 
     pub fn library_dir(&self) -> Result<PathBuf> {
@@ -258,10 +366,17 @@ impl Config {
         if config.api_key.is_empty() {
             bail!("Soniox needs an API key. Add one in Settings, or set SONIOX_API_KEY.");
         }
-        Ok(Soniox::new(&config.api_key)
+        let soniox = Soniox::new(&config.api_key)
             .base_url(&config.base_url)
             .model(&config.model)
-            .language_hints(config.language_hints.clone()))
+            .language_hints(config.language_hints.clone());
+        Ok(match soniox::journal_path() {
+            Ok(path) => soniox.journal(path),
+            Err(e) => {
+                log::warn!("what is uploaded to Soniox can't be noted for deleting later: {e:#}");
+                soniox
+            }
+        })
     }
 
     /// Nothing is set up for notes: no provider chosen, no key, and the endpoint still one of
@@ -339,6 +454,8 @@ fn capitalised(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     fn load(toml: Option<&str>, env: &[(&str, &str)]) -> Result<Config> {
         let dir = tempfile::tempdir().unwrap();
@@ -542,5 +659,258 @@ mod tests {
 
         let error = config.opencode_writer(Err(opencode::Missing::NotRunning)).err().unwrap().to_string();
         assert!(error.starts_with("OpenCode isn't running"), "{error}");
+    }
+
+    #[test]
+    fn a_key_from_the_keyring_never_lands_in_the_file_when_another_moves() {
+        // The audit's reproduction: a Soniox key still in the file, the notes key only in the
+        // keyring. Moving the first must not write the second out.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[stt.soniox]\napi_key = \"legacy-soniox\"\n[notes]\nmodel = \"m\"\n").unwrap();
+        let keyring = keys::Memory::default();
+        keyring.set(&keys::account(Secret::Notes, &path), "keyring-only-notes-secret").unwrap();
+        let config = Config::load_from(&path, |_| None, &keyring).unwrap();
+        assert_eq!(config.notes.api_key, "keyring-only-notes-secret", "still resolved for use");
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(!file.contains("keyring-only-notes-secret") && !file.contains("legacy-soniox"), "{file}");
+        assert!(file.contains("model = \"m\""), "the rest stays: {file}");
+        let stored = keyring.secrets.lock().unwrap().clone();
+        assert_eq!(stored.get(&keys::account(Secret::Soniox, &path)).map(String::as_str), Some("legacy-soniox"));
+    }
+
+    /// A keyring that stops in `set` of one value until told to go on, saying when it got there,
+    /// and checks that the settings lock is held meanwhile.
+    struct Paused {
+        inner: keys::Memory,
+        value: String,
+        lock: PathBuf,
+        reached: std::sync::mpsc::Sender<bool>,
+        go: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    use std::sync::Mutex;
+
+    impl Keyring for Paused {
+        fn get(&self, account: &str) -> Result<Option<String>, keys::Unavailable> {
+            self.inner.get(account)
+        }
+        fn set(&self, account: &str, secret: &str) -> Result<(), keys::Unavailable> {
+            if secret == self.value {
+                let held = crate::fsx::Lock::try_now(&self.lock).unwrap().is_none();
+                self.reached.send(held).unwrap();
+                self.go.lock().unwrap().recv().unwrap();
+            }
+            self.inner.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> Result<(), keys::Unavailable> {
+            self.inner.delete(account)
+        }
+    }
+
+    #[test]
+    fn a_key_saved_while_an_old_one_is_moved_is_never_overwritten_by_it() {
+        // The review's interleaving: one Runola reads a key left in the file and starts moving
+        // it; another saves a new key meanwhile. The new one must be what stays.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[notes]\napi_key = \"old\"\nmodel = \"m\"\n").unwrap();
+        let (reached, at_set) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        let keyring = Paused {
+            inner: keys::Memory::default(),
+            value: "old".into(),
+            lock: path.with_file_name(".config.toml.lock"),
+            reached,
+            go: Mutex::new(wait),
+        };
+        std::thread::scope(|scope| {
+            let mover = scope.spawn(|| Config::load_from(&path, |_| None, &keyring).unwrap());
+            assert!(at_set.recv().unwrap(), "the old key is put in the keyring with the settings locked");
+            let (done, finished) = std::sync::mpsc::channel();
+            let (path, keyring) = (&path, &keyring);
+            let saver = scope.spawn(move || {
+                Config::update_at(path, keyring, |config| {
+                    config.notes.api_key = "new".into();
+                    Ok(())
+                })
+                .unwrap();
+                done.send(()).unwrap();
+            });
+            assert!(
+                finished.recv_timeout(Duration::from_millis(300)).is_err(),
+                "the update waits for the move instead of going between its read and its write"
+            );
+            go.send(()).unwrap();
+            assert_eq!(mover.join().unwrap().notes.api_key, "old");
+            saver.join().unwrap();
+        });
+        let account = keys::account(Secret::Notes, &path);
+        assert_eq!(keyring.inner.get(&account).unwrap().as_deref(), Some("new"));
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(!file.contains("old") && !file.contains("new") && file.contains("model = \"m\""), "{file}");
+        assert_eq!(Config::load_from(&path, |_| None, &keyring.inner).unwrap().notes.api_key, "new");
+    }
+
+    #[test]
+    fn a_key_moved_after_an_update_changed_the_file_moves_what_is_there_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[notes]\napi_key = \"newer\"\nmodel = \"edited elsewhere\"\n").unwrap();
+        let keyring = keys::Memory::default();
+        let config = Config::move_keys_to_keyring(&path, &keyring).unwrap();
+        assert_eq!(config.notes.api_key, "newer");
+        assert_eq!(keyring.get(&keys::account(Secret::Notes, &path)).unwrap().as_deref(), Some("newer"));
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(!file.contains("newer") && file.contains("edited elsewhere"), "{file}");
+    }
+
+    /// A keyring that won't delete.
+    struct Stuck(keys::Memory);
+
+    impl Keyring for Stuck {
+        fn get(&self, account: &str) -> Result<Option<String>, keys::Unavailable> {
+            self.0.get(account)
+        }
+        fn set(&self, account: &str, secret: &str) -> Result<(), keys::Unavailable> {
+            self.0.set(account, secret)
+        }
+        fn delete(&self, _: &str) -> Result<(), keys::Unavailable> {
+            Err(keys::Unavailable("locked".into()))
+        }
+    }
+
+    #[test]
+    fn a_cleared_key_the_keyring_wont_let_go_of_is_an_error_not_a_silent_comeback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let keyring = Stuck(keys::Memory::default());
+        let mut config = Config::default();
+        config.notes.api_key = "n".into();
+        config.save_to(&path, &keyring).unwrap();
+        config.notes.api_key.clear();
+        let error = config.save_to(&path, &keyring).unwrap_err();
+        assert!(format!("{error:#}").contains("couldn't be removed from the keyring"), "{error:#}");
+        // Without any keyring there is nothing to remove, and clearing it works as before.
+        config.save_to(&path, &keys::NoKeyring).unwrap();
+        let none = keys::Memory { unavailable: true, ..Default::default() };
+        config.save_to(&path, &none).unwrap();
+    }
+
+    #[test]
+    fn a_cleared_key_in_a_keyring_that_cant_be_reached_is_not_said_to_be_gone() {
+        // A keyring that held the key, then locked: it can neither delete it nor say whether
+        // it is there, so the save says so instead of claiming it worked.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let keyring = Locking { inner: keys::Memory::default(), locked: AtomicBool::new(false) };
+        keyring.inner.set(&keys::account(Secret::Notes, &path), "n").unwrap();
+        let error = Config::update_at(&path, &keyring, |config| {
+            assert_eq!(config.notes.api_key, "n");
+            config.notes.api_key.clear();
+            keyring.locked.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("can't now be read to tell"), "{error:#}");
+        assert!(!path.exists(), "nothing is saved as though it were");
+        // Unlocked, it goes.
+        keyring.locked.store(false, Ordering::SeqCst);
+        Config::update_at(&path, &keyring, |config| {
+            config.notes.api_key.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(keyring.inner.get(&keys::account(Secret::Notes, &path)).unwrap(), None);
+        // A keyring that can't be reached at all, a computer without one, still saves.
+        let none = keys::Memory { unavailable: true, ..Default::default() };
+        Config::update_at(&path, &none, |config| {
+            config.notes.model = "m".into();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn explicit_clear_requires_confirmation_even_if_the_keyring_was_already_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "[notes]\napi_key = \"file-key\"\nmodel = \"kept\"\n[stt.soniox]\napi_key = \"other-key\"\n";
+        std::fs::write(&path, original).unwrap();
+        let keyring = Locking { inner: keys::Memory::default(), locked: AtomicBool::new(true) };
+        let account = keys::account(Secret::Notes, &path);
+        keyring.inner.set(&account, "keyring-key").unwrap();
+
+        let error = Config::clear_key_at(&path, &keyring, Secret::Notes).unwrap_err();
+        assert!(format!("{error:#}").contains("couldn't be confirmed removed"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(keyring.inner.get(&account).unwrap().as_deref(), Some("keyring-key"));
+
+        keyring.locked.store(false, Ordering::SeqCst);
+        Config::clear_key_at(&path, &keyring, Secret::Notes).unwrap();
+        let file = Config::read_file(&path).unwrap();
+        assert!(file.notes.api_key.is_empty());
+        assert_eq!(file.notes.model, "kept");
+        assert_eq!(file.stt.soniox.api_key, "other-key");
+        assert_eq!(keyring.inner.get(&account).unwrap(), None);
+
+        Config::clear_key_at(&path, &keys::NoKeyring, Secret::Soniox).unwrap();
+        assert!(Config::read_file(&path).unwrap().stt.soniox.api_key.is_empty());
+        Config::clear_key_at(&path, &keyring, Secret::Notes).unwrap();
+    }
+
+    /// A keyring that can be locked: then nothing can be read, set or deleted.
+    struct Locking {
+        inner: keys::Memory,
+        locked: AtomicBool,
+    }
+
+    impl Locking {
+        fn check(&self) -> Result<(), keys::Unavailable> {
+            if self.locked.load(Ordering::SeqCst) { Err(keys::Unavailable("locked".into())) } else { Ok(()) }
+        }
+    }
+
+    impl Keyring for Locking {
+        fn get(&self, account: &str) -> Result<Option<String>, keys::Unavailable> {
+            self.check()?;
+            self.inner.get(account)
+        }
+        fn set(&self, account: &str, secret: &str) -> Result<(), keys::Unavailable> {
+            self.check()?;
+            self.inner.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> Result<(), keys::Unavailable> {
+            self.check()?;
+            self.inner.delete(account)
+        }
+    }
+
+    #[test]
+    fn settings_changed_from_many_places_at_once_keep_every_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let keyring = keys::Memory::default();
+        Config::default().save_to(&path, &keyring).unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let (path, keyring) = (&path, &keyring);
+                scope.spawn(move || {
+                    Config::update_at(path, keyring, |config| {
+                        config.stt.soniox.language_hints.push(format!("l{i}"));
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let read = Config::load_from(&path, |_| None, &keyring).unwrap();
+        assert_eq!(read.stt.soniox.language_hints.len(), 16, "{:?}", read.stt.soniox.language_hints);
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(crate::fsx::TEMP_SUFFIX))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

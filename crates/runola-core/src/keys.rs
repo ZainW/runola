@@ -24,6 +24,14 @@ impl Secret {
         }
     }
 
+    /// What people call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Secret::Soniox => "Soniox",
+            Secret::Notes => "notes",
+        }
+    }
+
     /// The environment variables that win over a saved key, in order.
     pub fn env_names(self) -> &'static [&'static str] {
         match self {
@@ -47,6 +55,11 @@ pub trait Keyring: Send + Sync {
     fn get(&self, account: &str) -> Result<Option<String>, Unavailable>;
     fn set(&self, account: &str, secret: &str) -> Result<(), Unavailable>;
     fn delete(&self, account: &str) -> Result<(), Unavailable>;
+    /// There is deliberately no keyring, so nothing can be in one; unlike a keyring that is
+    /// locked or failing, which may still hold a key it can't be asked about.
+    fn is_off(&self) -> bool {
+        false
+    }
 }
 
 const SERVICE: &str = "runola";
@@ -93,6 +106,10 @@ impl Keyring for NoKeyring {
 
     fn delete(&self, _: &str) -> Result<(), Unavailable> {
         Err(Unavailable("RUNOLA_KEYRING is off".into()))
+    }
+
+    fn is_off(&self) -> bool {
+        true
     }
 }
 

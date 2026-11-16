@@ -45,7 +45,14 @@ impl Local {
         let slot = which(&mut loaded);
         if slot.is_none() {
             quiet_the_library();
-            *slot = Some(Model::load(path)?);
+            match Model::load(path) {
+                Ok(model) => *slot = Some(model),
+                Err(e) => {
+                    // Perhaps damaged since it was checked: the next write-up checks it again.
+                    models::distrust(path);
+                    return Err(e.into());
+                }
+            }
         }
         Ok(slot.clone().expect("loaded above"))
     }
@@ -106,6 +113,19 @@ impl Local {
 impl Engine for Local {
     fn name(&self) -> String {
         format!("local:{}", models::RECOGNISER.name)
+    }
+
+    /// The models by their hashes, so a model replaced under the same name isn't taken for
+    /// the one that made a kept transcript.
+    fn identity(&self) -> String {
+        let (recogniser, diarizer) = (models::RECOGNISER, models::DIARIZER);
+        format!(
+            "local:{}@{} diarizer={}@{}",
+            recogniser.name,
+            &recogniser.sha256[..16],
+            diarizer.name,
+            &diarizer.sha256[..16]
+        )
     }
 
     fn parallel(&self) -> bool {

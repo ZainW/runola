@@ -59,17 +59,108 @@ pub fn microphones() -> Result<Vec<Microphone>> {
     platform::microphones()
 }
 
-/// What a backend sends: audio as it arrives, or word that a track broke.
-pub(crate) enum Event {
-    Audio {
-        track: Track,
-        at: Instant,
-        samples: Vec<f32>,
-    },
+/// How many chunks of audio may wait for the encoder: 10 to 20 seconds of both tracks, a few
+/// megabytes at most. If saving falls further behind than that (a disk that stalls), new audio
+/// is dropped rather than held, and the gap is kept as silence.
+const AUDIO_QUEUE: usize = 1024;
+/// Spare sample buffers kept per track, so a backend reuses them instead of allocating.
+const SPARE_BUFFERS: usize = 64;
+pub(crate) const FELL_BEHIND: &str =
+    "Saving the audio fell behind, so some of it was missed; the gaps are kept as silence, so the timing stays right";
+
+/// What a backend hands audio and news over with. Clones share one queue. Nothing here waits:
+/// a backend's callback never blocks on the encoder.
+#[derive(Clone)]
+pub(crate) struct Events {
+    audio: mpsc::SyncSender<Chunk>,
+    notes: mpsc::Sender<Note>,
+    shared: Arc<Shared>,
+}
+
+/// One track's samples, and the moment the last of them arrived.
+pub(crate) struct Chunk {
+    track: Track,
+    at: Instant,
+    samples: Vec<f32>,
+}
+
+/// News that isn't audio: rare, so never dropped.
+enum Note {
     Problem(String),
     /// A problem sent earlier no longer holds, such as a stream that has come back.
-    #[cfg_attr(any(not(target_os = "linux"), feature = "cpal-backend"), allow(dead_code))]
     Fixed(String),
+}
+
+#[derive(Default)]
+struct Shared {
+    /// Emptied buffers coming back from the encoder, per track.
+    spare: [Mutex<Vec<Vec<f32>>>; 2],
+    /// Samples dropped because the queue was full, per track, since the encoder last looked.
+    dropped: [std::sync::atomic::AtomicU64; 2],
+}
+
+fn slot(track: Track) -> usize {
+    match track {
+        Track::Mic => 0,
+        Track::System => 1,
+    }
+}
+
+/// The encoder's end of [`Events`].
+pub(crate) struct Inbox {
+    audio: Receiver<Chunk>,
+    notes: Receiver<Note>,
+    shared: Arc<Shared>,
+}
+
+pub(crate) fn handoff(capacity: usize) -> (Events, Inbox) {
+    let (audio_tx, audio) = mpsc::sync_channel(capacity);
+    let (notes_tx, notes) = mpsc::channel();
+    let shared = Arc::new(Shared::default());
+    (Events { audio: audio_tx, notes: notes_tx, shared: shared.clone() }, Inbox { audio, notes, shared })
+}
+
+impl Events {
+    /// An empty buffer for a track's samples: one the encoder is done with when there is one,
+    /// so steady recording allocates nothing.
+    pub(crate) fn buffer(&self, track: Track) -> Vec<f32> {
+        let spare = self.shared.spare[slot(track)].try_lock().ok().and_then(|mut spare| spare.pop());
+        let mut buffer = spare.unwrap_or_default();
+        buffer.clear();
+        buffer
+    }
+
+    /// Hands samples on. When the encoder is too far behind they are dropped and counted, and
+    /// the hole they leave becomes silence when the next audio arrives.
+    pub(crate) fn audio(&self, track: Track, at: Instant, samples: Vec<f32>) {
+        match self.audio.try_send(Chunk { track, at, samples }) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(chunk)) => {
+                self.shared.dropped[slot(track)].fetch_add(chunk.samples.len() as u64, Ordering::Relaxed);
+                recycle(&self.shared, track, chunk.samples);
+            }
+            // Recording has stopped.
+            Err(mpsc::TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    pub(crate) fn problem(&self, problem: String) {
+        // The receiver only goes away once recording has stopped.
+        let _ = self.notes.send(Note::Problem(problem));
+    }
+
+    #[cfg_attr(any(not(target_os = "linux"), feature = "cpal-backend"), allow(dead_code))]
+    pub(crate) fn fixed(&self, problem: String) {
+        let _ = self.notes.send(Note::Fixed(problem));
+    }
+}
+
+fn recycle(shared: &Shared, track: Track, samples: Vec<f32>) {
+    if let Ok(mut spare) = shared.spare[slot(track)].try_lock()
+        && spare.len() < SPARE_BUFFERS
+    {
+        spare.push(samples);
+    }
 }
 
 /// A running platform capture. Stopping it drops its `Sender`s.
@@ -153,9 +244,9 @@ impl Capture {
             TrackWriter::new(BufWriter::new(file))
         };
         let (mic, system) = (open(MIC_TRACK)?, open(SYSTEM_TRACK)?);
-        let (tx, rx) = mpsc::channel();
+        let (events, inbox) = handoff(AUDIO_QUEUE);
         let started = Instant::now();
-        let backend = platform::start(tx, microphone)?;
+        let backend = platform::start(events, microphone)?;
         let status = Arc::new(Status::default());
         let writer = {
             let status = status.clone();
@@ -163,7 +254,7 @@ impl Capture {
             let room = move || free_space(&dir).ok();
             std::thread::Builder::new()
                 .name("runola-encoder".into())
-                .spawn(move || write_tracks(rx, mic, system, started, &status, &room))
+                .spawn(move || write_tracks(inbox, mic, system, started, &status, &room))
                 .context("starting the encoder thread")?
         };
         Ok(Self { backend, writer, status, started, _awake: awake::Awake::hold("Recording a meeting") })
@@ -310,7 +401,7 @@ fn stopped_saving(e: &anyhow::Error) -> String {
 }
 
 fn write_tracks<W: Sink>(
-    events: Receiver<Event>,
+    inbox: Inbox,
     mut mic: TrackWriter<W>,
     mut system: TrackWriter<W>,
     started: Instant,
@@ -321,17 +412,34 @@ fn write_tracks<W: Sink>(
     let mut synced = Instant::now();
     // When the microphone last sent anything but exact zeros, into the recording.
     let mut mic_heard = Duration::ZERO;
-    loop {
+    let mut ended = false;
+    while !ended {
         // Ends when the backend stops and drops its senders.
-        let event = match events.recv_timeout(TICK) {
-            Ok(event) => Some(event),
+        let chunk = match inbox.audio.recv_timeout(TICK) {
+            Ok(chunk) => Some(chunk),
             Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                ended = true;
+                None
+            }
         };
-        match event {
+        for note in inbox.notes.try_iter() {
+            match note {
+                Note::Problem(problem) => status.say(&problem),
+                Note::Fixed(problem) => status.unsay(&problem),
+            }
+        }
+        for track in [Track::Mic, Track::System] {
+            let dropped = inbox.shared.dropped[slot(track)].swap(0, Ordering::Relaxed);
+            if dropped > 0 {
+                log::warn!("saving fell behind: {:?} lost {} ms of audio", track, dropped * 1000 / SAMPLE_RATE as u64);
+                status.say(FELL_BEHIND);
+            }
+        }
+        match chunk {
             // Once saving has failed, audio is let go until the recording is stopped.
-            Some(Event::Audio { .. }) if failed.is_some() => {}
-            Some(Event::Audio { track, at, samples }) => {
+            Some(chunk) if failed.is_some() => recycle(&inbox.shared, chunk.track, chunk.samples),
+            Some(Chunk { track, at, samples }) => {
                 let at = at.saturating_duration_since(started);
                 let (writer, meter) = match track {
                     Track::Mic => (&mut mic, &status.meters.mic),
@@ -345,10 +453,12 @@ fn write_tracks<W: Sink>(
                     mic_heard = at;
                     status.unsay(NO_MIC_AUDIO);
                 }
+                recycle(&inbox.shared, track, samples);
             }
-            Some(Event::Problem(problem)) => status.say(&problem),
-            Some(Event::Fixed(problem)) => status.unsay(&problem),
             None => {}
+        }
+        if ended {
+            break;
         }
         if failed.is_none() && synced.elapsed() >= SYNC_EVERY {
             synced = Instant::now();
@@ -567,10 +677,10 @@ mod tests {
     #[test]
     fn both_tracks_come_out_the_same_length_even_if_one_never_spoke() {
         let (mic_out, system_out) = (Shared::default(), Shared::default());
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = handoff(AUDIO_QUEUE);
         let started = Instant::now() - secs(1.0);
-        tx.send(Event::Audio { track: Track::Mic, at: started + secs(0.5), samples: loud(SECOND / 2) }).unwrap();
-        tx.send(Event::Problem("system audio is unavailable".into())).unwrap();
+        tx.audio(Track::Mic, started + secs(0.5), loud(SECOND / 2));
+        tx.problem("system audio is unavailable".into());
         drop(tx);
 
         let status = Status::default();
@@ -613,10 +723,9 @@ mod tests {
 
     #[test]
     fn a_full_disk_stops_the_recording_and_keeps_what_was_saved() {
-        let send = |tx: &mpsc::Sender<Event>, started: Instant, seconds: std::ops::RangeInclusive<u32>| {
+        let send = |tx: &Events, started: Instant, seconds: std::ops::RangeInclusive<u32>| {
             for second in seconds {
-                let at = started + secs(second as f64);
-                tx.send(Event::Audio { track: Track::Mic, at, samples: loud(SECOND) }).unwrap();
+                tx.audio(Track::Mic, started + secs(second as f64), loud(SECOND));
             }
         };
         // How much three seconds take, so the disk can fill up right after them.
@@ -630,7 +739,7 @@ mod tests {
         let (mic_out, system_out) = (Shared::default(), Shared::default());
         let mic = TrackWriter::new(Filling { out: mic_out.clone(), room }).unwrap();
         let system = TrackWriter::new(Filling { out: system_out.clone(), room: usize::MAX }).unwrap();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = handoff(AUDIO_QUEUE);
         let started = Instant::now() - secs(10.0);
         let status = Arc::new(Status::default());
         let encoder = std::thread::spawn({
@@ -667,10 +776,10 @@ mod tests {
     #[test]
     fn a_microphone_sending_only_zeros_is_reported_until_it_sends_sound() {
         let run = |events: Vec<(f64, Vec<f32>)>| {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = handoff(AUDIO_QUEUE);
             let started = Instant::now() - secs(65.0);
             for (at, samples) in events {
-                tx.send(Event::Audio { track: Track::Mic, at: started + secs(at), samples }).unwrap();
+                tx.audio(Track::Mic, started + secs(at), samples);
             }
             drop(tx);
             let mic = TrackWriter::new(Shared::default()).unwrap();
@@ -760,6 +869,166 @@ mod tests {
         assert!(
             recording.problems[0].starts_with("The microphone track is damaged from 0:0"),
             "{:?}",
+            recording.problems
+        );
+    }
+
+    /// A sink held on its first write after arming, until the test releases it.
+    struct Stalling {
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        out: Shared,
+    }
+
+    impl Write for Stalling {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.armed.load(Ordering::SeqCst)
+                && let Some((entered, resume)) = self.pause.take()
+            {
+                let _ = entered.send(());
+                // Dropping the test's sender also releases the writer if an assertion fails.
+                let _ = resume.recv();
+            }
+            self.out.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sink for Stalling {
+        fn sync(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stalled_disk_holds_back_a_bounded_queue_and_the_gap_becomes_silence() {
+        let (tx, rx) = handoff(64);
+        let started = Instant::now();
+        let status = Arc::new(Status::default());
+        let out = Shared::default();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let system =
+            TrackWriter::new(Stalling { armed: armed.clone(), pause: Some((entered_tx, resume_rx)), out: out.clone() })
+                .unwrap();
+        let mic = TrackWriter::new(Stalling { armed: armed.clone(), pause: None, out: Shared::default() }).unwrap();
+        // The headers are written; hold the first audio page, independently of OS scheduling.
+        armed.store(true, Ordering::SeqCst);
+        let encoder = {
+            let status = status.clone();
+            std::thread::spawn(move || write_tracks(rx, mic, system, started, &status, &|| None))
+        };
+        tx.audio(Track::System, started + secs(2.0), loud(2 * SECOND));
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("the encoder reached the stalled sink");
+
+        // The encoder cannot drain the queue: exactly 64 of these 1,000 chunks fit.
+        for i in 1..=1000u64 {
+            let mut samples = tx.buffer(Track::System);
+            samples.extend(loud(480));
+            tx.audio(Track::System, started + Duration::from_millis(2000 + i * 10), samples);
+        }
+        assert_eq!(tx.shared.dropped[1].load(Ordering::Relaxed), (1000 - 64) * 480);
+        resume_tx.send(()).unwrap();
+        // Wait for room to represent audio arriving after saving recovers. This last chunk
+        // makes the gap visible without relying on wall-clock time or a trailing pad.
+        tx.audio.send(Chunk { track: Track::System, at: started + secs(13.0), samples: loud(SECOND) }).unwrap();
+        drop(tx);
+        let recording = encoder.join().unwrap().unwrap();
+        assert!(recording.problems.iter().any(|p| p == FELL_BEHIND), "{:?}", recording.problems);
+        let audio = out.decode();
+        assert!(audio.len() >= 13 * SECOND, "{} samples", audio.len());
+        assert!(rms(&audio[SECOND / 2..SECOND]) > 0.2, "audio before the stall is kept");
+        assert!(rms(&audio[3 * SECOND..11 * SECOND]) < 0.01, "the dropped audio is silence");
+        assert!(rms(&audio[12 * SECOND + SECOND / 2..13 * SECOND]) > 0.2, "audio resumes at the right time");
+    }
+}
+
+/// The slow-sink benchmark of `docs/benchmarks/README.md`: the same scenario as the baseline's
+/// measurement patch, against the bounded handoff.
+#[cfg(test)]
+mod bench_slow_sink {
+    use super::*;
+
+    struct Stalling(Instant, Duration);
+    impl Write for Stalling {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // Every write between half a second in and the end of the stall waits for its end.
+            let e = self.0.elapsed();
+            if e >= Duration::from_millis(500) && e < self.1 {
+                std::thread::sleep(self.1 - e);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Sink for Stalling {
+        fn sync(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn rss_kb() -> usize {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap();
+        s.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap().trim().trim_end_matches(" kB").parse().unwrap()
+    }
+
+    #[test]
+    #[ignore = "a benchmark; run with --ignored --nocapture"]
+    fn slow_sink_memory() {
+        let seconds = 120usize;
+        let stall = Duration::from_millis(3500);
+        let (tx, rx) = handoff(AUDIO_QUEUE);
+        let shared = tx.shared.clone();
+        let started = Instant::now();
+        let mic = TrackWriter::new(Stalling(started, stall)).unwrap();
+        let system = TrackWriter::new(Stalling(started, stall)).unwrap();
+        let status = Arc::new(Status::default());
+        let before = rss_kb();
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(before));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler = {
+            let (peak, done) = (peak.clone(), done.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    peak.fetch_max(rss_kb(), Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        let encoder = {
+            let status = status.clone();
+            std::thread::spawn(move || write_tracks(rx, mic, system, started, &status, &|| None))
+        };
+        let dropped = std::sync::atomic::AtomicU64::new(0);
+        // 10 ms chunks on both tracks, at 50 times real time, stamped on the recording's own clock.
+        for i in 1..=seconds * 100 {
+            let at = started + Duration::from_millis(i as u64 * 10);
+            for track in [Track::Mic, Track::System] {
+                let mut samples = tx.buffer(track);
+                samples.extend((0..480).map(|n| ((i * 480 + n) as f32 * 0.05).sin() * 0.3));
+                let before = shared.dropped[slot(track)].load(Ordering::Relaxed);
+                tx.audio(track, at, samples);
+                if shared.dropped[slot(track)].load(Ordering::Relaxed) > before {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        drop(tx);
+        let recording = encoder.join().unwrap().unwrap();
+        done.store(true, Ordering::Relaxed);
+        sampler.join().unwrap();
+        println!(
+            "{{\"scenario\": \"audio\", \"name\": \"slow sink, {seconds} s of two tracks at 50x real time, 3 s stall\", \"peak_rss_over_start_mb\": {:.1}, \"dropped_chunks\": {}, \"duration_s\": {:.2}, \"problems\": {:?}}}",
+            (peak.load(Ordering::Relaxed) - before) as f64 / 1024.0,
+            dropped.load(Ordering::Relaxed),
+            recording.duration.as_secs_f64(),
             recording.problems
         );
     }

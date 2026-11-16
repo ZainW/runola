@@ -520,24 +520,31 @@ pub fn snippet(entry: &Entry) -> String {
 mod tests {
     use super::*;
 
-    /// Points HOME and the config folders at a temporary folder, for one test at a time.
-    struct Home {
-        dir: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    fn home_dir() -> Home {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let lock = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        // SAFETY: tests that change the environment hold LOCK, so none read it meanwhile.
-        unsafe {
-            std::env::set_var("HOME", dir.path());
-            std::env::set_var("XDG_CONFIG_HOME", dir.path().join(".config"));
-            std::env::set_var("CODEX_HOME", dir.path().join(".codex"));
-            std::env::set_var("PATH", dir.path().join("bin"));
+    /// Each client test runs alone in a child process. Changing the parent's environment
+    /// would race other tests and could leave their cached paths inside a deleted fixture.
+    fn home_dir(test: &str) -> Option<PathBuf> {
+        let test = format!("clients::tests::{test}");
+        if std::env::var("RUNOLA_CLIENT_TEST").as_deref() == Ok(test.as_str()) {
+            return Some(std::env::var_os("RUNOLA_CLIENT_TEST_HOME").unwrap().into());
         }
-        Home { dir, _lock: lock }
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env("RUNOLA_CLIENT_TEST", &test)
+            .env("RUNOLA_CLIENT_TEST_HOME", dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+            .env("CODEX_HOME", dir.path().join(".codex"))
+            .env("PATH", dir.path().join("bin"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{test} failed in its isolated process:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        None
     }
 
     fn entry() -> Entry {
@@ -546,8 +553,10 @@ mod tests {
 
     #[test]
     fn a_json_client_is_connected_beside_what_was_there_and_disconnected_cleanly() {
-        let home = home_dir();
-        let file = home.dir.path().join(".cursor/mcp.json");
+        let Some(home) = home_dir("a_json_client_is_connected_beside_what_was_there_and_disconnected_cleanly") else {
+            return;
+        };
+        let file = home.as_path().join(".cursor/mcp.json");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, r#"{"mcpServers": {"other": {"command": "x"}}, "keep": 1}"#).unwrap();
         #[cfg(unix)]
@@ -561,7 +570,7 @@ mod tests {
         assert_eq!(after["mcpServers"]["runola"]["args"], json!(["mcp"]));
         assert_eq!(after["mcpServers"]["other"]["command"], "x", "the rest is kept");
         assert_eq!(after["keep"], 1);
-        assert!(home.dir.path().join(".cursor/mcp.json.runola-backup").is_file());
+        assert!(home.as_path().join(".cursor/mcp.json.runola-backup").is_file());
         assert_eq!(file_mode(&file), Some(0o640), "the file keeps its permissions");
         assert_eq!(connected(), [Client::Cursor]);
 
@@ -574,8 +583,8 @@ mod tests {
 
     #[test]
     fn an_entry_someone_else_made_is_never_replaced_or_removed() {
-        let home = home_dir();
-        let file = home.dir.path().join(".cursor/mcp.json");
+        let Some(home) = home_dir("an_entry_someone_else_made_is_never_replaced_or_removed") else { return };
+        let file = home.as_path().join(".cursor/mcp.json");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, r#"{"mcpServers": {"runola": {"command": "/their/own/runola"}}}"#).unwrap();
         assert!(Client::Cursor.connect(&entry()).is_err());
@@ -585,12 +594,12 @@ mod tests {
 
     #[test]
     fn a_linked_config_is_changed_where_it_lives_and_stays_linked() {
-        let home = home_dir();
-        let dotfiles = home.dir.path().join("dotfiles/mcp.json");
+        let Some(home) = home_dir("a_linked_config_is_changed_where_it_lives_and_stays_linked") else { return };
+        let dotfiles = home.as_path().join("dotfiles/mcp.json");
         std::fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
         std::fs::write(&dotfiles, "{}").unwrap();
-        std::fs::create_dir_all(home.dir.path().join(".cursor")).unwrap();
-        let link = home.dir.path().join(".cursor/mcp.json");
+        std::fs::create_dir_all(home.as_path().join(".cursor")).unwrap();
+        let link = home.as_path().join(".cursor/mcp.json");
         std::os::unix::fs::symlink(&dotfiles, &link).unwrap();
         Client::Cursor.connect(&entry()).unwrap();
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "still a link");
@@ -599,8 +608,8 @@ mod tests {
 
     #[test]
     fn a_codex_entry_someone_else_made_is_left_alone() {
-        let home = home_dir();
-        let codex = home.dir.path().join(".codex/config.toml");
+        let Some(home) = home_dir("a_codex_entry_someone_else_made_is_left_alone") else { return };
+        let codex = home.as_path().join(".codex/config.toml");
         std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
         let theirs = "[mcp_servers.runola]\ncommand = \"/my/fork\"\n";
         std::fs::write(&codex, theirs).unwrap();
@@ -610,8 +619,8 @@ mod tests {
 
     #[test]
     fn a_file_with_comments_is_left_alone() {
-        let home = home_dir();
-        let file = home.dir.path().join(".config/opencode/opencode.json");
+        let Some(home) = home_dir("a_file_with_comments_is_left_alone") else { return };
+        let file = home.as_path().join(".config/opencode/opencode.json");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let text = "{\n  // mine\n  \"mcp\": {}\n}\n";
         std::fs::write(&file, text).unwrap();
@@ -626,9 +635,9 @@ mod tests {
 
     #[test]
     fn each_client_gets_its_own_shape() {
-        let home = home_dir();
+        let Some(home) = home_dir("each_client_gets_its_own_shape") else { return };
         Client::Opencode.connect(&entry()).unwrap();
-        let file = home.dir.path().join(".config/opencode/opencode.json");
+        let file = home.as_path().join(".config/opencode/opencode.json");
         let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(
             written["mcp"]["runola"],
@@ -637,7 +646,7 @@ mod tests {
         assert_eq!(file_mode(&file), Some(0o600), "a new file is private");
 
         // Codex without its command line: its TOML, edited in place.
-        let codex = home.dir.path().join(".codex/config.toml");
+        let codex = home.as_path().join(".codex/config.toml");
         std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
         std::fs::write(&codex, "model = \"x\" # mine\n").unwrap();
         Client::Codex.connect(&entry()).unwrap();
@@ -650,10 +659,10 @@ mod tests {
 
     #[test]
     fn a_client_with_a_command_line_is_told_through_it() {
-        let home = home_dir();
-        let bin = home.dir.path().join("bin");
+        let Some(home) = home_dir("a_client_with_a_command_line_is_told_through_it") else { return };
+        let bin = home.as_path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let log = home.dir.path().join("claude.log");
+        let log = home.as_path().join("claude.log");
         let script = format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display());
         std::fs::write(bin.join("claude"), script).unwrap();
         #[cfg(unix)]

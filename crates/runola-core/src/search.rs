@@ -2,7 +2,7 @@
 //! The window searches what it has in memory with [`Snippet`]; the command line and assistants
 //! search the library on disk with [`find_in`].
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::store::Meeting;
@@ -166,11 +166,13 @@ pub fn find_in(meeting: &Meeting, query: &str, limit: usize) -> Result<Vec<Hit>>
     if meeting.meta.title.to_lowercase().contains(&needle) {
         hits.push(Hit { place: Place::Title, snippet: None, speaker: None, at_ms: None });
     }
-    if !might_contain(meeting, &needle) {
+    // Each file is read once: looked at quickly, and only parsed when it may hold the words.
+    let files = Files::read(meeting)?;
+    if !files.might_contain(&needle) {
         return Ok(hits);
     }
-    let enhanced = meeting.enhanced()?.unwrap_or_default();
-    for (place, text) in [(Place::MyNotes, meeting.notes()?), (Place::Notes, enhanced)] {
+    let (notes, enhanced, transcript) = files.into_parts()?;
+    for (place, text) in [(Place::MyNotes, notes), (Place::Notes, enhanced)] {
         for line in text.lines() {
             if hits.len() >= limit {
                 return Ok(hits);
@@ -180,7 +182,7 @@ pub fn find_in(meeting: &Meeting, query: &str, limit: usize) -> Result<Vec<Hit>>
             }
         }
     }
-    for segment in meeting.transcript()?.map(|t| t.segments).unwrap_or_default() {
+    for segment in transcript.map(|t| t.segments).unwrap_or_default() {
         if hits.len() >= limit {
             break;
         }
@@ -194,34 +196,123 @@ pub fn find_in(meeting: &Meeting, query: &str, limit: usize) -> Result<Vec<Hit>>
     Ok(hits)
 }
 
+/// A meeting's searchable files, as bytes: notes, finished notes, transcript. A missing one is
+/// empty; one that can't be read is an error, as it would be to the search.
+struct Files {
+    meeting_dir: std::path::PathBuf,
+    bytes: [Option<Vec<u8>>; 3],
+}
+
+const SEARCHED: [&str; 3] = ["notes.md", "enhanced.md", "transcript.json"];
+
+impl Files {
+    fn read(meeting: &Meeting) -> Result<Files> {
+        let read = |name: &str| -> Result<Option<Vec<u8>>> {
+            let path = meeting.dir().join(name);
+            match std::fs::read(&path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+            }
+        };
+        Ok(Files {
+            meeting_dir: meeting.dir().to_path_buf(),
+            bytes: [read(SEARCHED[0])?, read(SEARCHED[1])?, read(SEARCHED[2])?],
+        })
+    }
+
+    fn might_contain(&self, needle: &str) -> bool {
+        self.bytes
+            .iter()
+            .enumerate()
+            .any(|(i, bytes)| bytes.as_deref().is_some_and(|b| bytes_might_contain(b, needle, i == 2)))
+    }
+
+    /// The notes and finished notes as text, and the transcript parsed, from the bytes read.
+    fn into_parts(self) -> Result<(String, String, Option<crate::stt::Transcript>)> {
+        let dir = self.meeting_dir;
+        let [notes, enhanced, transcript] = self.bytes;
+        let text = |bytes: Option<Vec<u8>>, name: &str| -> Result<String> {
+            String::from_utf8(bytes.unwrap_or_default())
+                .with_context(|| format!("reading {}", dir.join(name).display()))
+        };
+        let transcript = transcript
+            .map(|bytes| {
+                serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", dir.join(SEARCHED[2]).display()))
+            })
+            .transpose()?;
+        Ok((text(notes, SEARCHED[0])?, text(enhanced, SEARCHED[1])?, transcript))
+    }
+}
+
 /// Whether `needle` (lowercase) may be in a meeting's notes, finished notes or transcript,
 /// judged from the raw files without parsing them. No means certainly not; yes means look
 /// properly. Most searches find nothing in most meetings, and parsing every transcript to learn
 /// that was nearly all of their time.
-///
-/// It is exact for plain ASCII needles: JSON writes such text unchanged, and lowering ASCII
-/// bytes lowers exactly the letters `to_lowercase` would. Two letters lower into ASCII from
-/// outside it (İ to "i̇", the Kelvin sign to "k"); a file with either is always looked at.
 pub fn might_contain(meeting: &Meeting, needle: &str) -> bool {
-    if !needle.is_ascii() || needle.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
-        return true;
-    }
-    let finder = memchr::memmem::Finder::new(needle.as_bytes());
-    let lowers_into_ascii = |bytes: &[u8]| {
-        memchr::memmem::find(bytes, "İ".as_bytes()).is_some()
-            || memchr::memmem::find(bytes, "\u{212A}".as_bytes()).is_some()
-    };
-    ["notes.md", "enhanced.md", "transcript.json"].iter().any(|file| match std::fs::read(meeting.dir().join(file)) {
-        Ok(mut bytes) => {
-            if !bytes.is_ascii() && lowers_into_ascii(&bytes) {
-                return true;
-            }
-            bytes.make_ascii_lowercase();
-            finder.find(&bytes).is_some()
-        }
+    SEARCHED.iter().enumerate().any(|(i, file)| match std::fs::read(meeting.dir().join(file)) {
+        Ok(bytes) => bytes_might_contain(&bytes, needle, i == 2),
         // Not there is nothing to find; unreadable is for the real search to report.
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     })
+}
+
+/// [`might_contain`] for one file's bytes. It does to the bytes what the real search does to
+/// the text ([`Snippet::around`]): takes out `**` bold markers, then lowers the case.
+///
+/// It is exact for plain ASCII needles: JSON writes such text unchanged, and lowering ASCII
+/// bytes lowers exactly the letters `to_lowercase` would. It says yes, to be safe, whenever the
+/// bytes may not mean what they look like: a needle with characters JSON escapes, a JSON file
+/// with escapes that hide letters (`A`, `\/`), and the two letters that lower into ASCII
+/// from outside it (İ to "i̇", the Kelvin sign to "k"). A needle that isn't ASCII is always
+/// looked for properly: what Unicode lowercasing does to it isn't worth guessing at here.
+fn bytes_might_contain(bytes: &[u8], needle: &str, json: bool) -> bool {
+    use memchr::memmem;
+    if !needle.is_ascii() || needle.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        return true;
+    }
+    if !bytes.is_ascii()
+        && (memmem::find(bytes, "İ".as_bytes()).is_some() || memmem::find(bytes, "\u{212A}".as_bytes()).is_some())
+    {
+        return true;
+    }
+    if json && (memmem::find(bytes, b"\\u").is_some() || memmem::find(bytes, b"\\/").is_some()) {
+        return true;
+    }
+    // Most files (every transcript) have no bold: looked through as they are, without a copy.
+    match memmem::find(bytes, b"**") {
+        Some(_) => contains_ignoring_ascii_case(&unbold_bytes(bytes), needle.as_bytes()),
+        None => contains_ignoring_ascii_case(bytes, needle.as_bytes()),
+    }
+}
+
+/// Whether `haystack` holds `needle` (lowercase ASCII) in any case: candidates are found by
+/// the needle's first letter in either case, and only those compared.
+fn contains_ignoring_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, _)) = needle.split_first() else { return true };
+    let at = |i: usize| haystack.get(i..i + needle.len()).is_some_and(|window| window.eq_ignore_ascii_case(needle));
+    let upper = first.to_ascii_uppercase();
+    if upper == first {
+        memchr::memchr_iter(first, haystack).any(at)
+    } else {
+        memchr::memchr2_iter(first, upper, haystack).any(at)
+    }
+}
+
+/// `bytes` without `**`, taken out left to right as `str::replace` does, so it matches what
+/// [`unbold`] does to each line (a line end is never part of a marker).
+fn unbold_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    for found in memchr::memmem::find_iter(bytes, b"**") {
+        if found < at {
+            continue;
+        }
+        out.extend_from_slice(&bytes[at..found]);
+        at = found + 2;
+    }
+    out.extend_from_slice(&bytes[at..]);
+    out
 }
 
 /// Searches `meetings` in order until `limit` hits, at most `per_meeting` from each. A few
@@ -379,5 +470,76 @@ mod tests {
         assert!(said.snippet.as_ref().unwrap().text.starts_with("Priya: "));
         assert_eq!(find_in(&m, "pricing", 2).unwrap().len(), 2, "the limit holds");
         assert!(find_in(&m, "  ", 10).unwrap().is_empty(), "nothing is not a search");
+    }
+
+    #[test]
+    fn words_split_by_bold_markers_are_found_on_disk_as_on_screen() {
+        // The audit's reproduction: the quick look said no, and the search found nothing.
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut m = library.create("Planning", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        m.set_notes("ship **Friday** morning").unwrap();
+        assert!(Snippet::around("ship **Friday** morning", "ship friday", None).is_some());
+        assert!(!find_in(&m, "ship friday", 5).unwrap().is_empty());
+        m.set_enhanced("- **we ship** on **Fri**day", "model").unwrap();
+        let said = Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Pay **Mon**day.".into() };
+        m.set_transcript(&Transcript { engine: "test".into(), segments: vec![said] }).unwrap();
+        for needle in ["ship on friday", "pay monday", "ship friday morning"] {
+            assert!(might_contain(&m, needle), "{needle}");
+            assert!(!find_in(&m, needle, 5).unwrap().is_empty(), "{needle}");
+        }
+    }
+
+    #[test]
+    fn the_quick_look_agrees_with_the_real_search_on_awkward_text() {
+        // Every line the real search could match, and needles cut from them every way: the quick
+        // look may say yes too often, never no when the search finds something.
+        let lines = [
+            "a ***b*** c",
+            "x****y",
+            "**",
+            "*a**b*",
+            "Mixed CASE **Bold** text",
+            "tab\there",
+            "quote \"it\" now",
+            "back\\slash",
+            "İstanbul and \u{212A}elvin",
+            "Straße",
+            "emoji 🎉 party",
+            "a/b/c",
+            "end**",
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        for (n, line) in lines.iter().enumerate() {
+            let mut m =
+                library.create(&format!("M{n}"), format!("2026-11-10T09:{n:02}:00[UTC]").parse().unwrap()).unwrap();
+            m.set_notes(line).unwrap();
+            let said = Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: line.to_string() };
+            m.set_transcript(&Transcript { engine: "test".into(), segments: vec![said] }).unwrap();
+            let shown = unbold(line).to_lowercase();
+            let chars: Vec<char> = shown.chars().collect();
+            for from in 0..chars.len() {
+                for to in from + 1..=chars.len().min(from + 8) {
+                    let needle: String = chars[from..to].iter().collect();
+                    if needle.trim().is_empty() || needle.trim() != needle {
+                        continue;
+                    }
+                    let found = !find_in(&m, &needle, 5).unwrap().iter().all(|h| h.place == Place::Title);
+                    assert!(!found || might_contain(&m, &needle), "{line:?} holds {needle:?}");
+                    assert!(found, "{line:?} should hold {needle:?}");
+                }
+            }
+        }
+        // A transcript edited by hand with escapes still can't hide anything.
+        let m = library.create("Escaped", "2026-11-10T10:00:00[UTC]".parse().unwrap()).unwrap();
+        std::fs::write(
+            m.dir().join("transcript.json"),
+            r#"{"engine":"x","segments":[{"speaker":"s1","start_ms":0,"end_ms":1,"text":"ship \u0046riday a\/b"}]}"#,
+        )
+        .unwrap();
+        for needle in ["ship friday", "a/b"] {
+            assert!(!find_in(&m, needle, 5).unwrap().is_empty() && might_contain(&m, needle), "{needle}");
+        }
     }
 }
