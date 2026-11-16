@@ -81,6 +81,11 @@ pub trait Engine: Sync {
 
     /// Transcribes one mono track, separating speakers when `diarize` is set.
     fn transcribe_track(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>>;
+
+    /// The transcript of `audio` is kept now (or couldn't be, and that was reported): let go
+    /// of whatever the engine still holds for it, such as the upload at a cloud service. That
+    /// may take a while, which is why it waits until the transcript is safe.
+    fn release(&self, _audio: &Path) {}
 }
 
 /// One of a meeting's two tracks.
@@ -170,12 +175,10 @@ pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>, partials: &dyn Parti
             Ok(print) => print,
             Err(e) => {
                 log::warn!("{} can't be fingerprinted, so nothing is kept for a retry: {e:#}", track.named());
-                return in_parts(
-                    engine,
-                    audio,
-                    diarize,
-                    &Kept { partials: &NoPartials, track, name: &identity, audio: "" },
-                );
+                let kept = Kept { partials: &NoPartials, track, name: &identity, audio: "" };
+                let heard = in_parts(engine, audio, diarize, &kept);
+                engine.release(audio);
+                return heard;
             }
         };
         if let Some(done) = partials.load(track, &identity, diarize, &print) {
@@ -185,6 +188,7 @@ pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>, partials: &dyn Parti
         if let Err(e) = partials.save(track, &identity, diarize, &print, &heard) {
             log::warn!("{} was transcribed but couldn't be kept for a retry: {e:#}", track.named());
         }
+        engine.release(audio);
         Ok(heard)
     };
     let failed = |track: Track| format!("{} couldn't be transcribed", capitalised(track.named()));
@@ -270,6 +274,7 @@ fn in_parts(engine: &dyn Engine, audio: &Path, diarize: bool, kept: &Kept<'_>) -
                 if let Err(e) = kept.partials.save_part(kept.track, i + 1, &key(i), heard) {
                     log::warn!("part {} was transcribed but couldn't be kept for a retry: {e:#}", i + 1);
                 }
+                engine.release(&part.path);
             }),
         };
         match heard {

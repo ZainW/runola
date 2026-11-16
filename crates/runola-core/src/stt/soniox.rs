@@ -1,9 +1,11 @@
 //! Soniox's asynchronous file API: upload, transcribe, poll, fetch, delete.
 //!
-//! Audio leaves the machine with this engine. Everything uploaded is deleted again as soon as
-//! the transcript is back. What Soniox acknowledged creating is written down first (in a private
-//! file in Runola's state folder: ids only, never audio or keys), so a deletion that fails, or a
-//! run cut off by a crash, is tried again the next time Soniox is used.
+//! Audio leaves the machine with this engine. Everything uploaded is deleted again once the
+//! transcript is back and kept in the meeting's folder. What Soniox acknowledged creating is
+//! written down first (in a private file in Runola's state folder: ids only, never audio or
+//! keys), so a deletion that fails, or a run cut off by a crash, is tried again the next time
+//! Soniox is used. What Soniox created without acknowledging it (an answer lost on the way back)
+//! is unknown to Runola and can't be deleted by it.
 //!
 //! Soniox's API takes no idempotency key, as far as its reference says, so a request that
 //! creates something is sent again only when it certainly didn't arrive (no connection, or an
@@ -45,12 +47,35 @@ const FIRST_WAIT: Duration = Duration::from_secs(2);
 const LONGEST_WAIT: Duration = Duration::from_secs(120);
 
 /// How long each kind of request may take. An upload has no limit on the whole, which would
-/// depend on the connection, only on going quiet.
-const QUICK_REQUEST: Duration = Duration::from_secs(30);
-const UPLOAD_STALL: Duration = Duration::from_secs(60);
-const ANSWER_AFTER_UPLOAD: Duration = Duration::from_secs(5 * 60);
-const FETCH_STALL: Duration = Duration::from_secs(60);
-const FETCH_AT_MOST: Duration = Duration::from_secs(15 * 60);
+/// depend on the connection, only on going quiet; the answer to it has limits of its own.
+#[derive(Debug, Clone, Copy)]
+struct Timeouts {
+    /// Checks, starts and deletions, answer and all.
+    quick: Duration,
+    /// An upload that sends nothing for this long has stalled.
+    upload_stall: Duration,
+    /// After the last byte of an upload, until Soniox's answer begins.
+    answer_after_upload: Duration,
+    /// Then, for the whole of that answer (a few hundred bytes of JSON).
+    answer_body: Duration,
+    /// A transcript that sends nothing for this long has stalled...
+    fetch_stall: Duration,
+    /// ...and this is the longest one may take.
+    fetch_at_most: Duration,
+    /// How long one clean-up of what earlier runs left goes on before the transcription it
+    /// was started ahead of; the rest waits for the next.
+    clean_up_pass: Duration,
+}
+
+const TIMEOUTS: Timeouts = Timeouts {
+    quick: Duration::from_secs(30),
+    upload_stall: Duration::from_secs(60),
+    answer_after_upload: Duration::from_secs(5 * 60),
+    answer_body: Duration::from_secs(30),
+    fetch_stall: Duration::from_secs(60),
+    fetch_at_most: Duration::from_secs(15 * 60),
+    clean_up_pass: Duration::from_secs(45),
+};
 /// Things left at Soniox are given up on after this long. Runola assumes nothing about how long
 /// Soniox keeps them; it only stops trying.
 const FORGET_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -141,6 +166,10 @@ pub struct Soniox {
     cancel: Cancel,
     /// Where what was created at Soniox is noted until it is deleted. `None` notes nothing.
     journal: Option<PathBuf>,
+    timeouts: Timeouts,
+    /// What was made for each track transcribed and not yet deleted, because the transcript
+    /// isn't known to be kept yet: deleted by [`Engine::release`].
+    owed: std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<String>>>,
 }
 
 impl Soniox {
@@ -162,6 +191,8 @@ impl Soniox {
             give_up_after: GIVE_UP_AFTER,
             cancel: Cancel::never(),
             journal: None,
+            timeouts: TIMEOUTS,
+            owed: Default::default(),
         }
     }
 
@@ -280,8 +311,9 @@ impl Soniox {
             self.agent
                 .post(self.url("files"))
                 .config()
-                .timeout_per_write(Some(UPLOAD_STALL))
-                .timeout_recv_response(Some(ANSWER_AFTER_UPLOAD))
+                .timeout_per_write(Some(self.timeouts.upload_stall))
+                .timeout_recv_response(Some(self.timeouts.answer_after_upload))
+                .timeout_recv_body(Some(self.timeouts.answer_body))
                 .build()
                 .header("Authorization", self.auth())
                 .header("Content-Length", length.to_string())
@@ -307,7 +339,7 @@ impl Soniox {
             self.agent
                 .post(self.url("transcriptions"))
                 .config()
-                .timeout_global(Some(QUICK_REQUEST))
+                .timeout_global(Some(self.timeouts.quick))
                 .build()
                 .header("Authorization", self.auth())
                 .send_json(&request)
@@ -328,7 +360,8 @@ impl Soniox {
                     self.give_up_after.as_secs() / 60
                 );
             }
-            let pause = match self.check(id)? {
+            // A check may take only what is left, so no answer comes in after the deadline.
+            let pause = match self.check(id, deadline.saturating_duration_since(Instant::now()))? {
                 Check::Answered(status) => {
                     failed = 0;
                     match status.status.as_str() {
@@ -355,15 +388,16 @@ impl Soniox {
         }
     }
 
-    /// Asks how a transcription is doing. Not getting an answer (the network dropped, Soniox is
-    /// busy) says nothing about the transcription itself, so it is not an error here.
-    fn check(&self, id: &str) -> Result<Check> {
+    /// Asks how a transcription is doing, taking `left` at most. Not getting an answer (the
+    /// network dropped, Soniox is busy) says nothing about the transcription itself, so it is
+    /// not an error here.
+    fn check(&self, id: &str, left: Duration) -> Result<Check> {
         let doing = "checking Soniox transcription";
         let request = self
             .agent
             .get(self.url(&format!("transcriptions/{id}")))
             .config()
-            .timeout_global(Some(QUICK_REQUEST))
+            .timeout_global(Some(self.timeouts.quick.min(left)))
             .build()
             .header("Authorization", self.auth());
         let response = match request.call() {
@@ -389,8 +423,8 @@ impl Soniox {
                 self.agent
                     .get(&url)
                     .config()
-                    .timeout_per_read(Some(FETCH_STALL))
-                    .timeout_global(Some(FETCH_AT_MOST))
+                    .timeout_per_read(Some(self.timeouts.fetch_stall))
+                    .timeout_global(Some(self.timeouts.fetch_at_most))
                     .build()
                     .header("Authorization", self.auth())
                     .call()
@@ -415,7 +449,7 @@ impl Soniox {
             .agent
             .delete(self.url(path))
             .config()
-            .timeout_global(Some(QUICK_REQUEST))
+            .timeout_global(Some(self.timeouts.quick))
             .build()
             .header("Authorization", self.auth())
             .call();
@@ -442,11 +476,21 @@ impl Soniox {
     }
 
     /// Deletes what earlier runs left at Soniox: deletions that failed, and runs cut off by a
-    /// crash. What another running Runola is still working with is left to it.
+    /// crash. What another running Runola is still working with is left to it. One pass goes
+    /// on for `clean_up_pass` at most (then one deletion's timeout more), so a long backlog
+    /// doesn't hold up the transcription it runs ahead of; what is left waits for the next.
     pub fn clean_up_earlier(&self) {
         let Some(journal) = &self.journal else { return };
-        let pending = Journal::read(journal);
+        let pending = match Journal::read(journal) {
+            Ok(pending) => pending,
+            Err(e) => return log::warn!("{e:#}; nothing in it is deleted from Soniox until it is set aside"),
+        };
+        let started = Instant::now();
         for entry in pending.entries.iter().filter(|e| e.base == self.base_url) {
+            if started.elapsed() >= self.timeouts.clean_up_pass {
+                log::info!("leaving the rest of what earlier runs left at Soniox for the next clean-up");
+                return;
+            }
             let key = self.key(&entry.path);
             let mine_now = in_use().contains(&key);
             let theirs = entry.pid != std::process::id() && process_alive(entry.pid);
@@ -510,15 +554,59 @@ impl Engine for Soniox {
         Some(LONGEST_FILE)
     }
 
+    /// The transcript comes back as soon as it is fetched; what was made at Soniox for it is
+    /// deleted by [`Engine::release`], once the caller has kept the transcript, so a deletion
+    /// that hangs or a crash during one can't lose a transcript already paid for. Until then
+    /// it stays noted in the journal. On failure there is nothing to keep, and it is deleted
+    /// at once.
     fn transcribe_track(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>> {
         let file_id = self.upload(audio)?;
+        let mut made = vec![format!("files/{file_id}")];
         let tokens = self.start(&file_id, diarize).and_then(|id| {
-            let tokens = self.wait(&id).and_then(|()| self.fetch(&id));
-            self.delete(&format!("transcriptions/{id}"));
-            tokens
+            made.insert(0, format!("transcriptions/{id}"));
+            self.wait(&id).and_then(|()| self.fetch(&id))
         });
-        self.delete(&format!("files/{file_id}"));
-        Ok(utterances(&tokens?))
+        match tokens {
+            Ok(tokens) => {
+                self.owing().entry(audio.to_owned()).or_default().extend(made);
+                Ok(utterances(&tokens))
+            }
+            Err(e) => {
+                for path in &made {
+                    self.delete(path);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn release(&self, audio: &Path) {
+        let made = self.owing().remove(audio).unwrap_or_default();
+        for path in &made {
+            self.delete(path);
+        }
+    }
+}
+
+impl Soniox {
+    fn owing(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<PathBuf, Vec<String>>> {
+        self.owed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Drop for Soniox {
+    /// What was never released (the caller didn't keep the transcript, or stopped first) is
+    /// left in the journal for the next clean-up, without waiting on Soniox here. With no
+    /// journal there is nowhere to leave it, so it is deleted now.
+    fn drop(&mut self) {
+        let owed: Vec<String> = self.owing().drain().flat_map(|(_, made)| made).collect();
+        for path in owed {
+            if self.journal.is_some() {
+                in_use().remove(&self.key(&path));
+            } else {
+                self.delete(&path);
+            }
+        }
     }
 }
 
@@ -529,19 +617,7 @@ fn in_use() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>>
     IN_USE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn process_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        // SAFETY: signal 0 checks the process exists, sending nothing.
-        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
-        alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
-}
+use crate::fsx::process_alive;
 
 /// The things created at Soniox and not yet deleted.
 #[derive(Default, Serialize, Deserialize)]
@@ -569,23 +645,42 @@ impl Pending {
 }
 
 impl Journal {
-    fn read(path: &Path) -> Journal {
+    /// The journal, or none yet. One that can't be read or understood is an error, never taken
+    /// as empty: it may list things at Soniox nobody else knows to delete.
+    fn read(path: &Path) -> Result<Journal> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                log::warn!("ignoring {}: {e}", path.display());
-                Journal::default()
-            }),
-            Err(_) => Journal::default(),
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).with_context(|| format!("{} can't be understood", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Journal::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
 
     /// Changes the journal as it is on disk now, with every other Runola kept out meanwhile.
+    /// One that can't be understood is set aside whole, beside it, before a new one is
+    /// started, so what it listed is kept for a person to see.
     fn change(path: &Path, edit: impl FnOnce(&mut Journal)) -> Result<()> {
         if let Some(dir) = path.parent() {
             crate::paths::private_dir(dir)?;
         }
         let _held = crate::fsx::Lock::wait(&path.with_extension("lock"))?;
-        let mut journal = Journal::read(path);
+        let mut journal = match Journal::read(path) {
+            Ok(journal) => journal,
+            Err(e) if path.is_file() => {
+                let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let aside = path.with_extension(format!("unreadable-{at}.json"));
+                std::fs::rename(path, &aside)
+                    .with_context(|| format!("setting {} aside as {}", path.display(), aside.display()))?;
+                crate::fsx::sync_dir(path.parent().unwrap_or(Path::new(".")))?;
+                log::warn!(
+                    "{e:#}. It is kept as {}: it may list uploads at Soniox that Runola can no longer delete by itself.",
+                    aside.display()
+                );
+                Journal::default()
+            }
+            Err(e) => return Err(e),
+        };
         edit(&mut journal);
         crate::fsx::write_atomic(path, &serde_json::to_vec_pretty(&journal)?, true)
     }
@@ -791,6 +886,8 @@ mod tests {
 
         let got = engine.transcribe_track(audio.path(), true).unwrap();
         assert_eq!(got, [Utterance { speaker: "1".into(), start_ms: 10, end_ms: 310, text: "Hi there.".into() }]);
+        assert!(!seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE")), "nothing is deleted until it is kept");
+        engine.release(audio.path());
 
         let seen = seen.lock().unwrap();
         let lines: Vec<&str> = seen.iter().map(|l| l.split(" [").next().unwrap()).collect();
@@ -947,8 +1044,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = dir.path().join("pending.json");
         let engine = patient(base.clone()).journal(&journal);
-        let got = engine.transcribe_track(audio_file().path(), false).unwrap();
+        let audio = audio_file();
+        let got = engine.transcribe_track(audio.path(), false).unwrap();
         assert_eq!(got[0].text, "Hi.", "the transcript doesn't wait for the clean-up");
+        engine.release(audio.path());
         assert_eq!(count(&seen, "DELETE /v1/files/file-1"), 1, "one quick try, then on with the transcript");
         let noted = std::fs::read_to_string(&journal).unwrap();
         assert!(noted.contains("files/file-1") && !noted.contains("transcriptions/tr-1"), "{noted}");
@@ -979,6 +1078,193 @@ mod tests {
         assert_eq!(seen, ["DELETE /v1/files/crashed"]);
         let noted = std::fs::read_to_string(&journal).unwrap();
         assert!(!noted.contains("crashed") && noted.contains("transcriptions/busy"), "{noted}");
+    }
+
+    /// Answers each request with `answer(line)`: a status and a body, after the pause it says.
+    fn scripted_soniox(
+        answer: impl Fn(&str) -> (u16, serde_json::Value, Duration) + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let base = format!("http://{}/v1", server.server_addr());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (log, answer) = (seen.clone(), Arc::new(answer));
+        std::thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                let (log, answer) = (log.clone(), answer.clone());
+                // Each on its own, so one stalled answer doesn't hold up the rest.
+                std::thread::spawn(move || {
+                    let _ = request.as_reader().read_to_end(&mut Vec::new());
+                    let line = format!("{} {}", request.method(), request.url());
+                    log.lock().unwrap().push(line.clone());
+                    let (code, body, pause) = answer(&line);
+                    std::thread::sleep(pause);
+                    let _ = request.respond(tiny_http::Response::from_string(body.to_string()).with_status_code(code));
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// The usual answers, as [`flaky_soniox`] gives them.
+    fn usual(line: &str) -> (u16, serde_json::Value, Duration) {
+        let quick = Duration::ZERO;
+        match line {
+            "POST /v1/files" => (201, json!({"id": "file-1"}), quick),
+            "POST /v1/transcriptions" => (201, json!({"id": "tr-1", "status": "queued"}), quick),
+            "GET /v1/transcriptions/tr-1" => (200, json!({"id": "tr-1", "status": "completed"}), quick),
+            "GET /v1/transcriptions/tr-1/transcript" => (
+                200,
+                json!({"id": "tr-1", "text": "Hi.", "tokens": [
+                    {"text": "Hi.", "start_ms": 10, "end_ms": 90, "confidence": 0.95, "speaker": "1"},
+                ]}),
+                quick,
+            ),
+            _ if line.starts_with("DELETE ") => (204, json!(null), quick),
+            _ => (404, json!({"message": "not found"}), quick),
+        }
+    }
+
+    #[test]
+    fn an_answer_to_an_upload_that_stops_after_its_headers_doesnt_hold_on_for_ever() {
+        // A server that says 201 and how long its answer is, then sends nothing more.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader.by_ref().take(length).read_to_end(&mut Vec::new()).unwrap();
+            use std::io::Write;
+            stream
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{\"id\"",
+                )
+                .unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let mut engine = patient(base);
+        engine.timeouts.answer_body = Duration::from_millis(300);
+        let started = Instant::now();
+        let error = engine.upload(audio_file().path()).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}: {error:#}", started.elapsed());
+        assert!(format!("{error:#}").contains("unexpected response"), "{error:#}");
+    }
+
+    #[test]
+    fn a_check_gets_only_what_is_left_of_the_wait() {
+        // Each check is answered "completed", but only after the whole wait has run out.
+        let (base, _) = scripted_soniox(|line| match line {
+            "GET /v1/transcriptions/tr-1" => {
+                (200, json!({"id": "tr-1", "status": "completed"}), Duration::from_secs(3))
+            }
+            _ => usual(line),
+        });
+        let engine = patient(base).give_up_after(Duration::from_millis(400));
+        let started = Instant::now();
+        let error = engine.transcribe_track(audio_file().path(), false).unwrap_err();
+        assert!(format!("{error:#}").contains("did not finish"), "a late answer isn't taken: {error:#}");
+        assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_transcript_is_kept_before_a_clean_up_that_hangs_and_fails_is_tried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = crate::store::Library::open(tmp.path()).unwrap();
+        let meeting = library.create("Paid for", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        let mut writer =
+            crate::audio::OggOpusWriter::new(std::fs::File::create(meeting.mic_track()).unwrap(), 32_000).unwrap();
+        writer.push(&vec![0.1; 16_000]).unwrap();
+        writer.finish().unwrap();
+        let partial = meeting.dir().join("mic.partial.json");
+        let kept_when_deleted = Arc::new(Mutex::new(Vec::new()));
+        let noted = kept_when_deleted.clone();
+        let (base, seen) = scripted_soniox(move |line| {
+            if line.starts_with("DELETE ") {
+                noted.lock().unwrap().push(partial.is_file());
+                return (500, json!({}), Duration::from_millis(400));
+            }
+            usual(line)
+        });
+        let journal = tmp.path().join("pending.json");
+        let mut engine = patient(base).journal(&journal);
+        engine.timeouts.quick = Duration::from_millis(200);
+        let mic = meeting.mic_track();
+        let transcript =
+            crate::stt::transcribe(&engine, &crate::stt::Tracks { mic: Some(&mic), system: None }, &meeting).unwrap();
+        assert_eq!(transcript.segments[0].text, "Hi.");
+        assert_eq!(*kept_when_deleted.lock().unwrap(), [true, true], "kept before either deletion was tried");
+        assert_eq!(seen.lock().unwrap().iter().filter(|l| l.starts_with("DELETE")).count(), 2);
+        let noted = std::fs::read_to_string(&journal).unwrap();
+        assert!(noted.contains("files/file-1") && noted.contains("transcriptions/tr-1"), "left for later: {noted}");
+    }
+
+    #[test]
+    fn what_isnt_released_is_left_in_the_journal_without_waiting_on_soniox() {
+        let (base, seen) = flaky_soniox(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("pending.json");
+        let engine = patient(base).journal(&journal);
+        engine.transcribe_track(audio_file().path(), false).unwrap();
+        drop(engine);
+        assert!(!seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE")));
+        let noted = std::fs::read_to_string(&journal).unwrap();
+        assert!(noted.contains("files/file-1"), "{noted}");
+    }
+
+    #[test]
+    fn a_clean_up_of_a_long_backlog_stops_in_time_for_the_new_transcription() {
+        let (base, seen) = scripted_soniox(|line| {
+            (204, json!(null), if line.starts_with("DELETE") { Duration::from_millis(150) } else { Duration::ZERO })
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("pending.json");
+        Journal::change(&journal, |j| {
+            j.entries = (0..20)
+                .map(|i| Pending { base: base.clone(), path: format!("files/left-{i}"), pid: 999_999_999, at: 1 << 40 })
+                .collect();
+        })
+        .unwrap();
+        let mut engine = patient(base.clone()).journal(&journal);
+        engine.timeouts.clean_up_pass = Duration::from_millis(400);
+        let started = Instant::now();
+        engine.clean_up_earlier();
+        assert!(started.elapsed() < Duration::from_millis(1200), "{:?}", started.elapsed());
+        let done = seen.lock().unwrap().len();
+        assert!((1..20).contains(&done), "some, not all: {done}");
+        let left = Journal::read(&journal).unwrap().entries.len();
+        assert_eq!(left, 20 - done, "the rest wait for the next pass");
+    }
+
+    #[test]
+    fn a_journal_that_cant_be_understood_is_set_aside_not_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("pending.json");
+        std::fs::write(&journal, b"{\"entries\": [{\"base\": \"x\", \"path\": \"files/acknowledged\"").unwrap();
+        // Cleaning up deletes nothing on its say-so, and leaves it as it is.
+        let (base, seen) = flaky_soniox(vec![]);
+        patient(base).journal(&journal).clean_up_earlier();
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(std::fs::read_to_string(&journal).unwrap().contains("files/acknowledged"));
+        // Noting something new keeps the old one whole beside it.
+        Journal::change(&journal, |j| j.entries.clear()).unwrap();
+        let aside: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains("unreadable"))
+            .collect();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert!(std::fs::read_to_string(&aside[0]).unwrap().contains("files/acknowledged"));
+        assert!(Journal::read(&journal).unwrap().entries.is_empty());
     }
 
     #[test]
