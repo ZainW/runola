@@ -2,6 +2,7 @@
 # Nothing here runs on push or merge.
 #
 #   plan     picks the version and checks there's something to release
+#   test     the backend checks (ci.yml): format, lints and tests, on Linux and macOS
 #   build    macOS (Apple silicon, signed and notarized) and Linux (x86_64) archives, from the
 #            planned commit
 #   publish  only once every build passed: bumps the version, tags, and publishes the GitHub
@@ -84,8 +85,13 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
           echo "Releasing $next (after ${last:-nothing}) from $(git rev-parse --short HEAD)"
 
-  build:
+  # The backend's tests, from the commit being released, before anything is built or signed.
+  test:
     needs: plan
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [plan, test]
     strategy:
       fail-fast: true
       matrix:
