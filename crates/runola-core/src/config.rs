@@ -789,11 +789,19 @@ mod tests {
         assert!(!path.exists(), "nothing is saved as though it were");
         // Unlocked, it goes.
         keyring.locked.store(false, Ordering::SeqCst);
-        Config::update_at(&path, &keyring, |config| Ok(config.notes.api_key.clear())).unwrap();
+        Config::update_at(&path, &keyring, |config| {
+            config.notes.api_key.clear();
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(keyring.inner.get(&keys::account(Secret::Notes, &path)).unwrap(), None);
         // A keyring that can't be reached at all, a computer without one, still saves.
         let none = keys::Memory { unavailable: true, ..Default::default() };
-        Config::update_at(&path, &none, |config| Ok(config.notes.model = "m".into())).unwrap();
+        Config::update_at(&path, &none, |config| {
+            config.notes.model = "m".into();
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// A keyring that can be locked: then nothing can be read, set or deleted.
