@@ -70,6 +70,10 @@ for rep in $(seq "$reps"); do
 	run "$rep" "$bench" sse --mb 64
 	run "$rep" "$bench" scheduler --jobs 6 --processing-ms 400
 	run "$rep" "$bench" scheduler --jobs 3 --procs 3 --processing-ms 400
+	# Admission for work on this machine exists only after the change: skipped on the baseline.
+	if { "$bench" 2>&1 || true; } | grep -q local-slots; then
+		run "$rep" "$bench" local-slots --procs 3 --jobs 3 --hold-ms 150
+	fi
 	run "$rep" "$mcp" calls --calls 300 --meetings 150
 	run "$rep" "$mcp" line --mb 64
 	run "$rep" "$mcp" cancels --count 200000

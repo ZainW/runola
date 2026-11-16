@@ -611,6 +611,76 @@ fn run_write_ups(root: &Path, base: &str, which: Vec<usize>) -> usize {
     failures.load(Ordering::Relaxed)
 }
 
+/// Local-inference admission across processes: each holder notes when it held the slot, and
+/// the most that overlapped is counted. Only after the change: the baseline had no slot.
+fn local_slots(args: &[String]) {
+    let procs = num(args, "--procs", 3);
+    let jobs = num(args, "--jobs", 3);
+    let hold_ms = num(args, "--hold-ms", 150);
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("held.log");
+    let exe = std::env::current_exe().unwrap();
+    let started = Instant::now();
+    let children: Vec<_> = (0..procs)
+        .map(|_| {
+            std::process::Command::new(&exe)
+                .args(["local-slots-worker", "--log"])
+                .arg(&log)
+                .args(["--jobs", &jobs.to_string(), "--hold-ms", &hold_ms.to_string()])
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    let wall = started.elapsed().as_secs_f64() * 1000.0;
+    let mut events: Vec<(u128, i32)> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let (kind, at) = l.split_once(' ').unwrap();
+            (at.parse().unwrap(), if kind == "start" { 1 } else { -1 })
+        })
+        .collect();
+    // Ends sort before starts at the same instant: touching is not overlapping.
+    events.sort();
+    let (mut now, mut most) = (0, 0);
+    for (_, change) in &events {
+        now += change;
+        most = most.max(now);
+    }
+    emit(
+        "scheduler",
+        &format!("{procs} processes x {jobs} local jobs holding the slot {hold_ms} ms"),
+        json!({"jobs": procs * jobs, "processes": procs, "peak_concurrent_local_jobs": most,
+               "holds_recorded": events.len() / 2, "wall_ms": wall,
+               "serial_minimum_ms": (procs * jobs * hold_ms) as f64}),
+    );
+}
+
+fn local_slots_worker(args: &[String]) {
+    let log = PathBuf::from(flag(args, "--log").unwrap());
+    let jobs = num(args, "--jobs", 3);
+    let hold = Duration::from_millis(num(args, "--hold-ms", 150) as u64);
+    let note = |kind: &str| {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        file.write_all(format!("{kind} {at}\n").as_bytes()).unwrap();
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                let cancel = runola_core::jobs::Cancel::never();
+                let _slot = runola_core::jobs::admit(runola_core::jobs::Kind::Local, &cancel).unwrap();
+                note("start");
+                std::thread::sleep(hold);
+                note("end");
+            });
+        }
+    });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -620,8 +690,10 @@ fn main() {
         Some("sse") => sse(&args),
         Some("scheduler") => scheduler(&args),
         Some("scheduler-worker") => scheduler_worker(&args),
+        Some("local-slots") => local_slots(&args),
+        Some("local-slots-worker") => local_slots_worker(&args),
         _ => {
-            eprintln!("usage: backend_bench library|save|upload|sse|scheduler [options]");
+            eprintln!("usage: backend_bench library|save|upload|sse|scheduler|local-slots [options]");
             std::process::exit(2);
         }
     }
