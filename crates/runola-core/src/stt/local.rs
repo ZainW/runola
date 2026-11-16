@@ -115,6 +115,19 @@ impl Engine for Local {
         format!("local:{}", models::RECOGNISER.name)
     }
 
+    /// The models by their hashes, so a model replaced under the same name isn't taken for
+    /// the one that made a kept transcript.
+    fn identity(&self) -> String {
+        let (recogniser, diarizer) = (models::RECOGNISER, models::DIARIZER);
+        format!(
+            "local:{}@{} diarizer={}@{}",
+            recogniser.name,
+            &recogniser.sha256[..16],
+            diarizer.name,
+            &diarizer.sha256[..16]
+        )
+    }
+
     fn parallel(&self) -> bool {
         false
     }

@@ -502,6 +502,10 @@ impl Engine for Soniox {
         format!("soniox:{}", self.model)
     }
 
+    fn identity(&self) -> String {
+        format!("soniox:{} hints={} at {}", self.model, self.language_hints.join(","), self.base_url)
+    }
+
     fn longest_track(&self) -> Option<Duration> {
         Some(LONGEST_FILE)
     }
@@ -703,6 +707,20 @@ mod tests {
         ])));
         let texts: Vec<_> = got.iter().map(|u| (u.start_ms, u.text.as_str())).collect();
         assert_eq!(texts, [(0, "Right."), (4000, "Next item")]);
+    }
+
+    #[test]
+    fn what_is_kept_for_a_retry_knows_how_soniox_was_asked_and_where() {
+        let soniox = || Soniox::new("secret-key").model("stt-async-v6");
+        let plain = soniox().identity();
+        assert_ne!(soniox().language_hints(vec!["en".into()]).identity(), plain);
+        assert_ne!(
+            soniox().language_hints(vec!["en".into()]).identity(),
+            soniox().language_hints(vec!["fr".into()]).identity()
+        );
+        assert_ne!(soniox().base_url("https://eu.example.com/v1").identity(), plain);
+        assert_eq!(soniox().language_hints(vec!["fr".into()]).name(), soniox().name(), "the name stays plain");
+        assert!(!plain.contains("secret-key"));
     }
 
     /// Plays the part of Soniox and records every request it receives.

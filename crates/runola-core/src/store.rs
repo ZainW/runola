@@ -669,10 +669,11 @@ impl Meeting {
 /// One track's transcript as its engine gave it, before the tracks are merged.
 #[derive(Serialize, Deserialize)]
 struct Partial {
+    /// The engine's [`crate::stt::Engine::identity`].
     engine: String,
     diarize: bool,
-    /// The audio it was made from ([`crate::stt::fingerprint`]). Absent in ones kept by
-    /// versions before it was noted, which are taken as made from the audio there now.
+    /// The audio it was made from ([`crate::stt::fingerprint`]). Ones kept by versions before
+    /// it was noted have none, and are never reused: nothing says what they were made from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audio: Option<String>,
     utterances: Vec<Utterance>,
@@ -694,7 +695,8 @@ impl Partials for Meeting {
             // audio: not this one.
             Ok(partial) => (partial.engine == engine
                 && partial.diarize == diarize
-                && partial.audio.as_deref().is_none_or(|made_from| made_from == audio))
+                && !audio.is_empty()
+                && partial.audio.as_deref() == Some(audio))
             .then_some(partial.utterances),
             Err(e) => {
                 log::warn!("ignoring {}: {e}", path.display());

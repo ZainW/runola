@@ -514,6 +514,41 @@ fn parts_done_before_a_failure_are_not_paid_for_again() {
 }
 
 #[test]
+fn parts_kept_from_one_provider_are_not_taken_for_another_with_a_model_of_the_same_name() {
+    let (_tmp, meeting) = long_meeting(120);
+    let parts_then_fail = || {
+        answering(move |sent| {
+            let user = user_prompt(sent);
+            if user.contains("<transcript_notes>") {
+                return Some(completion("## Done"));
+            }
+            if user.contains("Part 3 of") {
+                return Some(json_reply(400, json!({"error": {"message": "bad request"}})));
+            }
+            Some(completion("- [00:00] a part"))
+        })
+    };
+    let (first, _) = parts_then_fail();
+    assert!(quick(Writer::new(first, "k", "m")).context(Some(2400)).enhance(&meeting).is_err());
+    assert!(meeting.dir().join(crate::store::NOTES_PARTS).is_file());
+
+    // Another endpoint, a model there with the same name.
+    let (second, sent) = parts_then_fail();
+    assert!(quick(Writer::new(second, "k", "m")).context(Some(2400)).enhance(&meeting).is_err());
+    let asked: Vec<Sent> = sent.try_iter().collect();
+    assert_eq!(asked.iter().filter(|r| user_prompt(r).contains("Part 1 of")).count(), 1, "asked afresh");
+}
+
+#[test]
+fn a_kept_answers_key_tells_its_fields_apart() {
+    // "ab" + "c" and "a" + "bc" are different requests.
+    let one = crate::fsx::digest("runola notes part v2", &[b"id", b"ab", b"c"]);
+    let two = crate::fsx::digest("runola notes part v2", &[b"id", b"a", b"bc"]);
+    assert_ne!(one, two);
+    assert_ne!(one, crate::fsx::digest("runola stt part v2", &[b"id", b"ab", b"c"]));
+}
+
+#[test]
 fn parts_shrink_when_the_model_counts_more_tokens_than_estimated() {
     let (_tmp, meeting) = long_meeting(120);
     // The model reads less than it says: anything over 3000 characters is too long.

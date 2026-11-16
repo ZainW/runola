@@ -126,6 +126,41 @@ impl Lock {
     }
 }
 
+/// A SHA-256 of `fields` under `domain`, in hex, for keys that must change whenever anything
+/// that went into them does: each field is prefixed with its length, so no two lists of fields
+/// run together into the same bytes, and `domain` keeps one kind of key from matching another.
+pub fn digest(domain: &str, fields: &[&[u8]]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for field in std::iter::once(domain.as_bytes()).chain(fields.iter().copied()) {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field);
+    }
+    hex(&hash.finalize())
+}
+
+/// The SHA-256 of a whole file, read in pieces, in hex.
+pub fn digest_file(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    Ok(hex(&hash.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// FNV-1a: a hash that is the same in every build and every process, for telling versions of
 /// a file apart and naming locks. Not for anything an attacker chooses.
 pub fn fnv1a(bytes: &[u8]) -> u64 {

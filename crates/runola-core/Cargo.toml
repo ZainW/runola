@@ -19,12 +19,12 @@ libc = "0.2"
 memchr = "2"
 # API keys in the Secret Service on Linux and the Keychain on macOS.
 keyring = "4.2"
-sha2 = { version = "0.10", optional = true }
+sha2 = "0.10"
 
 [features]
 default = ["local"]
 # Transcription on this machine, through transcribe.cpp.
-local = ["dep:transcribe-cpp", "dep:sha2"]
+local = ["dep:transcribe-cpp"]
 # Use cpal instead of PipeWire on Linux. For testing the path macOS takes.
 cpal-backend = ["dep:cpal", "dep:rtrb"]
 

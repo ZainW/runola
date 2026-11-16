@@ -386,12 +386,9 @@ impl Writer {
     /// [`Self::complete`], keeping the answer in `kept`, and taking it from there if this
     /// exact request was answered before.
     fn complete_kept(&self, kept: &Checkpoints, system: &str, user: &str) -> Result<String, Failure> {
-        let key = format!(
-            "{:016x}",
-            crate::fsx::fnv1a_more(
-                crate::fsx::fnv1a_more(crate::fsx::fnv1a(self.label.as_bytes()), system.as_bytes()),
-                user.as_bytes()
-            )
+        let key = crate::fsx::digest(
+            "runola notes part v2",
+            &[self.identity().as_bytes(), system.as_bytes(), user.as_bytes()],
         );
         if let Some(answer) = kept.get(&key) {
             return Ok(answer);
@@ -399,6 +396,17 @@ impl Writer {
         let answer = self.complete(system, user)?;
         kept.put(&key, &answer);
         Ok(answer)
+    }
+
+    /// Who answers, for telling apart answers kept for a retry: the endpoint and the model
+    /// there, or OpenCode and the model it was asked for. Never the key. OpenCode is found
+    /// afresh on each start, at another port, so its address isn't part of it.
+    fn identity(&self) -> String {
+        match &self.backend {
+            Backend::Chat { base_url, model, .. } => format!("chat {base_url} {model}"),
+            Backend::OpenCode { model: Some((provider, id)), .. } => format!("opencode {provider}/{id}"),
+            Backend::OpenCode { model: None, .. } => format!("opencode default {}", self.label),
+        }
     }
 
     fn failed(&self, failure: Failure) -> anyhow::Error {
