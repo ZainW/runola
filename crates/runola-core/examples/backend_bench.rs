@@ -11,12 +11,11 @@
 //! target/release/examples/backend_bench upload --mb 128
 //! target/release/examples/backend_bench sse --mb 64
 //! target/release/examples/backend_bench scheduler --jobs 6
-//! target/release/examples/backend_bench fingerprint --mb 15
 //! ```
 //!
 //! It uses only what `runola-core` had at the baseline (866eb73), so the same file builds
-//! there; scenarios for what exists only after the changes (local-inference admission) are in
-//! `local_slots.rs`.
+//! there; scenarios for what exists only after the changes (local-inference admission, audio
+//! fingerprints) are in `after_only.rs`.
 //!
 //! Everything runs against temporary folders (under `$TMPDIR`) and servers on loopback that
 //! play Soniox and the notes provider. Nothing reaches a real library, setting, key or service.
@@ -616,36 +615,6 @@ fn run_write_ups(root: &Path, base: &str, which: Vec<usize>) -> usize {
     failures.load(Ordering::Relaxed)
 }
 
-/// What fingerprinting a track costs, and whether an edit in its middle (the same size) is
-/// seen. The track is bytes that don't compress, like Opus; the page cache is hot.
-fn fingerprint(args: &[String]) {
-    let mb = num(args, "--mb", 15);
-    let reps = num(args, "--reps", 15);
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("mic.ogg");
-    let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    let mut bytes: Vec<u8> = (0..mb << 20)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect();
-    std::fs::write(&path, &bytes).unwrap();
-    let samples = measure(2, reps, || runola_core::stt::fingerprint(&path).unwrap());
-    let before = runola_core::stt::fingerprint(&path).unwrap();
-    let middle = bytes.len() / 2;
-    bytes[middle] ^= 1;
-    std::fs::write(&path, &bytes).unwrap();
-    let seen = runola_core::stt::fingerprint(&path).unwrap() != before;
-    let mut row = stats(&samples);
-    row["mb"] = json!(mb);
-    row["middle_edit_seen"] = json!(seen);
-    row["samples"] = Value::Null;
-    emit("fingerprint", &format!("fingerprint of a {mb} MB track"), row);
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -655,9 +624,8 @@ fn main() {
         Some("sse") => sse(&args),
         Some("scheduler") => scheduler(&args),
         Some("scheduler-worker") => scheduler_worker(&args),
-        Some("fingerprint") => fingerprint(&args),
         _ => {
-            eprintln!("usage: backend_bench library|save|upload|sse|scheduler|fingerprint [options]");
+            eprintln!("usage: backend_bench library|save|upload|sse|scheduler [options]");
             std::process::exit(2);
         }
     }

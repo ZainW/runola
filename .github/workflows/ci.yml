@@ -61,7 +61,7 @@ jobs:
       - name: Tests, local engine
         run: cargo test --locked -p runola-core --lib stt::local
       - name: Benchmarks build
-        run: cargo build --locked --release --no-default-features -p runola-core --example backend_bench -p runola-cli --example mcp_limits
+        run: cargo build --locked --release --no-default-features -p runola-core --example backend_bench --example after_only -p runola-cli --example mcp_limits
 
   macos:
     runs-on: macos-26

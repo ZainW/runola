@@ -31,12 +31,12 @@ cargo build --release --locked --offline --no-default-features -p runola-core --
 cargo build --release --locked --offline --no-default-features -p runola-cli --example mcp_limits >&2
 bench="$target/release/examples/backend_bench"
 mcp="$target/release/examples/mcp_limits"
-# Admission for work on this machine exists only after the changes; the baseline has no such
-# example, and skips it.
-slots=""
-if [[ -f crates/runola-core/examples/local_slots.rs ]]; then
-	cargo build --release --locked --offline --no-default-features -p runola-core --example local_slots >&2
-	slots="$target/release/examples/local_slots"
+# Admission for work on this machine and audio fingerprints exist only after the changes; the
+# baseline has no such example, and skips them.
+after=""
+if [[ -f crates/runola-core/examples/after_only.rs ]]; then
+	cargo build --release --locked --offline --no-default-features -p runola-core --example after_only >&2
+	after="$target/release/examples/after_only"
 fi
 
 sha="$(git rev-parse HEAD)"
@@ -54,7 +54,7 @@ run() {
 	shift
 	local scenario="$2"
 	[[ "$(basename "$1")" == mcp_limits ]] && scenario=mcp
-	[[ "$(basename "$1")" == local_slots ]] && scenario=scheduler
+	[[ "$(basename "$1")" == after_only && "$2" == local-slots ]] && scenario=scheduler
 	[[ "$scenario" =~ $only ]] || return 0
 	local started
 	started="$(date +%s.%N)"
@@ -80,11 +80,11 @@ for rep in $(seq "$reps"); do
 	run "$rep" "$bench" sse --mb 64
 	run "$rep" "$bench" scheduler --jobs 6 --processing-ms 400
 	run "$rep" "$bench" scheduler --jobs 3 --procs 3 --processing-ms 400
-	if [[ -n "$slots" ]]; then
-		run "$rep" "$slots" local-slots --procs 3 --jobs 3 --hold-ms 150
+	if [[ -n "$after" ]]; then
+		run "$rep" "$after" local-slots --procs 3 --jobs 3 --hold-ms 150
+		run "$rep" "$after" fingerprint --mb 15
+		run "$rep" "$after" fingerprint --mb 72
 	fi
-	run "$rep" "$bench" fingerprint --mb 15
-	run "$rep" "$bench" fingerprint --mb 72
 	run "$rep" "$mcp" calls --calls 300 --meetings 150
 	run "$rep" "$mcp" line --mb 64
 	run "$rep" "$mcp" cancels --count 200000
