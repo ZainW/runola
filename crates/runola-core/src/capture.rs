@@ -873,18 +873,21 @@ mod tests {
         );
     }
 
-    /// A disk that stops answering from half a second in until `until`, keeping what it is given.
+    /// A sink held on its first write after arming, until the test releases it.
     struct Stalling {
-        started: Instant,
-        until: Duration,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
         out: Shared,
     }
 
     impl Write for Stalling {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let e = self.started.elapsed();
-            if e >= Duration::from_millis(500) && e < self.until {
-                std::thread::sleep(self.until - e);
+            if self.armed.load(Ordering::SeqCst)
+                && let Some((entered, resume)) = self.pause.take()
+            {
+                let _ = entered.send(());
+                // Dropping the test's sender also releases the writer if an assertion fails.
+                let _ = resume.recv();
             }
             self.out.write(buf)
         }
@@ -906,33 +909,41 @@ mod tests {
         let started = Instant::now();
         let status = Arc::new(Status::default());
         let out = Shared::default();
-        let system = TrackWriter::new(Stalling { started, until: secs(2.0), out: out.clone() }).unwrap();
-        let mic = TrackWriter::new(Stalling { started, until: Duration::ZERO, out: Shared::default() }).unwrap();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let system =
+            TrackWriter::new(Stalling { armed: armed.clone(), pause: Some((entered_tx, resume_rx)), out: out.clone() })
+                .unwrap();
+        let mic = TrackWriter::new(Stalling { armed: armed.clone(), pause: None, out: Shared::default() }).unwrap();
+        // The headers are written; hold the first audio page, independently of OS scheduling.
+        armed.store(true, Ordering::SeqCst);
         let encoder = {
             let status = status.clone();
             std::thread::spawn(move || write_tracks(rx, mic, system, started, &status, &|| None))
         };
-        // Ten seconds of the system track in 10 ms chunks, sent at four times real time, while
-        // the disk stalls for a second and a half: far more than 64 chunks pile up.
-        let mut refused = 0;
+        tx.audio(Track::System, started + secs(2.0), loud(2 * SECOND));
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("the encoder reached the stalled sink");
+
+        // The encoder cannot drain the queue: exactly 64 of these 1,000 chunks fit.
         for i in 1..=1000u64 {
             let mut samples = tx.buffer(Track::System);
             samples.extend(loud(480));
-            let before = tx.shared.dropped[1].load(Ordering::Relaxed);
-            tx.audio(Track::System, started + Duration::from_millis(i * 10), samples);
-            refused += usize::from(tx.shared.dropped[1].load(Ordering::Relaxed) > before);
-            std::thread::sleep(Duration::from_micros(2500));
+            tx.audio(Track::System, started + Duration::from_millis(2000 + i * 10), samples);
         }
+        assert_eq!(tx.shared.dropped[1].load(Ordering::Relaxed), (1000 - 64) * 480);
+        resume_tx.send(()).unwrap();
+        // Wait for room to represent audio arriving after saving recovers. This last chunk
+        // makes the gap visible without relying on wall-clock time or a trailing pad.
+        tx.audio.send(Chunk { track: Track::System, at: started + secs(13.0), samples: loud(SECOND) }).unwrap();
         drop(tx);
         let recording = encoder.join().unwrap().unwrap();
-        assert!(refused > 100, "the queue stayed at 64 chunks and the rest were dropped: {refused}");
         assert!(recording.problems.iter().any(|p| p == FELL_BEHIND), "{:?}", recording.problems);
-        // However much was dropped, the track still spans the ten seconds it was sent across,
-        // with silence where the dropped audio was.
         let audio = out.decode();
-        assert!(audio.len() >= 10 * SECOND - SECOND / 10, "{} samples", audio.len());
-        let silent = audio.chunks(SECOND / 10).filter(|piece| rms(piece) < 0.01).count();
-        assert!(silent >= 5, "the dropped audio is silence: {silent} silent tenths");
+        assert!(audio.len() >= 13 * SECOND, "{} samples", audio.len());
+        assert!(rms(&audio[SECOND / 2..SECOND]) > 0.2, "audio before the stall is kept");
+        assert!(rms(&audio[3 * SECOND..11 * SECOND]) < 0.01, "the dropped audio is silence");
+        assert!(rms(&audio[12 * SECOND + SECOND / 2..13 * SECOND]) > 0.2, "audio resumes at the right time");
     }
 }
 
