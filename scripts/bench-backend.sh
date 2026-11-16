@@ -2,7 +2,9 @@
 # Runs the backend benchmarks (crates/runola-core/examples/backend_bench.rs and
 # crates/runola-cli/examples/mcp_limits.rs), each scenario in a fresh process, and appends
 # every raw result line to one JSONL file. Nothing touches your meetings, settings or keys:
-# libraries live under $BENCH_DIR, and the runtime and state folders are private to the run.
+# libraries are passed explicitly and live under $BENCH_DIR, the keyring is off, and the
+# settings, data, cache, runtime and state folders (XDG_*) and TMPDIR all point under it.
+# HOME is left alone.
 #
 #   scripts/bench-backend.sh <out.jsonl> [label]
 #
@@ -10,7 +12,7 @@
 #             a real disk, not tmpfs, or fsync costs nothing and save timings flatter.
 # BENCH_REPS  how many times each process-level scenario runs (default 5)
 # BENCH_ONLY  a regular expression: only scenarios whose name matches it run (library, save,
-#             upload, sse, scheduler, mcp, audio)
+#             upload, sse, scheduler, fingerprint, mcp, audio)
 # CARGO_TARGET_DIR is honoured, so a baseline checkout can share the build cache.
 set -euo pipefail
 
@@ -29,22 +31,30 @@ cargo build --release --locked --offline --no-default-features -p runola-core --
 cargo build --release --locked --offline --no-default-features -p runola-cli --example mcp_limits >&2
 bench="$target/release/examples/backend_bench"
 mcp="$target/release/examples/mcp_limits"
+# Admission for work on this machine exists only after the changes; the baseline has no such
+# example, and skips it.
+slots=""
+if [[ -f crates/runola-core/examples/local_slots.rs ]]; then
+	cargo build --release --locked --offline --no-default-features -p runola-core --example local_slots >&2
+	slots="$target/release/examples/local_slots"
+fi
 
 sha="$(git rev-parse HEAD)"
 dirty="$(git status --porcelain --untracked-files=no | wc -l)"
 host="$(uname -srm); $(nproc) cpus; $(findmnt -no FSTYPE -T "$bench_dir") at $bench_dir"
 
+mkdir -p "$bench_dir/config" "$bench_dir/data" "$bench_dir/cache"
 export XDG_RUNTIME_DIR="$bench_dir/run" XDG_STATE_HOME="$bench_dir/state" TMPDIR="$bench_dir/tmp"
-# Cargo and rustup still find their own homes once HOME points into the sandbox.
-export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-export RUNOLA_KEYRING=off HOME="$bench_dir/home"
-mkdir -p "$HOME"
+export XDG_CONFIG_HOME="$bench_dir/config" XDG_DATA_HOME="$bench_dir/data" XDG_CACHE_HOME="$bench_dir/cache"
+export RUNOLA_KEYRING=off
+unset RUNOLA_LIBRARY SONIOX_API_KEY RUNOLA_NOTES_API_KEY OPENCODE_API_KEY
 
 run() {
 	local rep="$1"
 	shift
 	local scenario="$2"
 	[[ "$(basename "$1")" == mcp_limits ]] && scenario=mcp
+	[[ "$(basename "$1")" == local_slots ]] && scenario=scheduler
 	[[ "$scenario" =~ $only ]] || return 0
 	local started
 	started="$(date +%s.%N)"
@@ -70,10 +80,11 @@ for rep in $(seq "$reps"); do
 	run "$rep" "$bench" sse --mb 64
 	run "$rep" "$bench" scheduler --jobs 6 --processing-ms 400
 	run "$rep" "$bench" scheduler --jobs 3 --procs 3 --processing-ms 400
-	# Admission for work on this machine exists only after the change: skipped on the baseline.
-	if { "$bench" 2>&1 || true; } | grep -q local-slots; then
-		run "$rep" "$bench" local-slots --procs 3 --jobs 3 --hold-ms 150
+	if [[ -n "$slots" ]]; then
+		run "$rep" "$slots" local-slots --procs 3 --jobs 3 --hold-ms 150
 	fi
+	run "$rep" "$bench" fingerprint --mb 15
+	run "$rep" "$bench" fingerprint --mb 72
 	run "$rep" "$mcp" calls --calls 300 --meetings 150
 	run "$rep" "$mcp" line --mb 64
 	run "$rep" "$mcp" cancels --count 200000
