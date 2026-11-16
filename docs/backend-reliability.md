@@ -187,10 +187,11 @@ into the file when the Soniox key was moved). The rewrite reads the file again u
 lock and clears only a key that is still the one moved.
 
 `Config::update` reads, changes and saves under that lock, so changes saved from two places at
-once both land; the command line's key and assistant settings use it. A key cleared in the
-settings that the keyring refuses to delete is an error, since it would otherwise come back the
-next time the settings are read. The window's settings screens still read and save separately;
-their saves are atomic and locked, but a change made elsewhere in between can be overwritten.
+once both land; `runola keys` and `runola assistants` use it. A key cleared in the settings that
+the keyring refuses to delete is an error, since it would otherwise come back the next time the
+settings are read. The window's settings screens and the interactive steps of `runola setup`
+still read and save separately; their saves are atomic and locked, but a change made elsewhere in
+between can be overwritten.
 
 ## Checks
 
