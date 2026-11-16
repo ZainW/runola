@@ -71,14 +71,20 @@ fn protocol_stdout() -> Result<std::fs::File> {
 
 type Out = Arc<Mutex<dyn Write + Send>>;
 
+/// The name of the threads answering calls.
+const WORKER: &str = "runola-mcp-call";
+
 /// The longest message an assistant may send. Real ones are a few kilobytes; anything near this
 /// is a mistake, and is refused without being held whole in memory.
 const MAX_MESSAGE: usize = 4 << 20;
 /// Calls answered at once. More wait their turn, in order.
 const WORKERS: usize = 8;
-/// Calls waiting for a worker. Past this, the server stops reading until one is free: nothing
-/// is dropped, the assistant just waits.
+/// Calls waiting for a worker. Past this, a call is answered at once with [`BUSY`] instead of
+/// queued, so reading never stops: a cancellation, a ping or the end of the session is still
+/// seen while every worker is busy, and nothing piles up without bound.
 const WAITING: usize = 64;
+/// The JSON-RPC error a call gets when [`WORKERS`] are busy and [`WAITING`] calls wait.
+const BUSY: i64 = -32000;
 
 struct Server {
     out: Out,
@@ -114,7 +120,7 @@ pub fn serve_on(input: impl BufRead, out: Out, narrow: Option<BTreeSet<Access>>,
     let workers: Vec<_> = (0..WORKERS)
         .map(|_| {
             let (server, calls) = (server.clone(), calls.clone());
-            std::thread::spawn(move || {
+            std::thread::Builder::new().name(WORKER.into()).spawn(move || {
                 loop {
                     // One worker at a time waits on the queue; the others wait for it.
                     let next = calls.lock().unwrap().recv();
@@ -128,7 +134,8 @@ pub fn serve_on(input: impl BufRead, out: Out, narrow: Option<BTreeSet<Access>>,
                 }
             })
         })
-        .collect();
+        .collect::<std::io::Result<_>>()
+        .context("starting the workers that answer calls")?;
     let mut input = input;
     let outcome = (|| -> Result<()> {
         while let Some(line) = read_message(&mut input, MAX_MESSAGE).context("reading from the assistant")? {
@@ -165,16 +172,36 @@ pub fn serve_on(input: impl BufRead, out: Out, narrow: Option<BTreeSet<Access>>,
                 (None, _) => {}
                 // A reply to something this server asked, which it never does.
                 (Some(_), "") => {}
+                // An id still in use by a call in flight: answered with an error, leaving that
+                // call, its cancellation and its answer alone.
+                (Some(id), _) if server.in_flight.lock().unwrap().contains_key(&id.to_string()) => {
+                    server.answer(&id, Err(Fault(-32600, "that id is already used by a call still in flight".into())));
+                }
                 (Some(id), "tools/call" | "resources/read") => {
                     server.in_flight.lock().unwrap().insert(id.to_string(), Cancel::default());
-                    // Waits here while every worker is busy and the queue is full.
-                    if queue.send(Call { method, params, id }).is_err() {
-                        bail!("the workers answering calls stopped");
+                    match queue.try_send(Call { method, params, id }) {
+                        Ok(()) => {}
+                        Err(std::sync::mpsc::TrySendError::Full(call)) => {
+                            server.in_flight.lock().unwrap().remove(&call.id.to_string());
+                            server.answer(
+                                &call.id,
+                                Err(Fault(
+                                    BUSY,
+                                    format!(
+                                        "Runola is busy with {} calls; try this one again when one has been answered",
+                                        WORKERS + WAITING
+                                    ),
+                                )),
+                            );
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                            bail!("the workers answering calls stopped")
+                        }
                     }
                 }
                 (Some(id), _) => {
                     let answer = server.guarded(&method, &params, &id);
-                    server.reply(&id, answer);
+                    server.answer(&id, answer);
                 }
             }
         }
@@ -255,12 +282,17 @@ impl Server {
         self.in_flight.lock().unwrap().get(&id.to_string()).cloned().unwrap_or_default()
     }
 
+    /// Answers a call a worker took, and lets its id go. A cancelled call gets no answer.
     fn reply(&self, id: &Value, answer: Result<Value, Fault>) {
-        // A cancelled request gets no answer.
         let call = self.in_flight.lock().unwrap().remove(&id.to_string());
         if call.is_some_and(|cancel| cancel.is_cancelled()) {
             return;
         }
+        self.answer(id, answer);
+    }
+
+    /// Sends an answer, touching nothing in flight.
+    fn answer(&self, id: &Value, answer: Result<Value, Fault>) {
         match answer {
             Ok(result) => self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result})),
             Err(Fault(code, message)) => {
