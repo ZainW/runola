@@ -247,6 +247,33 @@ impl Config {
         Self::update_at(&Self::path()?, keys::system(), change)
     }
 
+    /// Removes a saved key. An inaccessible keyring cannot confirm removal; explicitly
+    /// disabling it limits this operation to the settings file.
+    pub fn clear_key(secret: Secret) -> Result<()> {
+        Self::clear_key_at(&Self::path()?, keys::system(), secret)
+    }
+
+    fn clear_key_at(path: &Path, keyring: &dyn Keyring, secret: Secret) -> Result<()> {
+        let _held = Self::hold(path)?;
+        let mut file = Self::read_file(path)?;
+        if !keyring.is_off() {
+            let account = keys::account(secret, path);
+            if let Err(why) = keyring.delete(&account) {
+                match keyring.get(&account) {
+                    Ok(None) => {}
+                    Ok(Some(left)) if left.is_empty() => {}
+                    _ => bail!(
+                        "the {} key couldn't be confirmed removed from the keyring: {}. Unlock the keyring and try again; RUNOLA_KEYRING=off clears only the settings file.",
+                        secret.name(),
+                        why.0
+                    ),
+                }
+            }
+        }
+        key_field_mut(&mut file, secret).clear();
+        file.write(path)
+    }
+
     fn update_at(path: &Path, keyring: &dyn Keyring, change: impl FnOnce(&mut Config) -> Result<()>) -> Result<Config> {
         let _held = Self::hold(path)?;
         let (mut config, in_keyring) = Self::load_from_held(path, keyring)?;
@@ -802,6 +829,34 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn explicit_clear_requires_confirmation_even_if_the_keyring_was_already_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "[notes]\napi_key = \"file-key\"\nmodel = \"kept\"\n[stt.soniox]\napi_key = \"other-key\"\n";
+        std::fs::write(&path, original).unwrap();
+        let keyring = Locking { inner: keys::Memory::default(), locked: AtomicBool::new(true) };
+        let account = keys::account(Secret::Notes, &path);
+        keyring.inner.set(&account, "keyring-key").unwrap();
+
+        let error = Config::clear_key_at(&path, &keyring, Secret::Notes).unwrap_err();
+        assert!(format!("{error:#}").contains("couldn't be confirmed removed"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(keyring.inner.get(&account).unwrap().as_deref(), Some("keyring-key"));
+
+        keyring.locked.store(false, Ordering::SeqCst);
+        Config::clear_key_at(&path, &keyring, Secret::Notes).unwrap();
+        let file = Config::read_file(&path).unwrap();
+        assert!(file.notes.api_key.is_empty());
+        assert_eq!(file.notes.model, "kept");
+        assert_eq!(file.stt.soniox.api_key, "other-key");
+        assert_eq!(keyring.inner.get(&account).unwrap(), None);
+
+        Config::clear_key_at(&path, &keys::NoKeyring, Secret::Soniox).unwrap();
+        assert!(Config::read_file(&path).unwrap().stt.soniox.api_key.is_empty());
+        Config::clear_key_at(&path, &keyring, Secret::Notes).unwrap();
     }
 
     /// A keyring that can be locked: then nothing can be read, set or deleted.

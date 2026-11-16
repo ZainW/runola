@@ -42,6 +42,10 @@ so `backend_bench.rs` and `mcp_limits.rs` build at 866eb73 unchanged.
 
 [`results.md`](results.md) compares the first and the last.
 
+The later review fix to `runola keys clear` adds confirmation of keyring deletion. It does
+not change any measured path; the benchmark figures remain tied to 801e0f9 rather than
+being relabeled as measurements of a later commit.
+
 ## How it was run
 
 Nothing in it touches HOME, your settings, keys or meetings: the script turns the keyring off,

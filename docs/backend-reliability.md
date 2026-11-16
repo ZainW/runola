@@ -232,7 +232,7 @@ being moved (before, the keyring was written outside the lock, and that lost the
 test holds the move inside the keyring and checks that an update waits for it.
 
 `Config::update` reads, changes and saves under that lock, so changes saved from two places at
-once both land; `runola keys`, `runola assistants` and `runola setup` use it (setup asks its
+once both land; `runola keys set`, `runola assistants` and `runola setup` use it (setup asks its
 questions with no lock held and saves each answer, alone, into the settings as they are then).
 
 A key cleared in the settings that the keyring refuses to delete is an error, since it would
@@ -243,6 +243,12 @@ or now, is taken as none, as on a computer without one (`RUNOLA_KEYRING=off` say
 nothing in it could be read back either, so nothing comes back from it while that lasts. One that
 is locked for the whole save and later unlocked could still hold a key cleared meanwhile; Runola
 can't tell that apart from a computer with no keyring.
+
+The explicit `runola keys clear` command uses a separate locked operation that requires
+confirmation of deletion or absence, even when the keyring was inaccessible from the start.
+It leaves the settings file intact on failure and preserves unrelated settings and keys on
+success. With `RUNOLA_KEYRING=off`, it clears only the file; it makes no attempt to access the
+disabled keyring.
 
 The window's settings screens still read and save separately (the window code wasn't changed
 here); their saves are atomic and locked, but a change made elsewhere in between can be

@@ -137,14 +137,12 @@ pub fn keys(command: KeysCommand) -> Result<()> {
             Ok(())
         }
         KeysCommand::Clear { which } => {
-            Config::update(|config| {
-                match which {
-                    Key::Soniox => config.stt.soniox.api_key.clear(),
-                    Key::Notes => config.notes.api_key.clear(),
-                }
-                Ok(())
-            })?;
-            println!("Forgot the saved {}.", key_name(which));
+            Config::clear_key(secret(which))?;
+            if keys::system().is_off() {
+                println!("Removed the {} from the settings file. The system keyring is disabled.", key_name(which));
+            } else {
+                println!("Forgot the saved {}.", key_name(which));
+            }
             Ok(())
         }
         KeysCommand::Status => {
