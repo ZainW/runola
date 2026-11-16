@@ -61,9 +61,12 @@ pub fn run(command: AssistantsCommand) -> Result<()> {
 
 /// Changes the settings file as written, so keys from the environment stay out of it.
 fn change_settings(change: impl FnOnce(&mut Config)) -> Result<()> {
-    let mut config = Config::load_file()?;
-    change(&mut config);
-    config.save()
+    // Read and saved under the settings lock, so a change saved elsewhere meanwhile stays.
+    Config::update(|config| {
+        change(config);
+        Ok(())
+    })
+    .map(drop)
 }
 
 fn describe(access: &BTreeSet<Access>) {

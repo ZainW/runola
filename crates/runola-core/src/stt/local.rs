@@ -45,7 +45,14 @@ impl Local {
         let slot = which(&mut loaded);
         if slot.is_none() {
             quiet_the_library();
-            *slot = Some(Model::load(path)?);
+            match Model::load(path) {
+                Ok(model) => *slot = Some(model),
+                Err(e) => {
+                    // Perhaps damaged since it was checked: the next write-up checks it again.
+                    models::distrust(path);
+                    return Err(e.into());
+                }
+            }
         }
         Ok(slot.clone().expect("loaded above"))
     }

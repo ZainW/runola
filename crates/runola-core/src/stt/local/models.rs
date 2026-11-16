@@ -53,35 +53,138 @@ pub fn dir() -> Result<PathBuf> {
     Ok(dirs::data_dir().context("this system has no data folder")?.join("runola/models"))
 }
 
-/// Whether both models are already on disk.
+/// Whether both models are already on disk, at the size they should be. Cheap: it reads no
+/// model, so a damaged one is only found by [`ensure`].
 pub fn present(dir: &Path) -> bool {
-    [RECOGNISER, DIARIZER].iter().all(|model| dir.join(model.file).is_file())
+    [RECOGNISER, DIARIZER]
+        .iter()
+        .all(|model| std::fs::metadata(dir.join(model.file)).is_ok_and(|m| m.len() == model.bytes))
 }
 
-/// Makes sure both models are in `dir`, downloading what is missing. `on_progress` hears the
-/// bytes received and expected across everything being downloaded.
+/// Makes sure both models are in `dir`, whole and the files expected, downloading what is
+/// missing or damaged. `on_progress` hears the bytes received and expected across everything
+/// being downloaded.
+///
+/// Every Runola on the computer may ask at once: each model has a lock, so one downloads it and
+/// the rest wait, then find it there. A model is checked against its SHA-256 once, after the
+/// download (or the first time it is seen); after that a note of the file's size and change
+/// time says it was checked, so 880 MB isn't read again for every meeting. A file whose size
+/// or change time no longer matches is checked again, and fetched again if it is wrong.
 pub fn ensure(dir: &Path, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Paths> {
+    ensure_these(dir, &[RECOGNISER, DIARIZER], on_progress)?;
+    Ok(Paths { recogniser: dir.join(RECOGNISER.file), diarizer: dir.join(DIARIZER.file) })
+}
+
+fn ensure_these(dir: &Path, models: &[ModelFile], on_progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let missing: Vec<ModelFile> =
-        [RECOGNISER, DIARIZER].into_iter().filter(|model| !dir.join(model.file).is_file()).collect();
-    // Measured against everything there is to fetch, so the figure never falls back when the
-    // second download starts.
-    let expected: u64 = missing.iter().map(|model| model.bytes).sum();
+    // Measured against everything there may be to fetch, so the figure never falls back when
+    // the second download starts.
+    let maybe: Vec<&ModelFile> = models.iter().filter(|model| !trusted(dir, model)).collect();
+    let expected: u64 = maybe.iter().map(|model| model.bytes).sum();
     let mut done = 0;
-    for model in missing {
-        done += download(model.url, model.sha256, model.bytes, &dir.join(model.file), STALL, &mut |received, _| {
+    for model in maybe {
+        let _held = crate::fsx::Lock::wait(&dir.join(format!(".{}.lock", model.file)))?;
+        // Another Runola may have fetched it while this one waited.
+        if checked(dir, model)? {
+            done += model.bytes;
+            continue;
+        }
+        sweep_parts(dir, model);
+        let path = dir.join(model.file);
+        done += download(model.url, model.sha256, model.bytes, &path, STALL, &mut |received, _| {
             on_progress((done + received).min(expected), expected)
         })
         .with_context(|| format!("downloading the {} model", model.name))?;
+        stamp(dir, model)?;
     }
-    Ok(Paths { recogniser: dir.join(RECOGNISER.file), diarizer: dir.join(DIARIZER.file) })
+    Ok(())
+}
+
+/// The note that says a model was checked: its hash, and the file's size and change time then.
+fn stamp_path(dir: &Path, model: &ModelFile) -> PathBuf {
+    dir.join(format!(".{}.verified", model.file))
+}
+
+fn fingerprint(model: &ModelFile, meta: &std::fs::Metadata) -> String {
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    format!("{} {} {} {}", model.sha256, meta.len(), modified.as_nanos(), inode)
+}
+
+/// Whether the model is there and was checked as it now is, without reading it.
+fn trusted(dir: &Path, model: &ModelFile) -> bool {
+    let Ok(meta) = std::fs::metadata(dir.join(model.file)) else { return false };
+    meta.len() == model.bytes
+        && std::fs::read_to_string(stamp_path(dir, model)).is_ok_and(|noted| noted.trim() == fingerprint(model, &meta))
+}
+
+/// Whether the model is there and right, checking its hash if nothing says it was checked as
+/// it now is. A file that is wrong is moved aside, so it is fetched again.
+fn checked(dir: &Path, model: &ModelFile) -> Result<bool> {
+    if trusted(dir, model) {
+        return Ok(true);
+    }
+    let path = dir.join(model.file);
+    let Ok(meta) = std::fs::metadata(&path) else { return Ok(false) };
+    if meta.len() == model.bytes && sha256_of(&path)? == model.sha256 {
+        stamp(dir, model)?;
+        return Ok(true);
+    }
+    log::warn!("{} is damaged or isn't the model expected; fetching it again", path.display());
+    let _ = std::fs::remove_file(stamp_path(dir, model));
+    std::fs::remove_file(&path).with_context(|| format!("removing the damaged {}", path.display()))?;
+    Ok(false)
+}
+
+fn stamp(dir: &Path, model: &ModelFile) -> Result<()> {
+    let meta = std::fs::metadata(dir.join(model.file))?;
+    crate::fsx::write_atomic(&stamp_path(dir, model), fingerprint(model, &meta).as_bytes(), false)
+}
+
+/// Says a model is no longer to be trusted without checking: the engine couldn't load it.
+pub fn distrust(model_path: &Path) {
+    let Some(dir) = model_path.parent() else { return };
+    let name = model_path.file_name().unwrap_or_default().to_string_lossy();
+    let _ = std::fs::remove_file(dir.join(format!(".{name}.verified")));
+}
+
+fn sha256_of(path: &Path) -> Result<String> {
+    use sha2::Digest;
+    let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hash = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buffer).with_context(|| format!("reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Removes downloads a crashed or killed Runola left part-way. Only called holding the model's
+/// lock, so none of them is still being written.
+fn sweep_parts(dir: &Path, model: &ModelFile) {
+    let prefix = format!(".{}.", model.file);
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) && name.ends_with(crate::fsx::TEMP_SUFFIX) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    // What versions before this one left.
+    let _ = std::fs::remove_file(dir.join(model.file).with_extension("part"));
 }
 
 /// How long a download may go without receiving anything before it is given up on.
 const STALL: Duration = Duration::from_secs(60);
 
-/// Downloads `url` to `path` by way of a `.part` file, so a model is either whole, and what
-/// `sha256` says it is, or absent.
+/// Downloads `url` to `path` by way of a temporary file of its own, so a model is either whole,
+/// and what `sha256` says it is, or absent.
 fn download(
     url: &str,
     sha256: &str,
@@ -108,9 +211,8 @@ fn download(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let part = path.with_extension("part");
+    let (part, mut file) = crate::fsx::create_beside(path, false)?;
     let outcome = (|| -> Result<u64> {
-        let mut file = std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
         let mut reader = response.body_mut().as_reader();
         let mut buffer = vec![0u8; 256 * 1024];
         let mut received = 0u64;
@@ -131,16 +233,21 @@ fn download(
         if total > 0 && received != total {
             bail!("the download stopped at {received} of {total} bytes");
         }
+        if received != bytes {
+            bail!("the download is {received} bytes, not the {bytes} the model is");
+        }
         let got: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
         if got != sha256 {
             bail!("the download isn't the file Runola expects (its SHA-256 is {got}), so it was thrown away");
         }
-        file.sync_all().ok();
+        file.sync_all().with_context(|| format!("flushing {}", part.display()))?;
         Ok(received)
     })();
+    drop(file);
     match outcome {
         Ok(received) => {
             std::fs::rename(&part, path).with_context(|| format!("moving the model into {}", path.display()))?;
+            crate::fsx::sync_dir(path.parent().unwrap_or(Path::new(".")));
             Ok(received)
         }
         Err(e) => {
@@ -185,7 +292,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), body);
         assert_eq!(seen.last(), Some(&(600_000, 600_000)));
         assert!(seen.len() > 1 && seen.windows(2).all(|w| w[0].0 < w[1].0), "progress only moves forward");
-        assert!(!path.with_extension("part").exists());
+        assert!(no_temporary_files(dir.path()));
     }
 
     #[test]
@@ -195,7 +302,7 @@ mod tests {
         let short = Duration::from_millis(500);
         let error =
             download(&serve(vec![7; 1000], 5000), &sha256(&[7; 1000]), 5000, &path, short, &mut |_, _| {}).unwrap_err();
-        assert!(!path.exists() && !path.with_extension("part").exists(), "no half model on disk: {error:#}");
+        assert!(!path.exists() && no_temporary_files(dir.path()), "no half model on disk: {error:#}");
     }
 
     #[test]
@@ -206,7 +313,13 @@ mod tests {
             download(&serve(vec![1; 1000], 1000), &sha256(b"what was expected"), 1000, &path, STALL, &mut |_, _| {})
                 .unwrap_err();
         assert!(format!("{error:#}").contains("isn't the file"), "{error:#}");
-        assert!(!path.exists() && !path.with_extension("part").exists());
+        assert!(!path.exists() && no_temporary_files(dir.path()));
+    }
+
+    fn no_temporary_files(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(crate::fsx::TEMP_SUFFIX))
     }
 
     #[test]
@@ -222,15 +335,97 @@ mod tests {
         sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    #[test]
-    fn models_already_there_are_not_fetched_again() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!present(dir.path()));
-        for model in [RECOGNISER, DIARIZER] {
-            std::fs::write(dir.path().join(model.file), b"gguf").unwrap();
+    /// A made-up model served from `url`.
+    fn fake(url: &str, body: &[u8]) -> ModelFile {
+        ModelFile {
+            name: "fake",
+            file: "fake.gguf",
+            url: Box::leak(url.to_owned().into_boxed_str()),
+            bytes: body.len() as u64,
+            sha256: Box::leak(sha256(body).into_boxed_str()),
         }
-        assert!(present(dir.path()));
-        let paths = ensure(dir.path(), &mut |_, _| panic!("nothing should be downloaded")).unwrap();
-        assert_eq!(paths.recogniser, dir.path().join(RECOGNISER.file));
+    }
+
+    /// Serves `body` to every request, counting them.
+    fn serve_counting(body: Vec<u8>, delay: Duration) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/model.gguf", server.server_addr());
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(delay);
+                let _ = request.respond(tiny_http::Response::from_data(body.clone()));
+            }
+        });
+        (url, count)
+    }
+
+    #[test]
+    fn models_already_there_and_checked_are_not_read_or_fetched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let body: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        let (url, fetched) = serve_counting(body.clone(), Duration::ZERO);
+        let model = fake(&url, &body);
+        ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| {}).unwrap();
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(trusted(dir.path(), &model), "checked once, noted");
+        ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| panic!("nothing to fetch")).unwrap();
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A model put there by hand, right but never checked here, is checked once and kept.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join(model.file), &body).unwrap();
+        ensure_these(other.path(), std::slice::from_ref(&model), &mut |_, _| panic!("nothing to fetch")).unwrap();
+        assert!(trusted(other.path(), &model));
+    }
+
+    #[test]
+    fn a_damaged_model_is_found_and_fetched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let body: Vec<u8> = (0..50_000u32).map(|i| (i % 241) as u8).collect();
+        let (url, fetched) = serve_counting(body.clone(), Duration::ZERO);
+        let model = fake(&url, &body);
+        ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| {}).unwrap();
+        // Damaged in place, the same size: its change time gives it away.
+        let path = dir.path().join(model.file);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[100] ^= 0xff;
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(!trusted(dir.path(), &model));
+        ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Cut short (a full disk, say), it is fetched again too, without reading it.
+        std::fs::write(&path, &body[..10]).unwrap();
+        ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| {}).unwrap();
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // And one the engine couldn't load is checked again.
+        distrust(&path);
+        assert!(!trusted(dir.path(), &model));
+    }
+
+    #[test]
+    fn many_runolas_asking_at_once_download_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 239) as u8).collect();
+        let (url, fetched) = serve_counting(body.clone(), Duration::from_millis(200));
+        let model = fake(&url, &body);
+        // Left by a download that crashed long ago.
+        std::fs::write(dir.path().join(format!(".{}.123-0-0{}", model.file, crate::fsx::TEMP_SUFFIX)), b"x").unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| {}).unwrap());
+            }
+        });
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1, "one download, the rest waited for it");
+        assert_eq!(std::fs::read(dir.path().join(model.file)).unwrap(), body);
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(crate::fsx::TEMP_SUFFIX))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

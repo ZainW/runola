@@ -222,8 +222,10 @@ impl Engine {
         let (_, capture) = self.capture.take().context("nothing is being recorded")?;
         // Stopped before anything else can fail: a capture that is only dropped keeps recording.
         let recording = capture.stop();
-        // Let go either way, so the write-up (or a retry) can claim it.
-        self.claim = None;
+        // Held until what is known about the recording is saved, so nobody else (the command
+        // line, an assistant) starts writing it up from a half-saved meeting. Let go however
+        // this ends, so the write-up (or a retry) can claim it.
+        let _claim = self.claim.take();
         let mut on_disk = self.find(id)?;
         // Your notes are saved whatever became of the audio.
         let recording = match recording {
@@ -247,6 +249,8 @@ impl Engine {
             meta.problems = recording.problems.clone();
             meta.status = Status::Recorded;
         })?;
+        // Saved: the write-up claims it for itself.
+        drop(_claim);
         if !silent {
             self.write_up(id);
         }
@@ -269,6 +273,12 @@ impl Engine {
     /// those another Runola is working on, nor those that failed for a reason that needs you,
     /// such as a missing key. Returns the ones it took on.
     pub fn resume(&self) -> Vec<String> {
+        // Whatever an earlier run couldn't delete from Soniox is deleted now, out of the way.
+        std::thread::spawn(|| {
+            if let Ok(config) = Config::load() {
+                pipeline::clean_up_remote(&config);
+            }
+        });
         self.resume_with(|meeting, on_step| pipeline::write_up(&Config::load()?, meeting, on_step))
     }
 
@@ -422,10 +432,15 @@ impl Engine {
         if self.busy_elsewhere(id) {
             anyhow::bail!("it is being recorded or written up elsewhere");
         }
+        // Held while it moves, so nothing here or elsewhere starts writing to the folder as it
+        // goes; refused if this Runola is recording it or writing it up.
+        let claim = self.find(id)?.claim().context("it is being recorded or written up")?;
         if self.player.as_ref().is_some_and(|(playing, _)| playing == id) {
             self.player = None;
         }
-        trash::delete(self.library.root().join(id)).context("moving the meeting to the trash")
+        let moved = trash::delete(self.library.root().join(id)).context("moving the meeting to the trash");
+        drop(claim);
+        moved
     }
 }
 
@@ -725,5 +740,17 @@ mod tests {
         assert_eq!(app_name("Google Chrome input"), "Google Chrome");
         assert_eq!(app_name("ZOOM VoiceEngine"), "Zoom");
         assert_eq!(app_name("Firefox"), "Firefox");
+    }
+
+    #[test]
+    fn a_meeting_being_written_up_here_is_not_moved_to_the_trash() {
+        let (_tmp, library) = library();
+        let m = library.create("Busy", at("2026-11-10T09:00:00.41[UTC]")).unwrap();
+        let mut engine = Engine::on(library, Arc::new(|| {}));
+        // A write-up in this process holds it, as `run` would.
+        let claim = m.claim().unwrap();
+        assert!(engine.trash(&m.id()).is_err());
+        assert!(m.dir().is_dir(), "left where the write-up expects it");
+        drop(claim);
     }
 }

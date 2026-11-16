@@ -137,12 +137,13 @@ pub fn keys(command: KeysCommand) -> Result<()> {
             Ok(())
         }
         KeysCommand::Clear { which } => {
-            let mut config = Config::load_file()?;
-            match which {
-                Key::Soniox => config.stt.soniox.api_key.clear(),
-                Key::Notes => config.notes.api_key.clear(),
-            }
-            config.save()?;
+            Config::update(|config| {
+                match which {
+                    Key::Soniox => config.stt.soniox.api_key.clear(),
+                    Key::Notes => config.notes.api_key.clear(),
+                }
+                Ok(())
+            })?;
             println!("Forgot the saved {}.", key_name(which));
             Ok(())
         }
@@ -163,12 +164,14 @@ pub fn keys(command: KeysCommand) -> Result<()> {
 }
 
 fn save_key(which: Key, key: &str) -> Result<()> {
-    let mut config = Config::load_file()?;
-    match which {
-        Key::Soniox => config.stt.soniox.api_key = key.trim().to_string(),
-        Key::Notes => config.notes.api_key = key.trim().to_string(),
-    }
-    config.save()
+    Config::update(|config| {
+        match which {
+            Key::Soniox => config.stt.soniox.api_key = key.trim().to_string(),
+            Key::Notes => config.notes.api_key = key.trim().to_string(),
+        }
+        Ok(())
+    })
+    .map(drop)
 }
 
 // MARK: Checks

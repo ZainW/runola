@@ -121,7 +121,8 @@ fn calls(args: &[String]) {
     }
     let ((replies, error), peak_threads, peak_rss, wall) = watch(|| serve(&world, std::io::Cursor::new(input)));
     let answered = replies.iter().filter(|r| r["id"].as_u64().is_some_and(|id| id >= 1)).count();
-    let refused = replies.iter().filter(|r| r.get("error").is_some() && r["id"].as_u64().is_some_and(|i| i >= 1)).count();
+    let refused =
+        replies.iter().filter(|r| r.get("error").is_some() && r["id"].as_u64().is_some_and(|i| i >= 1)).count();
     println!(
         "{}",
         json!({"scenario": "mcp", "name": format!("{n} search calls at once"), "calls": n, "answered": answered,

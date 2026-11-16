@@ -24,6 +24,14 @@ impl Secret {
         }
     }
 
+    /// What people call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Secret::Soniox => "Soniox",
+            Secret::Notes => "notes",
+        }
+    }
+
     /// The environment variables that win over a saved key, in order.
     pub fn env_names(self) -> &'static [&'static str] {
         match self {

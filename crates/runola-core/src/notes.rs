@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ureq::Agent;
 
+use crate::jobs::Cancel;
 use crate::store::Meeting;
 use crate::stt::Transcript;
 use templates::Template;
@@ -34,6 +35,16 @@ pub const RESERVED_TOKENS: u64 = 3000;
 /// The context assumed for a model that said the transcript was too long without saying
 /// how long it may be.
 const FALLBACK_CONTEXT: u64 = 16_000;
+/// The least room for transcript in a part worth sending. Below it, the notes and instructions
+/// leave too little of the model's context for the parts to make progress.
+const LEAST_ROOM: u64 = 400;
+/// How many times smaller parts are tried after a model says a part was too long: token
+/// counts here are estimates, and a model's tokenizer can count more.
+const SHRINK_TRIES: u32 = 3;
+/// The longest line an answer's stream may send, and the longest answer: far past any notes,
+/// so only a server gone wrong reaches them.
+const MAX_STREAM_LINE: usize = 1 << 20;
+const MAX_ANSWER: usize = 4 << 20;
 
 const SYSTEM_PROMPT: &str = "\
 You turn a person's rough meeting notes and the meeting transcript into the notes they wish they had written.
@@ -171,6 +182,7 @@ pub struct Writer {
     templates_dir: Option<PathBuf>,
     retry: Retry,
     idle: Idle,
+    cancel: Cancel,
 }
 
 impl Writer {
@@ -221,7 +233,21 @@ impl Writer {
             templates_dir: templates::dir(),
             retry: Retry { attempts: 4, backoff: Duration::from_secs(2), longest: Duration::from_secs(120) },
             idle: Idle { first: Duration::from_secs(10 * 60), between: Duration::from_secs(2 * 60) },
+            cancel: Cancel::never(),
         }
+    }
+
+    /// Stops between requests, and while waiting for an answer, once `cancel` is set.
+    pub fn cancel(mut self, cancel: Cancel) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Whether the model runs on this computer, taking its memory and cores: a server here
+    /// such as Ollama or LM Studio. OpenCode is counted as elsewhere: it passes the work on to
+    /// whichever provider its model is from.
+    pub fn runs_here(&self) -> bool {
+        matches!(&self.backend, Backend::Chat { base_url, .. } if local::is_loopback(base_url))
     }
 
     /// Tokens the model reads at most. A transcript longer than that is written up in parts.
@@ -267,57 +293,112 @@ impl Writer {
         let header = header(meeting, &meeting.notes()?);
         let lines = render_transcript(meeting, &transcript);
         let whole = || format!("{header}\n<transcript>\n{lines}</transcript>\n");
+        let kept = Checkpoints::open(meeting.dir().join(crate::store::NOTES_PARTS));
         let text = match self.context {
-            Some(context) if tokens(&system) + tokens(&header) + tokens(&lines) > budget(context) => {
-                self.in_parts(context, &system, &header, &lines)?
+            Some(context) if tokens(&system) + tokens(&whole()) > budget(context) => {
+                self.shrinking(context, &system, &header, &lines, &kept)?
             }
             known => match self.complete(&system, &whole()) {
-                Err(Failure::TooLong(why)) if known.is_none() => {
-                    log::warn!("{why}; writing the notes in parts");
-                    self.in_parts(FALLBACK_CONTEXT, &system, &header, &lines)?
+                Err(Failure::TooLong(why)) => {
+                    // The estimate said it fits, or there was none: the model's own count wins.
+                    let context = known.map_or(FALLBACK_CONTEXT, |c| c * 2 / 3);
+                    log::warn!("{why}; writing the notes in parts, for about {context} tokens");
+                    self.shrinking(context, &system, &header, &lines, &kept)?
                 }
-                Err(Failure::TooLong(why)) => bail!("{why}"),
                 other => other.map_err(|f| self.failed(f))?,
             },
         };
         Ok(format!("{text}\n"))
     }
 
+    /// [`Self::in_parts`], with smaller parts each time the model says one was still too long.
+    fn shrinking(&self, context: u64, system: &str, header: &str, lines: &str, kept: &Checkpoints) -> Result<String> {
+        let mut context = context;
+        let mut tries = 0;
+        loop {
+            match self.in_parts(context, system, header, lines, kept) {
+                Err(Failure::TooLong(why)) if tries < SHRINK_TRIES => {
+                    tries += 1;
+                    context = context * 2 / 3;
+                    log::warn!("{why}; trying smaller parts, for about {context} tokens");
+                }
+                other => return other.map_err(|f| self.failed(f)),
+            }
+        }
+    }
+
     /// Notes from a transcript too long to send whole: notes on each part, merged until they
-    /// fit, then the finished notes from those, by the same rules.
-    fn in_parts(&self, context: u64, system: &str, header: &str, lines: &str) -> Result<String> {
-        let room = budget(context).saturating_sub(tokens(PART_PROMPT) + tokens(header) + 50).max(500);
-        let chunks = split(lines, room);
+    /// fit, then the finished notes from those, by the same rules. Each answer is kept in the
+    /// meeting's folder as it arrives, so a failure part-way doesn't cost the parts already done.
+    ///
+    /// Token counts are estimates (see [`tokens`]); a model that counts more says so, and
+    /// [`Self::shrinking`] tries again smaller.
+    fn in_parts(
+        &self,
+        context: u64,
+        system: &str,
+        header: &str,
+        lines: &str,
+        kept: &Checkpoints,
+    ) -> Result<String, Failure> {
+        let budget = budget(context);
+        let part = |i: usize, count: usize, chunk: &str| {
+            format!("{header}\nPart {i} of {count} of the transcript:\n<transcript_part>\n{chunk}</transcript_part>\n")
+        };
+        // Everything sent with each part but the part itself, the longest numbers included.
+        let around = tokens(PART_PROMPT) + tokens(&part(usize::MAX, usize::MAX, ""));
+        if around + LEAST_ROOM > budget {
+            return Err(Failure::Fatal(anyhow!(
+                "{} reads about {context} tokens, and your own notes with the instructions take about {around} of them, which leaves too little for the transcript, even in parts. Shorten your notes, or choose a model that reads more.",
+                self.label
+            )));
+        }
+        let chunks = split(lines, budget - around);
         let count = chunks.len();
         let mut parts = Vec::with_capacity(count);
         for (i, chunk) in chunks.iter().enumerate() {
-            let prompt = format!(
-                "{header}\nPart {} of {count} of the transcript:\n<transcript_part>\n{chunk}</transcript_part>\n",
-                i + 1
-            );
-            parts.push(self.complete(PART_PROMPT, &prompt).map_err(|f| self.failed(f))?);
+            parts.push(self.complete_kept(kept, PART_PROMPT, &part(i + 1, count, chunk))?);
         }
-        let fits = |parts: &[String]| {
-            tokens(system) + tokens(header) + parts.iter().map(|p| tokens(p)).sum::<u64>() <= budget(context)
+        let whole = |parts: &[String]| {
+            format!(
+                "{header}\n<transcript_notes>\nThe transcript was too long to send whole, so these are notes taken from it part by part, in order, with the time each thing was said. Treat them as the transcript.\n\n{}\n</transcript_notes>\n",
+                parts.join("\n\n")
+            )
         };
-        while !fits(&parts) {
-            let groups = split(&parts.join("\n\n"), budget(context).saturating_sub(tokens(CONDENSE_PROMPT)).max(500));
-            if groups.len() >= parts.len() {
-                bail!("the transcript is too long for {}, even in parts; choose a model that reads more", self.label);
+        let condense = |group: &str| format!("<part_notes>\n{group}</part_notes>\n");
+        let room = budget.saturating_sub(tokens(CONDENSE_PROMPT) + tokens(&condense("")));
+        while tokens(system) + tokens(&whole(&parts)) > budget {
+            let groups = split(&parts.join("\n\n"), room.max(1));
+            if room < LEAST_ROOM || groups.len() >= parts.len() {
+                return Err(Failure::Fatal(anyhow!(
+                    "the transcript is too long for {}, even in parts; choose a model that reads more",
+                    self.label
+                )));
             }
             parts = groups
                 .iter()
-                .map(|group| {
-                    self.complete(CONDENSE_PROMPT, &format!("<part_notes>\n{group}</part_notes>\n"))
-                        .map_err(|f| self.failed(f))
-                })
-                .collect::<Result<_>>()?;
+                .map(|group| self.complete_kept(kept, CONDENSE_PROMPT, &condense(group)))
+                .collect::<Result<_, Failure>>()?;
         }
-        let prompt = format!(
-            "{header}\n<transcript_notes>\nThe transcript was too long to send whole, so these are notes taken from it part by part, in order, with the time each thing was said. Treat them as the transcript.\n\n{}\n</transcript_notes>\n",
-            parts.join("\n\n")
+        self.complete(system, &whole(&parts))
+    }
+
+    /// [`Self::complete`], keeping the answer in `kept`, and taking it from there if this
+    /// exact request was answered before.
+    fn complete_kept(&self, kept: &Checkpoints, system: &str, user: &str) -> Result<String, Failure> {
+        let key = format!(
+            "{:016x}",
+            crate::fsx::fnv1a_more(
+                crate::fsx::fnv1a_more(crate::fsx::fnv1a(self.label.as_bytes()), system.as_bytes()),
+                user.as_bytes()
+            )
         );
-        self.complete(system, &prompt).map_err(|f| self.failed(f))
+        if let Some(answer) = kept.get(&key) {
+            return Ok(answer);
+        }
+        let answer = self.complete(system, user)?;
+        kept.put(&key, &answer);
+        Ok(answer)
     }
 
     fn failed(&self, failure: Failure) -> anyhow::Error {
@@ -334,6 +415,7 @@ impl Writer {
     fn complete(&self, system: &str, user: &str) -> Result<String, Failure> {
         let mut attempt = 1;
         loop {
+            self.cancel.check().map_err(Failure::Fatal)?;
             let result = match &self.backend {
                 Backend::Chat { agent, base_url, api_key, model } => {
                     self.chat(agent, base_url, api_key, model, system, user)
@@ -361,7 +443,7 @@ impl Writer {
                         )));
                     }
                     log::warn!("{why}; trying again in {:.0}s", wait.as_secs_f32());
-                    std::thread::sleep(wait);
+                    self.cancel.sleep(wait).map_err(Failure::Fatal)?;
                     attempt += 1;
                 }
                 Err(failure) => return Err(failure),
@@ -386,7 +468,13 @@ impl Writer {
                 {"role": "user", "content": user},
             ],
         });
-        let mut post = agent.post(format!("{base_url}/chat/completions"));
+        // A read that waits longer than an answer may go quiet ends, so a stalled connection
+        // can't hold a thread for ever.
+        let mut post = agent
+            .post(format!("{base_url}/chat/completions"))
+            .config()
+            .timeout_per_read(Some(self.idle.first.max(self.idle.between)))
+            .build();
         if !api_key.is_empty() {
             post = post.header("Authorization", format!("Bearer {api_key}"));
         }
@@ -447,17 +535,22 @@ impl Writer {
     }
 
     /// Reads a server-sent event stream of chat completion chunks to the end, giving up when it
-    /// goes quiet for too long. Returns the text and why it finished.
+    /// goes quiet for too long, when a line or the answer grows past any real one, or when
+    /// cancelled. Returns the text and why it finished.
     fn read_stream(
         &self,
         body: impl std::io::Read + Send + 'static,
         model: &str,
     ) -> Result<(String, Option<String>), Failure> {
-        let (tx, rx) = mpsc::channel();
-        // The reader blocks; a stalled one is left behind, and the agent's own deadline ends it.
+        // A few lines in hand at most: a reader that gets ahead waits for this side.
+        let (tx, rx) = mpsc::sync_channel(16);
+        // The reader blocks on the network; one left behind ends at its read timeout, or as soon
+        // as it next has a line and finds nobody listening.
         std::thread::spawn(move || {
-            for line in BufReader::new(body).lines() {
-                let stop = line.is_err();
+            let mut body = BufReader::new(body);
+            loop {
+                let line = read_line(&mut body, MAX_STREAM_LINE);
+                let stop = !matches!(line, Ok(Some(_)));
                 if tx.send(line).is_err() || stop {
                     return;
                 }
@@ -466,23 +559,26 @@ impl Writer {
         let (mut text, mut finish, mut heard) = (String::new(), None, false);
         loop {
             let wait = if heard { self.idle.between } else { self.idle.first };
-            let line = match rx.recv_timeout(wait) {
-                Ok(Ok(line)) => line,
-                Ok(Err(e)) => {
-                    return Err(Failure::Retry { why: format!("the connection to {model} broke: {e}"), wait: None });
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(Failure::Fatal(anyhow!(
-                        "{model} stopped answering for {} seconds, so the notes weren't saved",
-                        wait.as_secs()
-                    )));
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) if finish.is_some() => break,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let line = match self.receive(&rx, wait)? {
+                Some(Ok(Some(line))) => line,
+                Some(Ok(None)) if finish.is_some() => break,
+                Some(Ok(None)) => {
                     return Err(Failure::Retry {
                         why: format!("{model} closed the connection before the notes were finished"),
                         wait: None,
                     });
+                }
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    return Err(Failure::Fatal(anyhow!("{model}'s answer went wrong: {e}")));
+                }
+                Some(Err(e)) => {
+                    return Err(Failure::Retry { why: format!("the connection to {model} broke: {e}"), wait: None });
+                }
+                None => {
+                    return Err(Failure::Fatal(anyhow!(
+                        "{model} stopped answering for {} seconds, so the notes weren't saved",
+                        wait.as_secs()
+                    )));
                 }
             };
             let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
@@ -502,12 +598,104 @@ impl Writer {
             let choice = &chunk["choices"][0];
             if let Some(piece) = choice["delta"]["content"].as_str() {
                 text.push_str(piece);
+                if text.len() > MAX_ANSWER {
+                    return Err(Failure::Fatal(anyhow!(
+                        "{model}'s answer ran past {} MB, so it was stopped",
+                        MAX_ANSWER >> 20
+                    )));
+                }
             }
             if let Some(reason) = choice["finish_reason"].as_str() {
                 finish = Some(reason.to_owned());
             }
         }
         Ok((text, finish))
+    }
+
+    /// The next line from the reader, `None` once `wait` passes without one. Looks at `cancel`
+    /// meanwhile.
+    fn receive<T>(&self, rx: &mpsc::Receiver<T>, wait: Duration) -> Result<Option<T>, Failure> {
+        let until = std::time::Instant::now() + wait;
+        loop {
+            self.cancel.check().map_err(Failure::Fatal)?;
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left.min(Duration::from_millis(200))) {
+                Ok(line) => return Ok(Some(line)),
+                Err(mpsc::RecvTimeoutError::Timeout) if left > Duration::from_millis(200) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
+                // The reader only ends after sending why.
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
+    }
+}
+
+/// One line, without its line end, of at most `limit` bytes; `None` at the end. A longer line
+/// is an `InvalidData` error, read no further than the limit.
+fn read_line(input: &mut impl BufRead, limit: usize) -> std::io::Result<Option<String>> {
+    let mut line = Vec::new();
+    loop {
+        let available = match input.fill_buf() {
+            Ok(available) => available,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (take, done) = match memchr::memchr(b'\n', available) {
+            Some(at) => (at + 1, true),
+            None => (available.len(), false),
+        };
+        if line.len() + take > limit + 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("a line ran past {} KB", limit >> 10),
+            ));
+        }
+        line.extend_from_slice(&available[..take]);
+        input.consume(take);
+        if done {
+            break;
+        }
+    }
+    while matches!(line.last(), Some(b'\n' | b'\r')) {
+        line.pop();
+    }
+    String::from_utf8(line).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Answers kept from a long transcript's parts, in the meeting's folder, keyed by exactly what
+/// was asked, so a retry pays only for what is left. Unreadable means none kept: they are only
+/// a saving.
+struct Checkpoints {
+    path: PathBuf,
+    answers: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+}
+
+impl Checkpoints {
+    fn open(path: PathBuf) -> Checkpoints {
+        let answers =
+            std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        Checkpoints { path, answers: std::sync::Mutex::new(answers) }
+    }
+
+    fn get(&self, key: &str) -> Option<String> {
+        self.answers.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(key).cloned()
+    }
+
+    fn put(&self, key: &str, answer: &str) {
+        let mut answers = self.answers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        answers.insert(key.to_owned(), answer.to_owned());
+        let saved = serde_json::to_vec(&*answers)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| crate::fsx::write_atomic(&self.path, &bytes, false));
+        if let Err(e) = saved {
+            log::warn!("couldn't keep a part's notes for a retry: {e:#}");
+        }
     }
 }
 

@@ -26,6 +26,11 @@ const META: &str = "meeting.json";
 const NOTES: &str = "notes.md";
 const ENHANCED: &str = "enhanced.md";
 const TRANSCRIPT: &str = "transcript.json";
+/// New finished notes that would have replaced ones changed by hand meanwhile.
+const ENHANCED_NEW: &str = "enhanced.new.md";
+/// Notes on the parts of a transcript too long to send whole, kept until the finished notes
+/// are saved, so a retry doesn't pay for them again.
+pub(crate) const NOTES_PARTS: &str = ".notes-parts.json";
 /// One track's transcript, kept until the whole transcript is saved, so a retry only
 /// transcribes the track that failed.
 const PARTIAL: &str = "partial";
@@ -254,6 +259,13 @@ fn is_plain_name(name: &str) -> bool {
     matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(part)), None) if part == name)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread's next [`Meeting::modify`] fail, as a crash between saving a file and
+    /// recording it in `meeting.json` would.
+    pub(crate) static FAIL_NEXT_MODIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Debug, Clone)]
 pub struct Meeting {
     dir: PathBuf,
@@ -307,6 +319,10 @@ impl Meeting {
     /// Changes `meeting.json` as it is on disk now, not as it was when this was loaded, so two
     /// changes made at once (a rename here, notes being written there) both land.
     pub fn modify(&mut self, change: impl FnOnce(&mut Meta)) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_NEXT_MODIFY.with(|fail| fail.replace(false)) {
+            bail!("a crash, as far as meeting.json is concerned");
+        }
         let _held = self.hold_meta()?;
         let path = self.dir.join(META);
         let mut meta = match fs::read_to_string(&path) {
@@ -430,6 +446,11 @@ impl Meeting {
     /// Saves finished notes. They were written with the speaker names this was loaded with,
     /// which may no longer be the names on disk if someone renamed a voice meanwhile.
     pub fn set_enhanced(&mut self, markdown: &str, model: &str) -> Result<()> {
+        let _held = self.hold("notes")?;
+        self.set_enhanced_held(markdown, model)
+    }
+
+    fn set_enhanced_held(&mut self, markdown: &str, model: &str) -> Result<()> {
         write_atomic(&self.dir.join(ENHANCED), markdown)?;
         let written_with = self.meta.speakers.clone();
         self.modify(|meta| {
@@ -437,14 +458,85 @@ impl Meeting {
             meta.enhanced_with = Some(model.to_owned());
             meta.enhanced_names = Some(written_with);
             meta.status = Status::Enhanced;
-        })
+        })?;
+        remove_if_there(&self.dir.join(NOTES_PARTS))
+    }
+
+    /// Saves notes a model wrote, unless the finished notes changed since `since` was read
+    /// ([`Self::enhanced_revision`]): by hand in Runola, or in another editor. Their changes
+    /// are kept and the new notes go beside them, in `enhanced.new.md`, with an [`Edited`]
+    /// error saying so.
+    pub fn set_enhanced_unless_changed(&mut self, markdown: &str, model: &str, since: Option<u64>) -> Result<()> {
+        let _held = self.hold("notes")?;
+        if self.enhanced_revision()? == since {
+            return self.set_enhanced_held(markdown, model);
+        }
+        let aside = self.dir.join(ENHANCED_NEW);
+        write_atomic(&aside, markdown)?;
+        Err(Edited(format!(
+            "The finished notes of \"{}\" were changed while new ones were being written, so your changes were kept. The new notes are beside them, in {ENHANCED_NEW}.",
+            self.meta.title
+        ))
+        .into())
+    }
+
+    /// Which version of the finished notes is on disk: a hash of the file, `None` for none.
+    pub fn enhanced_revision(&self) -> Result<Option<u64>> {
+        match fs::read(self.dir.join(ENHANCED)) {
+            Ok(bytes) => Ok(Some(fnv1a(&bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", self.dir.join(ENHANCED).display())),
+        }
     }
 
     /// Saves finished notes changed by hand. `edited` is false when putting back the notes
     /// as they were written.
     pub fn edit_enhanced(&mut self, markdown: &str, edited: bool) -> Result<()> {
+        let _held = self.hold("notes")?;
         write_atomic(&self.dir.join(ENHANCED), markdown)?;
         self.modify(|meta| meta.notes_edited = edited)
+    }
+
+    /// One of the meeting's own locks, waited for. `None` without a lock folder.
+    fn hold(&self, what: &str) -> Result<Option<Held>> {
+        self.lock_path(what).map(|path| Held::wait(&path)).transpose()
+    }
+
+    /// Makes `meeting.json` agree with the files beside it, after a write-up that stopped
+    /// between saving a result and recording it: a transcript or finished notes on disk that
+    /// the status doesn't know about, or a status claiming files that have gone. Also clears
+    /// away temporary files a crash left. Returns whether anything changed. The caller holds
+    /// the [`Claim`], so nothing is being written meanwhile.
+    pub fn reconcile(&mut self, _claim: &Claim) -> Result<bool> {
+        crate::fsx::sweep_temp_files(&self.dir, std::time::Duration::from_secs(10 * 60));
+        let transcribed_with = match self.has_transcript() {
+            true => Some(self.transcript()?.map(|t| t.engine).unwrap_or_default()),
+            false => None,
+        };
+        let has_notes = self.has_enhanced();
+        let (status, known) = (self.meta.status, self.meta.transcribed_with.is_some());
+        let wanted = match status {
+            // What a cut-short recording holds is for `capture::recover` to say.
+            Status::Recording => status,
+            _ if has_notes => Status::Enhanced,
+            _ if transcribed_with.is_some() => Status::Transcribed,
+            _ => Status::Recorded,
+        };
+        let engine_missing = transcribed_with.is_some() && !known;
+        if wanted == status && !engine_missing {
+            return Ok(false);
+        }
+        log::warn!("\"{}\" was {status:?} on disk with files saying {wanted:?}; putting that right", self.meta.title);
+        self.modify(|meta| {
+            meta.status = wanted;
+            if meta.transcribed_with.is_none() {
+                meta.transcribed_with = transcribed_with.clone().filter(|engine| !engine.is_empty());
+            }
+            if transcribed_with.is_none() {
+                meta.transcribed_with = None;
+            }
+        })?;
+        Ok(true)
     }
 
     /// Whether speakers were named, or renamed, after the finished notes were written, so
@@ -487,10 +579,37 @@ impl Meeting {
         self.dir.join(format!("{}.{PARTIAL}.json", track.file().trim_end_matches(".ogg")))
     }
 
-    /// The tracks transcribed so far by a write-up that didn't finish.
+    /// Where one part of a long track is kept: `system.part2.partial.json`.
+    fn part_path(&self, track: Track, part: usize) -> PathBuf {
+        self.dir.join(format!("{}.part{part}.{PARTIAL}.json", track.file().trim_end_matches(".ogg")))
+    }
+
+    /// The tracks transcribed so far by a write-up that didn't finish, and their parts.
     fn forget_partials(&self) -> Result<()> {
         for track in [Track::Mic, Track::System] {
             remove_if_there(&self.partial_path(track))?;
+            self.forget_parts(track)?;
+        }
+        Ok(())
+    }
+
+    /// What a long track's parts left: the parts kept, and audio cut for them by a run that
+    /// stopped before removing it.
+    fn forget_parts(&self, track: Track) -> Result<()> {
+        let stem = track.file().trim_end_matches(".ogg");
+        let (kept, cut) = (format!("{stem}.part"), format!(".{stem}.part"));
+        let Ok(entries) = fs::read_dir(&self.dir) else { return Ok(()) };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // `mic.part2.partial.json` and `.mic.part2.ogg`, never `mic.partial.json`.
+            let numbered = |prefix: &str| {
+                name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            };
+            let ours = (numbered(&kept) && name.ends_with(&format!(".{PARTIAL}.json")))
+                || (numbered(&cut) && name.ends_with(".ogg"));
+            if ours {
+                remove_if_there(&entry.path())?;
+            }
         }
         Ok(())
     }
@@ -530,7 +649,7 @@ impl Meeting {
     /// notes, so the meeting can be written up afresh (with another engine, say). Speaker
     /// names go too: a new transcript numbers its voices anew.
     pub fn forget_write_up(&mut self) -> Result<()> {
-        for name in [TRANSCRIPT, ENHANCED] {
+        for name in [TRANSCRIPT, ENHANCED, ENHANCED_NEW, NOTES_PARTS] {
             remove_if_there(&self.dir.join(name))?;
         }
         self.forget_partials()?;
@@ -552,16 +671,31 @@ impl Meeting {
 struct Partial {
     engine: String,
     diarize: bool,
+    /// The audio it was made from ([`crate::stt::fingerprint`]). Absent in ones kept by
+    /// versions before it was noted, which are taken as made from the audio there now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio: Option<String>,
+    utterances: Vec<Utterance>,
+}
+
+/// One part of a long track, as its engine gave it, and everything that decided it.
+#[derive(Serialize, Deserialize)]
+struct PartDone {
+    key: String,
     utterances: Vec<Utterance>,
 }
 
 impl Partials for Meeting {
-    fn load(&self, track: Track, engine: &str, diarize: bool) -> Option<Vec<Utterance>> {
+    fn load(&self, track: Track, engine: &str, diarize: bool, audio: &str) -> Option<Vec<Utterance>> {
         let path = self.partial_path(track);
         let json = fs::read_to_string(&path).ok()?;
         match serde_json::from_str::<Partial>(&json) {
-            // Made by another engine, or for a call where the track was a room: not this one.
-            Ok(partial) => (partial.engine == engine && partial.diarize == diarize).then_some(partial.utterances),
+            // Made by another engine, or for a call where the track was a room, or from other
+            // audio: not this one.
+            Ok(partial) => (partial.engine == engine
+                && partial.diarize == diarize
+                && partial.audio.as_deref().is_none_or(|made_from| made_from == audio))
+            .then_some(partial.utterances),
             Err(e) => {
                 log::warn!("ignoring {}: {e}", path.display());
                 None
@@ -569,9 +703,26 @@ impl Partials for Meeting {
         }
     }
 
-    fn save(&self, track: Track, engine: &str, diarize: bool, utterances: &[Utterance]) -> Result<()> {
-        let partial = Partial { engine: engine.to_owned(), diarize, utterances: utterances.to_vec() };
-        write_atomic(&self.partial_path(track), &serde_json::to_string(&partial)?)
+    fn save(&self, track: Track, engine: &str, diarize: bool, audio: &str, utterances: &[Utterance]) -> Result<()> {
+        let partial = Partial {
+            engine: engine.to_owned(),
+            diarize,
+            audio: Some(audio.to_owned()),
+            utterances: utterances.to_vec(),
+        };
+        write_atomic(&self.partial_path(track), &serde_json::to_string(&partial)?)?;
+        // The whole track is kept now; its parts aren't needed.
+        self.forget_parts(track)
+    }
+
+    fn load_part(&self, track: Track, part: usize, key: &str) -> Option<Vec<Utterance>> {
+        let json = fs::read_to_string(self.part_path(track, part)).ok()?;
+        serde_json::from_str::<PartDone>(&json).ok().filter(|done| done.key == key).map(|done| done.utterances)
+    }
+
+    fn save_part(&self, track: Track, part: usize, key: &str, utterances: &[Utterance]) -> Result<()> {
+        let done = PartDone { key: key.to_owned(), utterances: utterances.to_vec() };
+        write_atomic(&self.part_path(track, part), &serde_json::to_string(&done)?)
     }
 }
 
@@ -595,40 +746,9 @@ pub fn uid_for(started_at: &Zoned) -> String {
     format!("m{}", std::str::from_utf8(&digits).expect("base 32 digits are ASCII"))
 }
 
-/// FNV-1a: a hash that is the same in every build, so the app and the command line agree on
-/// lock names.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
-}
+use crate::fsx::fnv1a;
 
-/// An exclusive lock on a file, let go when dropped.
-struct Held(#[allow(dead_code)] fs::File);
-
-impl Held {
-    fn open(path: &Path) -> Result<fs::File> {
-        fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)
-            .with_context(|| format!("opening {}", path.display()))
-    }
-
-    fn wait(path: &Path) -> Result<Held> {
-        let file = Self::open(path)?;
-        file.lock().with_context(|| format!("locking {}", path.display()))?;
-        Ok(Held(file))
-    }
-
-    fn try_now(path: &Path) -> Result<Option<Held>> {
-        let file = Self::open(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Held(file))),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
-        }
-    }
-}
+use crate::fsx::Lock as Held;
 
 /// Someone else is recording or writing the meeting up.
 #[derive(Debug)]
@@ -641,6 +761,18 @@ impl std::fmt::Display for Busy {
 }
 
 impl std::error::Error for Busy {}
+
+/// Finished notes were changed by hand while a model was writing new ones.
+#[derive(Debug)]
+pub struct Edited(pub String);
+
+impl std::fmt::Display for Edited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Edited {}
 
 /// A meeting claimed for recording or writing up. Dropping it lets go.
 pub struct Claim {
@@ -667,7 +799,7 @@ fn claims() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>
 }
 
 /// The folder locks live in, found once. Without one Runola still saves, unlocked, and says so.
-fn locks_dir() -> Option<&'static Path> {
+pub(crate) fn locks_dir() -> Option<&'static Path> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         match crate::paths::runtime_dir().and_then(|dir| crate::paths::private_dir(&dir.join("locks"))) {
@@ -721,11 +853,10 @@ fn read_optional(path: &Path) -> Result<String> {
     }
 }
 
-/// Writes through a temp file so a crash never leaves a half-written file.
+/// Replaces a file whole, durably: see [`crate::fsx::write_atomic`]. Meeting files keep the
+/// usual permissions, so they open in any editor like files you saved yourself.
 fn write_atomic(path: &Path, contents: &str) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, contents).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    crate::fsx::write_atomic(path, contents.as_bytes(), false)
 }
 
 #[cfg(test)]
@@ -979,21 +1110,26 @@ mod tests {
         let (_tmp, library) = library();
         let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
         let heard = [Utterance { speaker: "2".into(), start_ms: 5, end_ms: 9, text: "Hi.".into() }];
-        assert!(meeting.load(Track::System, "soniox:v", true).is_none());
-        Partials::save(&meeting, Track::System, "soniox:v", true, &heard).unwrap();
+        assert!(meeting.load(Track::System, "soniox:v", true, "a").is_none());
+        Partials::save(&meeting, Track::System, "soniox:v", true, "a", &heard).unwrap();
         assert!(meeting.dir().join("system.partial.json").is_file(), "kept in the meeting's folder");
 
         let reloaded = library.find("Call").unwrap();
-        assert_eq!(reloaded.load(Track::System, "soniox:v", true).unwrap(), heard);
-        assert!(reloaded.load(Track::System, "local:p", true).is_none(), "another engine's");
-        assert!(reloaded.load(Track::System, "soniox:v", false).is_none(), "made for another use");
-        assert!(reloaded.load(Track::Mic, "soniox:v", true).is_none(), "another track's");
+        assert_eq!(reloaded.load(Track::System, "soniox:v", true, "a").unwrap(), heard);
+        assert!(reloaded.load(Track::System, "local:p", true, "a").is_none(), "another engine's");
+        assert!(reloaded.load(Track::System, "soniox:v", false, "a").is_none(), "made for another use");
+        assert!(reloaded.load(Track::Mic, "soniox:v", true, "a").is_none(), "another track's");
+        assert!(reloaded.load(Track::System, "soniox:v", true, "b").is_none(), "made from other audio");
 
         meeting.set_transcript(&Transcript { engine: "soniox:v".into(), segments: Vec::new() }).unwrap();
         assert!(!meeting.dir().join("system.partial.json").exists(), "the whole transcript replaces it");
-        Partials::save(&meeting, Track::Mic, "soniox:v", false, &heard).unwrap();
+        Partials::save(&meeting, Track::Mic, "soniox:v", false, "a", &heard).unwrap();
+        meeting.save_part(Track::Mic, 2, "k", &heard).unwrap();
+        assert_eq!(meeting.load_part(Track::Mic, 2, "k").unwrap(), heard);
+        assert!(meeting.load_part(Track::Mic, 2, "other").is_none(), "cut or made another way");
         meeting.forget_write_up().unwrap();
-        assert!(meeting.load(Track::Mic, "soniox:v", false).is_none(), "starting over starts from nothing");
+        assert!(meeting.load(Track::Mic, "soniox:v", false, "a").is_none(), "starting over starts from nothing");
+        assert!(meeting.load_part(Track::Mic, 2, "k").is_none());
     }
 
     #[test]
@@ -1011,5 +1147,95 @@ mod tests {
         meeting.edit_enhanced("x", true).unwrap();
         meeting.forget_write_up().unwrap();
         assert!(!library.find("Call").unwrap().meta.notes_edited);
+    }
+
+    #[test]
+    fn notes_saved_from_many_threads_at_once_all_land_whole() {
+        // The audit's reproduction: before, 564 of these 800 saves failed.
+        let (_tmp, library) = library();
+        let m = library.create("Planning", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        let payloads: Vec<String> = (0..8).map(|i| format!("writer {i}\n").repeat(10_000)).collect();
+        let failures = std::sync::atomic::AtomicUsize::new(0);
+        let gate = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for payload in &payloads {
+                let (m, gate, failures) = (&m, &gate, &failures);
+                scope.spawn(move || {
+                    gate.wait();
+                    for _ in 0..100 {
+                        if m.set_notes(payload).is_err() {
+                            failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(failures.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(payloads.contains(&m.notes().unwrap()), "one writer's notes, whole");
+        let names: Vec<String> =
+            fs::read_dir(m.dir()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.iter().all(|n| !n.ends_with(crate::fsx::TEMP_SUFFIX)), "{names:?}");
+    }
+
+    #[test]
+    fn notes_written_by_a_model_never_replace_ones_edited_meanwhile() {
+        let (_tmp, library) = library();
+        let mut writer = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        writer.set_enhanced("## Plan\n- ship", "model").unwrap();
+        // A rewrite starts, noting what the notes were...
+        let before = writer.enhanced_revision().unwrap();
+        // ...and meanwhile they are edited by hand.
+        library.find("Call").unwrap().edit_enhanced("## Plan\n- ship **friday**, mine", true).unwrap();
+
+        let error = writer.set_enhanced_unless_changed("## Plan\n- generated", "model", before).unwrap_err();
+        assert!(error.is::<Edited>(), "{error:#}");
+        let read = library.find("Call").unwrap();
+        assert_eq!(read.enhanced().unwrap().unwrap(), "## Plan\n- ship **friday**, mine", "the edit stands");
+        assert!(read.meta.notes_edited);
+        assert_eq!(fs::read_to_string(read.dir().join(ENHANCED_NEW)).unwrap(), "## Plan\n- generated");
+
+        // Unchanged since, they are replaced as before.
+        let now = writer.enhanced_revision().unwrap();
+        writer.set_enhanced_unless_changed("## Plan\n- rewritten", "model", now).unwrap();
+        let read = library.find("Call").unwrap();
+        assert_eq!(read.enhanced().unwrap().unwrap(), "## Plan\n- rewritten");
+        assert!(!read.meta.notes_edited);
+        // And notes that appear while the first ones are written are someone's too.
+        let mut fresh = library.create("Fresh", at("2026-11-10T10:00:00[UTC]")).unwrap();
+        fs::write(fresh.dir().join(ENHANCED), "typed in another editor").unwrap();
+        assert!(fresh.set_enhanced_unless_changed("## Generated", "model", None).is_err());
+        assert_eq!(fresh.enhanced().unwrap().unwrap(), "typed in another editor");
+    }
+
+    #[test]
+    fn a_crash_between_saving_a_result_and_recording_it_is_put_right() {
+        let (_tmp, library) = library();
+        let mut m = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        m.modify(|meta| meta.status = Status::Recorded).unwrap();
+        let said = Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hello".into() };
+        let transcript = Transcript { engine: "soniox:v".into(), segments: vec![said] };
+
+        FAIL_NEXT_MODIFY.with(|fail| fail.set(true));
+        assert!(m.set_transcript(&transcript).is_err(), "the crash");
+        let mut read = library.find("Call").unwrap();
+        assert_eq!((read.meta.status, read.has_transcript()), (Status::Recorded, true), "out of step");
+        let claim = read.claim().unwrap();
+        assert!(read.reconcile(&claim).unwrap());
+        assert_eq!(read.meta.status, Status::Transcribed);
+        assert_eq!(read.meta.transcribed_with.as_deref(), Some("soniox:v"));
+        assert!(!read.reconcile(&claim).unwrap(), "once is enough");
+
+        FAIL_NEXT_MODIFY.with(|fail| fail.set(true));
+        assert!(read.set_enhanced("## Notes", "model").is_err(), "the crash");
+        read.reconcile(&claim).unwrap();
+        assert_eq!(library.find("Call").unwrap().meta.status, Status::Enhanced);
+
+        // Files gone from under it: the status follows them.
+        fs::remove_file(read.dir().join(ENHANCED)).unwrap();
+        read.reconcile(&claim).unwrap();
+        assert_eq!(read.meta.status, Status::Transcribed);
+        fs::remove_file(read.dir().join(TRANSCRIPT)).unwrap();
+        read.reconcile(&claim).unwrap();
+        assert_eq!((read.meta.status, read.meta.transcribed_with.as_deref()), (Status::Recorded, None));
     }
 }

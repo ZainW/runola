@@ -19,7 +19,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, SupportedStreamConfig};
 
-use super::{Backend, Event, Microphone, Track};
+use super::{Backend, Events, Microphone, Track};
 use crate::audio::{Resampler, SAMPLE_RATE};
 
 /// How often the ring buffers are emptied.
@@ -53,7 +53,7 @@ fn name_of(device: &cpal::Device) -> String {
     device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| "Unnamed device".to_owned())
 }
 
-pub(super) fn start(events: Sender<Event>, microphone: Option<&str>) -> Result<Box<dyn Backend>> {
+pub(super) fn start(events: Events, microphone: Option<&str>) -> Result<Box<dyn Backend>> {
     let microphone = microphone.map(str::to_owned);
     let (stop, stopped) = mpsc::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
@@ -73,7 +73,7 @@ pub(super) fn start(events: Sender<Event>, microphone: Option<&str>) -> Result<B
             // One of them failing is not the end: the other is still worth recording.
             for (failed, what) in [(mic.as_ref().err(), "The microphone"), (system.as_ref().err(), "System audio")] {
                 if let (Some(e), Ok(())) = (failed, &outcome) {
-                    let _ = events.send(Event::Problem(format!("{what} is not being recorded: {e:#}")));
+                    events.problem(format!("{what} is not being recorded: {e:#}"));
                 }
             }
             let _ = ready_tx.send(outcome);
@@ -95,13 +95,12 @@ pub(super) fn start(events: Sender<Event>, microphone: Option<&str>) -> Result<B
     Ok(Box::new(Streams { stop, thread }))
 }
 
-fn open_microphone(host: &cpal::Host, wanted: Option<&str>, events: &Sender<Event>) -> Result<(cpal::Stream, Drain)> {
+fn open_microphone(host: &cpal::Host, wanted: Option<&str>, events: &Events) -> Result<(cpal::Stream, Drain)> {
     let chosen = wanted.and_then(|id| {
         host.input_devices().ok()?.find(|device| device.id().is_ok_and(|found| found.to_string() == id))
     });
     if wanted.is_some() && chosen.is_none() {
-        let _ = events
-            .send(Event::Problem("The chosen microphone isn't connected, so the default one is being used".into()));
+        events.problem("The chosen microphone isn't connected, so the default one is being used".into());
     }
     let device = chosen.or_else(|| host.default_input_device()).context("no microphone was found")?;
     let config = device.default_input_config().context("asking the microphone for its format")?;
@@ -110,7 +109,7 @@ fn open_microphone(host: &cpal::Host, wanted: Option<&str>, events: &Sender<Even
 
 /// Opens the default output as an input. Where the system supports it, that records what the
 /// output plays.
-fn open_system(host: &cpal::Host, events: &Sender<Event>) -> Result<(cpal::Stream, Drain)> {
+fn open_system(host: &cpal::Host, events: &Events) -> Result<(cpal::Stream, Drain)> {
     let device = host.default_output_device().context("no audio output was found")?;
     // Opening an output as an input only means "record what it plays" when the device has no
     // input of its own. A headset or audio interface that is both would hand over its
@@ -130,7 +129,7 @@ fn listen(
     device: &cpal::Device,
     config: SupportedStreamConfig,
     track: Track,
-    events: Sender<Event>,
+    events: Events,
 ) -> Result<(cpal::Stream, Drain)> {
     let (stream, drain) = match config.sample_format() {
         SampleFormat::F32 => build::<f32>(device, &config, track, events),
@@ -147,7 +146,7 @@ fn build<T>(
     device: &cpal::Device,
     config: &SupportedStreamConfig,
     track: Track,
-    events: Sender<Event>,
+    events: Events,
 ) -> Result<(cpal::Stream, Drain)>
 where
     T: SizedSample,
@@ -163,7 +162,7 @@ where
     let capacity = (config.sample_rate() as f64 * BUFFERED.as_secs_f64()) as usize * channels;
     let (mut on_audio, drain) = ring::<T>(capacity, feed);
     let on_error = move |e: cpal::Error| {
-        let _ = events.send(Event::Problem(format!("{what} is not being recorded: {e}")));
+        events.problem(format!("{what} is not being recorded: {e}"));
     };
     let stream = device
         .build_input_stream(
@@ -227,12 +226,12 @@ struct Feed {
     channels: usize,
     resampler: Resampler,
     track: Track,
-    events: Sender<Event>,
+    events: Events,
 }
 
 impl Feed {
     fn push(&mut self, mut interleaved: impl Iterator<Item = f32>) {
-        let mut samples = Vec::new();
+        let mut samples = self.events.buffer(self.track);
         // Every channel of a frame, averaged into one.
         while let Some(first) = interleaved.next() {
             let frame = first + interleaved.by_ref().take(self.channels - 1).sum::<f32>();
@@ -241,8 +240,7 @@ impl Feed {
         if samples.is_empty() {
             return;
         }
-        // The receiver only goes away once recording has stopped.
-        let _ = self.events.send(Event::Audio { track: self.track, at: Instant::now(), samples });
+        self.events.audio(self.track, Instant::now(), samples);
     }
 }
 
@@ -252,12 +250,12 @@ mod tests {
 
     #[test]
     fn stereo_frames_become_mono_at_the_recording_rate() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = super::super::handoff(16);
         let mut feed =
             Feed { channels: 2, resampler: Resampler::new(44_100, SAMPLE_RATE), track: Track::Mic, events: tx };
         // One second of stereo: left at 0.5, right silent.
         feed.push((0..44_100 * 2).map(|i| if i % 2 == 0 { 0.5 } else { 0.0 }));
-        let Ok(Event::Audio { track, samples, .. }) = rx.try_recv() else { panic!("audio was sent") };
+        let Ok(super::super::Chunk { track, samples, .. }) = rx.audio.try_recv() else { panic!("audio was sent") };
         assert_eq!(track, Track::Mic);
         assert!((47_990..=48_010).contains(&samples.len()), "44.1 kHz in, 48 kHz out: {}", samples.len());
         assert!(samples[100..].iter().all(|s| (s - 0.25).abs() < 1e-4), "the two channels are averaged");
@@ -265,7 +263,7 @@ mod tests {
 
     #[test]
     fn the_ring_buffer_passes_whole_frames_on_and_drops_what_does_not_fit() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = super::super::handoff(16);
         let feed =
             Feed { channels: 2, resampler: Resampler::new(48_000, SAMPLE_RATE), track: Track::System, events: tx };
         let (mut on_audio, mut drain) = ring::<i16>(1001, feed);
@@ -274,7 +272,7 @@ mod tests {
         on_audio(&callback);
         on_audio(&callback);
         drain.drain();
-        let Ok(Event::Audio { samples, .. }) = rx.try_recv() else { panic!("audio was sent") };
+        let Ok(super::super::Chunk { samples, .. }) = rx.audio.try_recv() else { panic!("audio was sent") };
         assert_eq!(samples.len(), 400, "two callbacks of 200 frames");
         assert!(samples[10..].iter().all(|s| (s - 0.25).abs() < 1e-3), "{:?}", &samples[..20]);
 
@@ -284,10 +282,10 @@ mod tests {
         }
         assert!(drain.overflowed.load(Ordering::Relaxed));
         drain.drain();
-        let Ok(Event::Audio { samples, .. }) = rx.try_recv() else { panic!("audio was sent") };
+        let Ok(super::super::Chunk { samples, .. }) = rx.audio.try_recv() else { panic!("audio was sent") };
         assert_eq!(samples.len(), 500, "1001 samples of room hold 500 frames");
         assert!(samples.iter().all(|s| (s - 0.25).abs() < 1e-3), "frames stay aligned");
         drain.drain();
-        assert!(rx.try_recv().is_err(), "nothing is sent for an empty buffer");
+        assert!(rx.audio.try_recv().is_err(), "nothing is sent for an empty buffer");
     }
 }

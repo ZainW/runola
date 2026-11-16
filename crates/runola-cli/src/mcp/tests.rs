@@ -373,3 +373,125 @@ fn what_an_assistant_sends_cannot_steer_the_terminal_later() {
     let log = std::fs::read_to_string(world.log()).unwrap();
     assert!(!log.contains("\\u001b") && !log.contains("\\u0007"), "{log}");
 }
+
+/// A notes provider that takes its time: `meanwhile` runs when the request arrives, and the
+/// answer follows a moment later.
+fn slow_notes(meanwhile: impl Fn() + Send + 'static) -> String {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", server.server_addr());
+    std::thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            let _ = request.as_reader().read_to_end(&mut Vec::new());
+            meanwhile();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let reply = json!({"choices": [{"message": {"content": "## Rewritten\n- **ship friday**, new"}}]});
+            let _ = request.respond(tiny_http::Response::from_string(reply.to_string()));
+        }
+    });
+    base
+}
+
+fn writing_world(meanwhile: impl Fn(&World) + Send + 'static) -> World {
+    let world = World::new(true, &[Access::Read, Access::WriteUp]);
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let config = world.config.clone();
+    let probe = World { tmp: tempfile::tempdir().unwrap(), config: config.clone() };
+    let base = slow_notes(move || meanwhile(&probe));
+    let mut settings = world.config.lock().unwrap();
+    settings.notes.provider = Some(runola_core::config::NotesProvider::Endpoint);
+    settings.notes.base_url = base;
+    settings.notes.api_key = "k".into();
+    settings.library = Some(root);
+    drop(settings);
+    world
+}
+
+#[test]
+fn a_meeting_kept_from_assistants_while_it_is_written_up_is_not_shown_after() {
+    let world = writing_world(|w| {
+        let root = w.config.lock().unwrap().library.clone().unwrap();
+        Library::open(root)
+            .unwrap()
+            .find("2026-11-10 09.00 Weekly sync")
+            .unwrap()
+            .set_keep_from_assistants(true)
+            .unwrap();
+    });
+    let reply = world.call(None, "rewrite_notes", json!({"meeting": "2026-11-10 09.00 Weekly sync"}));
+    let said = text_of(&reply);
+    assert!(!failed(&reply), "{reply}");
+    assert!(said.contains("can't see this meeting now"), "{said}");
+    assert!(!said.contains("ship friday") && !said.contains("Priya") && !said.contains("Rewritten"), "{said}");
+    // The work itself wasn't thrown away: the notes were written.
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let notes = Library::open(root).unwrap().find("2026-11-10 09.00 Weekly sync").unwrap().enhanced().unwrap().unwrap();
+    assert!(notes.contains("Rewritten"), "{notes}");
+}
+
+#[test]
+fn assistants_turned_off_while_a_meeting_is_written_up_get_none_of_it_back() {
+    let world = writing_world(|w| w.config.lock().unwrap().assistants.enabled = false);
+    let reply = world.call(None, "rewrite_notes", json!({"meeting": "2026-11-10 09.00 Weekly sync"}));
+    let said = text_of(&reply);
+    assert!(said.contains("can't see this meeting now"), "{said}");
+    assert!(!said.contains("ship friday") && !said.contains("Rewritten"), "{said}");
+}
+
+#[test]
+fn an_overlong_message_is_skipped_and_the_next_one_answered() {
+    let world = World::new(true, &[Access::Read]);
+    let huge = format!(
+        "{{\"jsonrpc\": \"2.0\", \"id\": 9, \"method\": \"ping\", \"pad\": \"{}\"}}",
+        "x".repeat(MAX_MESSAGE + 10)
+    );
+    let input = format!("{}\n{huge}\n{}\n", init(), json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}));
+    let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let config = world.config.clone();
+    let env = Env {
+        config: Box::new(move || Ok(config.lock().unwrap().clone())),
+        log: Some(world.log()),
+        use_service: false,
+    };
+    serve_on(std::io::Cursor::new(input), out.clone(), None, Arc::new(env)).unwrap();
+    let replies: Vec<Value> = String::from_utf8(out.lock().unwrap().clone())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(replies.iter().any(|r| r["error"]["code"] == -32700 && r["id"].is_null()), "{replies:?}");
+    assert!(replies.iter().all(|r| r["id"] != 9), "the overlong one is never answered as if read");
+    assert!(replies.iter().any(|r| r["id"] == 2 && r["result"].is_object()), "the next one is");
+}
+
+#[test]
+fn a_cancellation_for_a_call_not_in_flight_is_not_kept() {
+    let world = World::new(true, &[Access::Read]);
+    let cancel = |id: u64| json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}});
+    // Cancelled before it was ever sent; the call that later uses the id is answered.
+    let replies = world.talk(None, &[init(), cancel(2), cancel(77), call(2, "list_meetings", json!({}))]);
+    assert!(replies.iter().any(|r| r["id"] == 2 && !failed(r)), "{replies:?}");
+}
+
+#[test]
+fn many_calls_at_once_are_all_answered_by_a_few_workers() {
+    let world = World::new(true, &[Access::Read]);
+    let mut messages = vec![init()];
+    messages.extend((1..=200).map(|id| call(id, "search_meetings", json!({"query": "pricing"}))));
+    let replies = world.talk(None, &messages);
+    for id in 1..=200 {
+        assert!(replies.iter().any(|r| r["id"] == id && !failed(r)), "call {id} was answered");
+    }
+}
+
+#[test]
+fn reading_a_line_stops_at_the_limit_and_carries_on_after_it() {
+    let mut input = std::io::BufReader::with_capacity(
+        7,
+        std::io::Cursor::new(b"short\nthis one is far too long\r\nok\nlast".to_vec()),
+    );
+    assert_eq!(read_message(&mut input, 10).unwrap(), Some(Ok("short".into())));
+    assert_eq!(read_message(&mut input, 10).unwrap(), Some(Err(())));
+    assert_eq!(read_message(&mut input, 10).unwrap(), Some(Ok("ok".into())));
+    assert_eq!(read_message(&mut input, 10).unwrap(), Some(Ok("last".into())));
+    assert_eq!(read_message(&mut input, 10).unwrap(), None);
+}
