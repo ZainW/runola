@@ -171,7 +171,7 @@ pub fn find_in(meeting: &Meeting, query: &str, limit: usize) -> Result<Vec<Hit>>
     if !files.might_contain(&needle) {
         return Ok(hits);
     }
-    let (notes, enhanced) = (files.text(0)?, files.text(1)?);
+    let (notes, enhanced, transcript) = files.into_parts()?;
     for (place, text) in [(Place::MyNotes, notes), (Place::Notes, enhanced)] {
         for line in text.lines() {
             if hits.len() >= limit {
@@ -182,7 +182,7 @@ pub fn find_in(meeting: &Meeting, query: &str, limit: usize) -> Result<Vec<Hit>>
             }
         }
     }
-    for segment in files.transcript()?.map(|t| t.segments).unwrap_or_default() {
+    for segment in transcript.map(|t| t.segments).unwrap_or_default() {
         if hits.len() >= limit {
             break;
         }
@@ -228,20 +228,20 @@ impl Files {
             .any(|(i, bytes)| bytes.as_deref().is_some_and(|b| bytes_might_contain(b, needle, i == 2)))
     }
 
-    fn text(&self, i: usize) -> Result<String> {
-        let path = || self.meeting_dir.join(SEARCHED[i]);
-        match &self.bytes[i] {
-            Some(bytes) => String::from_utf8(bytes.clone()).with_context(|| format!("reading {}", path().display())),
-            None => Ok(String::new()),
-        }
-    }
-
-    fn transcript(&self) -> Result<Option<crate::stt::Transcript>> {
-        let path = self.meeting_dir.join(SEARCHED[2]);
-        self.bytes[2]
-            .as_deref()
-            .map(|bytes| serde_json::from_slice(bytes).with_context(|| format!("parsing {}", path.display())))
-            .transpose()
+    /// The notes and finished notes as text, and the transcript parsed, from the bytes read.
+    fn into_parts(self) -> Result<(String, String, Option<crate::stt::Transcript>)> {
+        let dir = self.meeting_dir;
+        let [notes, enhanced, transcript] = self.bytes;
+        let text = |bytes: Option<Vec<u8>>, name: &str| -> Result<String> {
+            String::from_utf8(bytes.unwrap_or_default())
+                .with_context(|| format!("reading {}", dir.join(name).display()))
+        };
+        let transcript = transcript
+            .map(|bytes| {
+                serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", dir.join(SEARCHED[2]).display()))
+            })
+            .transpose()?;
+        Ok((text(notes, SEARCHED[0])?, text(enhanced, SEARCHED[1])?, transcript))
     }
 }
 
@@ -279,9 +279,24 @@ fn bytes_might_contain(bytes: &[u8], needle: &str, json: bool) -> bool {
     if json && (memmem::find(bytes, b"\\u").is_some() || memmem::find(bytes, b"\\/").is_some()) {
         return true;
     }
-    let mut text = if memmem::find(bytes, b"**").is_some() { unbold_bytes(bytes) } else { bytes.to_vec() };
-    text.make_ascii_lowercase();
-    memmem::find(&text, needle.as_bytes()).is_some()
+    // Most files (every transcript) have no bold: looked through as they are, without a copy.
+    match memmem::find(bytes, b"**") {
+        Some(_) => contains_ignoring_ascii_case(&unbold_bytes(bytes), needle.as_bytes()),
+        None => contains_ignoring_ascii_case(bytes, needle.as_bytes()),
+    }
+}
+
+/// Whether `haystack` holds `needle` (lowercase ASCII) in any case: candidates are found by
+/// the needle's first letter in either case, and only those compared.
+fn contains_ignoring_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, _)) = needle.split_first() else { return true };
+    let at = |i: usize| haystack.get(i..i + needle.len()).is_some_and(|window| window.eq_ignore_ascii_case(needle));
+    let upper = first.to_ascii_uppercase();
+    if upper == first {
+        memchr::memchr_iter(first, haystack).any(at)
+    } else {
+        memchr::memchr2_iter(first, upper, haystack).any(at)
+    }
 }
 
 /// `bytes` without `**`, taken out left to right as `str::replace` does, so it matches what
