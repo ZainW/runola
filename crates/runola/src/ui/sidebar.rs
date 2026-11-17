@@ -74,7 +74,16 @@ fn recording(s: &App, p: &Pal) -> El {
         .radius(8.0)
         .fill(p.hover)
         .help("Show the meeting being recorded")
-        .child(el().size(20.0, 20.0).center().child(el().key("pulse").size(8.0, 8.0).radius(4.0).fill(p.red)))
+        .child(el().size(20.0, 20.0).center().child(el().key("pulse").size(8.0, 8.0).radius(4.0).fill(p.red).looping(
+            // A slow breath says the recording is live. Under Reduce Motion it holds full red.
+            rune::LoopSpec::cycle(rune::Cycle {
+                period: 2.0,
+                phase: 0.0,
+                stops: &[(0.0, 1.0), (0.5, 0.4), (1.0, 1.0)],
+                still: 1.0,
+                fps: 24.0,
+            }),
+        )))
         .child(
             col()
                 .gap(3.0)
@@ -103,11 +112,13 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
         .on_edit(|s: &mut App| &mut s.filter)
         .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
             rune::Key::Escape => {
+                tx.instant();
                 s.filter.clear();
                 tx.focus("library", false);
                 true
             }
             rune::Key::Down => {
+                tx.instant();
                 actions::select_offset(s, 1);
                 tx.focus("library", false);
                 true
@@ -202,6 +213,8 @@ fn list(s: &App, p: &Pal) -> El {
             if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
                 return false;
             }
+            // Moving through the list by key is fast and constant: the selection jumps.
+            tx.instant();
             match &ev.key {
                 rune::Key::Up => actions::select_offset(s, -1),
                 rune::Key::Down => actions::select_offset(s, 1),
@@ -314,14 +327,23 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
     let card =
         row().key("card").w_full().items_start().gap(8.0).pl(10.0).pr(12.0).py(8.0).radius(7.0).child(dot).child(body);
     let card = if selected { card.fill(p.selected) } else { card.hover(p.hover) };
-    let id = m.id.clone();
-    el().key(m.id.clone()).role("listitem").label(m.title.clone()).w_full().px(8.0).pb(1.0).child(card).on_press_tx(
-        move |s: &mut App, tx: &mut Tx| {
+    let (id, menu_id) = (m.id.clone(), m.id.clone());
+    el().key(m.id.clone())
+        .role("listitem")
+        .label(m.title.clone())
+        .w_full()
+        .px(8.0)
+        .pb(1.0)
+        .child(card)
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.select(&id);
             tx.focus("library", false);
-        },
-    )
+        })
+        .on_secondary_press(move |s: &mut App, at, tx: &mut Tx| {
+            tx.instant();
+            actions::sidebar_menu(s, tx, &menu_id, at);
+        })
 }
 
 fn footer(p: &Pal, dark: bool) -> El {
@@ -339,10 +361,11 @@ fn footer(p: &Pal, dark: bool) -> El {
                 .on_press_tx(actions::open_settings),
         )
         .child(el().grow(1.0))
-        .child(
-            ChromeButton::new("appearance", "Switch Appearance")
-                .icon(&I::APPEARANCE, 14.0)
-                .build(p)
-                .on_press(move |s: &mut App| s.dark = Some(!dark)),
-        )
+        .child(ChromeButton::new("appearance", "Switch Appearance").icon(&I::APPEARANCE, 14.0).build(p).on_press_tx(
+            move |s: &mut App, tx: &mut Tx| {
+                // Every colour in the window changes at once; springing them all is noise.
+                tx.instant();
+                s.dark = Some(!dark);
+            },
+        ))
 }

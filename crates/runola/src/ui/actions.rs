@@ -18,6 +18,7 @@ pub fn toggle_transcript(s: &mut App, tx: &mut Tx) {
 
 /// Shows the sidebar and puts the caret in its filter.
 pub fn focus_filter(s: &mut App, tx: &mut Tx) {
+    tx.instant();
     s.sidebar_visible = true;
     tx.focus("filter/input", true);
     tx.select_all_text("filter/input");
@@ -49,7 +50,8 @@ pub fn set_tab(s: &mut App, tx: &mut Tx, tab: NotesTab) {
     s.tab = tab;
 }
 
-pub fn toggle_play(s: &mut App, _: &mut Tx) {
+pub fn toggle_play(s: &mut App, tx: &mut Tx) {
+    tx.instant();
     s.toggle_play();
 }
 
@@ -158,12 +160,34 @@ pub fn show_in_folder(s: &mut App, _: &mut Tx) {
 
 /// The rarer things to do with the open meeting.
 pub fn more(s: &mut App, tx: &mut Tx) {
+    meeting_menu(s, tx, "more".into());
+}
+
+/// The same things, for a meeting right-clicked in the sidebar: it opens, as a click would,
+/// and the menu opens where the click was.
+pub fn sidebar_menu(s: &mut App, tx: &mut Tx, id: &str, at: rune::PointerPress) {
+    s.select(id);
+    meeting_menu(s, tx, at.into());
+}
+
+/// Puts the caret in the open meeting's title, with the title selected.
+pub fn rename_open(s: &mut App, tx: &mut Tx) {
+    let end = s.title.text.len();
+    s.title.set_selection(0, end);
+    tx.focus("title", true);
+}
+
+fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
     let Some(m) = s.open() else { return };
     let id = m.id.clone();
     let idle = !m.working() && !s.is_recording(&id);
     let kept = m.kept;
     let (has_notes, has_transcript) = (!m.markdown.trim().is_empty(), !m.transcript.is_empty());
+    // The title can be changed while recording, but not while a write-up reads the folder.
+    let renamable = !m.working();
     let menu = PopupMenu::new()
+        .item(PopupItem::new("rename", "Rename…").enabled(renamable))
+        .separator()
         .item(PopupItem::new("copy-notes", "Copy Notes").enabled(has_notes))
         .item(PopupItem::new("copy-both", "Copy Notes and Transcript").enabled(has_notes || has_transcript))
         .item(PopupItem::new("copy-transcript", "Copy Transcript").enabled(has_transcript))
@@ -176,7 +200,8 @@ pub fn more(s: &mut App, tx: &mut Tx) {
         .item(PopupItem::new("keep", "Keep from Assistants").checked(kept))
         .separator()
         .item(PopupItem::new("trash", "Move to Trash").enabled(idle));
-    tx.popup_menu(menu, "more", move |s: &mut App, picked, tx| match picked {
+    tx.popup_menu(menu, anchor, move |s: &mut App, picked, tx| match picked {
+        Some("rename") => rename_open(s, tx),
         Some("copy-notes") => copy_notes(s, tx),
         Some("copy-both") => copy_notes_and_transcript(s, tx),
         Some("save") => save_markdown(s, tx),
@@ -243,7 +268,7 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
             Some(_) => crate::ui::settings::notes_opening(&config),
             None => crate::fixtures::notes(),
         },
-        local: config.stt.engine == SttEngine::Local,
+        local: config.stt_engine() == SttEngine::Local,
         microphone: config.capture.microphone,
         microphones,
         problem,
@@ -460,6 +485,7 @@ pub fn select_offset(s: &mut App, by: isize) {
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.settings.is_some() {
+        tx.instant();
         close_settings(s, tx);
         return true;
     }
@@ -484,7 +510,10 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "n" => new_meeting(s, tx),
         "r" if ev.mods.shift => stop(s, tx),
         "c" if ev.mods.shift => copy_notes(s, tx),
-        "," => open_settings(s, tx),
+        "," => {
+            tx.instant();
+            open_settings(s, tx);
+        }
         "\\" => toggle_sidebar(s, tx),
         "1" => set_tab(s, tx, NotesTab::Enhanced),
         "2" => set_tab(s, tx, NotesTab::Mine),

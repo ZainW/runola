@@ -135,7 +135,7 @@ fn sends_notes_and_named_transcript_and_returns_the_markdown() {
     let user = user_prompt(&request);
     assert!(user.contains("Meeting: Launch review"));
     assert!(user.contains("<my_notes>\n- pricing??\n- launch date\n</my_notes>"));
-    assert!(user.contains("[00:00] You: Where did we land on pricing?"));
+    assert!(user.contains("[00:00] Me: Where did we land on pricing?"));
     assert!(user.contains("[12:34] Priya: Twelve dollars a seat."));
 }
 
@@ -620,4 +620,23 @@ fn reading_stream_lines_stops_at_the_limit() {
     assert_eq!(read_line(&mut input, 8).unwrap(), Some("data: a".into()));
     assert_eq!(read_line(&mut input, 8).unwrap(), Some(String::new()));
     assert_eq!(read_line(&mut input, 8).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn a_title_is_asked_for_from_the_notes_and_tidied() {
+    let (base, sent) = provider(vec![completion("**\"Q3 pricing review.\"**\n\nThis meeting covered pricing.")]);
+    let title = quick(Writer::new(base, "k", "m")).title("## Pricing\n- $12 a seat\n").unwrap();
+    assert_eq!(title, "Q3 pricing review");
+    let request = sent.recv().unwrap();
+    assert_eq!(system_prompt(&request), TITLE_PROMPT);
+    assert!(user_prompt(&request).contains("- $12 a seat"));
+}
+
+#[test]
+fn a_long_title_is_cut_at_a_word() {
+    let long = "word ".repeat(40);
+    let title = clean_title(&long);
+    assert!(title.len() <= MAX_TITLE && title.ends_with("word"), "{title}");
+    assert_eq!(clean_title("Title: Hiring plan"), "Hiring plan");
+    assert_eq!(clean_title("# Standup"), "Standup");
 }

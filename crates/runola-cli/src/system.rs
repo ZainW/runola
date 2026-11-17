@@ -17,7 +17,9 @@ pub fn bundle(binary: &Path) -> Option<PathBuf> {
     binary.ancestors().find(|dir| dir.extension().is_some_and(|ext| ext == "app")).map(PathBuf::from)
 }
 
-/// Where the login item lives.
+/// Where the login item lives: the XDG autostart entry, or on macOS the launch agent an
+/// unbundled Runola writes. A bundled Runola on macOS registers with the system instead, and
+/// keeps its agent inside the app (`Contents/Library/LaunchAgents`).
 pub fn autostart_file() -> Result<PathBuf> {
     if cfg!(target_os = "macos") {
         Ok(dirs::home_dir().context("no home folder")?.join("Library/LaunchAgents/com.zain.runola.plist"))
@@ -31,11 +33,36 @@ pub fn autostart_file() -> Result<PathBuf> {
 }
 
 pub fn autostart_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    if let Some(on) = login_item::enabled() {
+        return on;
+    }
     autostart_file().is_ok_and(|file| file.is_file())
+}
+
+/// Whether starting at login is turned on but waits for you to allow it, in System Settings,
+/// Login Items. Only macOS asks.
+pub fn autostart_needs_approval() -> bool {
+    #[cfg(target_os = "macos")]
+    return login_item::needs_approval();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Opens the system's list of login items, where starting at login is allowed. macOS only.
+pub fn open_login_items() {
+    #[cfg(target_os = "macos")]
+    login_item::open_settings();
 }
 
 /// Starts Runola with no window at login, or stops doing so.
 pub fn set_autostart(on: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if login_item::available() {
+        // The launch agent earlier versions wrote would start a second Runola.
+        remove_old_launch_agent()?;
+        return login_item::set(on);
+    }
     let file = autostart_file()?;
     if !on {
         match std::fs::remove_file(&file) {
@@ -50,6 +77,94 @@ pub fn set_autostart(on: bool) -> Result<()> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))
+}
+
+/// Takes away the launch agent an earlier Runola wrote into `~/Library/LaunchAgents`, if it is
+/// Runola's. One someone else wrote under that name is left alone.
+#[cfg(target_os = "macos")]
+fn remove_old_launch_agent() -> Result<()> {
+    let file = autostart_file()?;
+    let Ok(text) = std::fs::read_to_string(&file) else { return Ok(()) };
+    if !text.contains("<string>com.zain.runola</string>") {
+        return Ok(());
+    }
+    std::fs::remove_file(&file).with_context(|| format!("removing {}", file.display()))
+}
+
+/// Starting at login on macOS, through ServiceManagement: a launch agent that ships inside the
+/// app and runs `Runola service`, so it starts with no window. Registering shows Runola in
+/// System Settings, Login Items, where it can be turned off again.
+#[cfg(target_os = "macos")]
+mod login_item {
+    use anyhow::{Result, anyhow, bail};
+    use objc2::rc::Retained;
+    use objc2_foundation::NSString;
+    use objc2_service_management::{SMAppService, SMAppServiceStatus};
+
+    /// The agent's file name in `Runola.app/Contents/Library/LaunchAgents`.
+    pub const PLIST: &str = "com.zain.runola.agent.plist";
+
+    /// Only an app bundle can register; `runola` run from a build folder can't.
+    pub fn available() -> bool {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| std::fs::canonicalize(exe).ok())
+            .and_then(|exe| super::bundle(&exe))
+            .is_some_and(|app| app.join("Contents/Library/LaunchAgents").join(PLIST).is_file())
+    }
+
+    fn service() -> Retained<SMAppService> {
+        // SAFETY: a plain class method taking a string, callable from any thread.
+        unsafe { SMAppService::agentServiceWithPlistName(&NSString::from_str(PLIST)) }
+    }
+
+    fn status() -> SMAppServiceStatus {
+        // SAFETY: reads the service's registration; callable from any thread.
+        unsafe { service().status() }
+    }
+
+    /// `None` where this Runola can't register, so the file-based answer counts.
+    pub fn enabled() -> Option<bool> {
+        if !available() {
+            return None;
+        }
+        let status = status();
+        Some(status == SMAppServiceStatus::Enabled || status == SMAppServiceStatus::RequiresApproval)
+    }
+
+    pub fn needs_approval() -> bool {
+        available() && status() == SMAppServiceStatus::RequiresApproval
+    }
+
+    pub fn set(on: bool) -> Result<()> {
+        let service = service();
+        // SAFETY: registering and unregistering are synchronous and thread-safe.
+        let result = unsafe {
+            match on {
+                true if service.status() == SMAppServiceStatus::Enabled => return Ok(()),
+                true => service.registerAndReturnError(),
+                false if service.status() == SMAppServiceStatus::NotRegistered => return Ok(()),
+                false => service.unregisterAndReturnError(),
+            }
+        };
+        if let Err(error) = result {
+            // Turned off in System Settings: registering again leaves it waiting for approval,
+            // which is not a failure.
+            if on && unsafe { service.status() } == SMAppServiceStatus::RequiresApproval {
+                return Ok(());
+            }
+            bail!("{}", error.localizedDescription());
+        }
+        if unsafe { service.status() } == SMAppServiceStatus::NotFound {
+            return Err(anyhow!("macOS can't find Runola's login item; move Runola to Applications and try again"));
+        }
+        Ok(())
+    }
+
+    pub fn open_settings() {
+        // SAFETY: opens System Settings; no arguments.
+        unsafe { SMAppService::openSystemSettingsLoginItems() }
+    }
 }
 
 /// An XDG autostart entry. `Exec` quotes the path as the desktop entry spec asks.

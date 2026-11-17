@@ -73,92 +73,118 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.live.as_ref().is_some_and(|live| live.call_ended) {
         root = root.child(call_ended(p));
     }
-    if let Some((message, _)) = &s.toast {
-        root = root.child(toast(p, message));
-    }
     if let Some(draft) = &s.settings {
         for layer in settings::sheet(s, p, k, draft) {
             root = root.child(layer);
         }
     }
+    // Above the settings sheet, so what its buttons say isn't drawn under the scrim.
+    if let Some((message, _)) = &s.toast {
+        root = root.child(toast(p, message));
+    }
     root
+}
+
+/// The toast and the call pills drop in from under the header and go back up, a little faster.
+fn from_header() -> rune::Transition {
+    rune::Transition::offset(0.0, -8.0).combined(rune::Transition::opacity()).springs(rune::tok::motion::pair::SNAP)
 }
 
 /// A call has started somewhere: one press records it.
 fn offer(p: &Pal, app: &str) -> El {
-    row().key("offer-layer").absolute(0.0, HEADER_HEIGHT + 10.0).w_full().justify_center().child(
-        row()
-            .key("offer")
-            .role("status")
-            .h(40.0)
-            .pl(14.0)
-            .pr(5.0)
-            .gap(10.0)
-            .radius(20.0)
-            .center_y()
-            .fill(p.elevated)
-            .border(1.0, p.line)
-            .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
-            .child(el().size(7.0, 7.0).radius(3.5).fill(p.green))
-            .child(text(format!("{app} is on a call")).font(ui(12.5, MEDIUM)).color(p.text).single_line())
-            .child(
-                components::action_button(p, "offer-record", None, "Record", true, true)
-                    .on_press_tx(actions::record_offer),
-            )
-            .child(
-                ChromeButton::new("offer-dismiss", "Not this one")
-                    .icon(&I::CLOSE, 12.0)
-                    .build(p)
-                    .on_press_tx(actions::dismiss_offer),
-            ),
-    )
+    row()
+        .key("offer-layer")
+        .absolute(0.0, HEADER_HEIGHT + 10.0)
+        .w_full()
+        .justify_center()
+        .transition(from_header())
+        .child(
+            row()
+                .key("offer")
+                .role("status")
+                .h(40.0)
+                .pl(14.0)
+                .pr(5.0)
+                .gap(10.0)
+                .radius(20.0)
+                .center_y()
+                .fill(p.elevated)
+                .border(1.0, p.line)
+                .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
+                .child(el().size(7.0, 7.0).radius(3.5).fill(p.green))
+                .child(text(format!("{app} is on a call")).font(ui(12.5, MEDIUM)).color(p.text).single_line())
+                .child(
+                    components::action_button(p, "offer-record", None, "Record", true, true)
+                        .on_press_tx(actions::record_offer),
+                )
+                .child(
+                    ChromeButton::new("offer-dismiss", "Not this one")
+                        .icon(&I::CLOSE, 12.0)
+                        .build(p)
+                        .on_press_tx(actions::dismiss_offer),
+                ),
+        )
 }
 
 /// The call a recording was started for is over: one press stops and writes it up.
 fn call_ended(p: &Pal) -> El {
-    row().key("ended-layer").absolute(0.0, HEADER_HEIGHT + 10.0).w_full().justify_center().child(
-        row()
-            .key("ended")
-            .role("status")
-            .h(40.0)
-            .pl(14.0)
-            .pr(5.0)
-            .gap(10.0)
-            .radius(20.0)
-            .center_y()
-            .fill(p.elevated)
-            .border(1.0, p.line)
-            .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
-            .child(text("The call has ended").font(ui(12.5, MEDIUM)).color(p.text).single_line())
-            .child(
-                components::action_button(p, "ended-stop", Some(&I::STOP), "Stop and write notes", true, true)
-                    .on_press_tx(actions::stop),
-            )
-            .child(ChromeButton::new("ended-dismiss", "Keep Recording").icon(&I::CLOSE, 12.0).build(p).on_press(
-                |s: &mut App| {
-                    if let Some(live) = &mut s.live {
-                        live.call_ended = false;
-                    }
-                },
-            )),
-    )
+    row()
+        .key("ended-layer")
+        .absolute(0.0, HEADER_HEIGHT + 10.0)
+        .w_full()
+        .justify_center()
+        .transition(from_header())
+        .child(
+            row()
+                .key("ended")
+                .role("status")
+                .h(40.0)
+                .pl(14.0)
+                .pr(5.0)
+                .gap(10.0)
+                .radius(20.0)
+                .center_y()
+                .fill(p.elevated)
+                .border(1.0, p.line)
+                .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
+                .child(text("The call has ended").font(ui(12.5, MEDIUM)).color(p.text).single_line())
+                .child(
+                    components::action_button(p, "ended-stop", Some(&I::STOP), "Stop and write notes", true, true)
+                        .on_press_tx(actions::stop),
+                )
+                .child(ChromeButton::new("ended-dismiss", "Keep Recording").icon(&I::CLOSE, 12.0).build(p).on_press(
+                    |s: &mut App| {
+                        if let Some(live) = &mut s.live {
+                            live.call_ended = false;
+                        }
+                    },
+                )),
+        )
 }
 
 fn toast(p: &Pal, message: &str) -> El {
-    row().key("toast-layer").absolute(0.0, HEADER_HEIGHT + 10.0).w_full().justify_center().px(24.0).inert().child(
-        row()
-            .key("toast")
-            .role("status")
-            .min_h(30.0)
-            .px(14.0)
-            .py(6.0)
-            .radius(15.0)
-            .center_y()
-            .fill(p.elevated)
-            .border(1.0, p.line)
-            .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
-            .child(text(message.to_string()).font(ui(12.5, MEDIUM)).color(p.text).wrap().max_w(520.0)),
-    )
+    row()
+        .key("toast-layer")
+        .absolute(0.0, HEADER_HEIGHT + 10.0)
+        .w_full()
+        .justify_center()
+        .px(24.0)
+        .inert()
+        .transition(from_header())
+        .child(
+            row()
+                .key("toast")
+                .role("status")
+                .min_h(30.0)
+                .px(14.0)
+                .py(6.0)
+                .radius(15.0)
+                .center_y()
+                .fill(p.elevated)
+                .border(1.0, p.line)
+                .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
+                .child(text(message.to_string()).font(ui(12.5, MEDIUM)).color(p.text).wrap().max_w(520.0)),
+        )
 }
 
 fn header(s: &App, p: &Pal) -> El {

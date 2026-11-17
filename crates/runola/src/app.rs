@@ -122,7 +122,7 @@ pub struct Meeting {
 impl Meeting {
     pub fn voice_name(&self, voice: Voice) -> String {
         match voice {
-            Voice::You => "You".to_string(),
+            Voice::You => "Me".to_string(),
             Voice::Other(i) => match self.others.get(i) {
                 Some(name) if !name.is_empty() => name.clone(),
                 _ => format!("Speaker {}", i + 1),
@@ -133,7 +133,7 @@ impl Meeting {
     /// "PR" for Priya Raman, "S3" for a voice nobody has named yet.
     pub fn voice_initials(&self, voice: Voice) -> String {
         match voice {
-            Voice::You => "Y".to_string(),
+            Voice::You => "M".to_string(),
             Voice::Other(i) => match self.others.get(i) {
                 Some(name) if !name.is_empty() => {
                     let mut words = name.split_whitespace();
@@ -470,11 +470,9 @@ pub struct App {
     pub now: f64,
     /// Without an engine: the frame clock when pretend playback last moved.
     pub played_at: f64,
-    /// The tray icon, where the desktop has a tray, and what it last showed.
+    /// The tray icon, where the desktop has a tray. It remembers what it last showed.
     #[cfg(target_os = "linux")]
     pub tray: Option<crate::desktop::Tray>,
-    #[cfg(target_os = "linux")]
-    pub tray_recording: bool,
 }
 
 impl Default for App {
@@ -515,8 +513,6 @@ impl Default for App {
             played_at: 0.0,
             #[cfg(target_os = "linux")]
             tray: None,
-            #[cfg(target_os = "linux")]
-            tray_recording: false,
         }
     }
 }
@@ -829,12 +825,14 @@ impl App {
         }
     }
 
-    /// Whether closing the window should leave Runola running: there is a tray icon to bring
-    /// it back from, or a recording or write-up that must not be cut off.
+    /// Whether closing the window should leave Runola running: there is a tray icon or menu
+    /// bar item to bring it back from, or a recording or write-up that must not be cut off.
     pub fn outlives_its_window(&self) -> bool {
         #[cfg(target_os = "linux")]
         let tray = self.tray.is_some();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let tray = crate::desktop::menu_bar::showing();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let tray = false;
         tray || self.live.is_some() || self.meetings.iter().any(Meeting::working)
     }
@@ -852,6 +850,7 @@ impl App {
                     };
                 }
             }
+            Update::Renamed(id, new_id, title) => self.follow_rename(&id, &new_id, &title),
             Update::Elsewhere(id) => {
                 let Some(engine) = &self.engine else { return };
                 let fresh = engine.reload(&id);
@@ -1058,24 +1057,37 @@ impl App {
             Some(engine) => engine.rename(id, title)?,
             None => (id.to_string(), title.trim().to_string()),
         };
+        self.follow_rename(id, &new_id, &title);
+        if self.selected.as_deref() == Some(new_id.as_str()) && self.title.text.trim() != title {
+            self.title = TextEdit::new(title);
+        }
+        Ok(new_id)
+    }
+
+    /// Follows a meeting whose folder was renamed, here or by its write-up. A title being typed
+    /// for it is left alone, and saved over this one when it is done.
+    fn follow_rename(&mut self, id: &str, new_id: &str, title: &str) {
+        let mut old_title = None;
         if let Some(m) = self.meeting_mut(id) {
-            m.title = title.clone();
-            m.id = new_id.clone();
+            old_title = Some(std::mem::replace(&mut m.title, title.to_string()));
+            m.id = new_id.to_string();
             if let Some(dir) = &mut m.dir {
-                dir.set_file_name(&new_id);
+                dir.set_file_name(new_id);
             }
         }
         if let Some(live) = self.live.as_mut().filter(|l| l.id == id) {
-            live.id = new_id.clone();
+            live.id = new_id.to_string();
+        }
+        if let Some(playback) = self.playback.as_mut().filter(|p| p.id == id) {
+            playback.id = new_id.to_string();
         }
         if self.selected.as_deref() == Some(id) {
-            self.selected = Some(new_id.clone());
-            if self.title.text.trim() != title {
+            self.selected = Some(new_id.to_string());
+            if old_title.is_some_and(|old| self.title.text.trim() == old) {
                 self.title = TextEdit::new(title);
             }
         }
         self.filtered_for = None;
-        Ok(new_id)
     }
 
     /// Gives the voice being renamed its new name.
@@ -1498,6 +1510,7 @@ mod tests {
         );
         let base = services();
         let mut config = runola_core::config::Config::default();
+        config.stt.engine = runola_core::config::SttEngine::Soniox;
         config.stt.soniox.api_key = "s".into();
         config.stt.soniox.base_url = base.clone();
         config.notes.api_key = "n".into();
@@ -1558,6 +1571,8 @@ mod tests {
 
         // The recording plays back, from a moment of your choosing.
         app.play(Some(0.5));
+        // Asked straight away, as the window does, it is already playing.
+        assert!(app.engine.as_ref().unwrap().playback().unwrap().1, "playing as soon as Play is pressed");
         std::thread::sleep(Duration::from_millis(700));
         let (position, playing) = app.engine.as_ref().unwrap().playback().unwrap();
         assert!(playing && position > 0.8, "playing from 0.5 s: at {position}, playing {playing} ({:?})", app.toast);
@@ -1630,6 +1645,7 @@ mod tests {
         );
         let base = services();
         let mut config = runola_core::config::Config::default();
+        config.stt.engine = runola_core::config::SttEngine::Soniox;
         (config.stt.soniox.api_key, config.stt.soniox.base_url) = ("s".into(), base.clone());
         (config.notes.api_key, config.notes.base_url) = ("n".into(), base);
         config.save().unwrap();

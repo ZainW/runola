@@ -364,7 +364,7 @@ fn listening(s: &App, p: &Pal) -> El {
                         .single_line(),
                 ),
         )
-        .child(col().gap(10.0).child(meter("You", "mic", mic)).child(meter("Others", "system", system)))
+        .child(col().gap(10.0).child(meter("Me", "mic", mic)).child(meter("Others", "system", system)))
         .child(
             text("The transcript appears here when the call ends. Until then, nothing leaves this machine.")
                 .font(ui(12.5, 400.0).lines(1.5))

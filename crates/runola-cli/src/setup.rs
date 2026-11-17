@@ -434,7 +434,7 @@ pub fn doctor() -> Result<()> {
     report(&Check::Note("system audio is checked by `runola setup`, which records a moment of it".into()));
 
     println!("Transcription");
-    match config.stt.engine {
+    match config.stt_engine() {
         SttEngine::Local => {
             let present = local_models_present();
             report(&match present {
@@ -938,6 +938,15 @@ pub fn autostart(state: Option<OnOff>) -> Result<()> {
         Some(state) => {
             system::set_autostart(state == OnOff::On)?;
             match state {
+                OnOff::On if system::autostart_needs_approval() => {
+                    println!(
+                        "Runola is a login item now, but macOS needs you to allow it: turn Runola on in System Settings, General, Login Items."
+                    );
+                    system::open_login_items();
+                }
+                OnOff::On if cfg!(target_os = "macos") => {
+                    println!("Runola will start at login, with no window (System Settings, General, Login Items).")
+                }
                 OnOff::On => {
                     println!("Runola will start at login, with no window ({}).", tilde(&system::autostart_file()?))
                 }

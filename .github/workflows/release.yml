@@ -164,6 +164,8 @@ jobs:
           trap 'hdiutil detach -quiet "$MOUNT"' EXIT
           APP="$MOUNT/Runola.app"
           test "$("$APP/Contents/MacOS/Runola" --version)" = "runola $VERSION"
+          # Starting at login registers this agent; without it the switch in Settings can't work.
+          plutil -lint "$APP/Contents/Library/LaunchAgents/com.zain.runola.agent.plist"
           # Apple silicon only: every Mach-O file in the bundle is arm64 and nothing else.
           find "$APP" -type f -print0 | while IFS= read -r -d '' file; do
             file -b "$file" | grep -q Mach-O || continue

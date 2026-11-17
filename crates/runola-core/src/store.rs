@@ -621,7 +621,7 @@ impl Meeting {
         }
         match id.strip_prefix('s') {
             Some(n) => format!("Speaker {n}"),
-            None => "You".to_owned(),
+            None => "Me".to_owned(),
         }
     }
 
@@ -949,7 +949,7 @@ mod tests {
         assert_eq!(reloaded.meta.status, Status::Transcribed);
         assert_eq!(reloaded.speaker_name("s1"), "Priya");
         assert_eq!(reloaded.speaker_name("s2"), "Speaker 2");
-        assert_eq!(reloaded.speaker_name(YOU), "You");
+        assert_eq!(reloaded.speaker_name(YOU), "Me");
     }
 
     #[test]

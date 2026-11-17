@@ -355,7 +355,7 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                             .pl(6.0),
                     )
                     .child(
-                        col().gap(5.0).pl(8.0).child(meter("You", "mic", mic)).child(meter("Others", "system", system)),
+                        col().gap(5.0).pl(8.0).child(meter("Me", "mic", mic)).child(meter("Others", "system", system)),
                     );
             }
         }

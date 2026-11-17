@@ -33,9 +33,9 @@ pub struct CaptureConfig {
 #[serde(rename_all = "snake_case")]
 pub enum SttEngine {
     /// Cloud: audio is uploaded to Soniox and deleted after transcription.
-    #[default]
     Soniox,
     /// On this machine, with Parakeet and Sortformer. Nothing is uploaded.
+    #[default]
     Local,
 }
 
@@ -361,6 +361,16 @@ impl Config {
         Ok(documents.join("Runola"))
     }
 
+    /// The engine meetings are transcribed with: Soniox only once it is both chosen and given
+    /// a key, else this computer. Settings written before this computer was the default say
+    /// Soniox without anyone choosing it.
+    pub fn stt_engine(&self) -> SttEngine {
+        match self.stt.engine {
+            SttEngine::Soniox if !self.stt.soniox.api_key.trim().is_empty() => SttEngine::Soniox,
+            _ => SttEngine::Local,
+        }
+    }
+
     pub fn soniox(&self) -> Result<Soniox> {
         let config = &self.stt.soniox;
         if config.api_key.is_empty() {
@@ -473,10 +483,19 @@ mod tests {
     #[test]
     fn no_file_gives_working_defaults() {
         let config = load(None, &[]).unwrap();
-        assert_eq!(config.stt.engine, SttEngine::Soniox);
+        assert_eq!(config.stt.engine, SttEngine::Local);
+        assert_eq!(config.stt_engine(), SttEngine::Local);
         assert_eq!(config.stt.soniox.model, "stt-async-v6");
         assert_eq!(config.notes.base_url, notes::ZEN_BASE_URL);
         assert!(config.soniox().is_err(), "no key yet");
+    }
+
+    #[test]
+    fn soniox_is_used_only_once_it_is_chosen_and_has_a_key() {
+        let chosen = "[stt]\nengine = \"soniox\"\n";
+        assert_eq!(load(Some(chosen), &[]).unwrap().stt_engine(), SttEngine::Local, "no key yet");
+        assert_eq!(load(Some(chosen), &[("SONIOX_API_KEY", "k")]).unwrap().stt_engine(), SttEngine::Soniox);
+        assert_eq!(load(None, &[("SONIOX_API_KEY", "k")]).unwrap().stt_engine(), SttEngine::Local, "not chosen");
     }
 
     #[test]
