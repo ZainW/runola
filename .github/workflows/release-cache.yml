@@ -1,0 +1,51 @@
+# Keeps the Linux release build's Rust cache warm, so a release doesn't compile every
+# dependency from scratch (13 minutes on the 4-vCPU runner, about 1 minute warm).
+#
+# The release job restores the cache named "release", but only a release ever saved it, so a
+# release after a dependency or toolchain change always started cold. This builds the same
+# thing on master when those change, and saves it under the same name. The release then
+# restores it: master's caches are visible to a release run from master.
+#
+# Same packages, toolchain, cache key and cargo command as the Linux build in release.yml;
+# keep them in step, or the release won't find this cache.
+name: Release cache
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - rust-toolchain.toml
+      - .cargo/**
+      - .github/workflows/release-cache.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cache
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Linux build packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake clang libclang-dev pkg-config \
+            libpipewire-0.3-dev libopus-dev libxkbcommon-dev libwayland-dev
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+      - name: Build
+        run: cargo build --locked --profile release -p runola -p runola-cli

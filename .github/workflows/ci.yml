@@ -44,6 +44,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: backend-linux
+          # Pull requests restore master's cache but don't save their own: the repo's caches
+          # share 10 GB, and per-PR copies would push the release cache out.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Private runtime and state folders
         run: |
           mkdir -p "$RUNNER_TEMP/run" "$RUNNER_TEMP/state"
@@ -73,6 +76,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: backend-macos
+          # Pull requests restore master's cache but don't save their own: the repo's caches
+          # share 10 GB, and per-PR copies would push the release cache out.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Private state folder
         run: |
           mkdir -p "$RUNNER_TEMP/state"

@@ -118,6 +118,7 @@ jobs:
             libpipewire-0.3-dev libopus-dev libxkbcommon-dev libwayland-dev
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
+      # Warmed on master by release-cache.yml (Linux), which must build the same way.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release
