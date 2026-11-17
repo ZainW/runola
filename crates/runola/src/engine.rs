@@ -24,6 +24,9 @@ use crate::doc;
 pub enum Update {
     Step(String, Step),
     Finished(String, Result<(), String>),
+    /// A meeting nobody had named was named from its notes, which moved its folder: the old
+    /// id, the new one, and the title.
+    Renamed(String, String, String),
     /// Another Runola (the command line, an assistant) got to the meeting first.
     Elsewhere(String),
 }
@@ -321,7 +324,7 @@ impl Engine {
 
     /// Whether the settings say to transcribe on this machine.
     pub fn transcribes_here() -> bool {
-        Config::load().is_ok_and(|config| config.stt.engine == runola_core::config::SttEngine::Local)
+        Config::load().is_ok_and(|config| config.stt_engine() == runola_core::config::SttEngine::Local)
     }
 
     /// Plays a meeting's recording from `at` seconds.
@@ -476,17 +479,23 @@ fn run(
     waker: &Waker,
     working: &Mutex<HashSet<String>>,
 ) {
+    let mut now = id.to_string();
     let outcome = (|| -> Result<()> {
         let mut meeting = store::Meeting::load(root.join(id))?;
-        job(&mut meeting, &mut |step| {
+        let done = job(&mut meeting, &mut |step| {
             let _ = tx.send(Update::Step(id.to_string(), step));
             waker();
-        })
+        });
+        if meeting.id() != id {
+            now = meeting.id();
+            let _ = tx.send(Update::Renamed(id.to_string(), now.clone(), meeting.meta.title.clone()));
+        }
+        done
     })();
     working.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(id);
     let update = match outcome {
-        Err(e) if e.is::<store::Busy>() => Update::Elsewhere(id.to_string()),
-        outcome => Update::Finished(id.to_string(), outcome.map_err(|e| format!("{e:#}"))),
+        Err(e) if e.is::<store::Busy>() => Update::Elsewhere(now),
+        outcome => Update::Finished(now, outcome.map_err(|e| format!("{e:#}"))),
     };
     let _ = tx.send(update);
     waker();

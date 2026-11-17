@@ -64,6 +64,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     s.now = clock;
     let mut changed = false;
     if matches!(&s.toast, Some((_, until)) if *until <= clock) {
+        // Unprompted commits cut; the toast should leave as it came.
+        tx.animated();
         s.toast = None;
         changed = true;
     } else if let Some((_, until)) = &s.toast {
@@ -74,13 +76,16 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         Err(at) => tx.wake_at(at),
     }
     changed |= ui::settings::poll(s, tx);
-    // The tray shows whether a recording is on.
-    #[cfg(target_os = "linux")]
-    if s.tray_recording != s.live.is_some() {
-        s.tray_recording = s.live.is_some();
-        if let Some(tray) = &s.tray {
-            tray.set_recording(s.tray_recording);
+    // The tray (Linux) or the menu bar item (macOS) shows what Runola is doing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if s.engine.is_some() {
+        let state = desktop::TrayState::of(s);
+        #[cfg(target_os = "linux")]
+        if let Some(tray) = &mut s.tray {
+            tray.show(state);
         }
+        #[cfg(target_os = "macos")]
+        desktop::menu_bar::show(&state, s.elapsed());
     }
     // Edited notes are saved about once a second, as the notepad is.
     if s.editing.as_ref().is_some_and(|e| e.edit.text != e.saved) {
@@ -140,12 +145,16 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             "Record it with Runola?",
             Some(("Record", desktop::Command::Start)),
         );
+        // Arriving on its own, it still drops in, so it is noticed.
+        tx.animated();
         s.offer = Some(app);
         changed = true;
     }
     // A recording started for a call offers to stop when that call ends.
     if s.on_call && !detected.on_call {
         if let Some(live) = s.live.as_mut().filter(|live| live.source.is_some() && !live.call_ended) {
+            // Arriving on its own, it still drops in, so it is noticed.
+            tx.animated();
             live.call_ended = true;
             desktop::notify(
                 "The call has ended",
@@ -155,7 +164,10 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         // The offer goes with the call, and the window shows it going.
-        changed |= s.offer.take().is_some();
+        if s.offer.take().is_some() {
+            tx.animated();
+            changed = true;
+        }
     }
     s.on_call = detected.on_call;
     // Typing is saved about once a second, so a crash loses almost nothing.
@@ -464,15 +476,44 @@ const SCENES: &[Scene] = &[
     ("downloading", scene_downloading),
 ];
 
+/// Warnings, and what playback says it did, to the terminal and to `runola.log` in the state
+/// folder: an app opened from the Finder or a launcher has no terminal to read.
 struct StderrLog;
 
+/// The log file, started afresh once it passes this size.
+const LOG_LIMIT: u64 = 1 << 20;
+
+static LOG_FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+
+fn log_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    LOG_FILE
+        .get_or_init(|| {
+            let path = runola_core::paths::state_dir().ok()?.join("runola.log");
+            let long = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > LOG_LIMIT);
+            let file =
+                std::fs::OpenOptions::new().create(true).append(!long).write(true).truncate(long).open(&path).ok()?;
+            Some(std::sync::Mutex::new(file))
+        })
+        .as_ref()
+}
+
 impl log::Log for StderrLog {
-    fn enabled(&self, _: &log::Metadata) -> bool {
-        true
+    fn enabled(&self, meta: &log::Metadata) -> bool {
+        meta.level() <= log::Level::Warn || meta.target().starts_with("runola_core::playback")
     }
 
     fn log(&self, record: &log::Record) {
-        eprintln!("runola: {}: {}", record.level().as_str().to_lowercase(), record.args());
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let level = record.level().as_str().to_lowercase();
+        eprintln!("runola: {level}: {}", record.args());
+        if let Some(file) = log_file()
+            && let Ok(mut file) = file.lock()
+        {
+            use std::io::Write as _;
+            let _ = writeln!(file, "{} {level}: {}", jiff::Zoned::now().strftime("%F %T"), record.args());
+        }
     }
 
     fn flush(&self) {}
@@ -489,9 +530,9 @@ fn main() -> std::process::ExitCode {
     let service = first == "service";
     SERVICE.store(service, Ordering::Relaxed);
     // Warnings from the core (a meeting that couldn't be read, an upload that couldn't be
-    // deleted) go to the terminal or the journal; the window has nowhere to keep them.
+    // deleted) go to the terminal and the log file; the window has nowhere to keep them.
     if log::set_logger(&StderrLog).is_ok() {
-        log::set_max_level(log::LevelFilter::Warn);
+        log::set_max_level(log::LevelFilter::Info);
     }
     rune::set_app_id("com.zain.runola");
     let headless =

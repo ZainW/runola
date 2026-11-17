@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use crate::capture;
 use crate::config::{Config, SttEngine};
 use crate::jobs::{self, Cancel, Cancelled, Kind};
-use crate::store::{Claim, Failure, Meeting, Status};
+use crate::store::{Claim, DEFAULT_TITLE, Failure, Meeting, Status};
 use crate::stt::{self, Partials, Tracks};
 
 /// What the pipeline is doing, for whoever is watching.
@@ -64,7 +64,7 @@ fn write_up_claimed_saving_failure(
     if meeting.meta.failed.is_some() {
         meeting.modify(|meta| meta.failed = None)?;
     }
-    let outcome = meeting.reconcile(claim).and_then(|_| write_up_claimed(config, meeting, on_step, cancel));
+    let outcome = meeting.reconcile(claim).and_then(|_| write_up_claimed(config, meeting, claim, on_step, cancel));
     if let Err(e) = &outcome {
         // Asked to stop is not a failure to remember: it is picked up again as it was.
         if !e.is::<Cancelled>() {
@@ -80,6 +80,7 @@ fn write_up_claimed_saving_failure(
 fn write_up_claimed(
     config: &Config,
     meeting: &mut Meeting,
+    claim: &Claim,
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<()> {
@@ -99,7 +100,7 @@ fn write_up_claimed(
         meeting.set_transcript(&transcript)?;
     }
     if meeting.enhanced()?.is_none() {
-        notes(config, meeting, on_step, cancel)?;
+        notes(config, meeting, claim, on_step, cancel)?;
     }
     Ok(())
 }
@@ -150,7 +151,7 @@ pub fn write_notes_with(
     let claim = meeting.claim()?;
     meeting.reload()?;
     meeting.reconcile(&claim)?;
-    notes(config, meeting, on_step, cancel)
+    notes(config, meeting, &claim, on_step, cancel)
 }
 
 /// Transcribes a meeting and saves the transcript, replacing any it had.
@@ -165,7 +166,14 @@ pub fn transcribe_and_save(config: &Config, meeting: &mut Meeting, on_step: &mut
     meeting.set_transcript(&transcript)
 }
 
-fn notes(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step), cancel: &Cancel) -> Result<()> {
+/// Writes the finished notes, then names the meeting from them if nobody has named it.
+fn notes(
+    config: &Config,
+    meeting: &mut Meeting,
+    claim: &Claim,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<()> {
     // What the finished notes were before: if they change while these are written (edited by
     // hand, say), the edit wins.
     let before = meeting.enhanced_revision()?;
@@ -176,7 +184,20 @@ fn notes(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(Step), 
         let _slot = jobs::admit(kind, cancel)?;
         writer.enhance(meeting)?
     };
-    meeting.set_enhanced_unless_changed(&notes, writer.model(), before)
+    meeting.set_enhanced_unless_changed(&notes, writer.model(), before)?;
+    if meeting.meta.title == DEFAULT_TITLE {
+        // Only a nicety: the notes are saved either way, and the meeting keeps its old name.
+        let named = {
+            let _slot = jobs::admit(kind, cancel)?;
+            writer.title(&notes)
+        };
+        match named.and_then(|title| meeting.retitle_claimed(&title, claim)) {
+            Ok(()) => {}
+            Err(e) if e.is::<Cancelled>() => return Err(e),
+            Err(e) => log::warn!("couldn't name the meeting from its notes: {e:#}"),
+        }
+    }
+    Ok(())
 }
 
 /// Transcribes a recorded meeting with the engine the settings choose, leaving out a track
@@ -197,7 +218,7 @@ fn transcribe_with(
         mic: meeting.meta.mic.has_audio().then_some(mic.as_path()),
         system: meeting.meta.system.has_audio().then_some(system.as_path()),
     };
-    match config.stt.engine {
+    match config.stt_engine() {
         SttEngine::Soniox => {
             let soniox = config.soniox()?.cancel(cancel.clone());
             on_step(Step::Transcribing);
@@ -312,6 +333,7 @@ mod tests {
 
     fn config(base: &str) -> Config {
         let mut config = Config::default();
+        config.stt.engine = SttEngine::Soniox;
         config.stt.soniox.api_key = "s".into();
         config.stt.soniox.base_url = base.into();
         config.notes.api_key = "n".into();

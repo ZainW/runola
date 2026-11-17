@@ -2,7 +2,7 @@
 //! and channel count; the mix is mono 48 kHz, so it is resampled and copied to every channel.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -71,7 +71,7 @@ pub(super) fn start(mixer: Mixer, shared: Arc<Shared>) -> Result<Handle> {
         .name("runola-playback".into())
         .spawn(move || {
             let opened = open(mixer, shared.clone());
-            let (stream, feeder) = match opened {
+            let (stream, feeder, loudest) = match opened {
                 Ok(opened) => {
                     let _ = ready_tx.send(Ok(()));
                     opened
@@ -90,6 +90,7 @@ pub(super) fn start(mixer: Mixer, shared: Arc<Shared>) -> Result<Handle> {
                     Command::Pause => {
                         shared.playing.store(false, Ordering::Relaxed);
                         let _ = stream.pause();
+                        report(&loudest);
                     }
                     Command::Seek(sample) => {
                         let mut feeder = feeder.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -102,15 +103,33 @@ pub(super) fn start(mixer: Mixer, shared: Arc<Shared>) -> Result<Handle> {
                     Command::Quit => break,
                 }
             }
+            report(&loudest);
         })
         .context("starting the playback thread")?;
     ready_rx.recv().map_err(|_| anyhow!("the playback thread ended before it was ready"))??;
     Ok(Handle { commands, thread: Some(thread) })
 }
 
-fn open(mixer: Mixer, shared: Arc<Shared>) -> Result<(cpal::Stream, Arc<Mutex<Feeder>>)> {
+/// Says how loud what reached the output was since the last report, so silence that comes from
+/// the recording can be told from silence after it.
+fn report(loudest: &AtomicU32) {
+    let peak = f32::from_bits(loudest.swap(0, Ordering::Relaxed));
+    log::info!("played up to {:.1} dBFS", 20.0 * peak.max(1e-9).log10());
+}
+
+type Opened = (cpal::Stream, Arc<Mutex<Feeder>>, Arc<AtomicU32>);
+
+fn open(mixer: Mixer, shared: Arc<Shared>) -> Result<Opened> {
     let device = cpal::default_host().default_output_device().context("no audio output was found")?;
     let config = device.default_output_config().context("asking the output for its format")?;
+    let name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| "an unnamed device".into());
+    log::info!(
+        "playing through {name}: {} Hz, {} channels, {:?}",
+        config.sample_rate(),
+        config.channels(),
+        config.sample_format()
+    );
+    let loudest = Arc::new(AtomicU32::new(0));
     let feeder = Arc::new(Mutex::new(Feeder {
         mixer,
         resampler: Resampler::new(SAMPLE_RATE, config.sample_rate()),
@@ -118,16 +137,17 @@ fn open(mixer: Mixer, shared: Arc<Shared>) -> Result<(cpal::Stream, Arc<Mutex<Fe
         scratch: Vec::new(),
         drained: false,
     }));
+    let l = loudest.clone();
     let stream = match config.sample_format() {
-        SampleFormat::F32 => build::<f32>(&device, &config, feeder.clone(), shared),
-        SampleFormat::I16 => build::<i16>(&device, &config, feeder.clone(), shared),
-        SampleFormat::I32 => build::<i32>(&device, &config, feeder.clone(), shared),
-        SampleFormat::U16 => build::<u16>(&device, &config, feeder.clone(), shared),
+        SampleFormat::F32 => build::<f32>(&device, &config, feeder.clone(), shared, l),
+        SampleFormat::I16 => build::<i16>(&device, &config, feeder.clone(), shared, l),
+        SampleFormat::I32 => build::<i32>(&device, &config, feeder.clone(), shared, l),
+        SampleFormat::U16 => build::<u16>(&device, &config, feeder.clone(), shared, l),
         other => bail!("the output wants {other:?} samples, which Runola can't write"),
     }?;
     // It starts paused.
     let _ = stream.pause();
-    Ok((stream, feeder))
+    Ok((stream, feeder, loudest))
 }
 
 fn build<T>(
@@ -135,6 +155,7 @@ fn build<T>(
     config: &SupportedStreamConfig,
     feeder: Arc<Mutex<Feeder>>,
     shared: Arc<Shared>,
+    loudest: Arc<AtomicU32>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -143,6 +164,7 @@ where
     let on_audio = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
         let playing = shared.playing.load(Ordering::Relaxed);
         let mut feeder = feeder.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut peak = 0f32;
         for frame in out.chunks_mut(channels) {
             let sample = if playing { feeder.next(&shared) } else { None };
             if playing && sample.is_none() {
@@ -150,8 +172,13 @@ where
                 shared.playing.store(false, Ordering::Relaxed);
                 shared.ended.store(true, Ordering::Relaxed);
             }
-            frame.fill(T::from_sample(sample.unwrap_or(0.0)));
+            let sample = sample.unwrap_or(0.0);
+            peak = peak.max(sample.abs());
+            frame.fill(T::from_sample(sample));
         }
+        // Positive floats order as their bits do, so the loudest is kept without a lock.
+        loudest.fetch_max(peak.to_bits(), Ordering::Relaxed);
     };
-    device.build_output_stream(config.config(), on_audio, |_: cpal::Error| {}, None).context("opening the audio output")
+    let on_error = |e: cpal::Error| log::warn!("the audio output failed: {e}");
+    device.build_output_stream(config.config(), on_audio, on_error, None).context("opening the audio output")
 }

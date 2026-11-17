@@ -90,10 +90,14 @@ impl Player {
         if self.shared.ended.swap(false, Ordering::Relaxed) {
             self.backend.send(Command::Seek(0));
         }
+        // Said at once, not when the audio thread gets to it: whoever asks straight after
+        // pressing Play would otherwise hear it is paused, and stop watching the playhead.
+        self.shared.playing.store(true, Ordering::Relaxed);
         self.backend.send(Command::Play);
     }
 
     pub fn pause(&self) {
+        self.shared.playing.store(false, Ordering::Relaxed);
         self.backend.send(Command::Pause);
     }
 
@@ -182,6 +186,7 @@ mod tests {
         let player = Player::open(&mic, &system).unwrap();
         assert!(!player.is_playing() && player.position() == 0.0, "it starts paused");
         player.play();
+        assert!(player.is_playing(), "playing as soon as asked");
         sleep(Duration::from_millis(1200));
         let at = player.position();
         assert!(player.is_playing() && (0.7..1.8).contains(&at), "about 1.2 s in: {at}");

@@ -53,11 +53,23 @@ Rules:
 - The person's own notes are the backbone. Keep every point they wrote, in their order and their wording where it is clear, and build on it. What they chose to write down is what mattered to them.
 - Fill in from the transcript: the detail behind each point, decisions, numbers, names, dates, and anything important they missed.
 - Use only what the notes and the transcript say. If something is unclear or cut off, leave it out instead of guessing.
-- Attribute by name only when the transcript names the speaker. \"Speaker 2\" is not a name; write around it.
+- Attribute by name only when the transcript names the speaker. \"Speaker 2\" is not a name; write around it. \"Me\" is the person whose notes these are.
 - Write plain Markdown: a few `##` sections with short bullet points under each. No title heading, no preamble, no closing remarks.
 - Put the words that come from the person's own notes in **bold**, tidied up but still theirs, and leave everything you added from the transcript plain. Bold nothing else. If they took no notes, use no bold at all.
 - If anything was agreed or assigned, end with a `## Action items` section, one bullet each, owner first when there is one.
 - Match the language of the notes and transcript. Be brief: a reader should finish in under two minutes.";
+
+/// For naming a meeting nobody named, from its finished notes.
+const TITLE_PROMPT: &str = "\
+You name meetings. From a meeting's notes, give it a title of two to six words that says what it was about, as a person would write it in a calendar: \"Q3 pricing review\", \"Onboarding sync with Priya\", \"Hiring plan for design\".
+
+Rules:
+- Reply with the title alone: no quotes, no full stop, no date, no \"Meeting about\".
+- Use a name only when the notes give it.
+- Match the language of the notes.";
+
+/// The longest title kept from a model.
+const MAX_TITLE: usize = 80;
 
 /// For one part of a transcript too long to send whole.
 const PART_PROMPT: &str = "\
@@ -309,6 +321,16 @@ impl Writer {
             },
         };
         Ok(format!("{text}\n"))
+    }
+
+    /// A short title for a meeting, from its finished notes.
+    pub fn title(&self, notes: &str) -> Result<String> {
+        let answer = self.complete(TITLE_PROMPT, &format!("<notes>\n{}\n</notes>\n", notes.trim()));
+        let title = clean_title(&answer.map_err(|f| self.failed(f))?);
+        if title.is_empty() {
+            bail!("{} gave no title", self.label);
+        }
+        Ok(title)
     }
 
     /// [`Self::in_parts`], with smaller parts each time the model says one was still too long.
@@ -763,6 +785,25 @@ fn split(text: &str, room: u64) -> Vec<String> {
 }
 
 /// Some models wrap the whole answer in a Markdown code fence.
+/// The title in a model's answer: its first line, without the quotes, heading marks or full
+/// stop models like to add, and not too long for a folder name.
+fn clean_title(answer: &str) -> String {
+    let line = answer.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    let line = line.strip_prefix("Title:").unwrap_or(line);
+    let trimmed = line.trim_matches(|c: char| c.is_whitespace() || "#*_\"'`“”‘’.".contains(c));
+    let mut title: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.len() > MAX_TITLE {
+        let mut end = MAX_TITLE;
+        while !title.is_char_boundary(end) {
+            end -= 1;
+        }
+        // Cut at a word, not inside one.
+        let cut = title[..end].rfind(' ').unwrap_or(end);
+        title.truncate(cut);
+    }
+    title
+}
+
 fn strip_fence(text: &str) -> &str {
     let Some(rest) = text.strip_prefix("```") else { return text };
     let Some(body) = rest.strip_suffix("```") else { return text };

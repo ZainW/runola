@@ -196,6 +196,162 @@ pub fn notify(summary: &str, body: &str, action: Option<(&str, Command)>) {
     });
 }
 
+/// What the tray icon (Linux) or the menu bar item (macOS) shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayState {
+    /// The meeting being recorded: its folder and title.
+    pub recording: Option<(String, String)>,
+    /// The titles of meetings being written up.
+    pub writing: Vec<String>,
+    /// The app on a call that could be recorded.
+    pub offer: Option<String>,
+    /// The latest few meetings, by folder and title.
+    pub recent: Vec<(String, String)>,
+}
+
+/// How many recent meetings the menu lists.
+const RECENT: usize = 3;
+
+impl TrayState {
+    pub fn of(s: &App) -> TrayState {
+        let live = s.live.as_ref().map(|l| l.id.as_str());
+        let recording = live.map(|id| (id.to_string(), s.meeting(id).map_or_else(String::new, |m| m.title.clone())));
+        TrayState {
+            recording,
+            writing: s.meetings.iter().filter(|m| m.working()).map(|m| m.title.clone()).collect(),
+            offer: s.offer.clone().filter(|_| live.is_none()),
+            recent: s
+                .meetings
+                .iter()
+                .filter(|m| Some(m.id.as_str()) != live)
+                .take(RECENT)
+                .map(|m| (m.id.clone(), m.title.clone()))
+                .collect(),
+        }
+    }
+
+    /// The menu, the same on every platform.
+    pub fn menu(&self) -> Vec<TrayItem> {
+        use TrayItem::{Action, Note, Separator};
+        let mut items = Vec::new();
+        match &self.recording {
+            Some((id, title)) => {
+                items.push(Note(format!("Recording {}", quoted(title))));
+                items.push(Action("Stop and Write Notes".into(), TrayAction::Stop));
+                items.push(Action("Open Notepad".into(), TrayAction::Open(id.clone())));
+            }
+            None => {
+                if let Some(app) = &self.offer {
+                    items.push(Action(format!("Record the {app} Call"), TrayAction::Start));
+                    items.push(Separator);
+                }
+                items.push(Action("New Meeting".into(), TrayAction::Start));
+                items.push(Action("Open Runola".into(), TrayAction::Show));
+            }
+        }
+        if !self.writing.is_empty() {
+            items.push(Separator);
+            items.extend(self.writing.iter().map(|title| Note(format!("Writing up {}…", quoted(title)))));
+        }
+        if !self.recent.is_empty() {
+            items.push(Separator);
+            items.push(Note("Recent".into()));
+            items.extend(self.recent.iter().map(|(id, title)| Action(short(title), TrayAction::Open(id.clone()))));
+        }
+        items.push(Separator);
+        items.push(Action("Settings…".into(), TrayAction::Settings));
+        items.push(Action("Quit Runola".into(), TrayAction::Quit));
+        items
+    }
+}
+
+/// A title in curly quotes, cut short to fit a menu.
+fn quoted(title: &str) -> String {
+    format!("“{}”", short(title))
+}
+
+fn short(title: &str) -> String {
+    const LONGEST: usize = 40;
+    match title.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", title[..end].trim_end()),
+        None => title.to_string(),
+    }
+}
+
+/// A line in the tray's menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrayItem {
+    Action(String, TrayAction),
+    /// Says something; can't be picked.
+    Note(String),
+    Separator,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrayAction {
+    /// Start recording and show the notepad.
+    Start,
+    Stop,
+    Show,
+    /// Show this meeting.
+    Open(String),
+    Settings,
+    Quit,
+}
+
+/// Does what was picked in the tray's menu.
+pub fn perform(action: TrayAction) {
+    let Some(handle) = HANDLE.get() else { return };
+    match action {
+        TrayAction::Start => {
+            run(Command::Start);
+            handle.open();
+        }
+        TrayAction::Stop => run(Command::Stop),
+        TrayAction::Show => run(Command::Show),
+        TrayAction::Open(id) => {
+            handle.update(move |s: &mut App, _| {
+                let _ = s.service_show(&id);
+            });
+            handle.open();
+        }
+        TrayAction::Settings => {
+            handle.update(|s: &mut App, tx| {
+                if s.settings.is_none() {
+                    crate::ui::actions::open_settings(s, tx);
+                }
+            });
+            handle.open();
+        }
+        TrayAction::Quit => run(Command::Quit),
+    }
+}
+
+/// Runola's mark, `px` pixels square, as premultiplied RGBA rows: a ring around a dot, in
+/// black for macOS to tint (a template image), or a red dot while recording.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mark(px: usize, recording: bool) -> Vec<u8> {
+    let centre = (px as f32 - 1.0) / 2.0;
+    let size = px as f32;
+    // How much of the pixel at `distance` from the centre lies inside radius `r`.
+    let inside = |r: f32, distance: f32| (r - distance + 0.5).clamp(0.0, 1.0);
+    let mut rgba = Vec::with_capacity(px * px * 4);
+    for y in 0..px {
+        for x in 0..px {
+            let distance = ((x as f32 - centre).powi(2) + (y as f32 - centre).powi(2)).sqrt();
+            let (alpha, [r, g, b]) = if recording {
+                (inside(size * 0.3, distance), [0xD2, 0x37, 0x2A])
+            } else {
+                let ring = inside(size * 0.44, distance) - inside(size * 0.32, distance);
+                (ring + inside(size * 0.19, distance), [0, 0, 0])
+            };
+            let premultiply = |c: u8| (c as f32 * alpha).round() as u8;
+            rgba.extend_from_slice(&[premultiply(r), premultiply(g), premultiply(b), (alpha * 255.0).round() as u8]);
+        }
+    }
+    rgba
+}
+
 #[cfg(target_os = "linux")]
 pub use tray::Tray;
 
@@ -204,10 +360,16 @@ mod tray {
     use ksni::blocking::TrayMethods;
     use ksni::menu::{MenuItem, StandardItem};
 
-    use super::{Command, run};
+    use super::{Command, TrayItem, TrayState, perform, run};
 
     struct Icon {
-        recording: bool,
+        state: TrayState,
+    }
+
+    impl Icon {
+        fn recording(&self) -> bool {
+            self.state.recording.is_some()
+        }
     }
 
     impl ksni::Tray for Icon {
@@ -220,11 +382,11 @@ mod tray {
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            vec![disc(22, self.recording), disc(44, self.recording)]
+            vec![disc(22, self.recording()), disc(44, self.recording())]
         }
 
         fn tool_tip(&self) -> ksni::ToolTip {
-            let title = if self.recording { "Runola is recording" } else { "Runola" };
+            let title = if self.recording() { "Runola is recording" } else { "Runola" };
             ksni::ToolTip { title: title.into(), ..Default::default() }
         }
 
@@ -234,20 +396,20 @@ mod tray {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            let item = |label: &str, command: Command| -> MenuItem<Self> {
-                StandardItem { label: label.into(), activate: Box::new(move |_| run(command)), ..Default::default() }
-                    .into()
-            };
-            vec![
-                if self.recording {
-                    item("Stop and Write Notes", Command::Stop)
-                } else {
-                    item("New Meeting", Command::Start)
-                },
-                MenuItem::Separator,
-                item("Show Runola", Command::Show),
-                item("Quit Runola", Command::Quit),
-            ]
+            self.state
+                .menu()
+                .into_iter()
+                .map(|item| match item {
+                    TrayItem::Action(label, action) => StandardItem {
+                        label,
+                        activate: Box::new(move |_| perform(action.clone())),
+                        ..Default::default()
+                    }
+                    .into(),
+                    TrayItem::Note(label) => StandardItem { label, enabled: false, ..Default::default() }.into(),
+                    TrayItem::Separator => MenuItem::Separator,
+                })
+                .collect()
         }
     }
 
@@ -277,23 +439,31 @@ mod tray {
         ksni::Icon { width: size, height: size, data }
     }
 
-    /// The tray icon. Dropping it removes the icon.
-    pub struct Tray(ksni::blocking::Handle<Icon>);
+    /// The tray icon, and what it shows. Dropping it removes the icon.
+    pub struct Tray {
+        handle: ksni::blocking::Handle<Icon>,
+        shown: TrayState,
+    }
 
     impl Tray {
         /// `None` where the desktop has no tray, which is fine: the window and the hotkey remain.
         pub fn start() -> Option<Tray> {
-            Icon { recording: false }.spawn().ok().map(Tray)
+            let handle = Icon { state: TrayState::default() }.spawn().ok()?;
+            Some(Tray { handle, shown: TrayState::default() })
         }
 
-        pub fn set_recording(&self, recording: bool) {
-            self.0.update(|icon| icon.recording = recording);
+        /// Shows `state`, telling the desktop only when something changed.
+        pub fn show(&mut self, state: TrayState) {
+            if state != self.shown {
+                self.shown = state.clone();
+                self.handle.update(|icon| icon.state = state);
+            }
         }
     }
 
     impl Drop for Tray {
         fn drop(&mut self) {
-            self.0.shutdown();
+            self.handle.shutdown();
         }
     }
 
@@ -303,8 +473,11 @@ mod tray {
         #[test]
         #[ignore = "puts an icon in the real tray for a second; run scripts/real-test.sh"]
         fn the_desktop_tray_accepts_the_icon() {
-            let tray = super::Tray::start().expect("this desktop has a tray");
-            tray.set_recording(true);
+            let mut tray = super::Tray::start().expect("this desktop has a tray");
+            tray.show(super::super::TrayState {
+                recording: Some(("now".into(), "Weekly sync".into())),
+                ..Default::default()
+            });
             std::thread::sleep(std::time::Duration::from_millis(500));
             let listed = std::process::Command::new("busctl")
                 .args(["--user", "get-property", "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher"])
@@ -328,6 +501,219 @@ mod tray {
     }
 }
 
+/// The menu bar item on macOS: Runola's mark, which turns into a red dot and the time while
+/// recording, and the same menu as the Linux tray. AppKit wants it on the main thread, which
+/// is where the app's `poll` runs.
+#[cfg(target_os = "macos")]
+pub mod menu_bar {
+    use std::cell::RefCell;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+    use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{
+        NSBitmapImageRep, NSCellImagePosition, NSDeviceRGBColorSpace, NSFont, NSFontWeightRegular, NSImage, NSMenu,
+        NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    };
+    use objc2_foundation::{NSSize, NSString};
+
+    use super::{TrayAction, TrayItem, TrayState, mark, perform};
+
+    /// The mark's size in points, drawn at twice that for Retina screens.
+    const POINTS: f64 = 18.0;
+
+    struct Bar {
+        item: Retained<NSStatusItem>,
+        target: Retained<Target>,
+        idle: Retained<NSImage>,
+        recording: Retained<NSImage>,
+        /// What each menu item does, by its tag.
+        actions: Vec<TrayAction>,
+        shown: Option<TrayState>,
+        clock: Option<u32>,
+    }
+
+    thread_local! {
+        static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
+    }
+
+    define_class!(
+        /// Receives the menu's picks.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "RunolaMenuBarTarget"]
+        struct Target;
+
+        unsafe impl NSObjectProtocol for Target {}
+
+        impl Target {
+            #[unsafe(method(pick:))]
+            fn pick(&self, sender: &NSMenuItem) {
+                let tag = sender.tag();
+                // Let go of the bar before acting: nothing here should hold it while the app runs.
+                let action = BAR.with_borrow(|bar| {
+                    bar.as_ref().and_then(|bar| usize::try_from(tag).ok().and_then(|i| bar.actions.get(i).cloned()))
+                });
+                if let Some(action) = action {
+                    perform(action);
+                }
+            }
+        }
+    );
+
+    impl Target {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(());
+            // SAFETY: NSObject's plain initializer.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    /// Whether the item is in the menu bar, so closing the window leaves Runola running there.
+    pub fn showing() -> bool {
+        BAR.with_borrow(Option::is_some)
+    }
+
+    /// Puts the item in the menu bar if it isn't there yet, and shows `state` and, while
+    /// recording, `seconds` recorded. Only what changed is touched.
+    pub fn show(state: &TrayState, seconds: u32) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        BAR.with_borrow_mut(|bar| {
+            let bar = bar.get_or_insert_with(|| create(mtm));
+            let recording = state.recording.is_some();
+            let clock = recording.then_some(seconds);
+            if bar.shown.as_ref() != Some(state) {
+                let was_recording = bar.shown.as_ref().is_some_and(|s| s.recording.is_some());
+                if bar.shown.is_none() || was_recording != recording {
+                    if let Some(button) = bar.item.button(mtm) {
+                        button.setImage(Some(if recording { &bar.recording } else { &bar.idle }));
+                        let tip = if recording { "Runola is recording" } else { "Runola" };
+                        button.setToolTip(Some(&NSString::from_str(tip)));
+                    }
+                }
+                let (menu, actions) = menu(mtm, &bar.target, &state.menu());
+                bar.item.setMenu(Some(&menu));
+                bar.actions = actions;
+                bar.shown = Some(state.clone());
+            }
+            if bar.clock != clock {
+                bar.clock = clock;
+                if let Some(button) = bar.item.button(mtm) {
+                    let title = clock.map_or_else(String::new, |seconds| format!(" {}", time(seconds)));
+                    button.setTitle(&NSString::from_str(&title));
+                }
+            }
+        });
+    }
+
+    fn create(mtm: MainThreadMarker) -> Bar {
+        let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        if let Some(button) = item.button(mtm) {
+            button.setImagePosition(NSCellImagePosition::ImageLeading);
+            // Digits of one width, so the time doesn't shuffle the menu bar every second.
+            // SAFETY: a system font constant.
+            let font = NSFont::monospacedDigitSystemFontOfSize_weight(0.0, unsafe { NSFontWeightRegular });
+            button.setFont(Some(&font));
+        }
+        Bar {
+            item,
+            target: Target::new(mtm),
+            idle: image(false),
+            recording: image(true),
+            actions: Vec::new(),
+            shown: None,
+            clock: None,
+        }
+    }
+
+    fn menu(mtm: MainThreadMarker, target: &Target, items: &[TrayItem]) -> (Retained<NSMenu>, Vec<TrayAction>) {
+        let menu = NSMenu::new(mtm);
+        // Notes stay greyed out; AppKit would otherwise enable every item with a target.
+        menu.setAutoenablesItems(false);
+        let target: &AnyObject = target;
+        let mut actions = Vec::new();
+        for item in items {
+            let entry = match item {
+                TrayItem::Separator => NSMenuItem::separatorItem(mtm),
+                TrayItem::Note(label) => {
+                    let entry = new_item(mtm, label);
+                    entry.setEnabled(false);
+                    entry
+                }
+                TrayItem::Action(label, action) => {
+                    let entry = new_item(mtm, label);
+                    // SAFETY: the target lives as long as the bar, which holds it.
+                    unsafe {
+                        entry.setTarget(Some(target));
+                        entry.setAction(Some(sel!(pick:)));
+                    }
+                    entry.setTag(actions.len() as isize);
+                    actions.push(action.clone());
+                    entry
+                }
+            };
+            menu.addItem(&entry);
+        }
+        (menu, actions)
+    }
+
+    fn new_item(mtm: MainThreadMarker, label: &str) -> Retained<NSMenuItem> {
+        // SAFETY: a plain item with no action yet and no key equivalent.
+        unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(label),
+                None,
+                &NSString::from_str(""),
+            )
+        }
+    }
+
+    /// The mark as an image: a template that macOS tints for the menu bar, or the red dot.
+    fn image(recording: bool) -> Retained<NSImage> {
+        let px = (POINTS * 2.0) as usize;
+        let pixels = mark(px, recording);
+        let size = NSSize::new(POINTS, POINTS);
+        // SAFETY: with no planes given, the rep allocates its own buffer of exactly
+        // `px * px * 4` bytes (8 bits, 4 samples, no padding), which is what is copied in.
+        let rep = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                px as isize,
+                px as isize,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                (px * 4) as isize,
+                32,
+            )
+        };
+        let image = NSImage::initWithSize(NSImage::alloc(), size);
+        if let Some(rep) = rep {
+            let data = rep.bitmapData();
+            if !data.is_null() {
+                // SAFETY: see above; the buffer is the rep's own and this size.
+                unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), data, pixels.len()) };
+            }
+            rep.setSize(size);
+            image.addRepresentation(&rep);
+        }
+        image.setTemplate(!recording);
+        let about = if recording { "Runola, recording" } else { "Runola" };
+        image.setAccessibilityDescription(Some(&NSString::from_str(about)));
+        image
+    }
+
+    /// "4:05", or "1:02:05" past the hour.
+    fn time(seconds: u32) -> String {
+        let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+        if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +729,70 @@ mod tests {
         assert_eq!(Command::from_flag("--snap"), None);
         assert_eq!(Command::from_flag("toggle"), None);
         assert_eq!(Command::Toggle.request(), Request::Toggle { origin: None });
+    }
+
+    fn labels(state: &TrayState) -> Vec<String> {
+        state
+            .menu()
+            .into_iter()
+            .map(|item| match item {
+                TrayItem::Action(label, _) => label,
+                TrayItem::Note(label) => format!("({label})"),
+                TrayItem::Separator => "-".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_menu_offers_what_makes_sense_now() {
+        let recent = vec![("a".into(), "Weekly sync".into()), ("b".into(), "A".repeat(60))];
+        let idle = TrayState { offer: Some("Zoom".into()), recent, ..Default::default() };
+        assert_eq!(
+            labels(&idle),
+            [
+                "Record the Zoom Call",
+                "-",
+                "New Meeting",
+                "Open Runola",
+                "-",
+                "(Recent)",
+                "Weekly sync",
+                &format!("{}…", "A".repeat(40)),
+                "-",
+                "Settings…",
+                "Quit Runola"
+            ]
+        );
+        let recording = TrayState {
+            recording: Some(("now".into(), "Pricing".into())),
+            writing: vec!["Standup".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            labels(&recording),
+            [
+                "(Recording “Pricing”)",
+                "Stop and Write Notes",
+                "Open Notepad",
+                "-",
+                "(Writing up “Standup”…)",
+                "-",
+                "Settings…",
+                "Quit Runola"
+            ]
+        );
+        assert!(recording.menu().contains(&TrayItem::Action("Open Notepad".into(), TrayAction::Open("now".into()))));
+    }
+
+    #[test]
+    fn the_mark_has_clear_corners_and_a_solid_middle() {
+        let idle = mark(36, false);
+        assert_eq!(idle.len(), 36 * 36 * 4);
+        assert_eq!(idle[3], 0, "the corner is clear");
+        let middle = (18 * 36 + 18) * 4;
+        assert_eq!(idle[middle..middle + 4], [0, 0, 0, 255], "the dot is solid black, for macOS to tint");
+        let gap = (18 * 36 + 18 + 9) * 4;
+        assert!(idle[gap + 3] < 40, "there is a gap between the dot and the ring");
+        assert_eq!(mark(36, true)[middle..middle + 4], [0xD2, 0x37, 0x2A, 255], "red while recording");
     }
 }

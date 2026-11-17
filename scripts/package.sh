@@ -50,6 +50,9 @@ else
     xcrun vtool -set-build-version macos 14.6 "$SDK_VERSION" -replace -output "$APP/Contents/MacOS/Runola" "target/$DIR/runola"
     cp crates/runola/packaging/macos/Info.plist "$APP/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $VERSION" "$APP/Contents/Info.plist"
+    # Starting at login (Settings, or `runola autostart on`) registers this agent with macOS.
+    mkdir -p "$APP/Contents/Library/LaunchAgents"
+    cp crates/runola/packaging/macos/com.zain.runola.agent.plist "$APP/Contents/Library/LaunchAgents/"
 
     # The icon, in every size macOS asks for, from one picture.
     ICONSET="$(mktemp -d)/AppIcon.iconset"

@@ -1097,7 +1097,7 @@ fn engine(config: &Config) -> Value {
         )
     };
     json!({
-        "transcribes_with": match config.stt.engine { SttEngine::Local => "this computer", SttEngine::Soniox => "Soniox (audio is uploaded, then deleted)" },
+        "transcribes_with": match config.stt_engine() { SttEngine::Local => "this computer", SttEngine::Soniox => "Soniox (audio is uploaded, then deleted)" },
         "notes_written_by": notes_written_by,
     })
 }
@@ -1223,7 +1223,7 @@ fn tools(config: &Config, policy: &Policy) -> Vec<Value> {
             e["transcribes_with"].as_str().unwrap_or_default(),
             e["notes_written_by"].as_str().unwrap_or_default()
         );
-        let uploads = config.stt.engine == SttEngine::Soniox
+        let uploads = config.stt_engine() == SttEngine::Soniox
             || !e["notes_written_by"].as_str().unwrap_or_default().contains("on this computer");
         // With again, the old transcript, notes and speaker names are thrown away first.
         let annotations =

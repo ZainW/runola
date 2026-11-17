@@ -178,15 +178,31 @@ fn set_link(s: &mut App, at: usize, link: Link) {
     }
 }
 
+/// Said under the sheet when macOS wants starting at login allowed by hand.
+const LOGIN_ITEM_APPROVAL: &str =
+    "macOS needs you to allow this: turn Runola on in System Settings, General, Login Items.";
+
+const AUTOSTART_FAILED: &str = "Couldn’t change starting at login";
+
 pub fn toggle_autostart(s: &mut App) {
     let Some(on) = draft(s).map(|d| !d.autostart) else { return };
-    if s.engine.is_some()
-        && let Err(e) = runola_cli::system::set_autostart(on)
-    {
-        return s.say(format!("Couldn’t change that: {e:#}"));
-    }
-    if let Some(d) = draft(s) {
-        d.autostart = on;
+    let real = s.engine.is_some();
+    let outcome = if real { runola_cli::system::set_autostart(on) } else { Ok(()) };
+    let Some(d) = draft(s) else { return };
+    // Said in the sheet: a toast would land behind it.
+    match outcome {
+        Err(e) => d.problem = Some(format!("{AUTOSTART_FAILED}: {e:#}")),
+        Ok(()) => {
+            d.autostart = if real { runola_cli::system::autostart_enabled() } else { on };
+            // Only what was said about this goes; a problem with the settings file stays.
+            if d.problem.as_deref().is_some_and(|p| p == LOGIN_ITEM_APPROVAL || p.starts_with(AUTOSTART_FAILED)) {
+                d.problem = None;
+            }
+            if real && on && runola_cli::system::autostart_needs_approval() {
+                d.problem = Some(LOGIN_ITEM_APPROVAL.into());
+                runola_cli::system::open_login_items();
+            }
+        }
     }
 }
 

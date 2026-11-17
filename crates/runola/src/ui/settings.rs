@@ -66,10 +66,10 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             },
         )
     };
-    let choice = row().key("engine").gap(2.0).child(engine("engine-soniox", "Soniox", false)).child(engine(
-        "engine-local",
-        "On this machine",
-        true,
+    let choice = row().key("engine").gap(2.0).child(engine("engine-local", "On this machine", true)).child(engine(
+        "engine-soniox",
+        "Soniox",
+        false,
     ));
     let transcription = if draft.local {
         section(
@@ -82,7 +82,11 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         section(
             p,
             "Transcription",
-            "Recordings are uploaded to Soniox to be transcribed, then deleted there. Nothing is uploaded until a call ends.",
+            if draft.soniox_key.text.trim().is_empty() && !soniox_env {
+                "Recordings are uploaded to Soniox to be transcribed, then deleted there. Until you add a key, meetings are still transcribed on this computer."
+            } else {
+                "Recordings are uploaded to Soniox to be transcribed, then deleted there. Nothing is uploaded until a call ends."
+            },
             vec![
                 choice,
                 field(
@@ -161,7 +165,9 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             item = item.child(text(connected.to_string()).font(mono(11.0, 400.0)).color(p.tertiary));
         }
         item = if current { item.fill(p.selected) } else { item.hover(p.hover).press(p.hover) };
-        nav = nav.child(item.on_press(move |s: &mut App| {
+        nav = nav.child(item.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            // Pages swap at once; a crossfade would show two pages of text together.
+            tx.instant();
             if let Some(d) = &mut s.settings {
                 d.page = each;
             }
@@ -212,8 +218,23 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         )
         .modal_tx(true, |s: &mut App, tx: &mut Tx| crate::ui::actions::close_settings(s, tx));
     vec![
-        el().key("settings-scrim").absolute(0.0, 0.0).w_full().h_full().fill(shade(0.25)).a11y_hidden(),
-        col().key("settings-layer").absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(body),
+        el().key("settings-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(shade(0.25))
+            .a11y_hidden()
+            .transition(rune::Transition::opacity().springs(rune::tok::motion::pair::SNAP)),
+        // The sheet comes in as a surface, on the scrim's timing, and leaves a little faster.
+        col()
+            .key("settings-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(16.0)
+            .center()
+            .child(body)
+            .transition(rune::Transition::scale(0.97).springs(rune::tok::motion::pair::SNAP)),
     ]
 }
 
