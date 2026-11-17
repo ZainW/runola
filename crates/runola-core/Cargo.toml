@@ -20,6 +20,8 @@ memchr = "2"
 # API keys in the Secret Service on Linux and the Keychain on macOS.
 keyring = "4.2"
 sha2 = "0.10"
+# Checks the signature on a release's manifest before updating from it.
+ed25519-dalek = { version = "3", default-features = false }
 
 [features]
 default = ["local"]

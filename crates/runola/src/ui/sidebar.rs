@@ -19,7 +19,7 @@ pub fn sidebar(s: &App, p: &Pal, k: &Kit, dark: bool) -> El {
     c = c.child(el().px(8.0).pt(2.0).pb(6.0).child(if s.live.is_some() { recording(s, p) } else { new_meeting(p) }));
     c = c.child(row().key("filter-row").pl(10.0).pr(10.0).pt(4.0).center_y().child(filter_box(s, p, k)));
     c = c.child(list(s, p));
-    c.child(footer(p, dark))
+    c.child(footer(s, p, dark))
 }
 
 /// The one thing to do from here: start recording.
@@ -346,8 +346,8 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         })
 }
 
-fn footer(p: &Pal, dark: bool) -> El {
-    row()
+fn footer(s: &App, p: &Pal, dark: bool) -> El {
+    let r = row()
         .key("footer")
         .padding(8.0)
         .gap(4.0)
@@ -367,5 +367,28 @@ fn footer(p: &Pal, dark: bool) -> El {
                 tx.instant();
                 s.dark = Some(!dark);
             },
-        ))
+        ));
+    // A downloaded version gets a line of its own: beside Settings it would crowd the footer.
+    match s.updater.ready() {
+        Some(staged) => col().w_full().child(row().px(8.0).pt(4.0).child(update_button(p, &staged.version))).child(r),
+        None => r,
+    }
+}
+
+/// A new version, downloaded and waiting on a restart.
+fn update_button(p: &Pal, version: &str) -> El {
+    row()
+        .key("restart-update")
+        .role("button")
+        .label("Restart to Update")
+        .h(24.0)
+        .px(10.0)
+        .center_y()
+        .radius(12.0)
+        .fill(p.accent.alpha(0.12))
+        .hover(p.accent.alpha(0.2))
+        .press(p.accent.alpha(0.26))
+        .child(text("Restart to Update").font(ui(12.0, SEMIBOLD)).color(p.accent).single_line())
+        .help(format!("Runola {version} is downloaded. Restarting puts it in place."))
+        .on_press_tx(actions::restart_to_update)
 }

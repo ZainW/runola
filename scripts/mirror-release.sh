@@ -8,6 +8,10 @@
 # site and scripts/get.sh read the copy at https://runola.wania.app/releases/ instead. Needs gh
 # (signed in to the repository), jq and web/node_modules (wrangler, signed in to Cloudflare).
 # latest.json goes up last, so the site never points at an archive that isn't there yet.
+#
+# Installed copies update from here too. They read the version from latest.json, then check the
+# release's own latest.json, as the workflow signed it, against its signature: both are copied
+# unchanged beside the archives, as v<version>/latest.json and v<version>/latest.json.sig.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,7 +29,7 @@ fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-gh release download "$TAG" -R "$REPO" -D "$work" -p 'latest.json' -p 'runola-*.tar.gz' -p 'runola-*.dmg'
+gh release download "$TAG" -R "$REPO" -D "$work" -p 'latest.json' -p 'latest.json.sig' -p 'runola-*.tar.gz' -p 'runola-*.dmg'
 
 version="$(jq -r .version "$work/latest.json")"
 [[ "v$version" == "$TAG" ]] || { echo "$TAG's latest.json says version $version" >&2; exit 1; }
@@ -53,6 +57,11 @@ for key in $(jq -r '.assets | keys[]' "$work/latest.json"); do
     [[ "$name" == *.dmg ]] && type=application/x-apple-diskimage
     put "$TAG/$name" "$work/$name" "$type"
 done
+# Releases from before updates had no signature; nothing installed reads theirs.
+if [[ -f "$work/latest.json.sig" ]]; then
+    put "$TAG/latest.json.sig" "$work/latest.json.sig" text/plain
+    put "$TAG/latest.json" "$work/latest.json" application/json
+fi
 # The archives' new home, and no link to release notes visitors can't open.
 jq --arg base "$SITE/$TAG" \
     'del(.notes_url) | .assets |= with_entries(.value.url = "\($base)/\(.value.url | split("/") | last)")' \
