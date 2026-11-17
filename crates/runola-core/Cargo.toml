@@ -35,6 +35,8 @@ cpal-backend = ["dep:cpal", "dep:rtrb"]
 [target.'cfg(target_os = "macos")'.dependencies]
 opusic-sys = { version = "0.7", default-features = false, features = ["bundled"] }
 transcribe-cpp = { version = "=0.4.1", default-features = false, features = ["metal"], optional = true }
+# Which processes are recording, for call detection.
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
 
 # Elsewhere libopus comes from the system, and the on-device engine runs on the processor.
 [target.'cfg(not(target_os = "macos"))'.dependencies]

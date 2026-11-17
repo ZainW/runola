@@ -3936,6 +3936,7 @@ dependencies = [
  "libc",
  "log",
  "memchr",
+ "objc2-core-audio",
  "ogg",
  "opusic-sys",
  "pipewire",

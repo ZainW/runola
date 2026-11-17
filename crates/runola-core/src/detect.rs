@@ -1,5 +1,5 @@
 //! Noticing that a meeting has probably started: another app opened the
-//! microphone.
+//! microphone. PipeWire tells us on Linux; Core Audio does on macOS 14 and later.
 
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,7 @@ impl MicUser {
             "opera",
             "helium",
             "epiphany",
+            "safari",
             // Native clients.
             "zoom",
             "teams",
@@ -52,9 +53,14 @@ impl MicUser {
             "tuple",
             "around",
             "huddle",
+            // FaceTime calls record from this macOS service, not the app.
+            "avconferenced",
         ];
+        // Names too short to look for inside other words.
+        const WHOLE_WORDS: &[&str] = &["arc", "dia", "comet", "orion"];
         let app = self.app.to_lowercase();
         MEETING_APPS.iter().any(|known| app.contains(known))
+            || app.split(|c: char| !c.is_alphanumeric()).any(|word| WHOLE_WORDS.contains(&word))
     }
 }
 
@@ -137,7 +143,25 @@ impl MeetingDetector {
 #[path = "detect/pipewire.rs"]
 mod platform;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+#[path = "detect/coreaudio.rs"]
+mod platform;
+
+/// The app a program belongs to, from where it lives on macOS. Browsers record from helper
+/// processes deep inside their bundles, so the outermost `.app` names the app people know.
+/// Safari records from WebKit's own service, outside any app.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_from_path(path: &str) -> String {
+    if let Some(app) = path.split('/').find_map(|part| part.strip_suffix(".app")) {
+        return app.to_string();
+    }
+    if path.contains("/WebKit.framework/") {
+        return "Safari".to_string();
+    }
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::*;
 
@@ -148,7 +172,7 @@ mod platform {
     }
 
     pub(super) fn watch(_on_event: Box<dyn FnMut(MicEvent) + Send>) -> Result<Handle> {
-        anyhow::bail!("meeting detection is only implemented on Linux so far")
+        anyhow::bail!("meeting detection is only implemented on Linux and macOS so far")
     }
 }
 
@@ -169,12 +193,28 @@ mod tests {
             "ZOOM VoiceEngine",
             "Slack",
             "WEBRTC VoiceEngine in Brave",
+            "Google Chrome",
+            "Arc",
+            "Safari",
+            "zoom.us",
+            "Microsoft Teams",
+            "avconferenced",
         ] {
             assert!(user(1, app).is_meeting_app(), "{app}");
         }
-        for app in ["hex", "cava", "OBS Studio", "PipeWire ALSA [arecord]"] {
+        for app in ["hex", "cava", "OBS Studio", "PipeWire ALSA [arecord]", "Archive Utility", "Voice Memos", "sox"] {
             assert!(!user(1, app).is_meeting_app(), "{app}");
         }
+    }
+
+    #[test]
+    fn mac_programs_are_named_after_their_app() {
+        let chrome = "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/131.0/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper";
+        assert_eq!(app_from_path(chrome), "Google Chrome");
+        assert_eq!(app_from_path("/Applications/zoom.us.app/Contents/MacOS/zoom.us"), "zoom.us");
+        let webkit = "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU";
+        assert_eq!(app_from_path(webkit), "Safari");
+        assert_eq!(app_from_path("/usr/libexec/avconferenced"), "avconferenced");
     }
 
     #[test]
