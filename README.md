@@ -60,6 +60,19 @@ curl -fsSL https://runola.wania.app/install.sh | bash
 It downloads from https://runola.wania.app/releases/, the website's copy of the latest
 release, so it works while the repository is private.
 
+### Updates
+
+An installed release keeps itself up to date: a little after it starts, and every few hours
+after, it looks for a newer version on the website, downloads it in the background, and offers
+**Restart to Update** in the sidebar, the tray or menu bar menu, and Settings → Updates (which
+also has Check Now, and the switch to stop looking by itself). It never restarts mid-recording.
+`runola update` does the same from a terminal (`--check` only says whether there's one).
+
+Each version's manifest is signed by the release workflow, and Runola checks it against the
+public key it was built with (`crates/runola-core/update-key.hex`) before trusting the archive's
+checksum. A build from a checkout (`scripts/install.sh`, `cargo run`) doesn't update itself:
+`git pull` and install again.
+
 ## Releasing
 
 `scripts/release.sh` starts the Release workflow on GitHub Actions (`patch` by default, or
@@ -80,6 +93,13 @@ The Mac download is `runola-macos-aarch64.dmg`, for Apple silicon only: the rele
 every executable in it is arm64. The app is signed and notarized first, then
 `scripts/make-dmg.sh` packs it beside an Applications shortcut, and the disk image is signed and
 notarized too. Linux is a `.tar.gz`.
+
+Update signing: the publish job signs `latest.json` with the Ed25519 key in the
+`UPDATE_SIGNING_KEY` repository secret, and refuses to publish if it doesn't match
+`crates/runola-core/update-key.hex`. `scripts/mirror-release.sh` copies the signed manifest and
+its `.sig` beside the archives on the website, where installed copies read them. To rotate the
+key, ship a release built with the new public key while the old secret is still in place, then
+swap the secret; changing one without the other strands every installed copy.
 
 ## What is recorded
 

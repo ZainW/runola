@@ -87,7 +87,7 @@ fn draft(s: &mut App) -> Option<&mut SettingsDraft> {
 
 /// Changes the settings file as written, so keys from the environment stay out of it. Made-up
 /// libraries (headless scenes) change nothing on disk.
-fn change_settings(s: &mut App, change: impl FnOnce(&mut runola_core::config::Config)) {
+pub(crate) fn change_settings(s: &mut App, change: impl FnOnce(&mut runola_core::config::Config)) {
     if s.engine.is_none() {
         return;
     }
@@ -231,7 +231,7 @@ pub fn heading(p: &Pal, title: &str, about: &str) -> El {
 }
 
 /// A group of rows in a hairline box, ruled between.
-fn rows(p: &Pal, key: &str, items: Vec<El>) -> El {
+pub(crate) fn rows(p: &Pal, key: &str, items: Vec<El>) -> El {
     let mut c = col().key(key.to_string()).w_full().radius(10.0).border(1.0, p.line);
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
@@ -251,7 +251,7 @@ fn note(p: &Pal, line: &str) -> El {
 }
 
 /// A row that is a switch: all of it toggles, not only the small switch drawn at its end.
-fn switch_row(
+pub(crate) fn switch_row(
     p: &Pal,
     k: &Kit,
     key: &str,

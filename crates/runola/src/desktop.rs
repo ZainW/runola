@@ -207,6 +207,8 @@ pub struct TrayState {
     pub offer: Option<String>,
     /// The latest few meetings, by folder and title.
     pub recent: Vec<(String, String)>,
+    /// A new version downloaded and waiting for a restart.
+    pub update: Option<String>,
 }
 
 /// How many recent meetings the menu lists.
@@ -227,6 +229,7 @@ impl TrayState {
                 .take(RECENT)
                 .map(|m| (m.id.clone(), m.title.clone()))
                 .collect(),
+            update: s.updater.ready().map(|staged| staged.version.clone()),
         }
     }
 
@@ -259,6 +262,9 @@ impl TrayState {
             items.extend(self.recent.iter().map(|(id, title)| Action(short(title), TrayAction::Open(id.clone()))));
         }
         items.push(Separator);
+        if let Some(version) = &self.update {
+            items.push(Action(format!("Restart to Update to {version}"), TrayAction::Update));
+        }
         items.push(Action("Settings…".into(), TrayAction::Settings));
         items.push(Action("Quit Runola".into(), TrayAction::Quit));
         items
@@ -296,6 +302,8 @@ pub enum TrayAction {
     /// Show this meeting.
     Open(String),
     Settings,
+    /// Put the downloaded version in place and restart.
+    Update,
     Quit,
 }
 
@@ -323,6 +331,7 @@ pub fn perform(action: TrayAction) {
             });
             handle.open();
         }
+        TrayAction::Update => handle.update(crate::ui::actions::restart_to_update),
         TrayAction::Quit => run(Command::Quit),
     }
 }

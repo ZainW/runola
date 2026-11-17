@@ -30,6 +30,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # As release.yml builds: release builds update themselves.
+  RUNOLA_UPDATES: "1"
 
 jobs:
   linux:

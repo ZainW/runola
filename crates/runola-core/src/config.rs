@@ -20,6 +20,21 @@ pub struct Config {
     pub stt: Stt,
     pub notes: Notes,
     pub assistants: crate::assistants::AssistantsConfig,
+    pub updates: Updates,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Updates {
+    /// Look for a new version every few hours and download it, to be put in place on a
+    /// restart. Only release builds update.
+    pub automatic: bool,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Updates { automatic: true }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

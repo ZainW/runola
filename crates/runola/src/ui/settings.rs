@@ -125,6 +125,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         Page::Notes => vec![notes],
         Page::Assistants => crate::ui::assistants::assistants_page(p, k, draft),
         Page::CommandLine => crate::ui::assistants::command_line_page(p, k, draft),
+        Page::Updates => updates_page(s, p, k),
     };
     let mut content = col()
         .key(format!("settings-page-{:?}", draft.page))
@@ -236,6 +237,71 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             .child(body)
             .transition(rune::Transition::scale(0.97).springs(rune::tok::motion::pair::SNAP)),
     ]
+}
+
+/// The version running, whether there is a newer one, and whether to look by itself.
+fn updates_page(s: &App, p: &Pal, k: &Kit) -> Vec<El> {
+    use crate::updates::Phase;
+    use runola_core::update;
+    let u = &s.updater;
+    let (status, failed) = match &u.phase {
+        _ if !update::ENABLED => ("Built from source".to_string(), false),
+        Phase::Idle => (String::new(), false),
+        Phase::Checking => ("Checking…".into(), false),
+        Phase::Current => ("Up to date".into(), false),
+        Phase::Downloading(version) => (format!("Downloading {version}…"), false),
+        Phase::Ready(staged) => (format!("{} is downloaded. Restarting puts it in place.", staged.version), false),
+        Phase::Failed(e) => (format!("Couldn’t check: {e}"), true),
+    };
+    let mut about = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(format!("Runola {}", update::VERSION)).font(ui(12.5, MEDIUM)).color(p.text).single_line());
+    if !status.is_empty() {
+        about = about.child(text(status).font(ui(11.5, 400.0)).color(if failed { p.red } else { p.secondary }).wrap());
+    }
+    let button = if u.ready().is_some() {
+        action_button(p, "restart-update-settings", None, "Restart to Update", true, s.live.is_none())
+            .on_press_tx(crate::ui::actions::restart_to_update)
+    } else {
+        action_button(p, "check-updates", None, "Check Now", false, update::ENABLED && !u.busy())
+            .on_press_tx(crate::ui::actions::check_for_updates)
+    };
+    let version = row().key("version").w_full().px(12.0).py(10.0).gap(12.0).center_y().child(about).child(button);
+    let mut out = vec![crate::ui::assistants::heading(
+        p,
+        "Updates",
+        if update::ENABLED {
+            "New versions come from runola.wania.app, signed by the release that built them. One downloaded waits for a restart, and never interrupts a recording."
+        } else {
+            "This copy was built from a checkout, so it updates from git: pull, then run scripts/install.sh again."
+        },
+    )];
+    out.push(crate::ui::assistants::rows(p, "update-rows", vec![version]));
+    if update::ENABLED {
+        out.push(crate::ui::assistants::rows(
+            p,
+            "update-automatic",
+            vec![crate::ui::assistants::switch_row(
+                p,
+                k,
+                "automatic-updates",
+                "Download updates automatically",
+                "Looks for a new version every few hours, and downloads it in the background.",
+                u.automatic,
+                toggle_automatic_updates,
+            )],
+        ));
+    }
+    out
+}
+
+fn toggle_automatic_updates(s: &mut App) {
+    s.updater.automatic = !s.updater.automatic;
+    let on = s.updater.automatic;
+    crate::ui::assistants::change_settings(s, |config| config.updates.automatic = on);
 }
 
 /// A page: its title and what it's for, then its fields.

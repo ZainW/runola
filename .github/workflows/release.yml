@@ -6,8 +6,9 @@
 #   build    macOS (Apple silicon, signed and notarized) and Linux (x86_64) archives, from the
 #            planned commit, alongside the tests rather than after them
 #   publish  only once the tests and every build passed: bumps the version, tags, and publishes
-#            the GitHub release with a latest.json; scripts/mirror-release.sh then copies it to
-#            the website, which is where scripts/get.sh installs from
+#            the GitHub release with a latest.json and its signature; scripts/mirror-release.sh
+#            then copies it to the website, which is where scripts/get.sh installs from and
+#            installed copies update from
 name: Release
 
 on:
@@ -107,6 +108,8 @@ jobs:
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.plan.outputs.version }}
+      # Release builds update themselves (runola-core's update.rs). release-cache.yml sets it too.
+      RUNOLA_UPDATES: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -213,6 +216,22 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # Installed copies only update from a manifest signed with this key, checked against the
+      # public half built into them (crates/runola-core/update-key.hex).
+      - name: Signing key matches the one built in
+        env:
+          SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "::error::The UPDATE_SIGNING_KEY secret isn't set."
+            exit 1
+          fi
+          printf '%s\n' "$SIGNING_KEY" >"$RUNNER_TEMP/key.pem"
+          derived="$(openssl pkey -in "$RUNNER_TEMP/key.pem" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')"
+          if [[ "$derived" != "$(tr -d ' \n' <crates/runola-core/update-key.hex)" ]]; then
+            echo "::error::UPDATE_SIGNING_KEY doesn't match crates/runola-core/update-key.hex; installed copies would refuse this release."
+            exit 1
+          fi
       - name: Version commit and tag
         run: |
           scripts/set-version.sh "$VERSION"
@@ -239,6 +258,9 @@ jobs:
           done
           jq -n --arg v "$VERSION" --arg n "https://github.com/$REPO/releases/tag/v$VERSION" --argjson a "$assets" \
             '{version: $v, notes_url: $n, assets: $a}' >dist/latest.json
+          openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/key.pem" -in dist/latest.json | od -An -tx1 | tr -d ' \n' >dist/latest.json.sig
+          rm -f "$RUNNER_TEMP/key.pem"
+          test "$(wc -c <dist/latest.json.sig)" -eq 128
           cat dist/latest.json
       - name: Push the commit and tag
         run: git push --atomic origin HEAD:master "v$VERSION"
