@@ -1,5 +1,5 @@
 //! Noticing that a meeting has probably started: another app opened the
-//! microphone. PipeWire tells us on Linux; Core Audio does on macOS 14 and later.
+//! microphone. PipeWire tells us on Linux, Core Audio on macOS.
 
 use std::time::{Duration, Instant};
 

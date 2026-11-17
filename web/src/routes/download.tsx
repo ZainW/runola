@@ -7,7 +7,7 @@ import { INSTALL_COMMAND, REPO_URL, SITE_URL } from '../site'
 import { color, font, media, radius, shadow } from '../tokens.stylex'
 
 const TITLE = 'Download Runola'
-const ABOUT = 'Runola for Apple silicon Macs on macOS 14.6 or later, and for x86_64 Linux with PipeWire.'
+const ABOUT = 'Runola for Apple silicon Macs on macOS 27 or later, and for x86_64 Linux with PipeWire.'
 
 export const Route = createFileRoute('/download')({
   loader: () => getRelease(),
@@ -142,7 +142,7 @@ function Platforms({ release }: { release: Release | null }) {
       <Platform
         first
         name="macOS"
-        needs="Apple silicon, macOS 14.6 or later"
+        needs="Apple silicon, macOS 27 or later"
         asset={release?.assets['macos-aarch64']}
       />
       <Platform name="Linux" needs="x86_64, with PipeWire" asset={release?.assets['linux-x86_64']} />

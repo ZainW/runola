@@ -1,6 +1,6 @@
 //! Capture through cpal, which is Core Audio on macOS: the microphone as an ordinary input,
 //! and system audio by opening the default *output* as an input, which cpal turns into a
-//! loopback recording (macOS 14.6 or later).
+//! loopback recording.
 //!
 //! Devices deliver whatever rate, channel count and sample type they like; everything is
 //! brought to mono 48 kHz before it leaves this file.
@@ -121,8 +121,7 @@ fn open_system(host: &cpal::Host, events: &Events) -> Result<(cpal::Stream, Drai
         );
     }
     let config = device.default_output_config().context("asking the output for its format")?;
-    listen(&device, config, Track::System, events.clone())
-        .context("this needs macOS 14.6 or later, and permission to record system audio")
+    listen(&device, config, Track::System, events.clone()).context("this needs permission to record system audio")
 }
 
 fn listen(

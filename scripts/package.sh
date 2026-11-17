@@ -47,7 +47,7 @@ else
     mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
     # Record the SDK it was built with, so macOS doesn't run it in a compatibility mode.
     SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
-    xcrun vtool -set-build-version macos 14.6 "$SDK_VERSION" -replace -output "$APP/Contents/MacOS/Runola" "target/$DIR/runola"
+    xcrun vtool -set-build-version macos 27.0 "$SDK_VERSION" -replace -output "$APP/Contents/MacOS/Runola" "target/$DIR/runola"
     cp crates/runola/packaging/macos/Info.plist "$APP/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $VERSION" "$APP/Contents/Info.plist"
     # Starting at login (Settings, or `runola autostart on`) registers this agent with macOS.
