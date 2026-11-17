@@ -12,14 +12,14 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use objc2_core_audio::{
     AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
     kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
     kAudioObjectSystemObject, kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyPID,
 };
 
-use super::{MicEvent, MicUser};
+use super::{MicEvent, MicUser, OWN_APP_NAME};
 
 const EVERY: Duration = Duration::from_secs(1);
 
@@ -37,25 +37,31 @@ impl Handle {
 
 pub(super) fn watch(mut on_event: Box<dyn FnMut(MicEvent) + Send>) -> Result<Handle> {
     // Before macOS 14 there is no process list, and nothing to watch.
-    recording_processes().context("listing the processes Core Audio knows")?;
+    recording_pids().context("listing the processes Core Audio knows")?;
     let (quit, quit_rx) = mpsc::channel::<()>();
     let thread = std::thread::Builder::new()
         .name("runola-detect".into())
         .spawn(move || {
             let mut open: HashMap<u32, MicUser> = HashMap::new();
             loop {
-                if let Ok(now) = recording_processes() {
-                    open.retain(|id, user| {
-                        let still = now.iter().any(|(pid, _)| pid == id);
-                        if !still {
-                            on_event(MicEvent::Closed(user.clone()));
-                        }
-                        still
-                    });
-                    for (pid, app) in now {
-                        if let Entry::Vacant(slot) = open.entry(pid) {
-                            on_event(MicEvent::Opened(slot.insert(MicUser { id: pid, app }).clone()));
-                        }
+                let now = recording_pids().unwrap_or_else(|e| {
+                    // Core Audio restarting, say. Counting nothing as recording lets a call
+                    // that was open end, rather than keeping it open for good.
+                    log::warn!("call detection: {e:#}");
+                    Vec::new()
+                });
+                open.retain(|pid, user| {
+                    let still = now.contains(pid);
+                    if !still {
+                        on_event(MicEvent::Closed(user.clone()));
+                    }
+                    still
+                });
+                for pid in now {
+                    if let Entry::Vacant(slot) = open.entry(pid)
+                        && let Some(app) = app_of(pid as i32).filter(|app| app != OWN_APP_NAME)
+                    {
+                        on_event(MicEvent::Opened(slot.insert(MicUser { id: pid, app }).clone()));
                     }
                 }
                 match quit_rx.recv_timeout(EVERY) {
@@ -68,9 +74,8 @@ pub(super) fn watch(mut on_event: Box<dyn FnMut(MicEvent) + Send>) -> Result<Han
     Ok(Handle { quit, thread })
 }
 
-/// Every other process recording from an input right now, by process id, with the name of
-/// the app it belongs to.
-fn recording_processes() -> Result<Vec<(u32, String)>> {
+/// Every other process recording from an input right now.
+fn recording_pids() -> Result<Vec<u32>> {
     let own = std::process::id();
     let mut found = Vec::new();
     for object in process_objects()? {
@@ -80,9 +85,7 @@ fn recording_processes() -> Result<Vec<(u32, String)>> {
         if running == 0 || pid <= 0 || pid as u32 == own {
             continue;
         }
-        if let Some(app) = app_of(pid) {
-            found.push((pid as u32, app));
-        }
+        found.push(pid as u32);
     }
     Ok(found)
 }
@@ -110,7 +113,6 @@ fn process_objects() -> Result<Vec<AudioObjectID>> {
     if objects.is_empty() {
         return Ok(objects);
     }
-    let mut bytes = (objects.len() * size_of::<AudioObjectID>()) as u32;
     // SAFETY: `objects` holds `bytes` bytes, and Core Audio writes no more than that.
     let status = unsafe {
         AudioObjectGetPropertyData(
@@ -119,7 +121,7 @@ fn process_objects() -> Result<Vec<AudioObjectID>> {
             0,
             std::ptr::null(),
             NonNull::from(&mut bytes),
-            NonNull::new(objects.as_mut_ptr().cast::<c_void>()).ok_or_else(|| anyhow!("no buffer"))?,
+            NonNull::from(objects.as_mut_slice()).cast::<c_void>(),
         )
     };
     if status != 0 {

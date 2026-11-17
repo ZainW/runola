@@ -123,13 +123,15 @@ impl MeetingDetector {
         }
     }
 
-    /// Call periodically. Returns each meeting app once, when its stream has
-    /// stayed open long enough.
+    /// Call periodically. Returns a meeting app once its stream has stayed open
+    /// long enough. One call can hold several streams, such as FaceTime and the
+    /// service it records through, so it is reported only while none was before.
     pub fn poll(&mut self, now: Instant) -> Option<MicUser> {
         let settle = self.settle;
+        let reported = self.open.iter().any(|(_, _, told)| *told);
         let ready = self.open.iter_mut().find(|(_, since, told)| !*told && now.duration_since(*since) >= settle)?;
         ready.2 = true;
-        Some(ready.0.clone())
+        (!reported).then(|| ready.0.clone())
     }
 
     /// Whether any meeting app still holds the microphone, which is the cue
@@ -229,6 +231,22 @@ mod tests {
 
         detector.handle(MicEvent::Closed(user(7, "Firefox")), t0 + Duration::from_secs(60));
         assert!(!detector.in_meeting());
+    }
+
+    #[test]
+    fn a_second_stream_during_a_call_is_the_same_call() {
+        let t0 = Instant::now();
+        let mut detector = MeetingDetector::new(Duration::from_secs(4));
+        detector.handle(MicEvent::Opened(user(1, "FaceTime")), t0);
+        assert_eq!(detector.poll(t0 + Duration::from_secs(4)), Some(user(1, "FaceTime")));
+        detector.handle(MicEvent::Opened(user(2, "avconferenced")), t0 + Duration::from_secs(5));
+        assert_eq!(detector.poll(t0 + Duration::from_secs(10)), None);
+
+        // Once it ends, the next call is offered again.
+        detector.handle(MicEvent::Closed(user(1, "FaceTime")), t0 + Duration::from_secs(60));
+        detector.handle(MicEvent::Closed(user(2, "avconferenced")), t0 + Duration::from_secs(60));
+        detector.handle(MicEvent::Opened(user(3, "Google Chrome")), t0 + Duration::from_secs(70));
+        assert_eq!(detector.poll(t0 + Duration::from_secs(75)), Some(user(3, "Google Chrome")));
     }
 
     #[test]
