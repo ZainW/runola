@@ -1,11 +1,12 @@
-# Backend checks: the core library and the command line, on every pull request and push to
-# master, and before every release (release.yml calls this). The window crate isn't built here;
-# its own checks are separate.
+# Backend checks: the core library, the command line and the app, on every pull request and push
+# to master, and before every release (release.yml calls this).
 #
-#   linux     format, lints, the backend tests (PipeWire capture), the cpal capture path, and
-#             the local engine's own tests (transcribe.cpp is built from source; the tests that
-#             need real models and audio stay ignored)
-#   macos     the backend tests on Apple silicon, where capture is Core Audio through cpal
+#   linux     format, lints (examples and the app included; the app's tests aren't run, since
+#             compiling the GUI stack for them took 19 minutes), the backend tests (PipeWire
+#             capture), and the local engine's own tests (transcribe.cpp is built from source;
+#             the tests that need real models and audio stay ignored)
+#   macos     the backend tests on Apple silicon, where capture is Core Audio through cpal; this
+#             is the cpal path's coverage
 #
 # Tests never reach a real library, key, keyring or service: they use temporary folders,
 # loopback stand-ins and RUNOLA_KEYRING=off, with private runtime and state folders per job.
@@ -38,7 +39,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake clang libclang-dev pkg-config \
-            libpipewire-0.3-dev libopus-dev libasound2-dev
+            libpipewire-0.3-dev libopus-dev libxkbcommon-dev libwayland-dev
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -56,15 +57,11 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Lints
-        run: cargo clippy --locked -p runola-core -p runola-cli --no-default-features --all-targets -- -D warnings
+        run: cargo clippy --locked -p runola-core -p runola-cli -p runola --no-default-features --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked -p runola-core -p runola-cli --no-default-features
-      - name: Tests, cpal capture path
-        run: cargo test --locked -p runola-core --no-default-features --features cpal-backend --lib capture
       - name: Tests, local engine
         run: cargo test --locked -p runola-core --lib stt::local
-      - name: Benchmarks build
-        run: cargo build --locked --release --no-default-features -p runola-core --example backend_bench --example after_only -p runola-cli --example mcp_limits
 
   macos:
     runs-on: macos-26

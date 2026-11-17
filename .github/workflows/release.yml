@@ -4,10 +4,10 @@
 #   plan     picks the version and checks there's something to release
 #   test     the backend checks (ci.yml): format, lints and tests, on Linux and macOS
 #   build    macOS (Apple silicon, signed and notarized) and Linux (x86_64) archives, from the
-#            planned commit
-#   publish  only once every build passed: bumps the version, tags, and publishes the GitHub
-#            release with a latest.json; scripts/mirror-release.sh then copies it to the website,
-#            which is where scripts/get.sh installs from
+#            planned commit, alongside the tests rather than after them
+#   publish  only once the tests and every build passed: bumps the version, tags, and publishes
+#            the GitHub release with a latest.json; scripts/mirror-release.sh then copies it to
+#            the website, which is where scripts/get.sh installs from
 name: Release
 
 on:
@@ -85,13 +85,14 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
           echo "Releasing $next (after ${last:-nothing}) from $(git rev-parse --short HEAD)"
 
-  # The backend's tests, from the commit being released, before anything is built or signed.
+  # The backend's tests, from the commit being released. They run beside the builds, and publish
+  # waits for both, so a failure here still stops the release.
   test:
     needs: plan
     uses: ./.github/workflows/ci.yml
 
   build:
-    needs: [plan, test]
+    needs: plan
     strategy:
       fail-fast: true
       matrix:
@@ -189,7 +190,7 @@ jobs:
           retention-days: 3
 
   publish:
-    needs: [plan, build]
+    needs: [plan, test, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
