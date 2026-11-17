@@ -740,6 +740,7 @@ impl App {
         }
         self.close_player();
         let source = self.offer.take();
+        crate::desktop::withdraw(crate::desktop::Command::Start);
         let meeting = match &mut self.engine {
             Some(engine) => match engine.start() {
                 Ok(meeting) => meeting,
@@ -769,6 +770,7 @@ impl App {
     /// Stops recording and begins writing up.
     pub fn stop(&mut self) {
         let Some(live) = self.live.take() else { return };
+        crate::desktop::withdraw(crate::desktop::Command::Stop);
         let seconds = (live.base + (self.now - live.since).max(0.0)) as u32;
         let notes = self.pad.text.clone();
         let outcome = self.engine.as_mut().map(|engine| engine.stop(&live.id, &notes));

@@ -29,7 +29,7 @@ cargo test
 
 ## Install
 
-From a checkout, on Linux or macOS (14.6 or later, for system audio):
+From a checkout, on Linux or macOS 27 or later:
 
 ```sh
 scripts/install.sh    # builds what this checkout holds and installs it

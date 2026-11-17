@@ -1,5 +1,5 @@
 //! Noticing that a meeting has probably started: another app opened the
-//! microphone.
+//! microphone. PipeWire tells us on Linux, Core Audio on macOS.
 
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,7 @@ impl MicUser {
             "opera",
             "helium",
             "epiphany",
+            "safari",
             // Native clients.
             "zoom",
             "teams",
@@ -52,9 +53,14 @@ impl MicUser {
             "tuple",
             "around",
             "huddle",
+            // FaceTime calls record from this macOS service, not the app.
+            "avconferenced",
         ];
+        // Names too short to look for inside other words.
+        const WHOLE_WORDS: &[&str] = &["arc", "dia", "comet", "orion"];
         let app = self.app.to_lowercase();
         MEETING_APPS.iter().any(|known| app.contains(known))
+            || app.split(|c: char| !c.is_alphanumeric()).any(|word| WHOLE_WORDS.contains(&word))
     }
 }
 
@@ -117,13 +123,15 @@ impl MeetingDetector {
         }
     }
 
-    /// Call periodically. Returns each meeting app once, when its stream has
-    /// stayed open long enough.
+    /// Call periodically. Returns a meeting app once its stream has stayed open
+    /// long enough. One call can hold several streams, such as FaceTime and the
+    /// service it records through, so it is reported only while none was before.
     pub fn poll(&mut self, now: Instant) -> Option<MicUser> {
         let settle = self.settle;
+        let reported = self.open.iter().any(|(_, _, told)| *told);
         let ready = self.open.iter_mut().find(|(_, since, told)| !*told && now.duration_since(*since) >= settle)?;
         ready.2 = true;
-        Some(ready.0.clone())
+        (!reported).then(|| ready.0.clone())
     }
 
     /// Whether any meeting app still holds the microphone, which is the cue
@@ -137,7 +145,25 @@ impl MeetingDetector {
 #[path = "detect/pipewire.rs"]
 mod platform;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+#[path = "detect/coreaudio.rs"]
+mod platform;
+
+/// The app a program belongs to, from where it lives on macOS. Browsers record from helper
+/// processes deep inside their bundles, so the outermost `.app` names the app people know.
+/// Safari records from WebKit's own service, outside any app.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_from_path(path: &str) -> String {
+    if let Some(app) = path.split('/').find_map(|part| part.strip_suffix(".app")) {
+        return app.to_string();
+    }
+    if path.contains("/WebKit.framework/") {
+        return "Safari".to_string();
+    }
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::*;
 
@@ -148,7 +174,7 @@ mod platform {
     }
 
     pub(super) fn watch(_on_event: Box<dyn FnMut(MicEvent) + Send>) -> Result<Handle> {
-        anyhow::bail!("meeting detection is only implemented on Linux so far")
+        anyhow::bail!("meeting detection is only implemented on Linux and macOS so far")
     }
 }
 
@@ -169,12 +195,28 @@ mod tests {
             "ZOOM VoiceEngine",
             "Slack",
             "WEBRTC VoiceEngine in Brave",
+            "Google Chrome",
+            "Arc",
+            "Safari",
+            "zoom.us",
+            "Microsoft Teams",
+            "avconferenced",
         ] {
             assert!(user(1, app).is_meeting_app(), "{app}");
         }
-        for app in ["hex", "cava", "OBS Studio", "PipeWire ALSA [arecord]"] {
+        for app in ["hex", "cava", "OBS Studio", "PipeWire ALSA [arecord]", "Archive Utility", "Voice Memos", "sox"] {
             assert!(!user(1, app).is_meeting_app(), "{app}");
         }
+    }
+
+    #[test]
+    fn mac_programs_are_named_after_their_app() {
+        let chrome = "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/131.0/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper";
+        assert_eq!(app_from_path(chrome), "Google Chrome");
+        assert_eq!(app_from_path("/Applications/zoom.us.app/Contents/MacOS/zoom.us"), "zoom.us");
+        let webkit = "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU";
+        assert_eq!(app_from_path(webkit), "Safari");
+        assert_eq!(app_from_path("/usr/libexec/avconferenced"), "avconferenced");
     }
 
     #[test]
@@ -189,6 +231,22 @@ mod tests {
 
         detector.handle(MicEvent::Closed(user(7, "Firefox")), t0 + Duration::from_secs(60));
         assert!(!detector.in_meeting());
+    }
+
+    #[test]
+    fn a_second_stream_during_a_call_is_the_same_call() {
+        let t0 = Instant::now();
+        let mut detector = MeetingDetector::new(Duration::from_secs(4));
+        detector.handle(MicEvent::Opened(user(1, "FaceTime")), t0);
+        assert_eq!(detector.poll(t0 + Duration::from_secs(4)), Some(user(1, "FaceTime")));
+        detector.handle(MicEvent::Opened(user(2, "avconferenced")), t0 + Duration::from_secs(5));
+        assert_eq!(detector.poll(t0 + Duration::from_secs(10)), None);
+
+        // Once it ends, the next call is offered again.
+        detector.handle(MicEvent::Closed(user(1, "FaceTime")), t0 + Duration::from_secs(60));
+        detector.handle(MicEvent::Closed(user(2, "avconferenced")), t0 + Duration::from_secs(60));
+        detector.handle(MicEvent::Opened(user(3, "Google Chrome")), t0 + Duration::from_secs(70));
+        assert_eq!(detector.poll(t0 + Duration::from_secs(75)), Some(user(3, "Google Chrome")));
     }
 
     #[test]

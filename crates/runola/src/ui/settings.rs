@@ -51,7 +51,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         .child(icon(&I::CHEVRON_UP_DOWN, 11.0).color(p.tertiary))
         .on_press_tx(crate::ui::actions::pick_microphone);
     let system_audio = if cfg!(target_os = "macos") {
-        "You are recorded from this microphone. Everyone else is recorded from what the Mac plays, which needs macOS 14.6 or later and your permission the first time."
+        "You are recorded from this microphone. Everyone else is recorded from what the Mac plays, which needs your permission the first time."
     } else {
         "You are recorded from this microphone. Everyone else is recorded from what the computer plays, whichever output that is."
     };

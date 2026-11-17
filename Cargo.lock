@@ -2794,6 +2794,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
 dependencies = [
+ "block2 0.6.2",
  "dispatch2",
  "objc2 0.6.5",
  "objc2-core-audio-types",
@@ -3074,7 +3075,7 @@ dependencies = [
  "objc2-quartz-core 0.2.2",
  "objc2-symbols",
  "objc2-uniform-type-identifiers",
- "objc2-user-notifications",
+ "objc2-user-notifications 0.2.2",
 ]
 
 [[package]]
@@ -3099,6 +3100,18 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "objc2-user-notifications"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -3882,12 +3895,14 @@ name = "runola"
 version = "0.1.3"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "jiff",
  "ksni",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications 0.3.2",
  "rune",
  "rune-kit",
  "runola-cli",
@@ -3928,14 +3943,17 @@ name = "runola-core"
 version = "0.1.3"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "cpal",
  "dirs",
+ "dispatch2",
  "ed25519-dalek",
  "jiff",
  "keyring",
  "libc",
  "log",
  "memchr",
+ "objc2-core-audio",
  "ogg",
  "opusic-sys",
  "pipewire",
