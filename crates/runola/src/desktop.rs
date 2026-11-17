@@ -59,6 +59,18 @@ static HANDLE: OnceLock<AppHandle<App>> = OnceLock::new();
 /// Remembers the app, so commands from outside can reach it.
 pub fn install(handle: AppHandle<App>) {
     let _ = HANDLE.set(handle);
+    // Ready before launch ends, so a button pressed while Runola wasn't running still lands.
+    #[cfg(target_os = "macos")]
+    notifications::setup();
+}
+
+/// Takes back an offer to run `command` that no longer applies, such as Record once the call
+/// has ended. Only macOS keeps notifications around to take back.
+pub fn withdraw(command: Command) {
+    #[cfg(target_os = "macos")]
+    notifications::withdraw(command);
+    #[cfg(not(target_os = "macos"))]
+    let _ = command;
 }
 
 /// Carries a command out in the running app.
@@ -541,7 +553,9 @@ mod notifications {
                 _notification: &UNNotification,
                 done: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
             ) {
-                done.call((UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,));
+                done.call((UNNotificationPresentationOptions::Banner
+                    | UNNotificationPresentationOptions::List
+                    | UNNotificationPresentationOptions::Sound,));
             }
 
             #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
@@ -569,21 +583,43 @@ mod notifications {
     static BUTTONS: Mutex<Vec<(Command, String)>> = Mutex::new(Vec::new());
     static POSTED: AtomicU64 = AtomicU64::new(0);
 
+    /// The buttons there are, so their categories are registered before anything is posted:
+    /// one registered just before posting can arrive too late, and the button is missing.
+    const BUTTONS_AT_LAUNCH: [(Command, &str); 3] =
+        [(Command::Start, "Record"), (Command::Stop, "Stop"), (Command::Show, "Show")];
+
     fn center() -> Option<Retained<UNUserNotificationCenter>> {
         // Outside an app bundle (`cargo run`) the framework throws, so don't ask it.
         NSBundle::mainBundle().bundleIdentifier()?;
-        let center = UNUserNotificationCenter::currentNotificationCenter();
-        if center.delegate().is_none() {
-            let delegate: Retained<Delegate> = {
-                let this = Delegate::alloc().set_ivars(());
-                // SAFETY: NSObject's plain initializer.
-                unsafe { msg_send![super(this), init] }
-            };
-            center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-            // The center holds its delegate weakly, and this one is wanted for good.
-            std::mem::forget(delegate);
+        Some(UNUserNotificationCenter::currentNotificationCenter())
+    }
+
+    pub(super) fn setup() {
+        let Some(center) = center() else { return };
+        let delegate: Retained<Delegate> = {
+            let this = Delegate::alloc().set_ivars(());
+            // SAFETY: NSObject's plain initializer.
+            unsafe { msg_send![super(this), init] }
+        };
+        center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        // The center holds its delegate weakly, and this one is wanted for good.
+        std::mem::forget(delegate);
+        for (command, label) in BUTTONS_AT_LAUNCH {
+            register(&center, command, label);
         }
-        Some(center)
+    }
+
+    pub(super) fn withdraw(command: Command) {
+        if let Some(center) = center() {
+            let id = NSString::from_str(&offer_id(command));
+            center.removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&[id]));
+        }
+    }
+
+    /// Offers to start or stop are one of a kind: a newer one replaces the one before, and
+    /// one that no longer applies can be taken back.
+    fn offer_id(command: Command) -> String {
+        format!("offer-{}", command.name())
     }
 
     /// Makes sure macOS knows the button for `command`, which lives in a category of its name.
@@ -624,6 +660,7 @@ mod notifications {
         }
         let (summary, body) = (summary.to_string(), body.to_string());
         let category = action.map(|(_, command)| command.name());
+        let offer = action.map(|(_, command)| command).filter(|c| matches!(c, Command::Start | Command::Stop));
         let poster = center.clone();
         // Asking again once decided returns at once, without asking the person.
         let then = RcBlock::new(move |allowed: Bool, _error: *mut NSError| {
@@ -637,11 +674,10 @@ mod notifications {
             if let Some(category) = category {
                 content.setCategoryIdentifier(&NSString::from_str(category));
             }
-            // A newer offer of the same kind replaces the one before.
-            let id = category.map_or_else(
-                || format!("note-{}", POSTED.fetch_add(1, Ordering::Relaxed)),
-                |category| format!("offer-{category}"),
-            );
+            let id = match offer {
+                Some(command) => offer_id(command),
+                None => format!("note-{}", POSTED.fetch_add(1, Ordering::Relaxed)),
+            };
             let request =
                 UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&id), &content, None);
             poster.addNotificationRequest_withCompletionHandler(&request, None);

@@ -10,10 +10,11 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchRetained};
+use dispatch2::{DispatchQueue, DispatchRetained, DispatchTime};
 use objc2_core_audio::{
     AudioObjectAddPropertyListenerBlock, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
     AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock, AudioObjectRemovePropertyListenerBlock,
@@ -22,6 +23,9 @@ use objc2_core_audio::{
 };
 
 use super::{MicEvent, MicUser, OWN_APP_NAME};
+
+/// How soon to ask again when Core Audio doesn't answer.
+const RETRY: Duration = Duration::from_secs(1);
 
 const SYSTEM: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
 
@@ -35,6 +39,8 @@ struct Watching {
     heard: HashSet<AudioObjectID>,
     /// `None` once stopped.
     listener: Option<Listener>,
+    /// Core Audio failed to answer, and will be asked again shortly.
+    retrying: bool,
 }
 
 // SAFETY: a block's reference count is atomic, and this one only holds a weak reference to
@@ -49,15 +55,18 @@ pub(super) struct Handle {
 
 impl Handle {
     pub(super) fn stop(self) {
-        let mut watching = lock(&self.watching);
-        if let Some(listener) = watching.listener.take() {
+        // Out of the lock first: a change being handled may be waiting on it.
+        let (listener, heard) = {
+            let mut watching = lock(&self.watching);
+            (watching.listener.take(), std::mem::take(&mut watching.heard))
+        };
+        if let Some(listener) = listener {
             let listener = RcBlock::as_ptr(&listener);
             unlisten(SYSTEM, kAudioHardwarePropertyProcessObjectList, &self.queue, listener);
-            for &object in &watching.heard {
+            for object in heard {
                 unlisten(object, kAudioProcessPropertyIsRunningInput, &self.queue, listener);
             }
         }
-        drop(watching);
         // Let a change already on its way finish before going.
         self.queue.exec_sync(|| {});
     }
@@ -66,8 +75,13 @@ impl Handle {
 pub(super) fn watch(on_event: Box<dyn FnMut(MicEvent) + Send>) -> Result<Handle> {
     process_objects().context("listing the processes Core Audio knows")?;
     let queue = DispatchQueue::new("com.zain.runola.detect", None);
-    let watching =
-        Arc::new(Mutex::new(Watching { on_event, open: HashMap::new(), heard: HashSet::new(), listener: None }));
+    let watching = Arc::new(Mutex::new(Watching {
+        on_event,
+        open: HashMap::new(),
+        heard: HashSet::new(),
+        listener: None,
+        retrying: false,
+    }));
     let listener: Listener = {
         let (watching, queue) = (Arc::downgrade(&watching), queue.clone());
         RcBlock::new(move |_changed: u32, _addresses: NonNull<AudioObjectPropertyAddress>| {
@@ -90,13 +104,18 @@ fn lock(watching: &Mutex<Watching>) -> MutexGuard<'_, Watching> {
 }
 
 /// Reads who is recording, listens to any process not heard yet, and reports what changed.
-fn refresh(watching: &Mutex<Watching>, queue: &DispatchQueue) {
-    let mut watching = lock(watching);
+fn refresh(shared: &Arc<Mutex<Watching>>, queue: &DispatchRetained<DispatchQueue>) {
+    let mut watching = lock(shared);
     let Some(listener) = watching.listener.as_ref().map(RcBlock::as_ptr) else { return };
     let now = match process_objects() {
         Ok(objects) => {
-            // The objects of processes gone take their listeners with them.
-            watching.heard.retain(|object| objects.contains(object));
+            watching.heard.retain(|&object| {
+                let alive = objects.contains(&object);
+                if !alive {
+                    unlisten(object, kAudioProcessPropertyIsRunningInput, queue, listener);
+                }
+                alive
+            });
             for &object in &objects {
                 if !watching.heard.contains(&object)
                     && listen(object, kAudioProcessPropertyIsRunningInput, queue, listener).is_ok()
@@ -108,10 +127,19 @@ fn refresh(watching: &Mutex<Watching>, queue: &DispatchQueue) {
             recording_pids(&objects)
         }
         Err(e) => {
-            // Core Audio restarting, say. Counting nothing as recording lets a call that was
-            // open end, rather than keeping it open for good.
+            // Core Audio restarting, say. Nothing may tell us when it is back, so ask again
+            // in a moment rather than guess who is recording meanwhile.
             log::warn!("call detection: {e:#}");
-            Vec::new()
+            if !watching.retrying {
+                watching.retrying = true;
+                let (again, on) = (shared.clone(), queue.clone());
+                let when = DispatchTime::try_from(RETRY).unwrap_or(DispatchTime::NOW);
+                let _ = queue.after(when, move || {
+                    lock(&again).retrying = false;
+                    refresh(&again, &on);
+                });
+            }
+            return;
         }
     };
     let Watching { on_event, open, .. } = &mut *watching;

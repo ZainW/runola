@@ -175,6 +175,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         // The offer goes with the call, and the window shows it going.
+        desktop::withdraw(desktop::Command::Start);
         if s.offer.take().is_some() {
             tx.animated();
             changed = true;
