@@ -47,9 +47,16 @@ fn setup(s: &mut App, waker: Waker) {
             }
             s.engine = Some(engine);
             s.transcribes_here = Engine::transcribes_here();
-            // The first time, before anything else is asked of you: where meetings are transcribed.
+            // The first time, before anything else is asked of you: where meetings are kept and
+            // where they are transcribed.
             match runola_core::config::Config::load_file() {
-                Ok(config) if !config.onboarded => s.onboarding = Some(app::Onboarding::from(&config)),
+                Ok(config) if !config.onboarded => {
+                    let walk = app::Onboarding::from(&config);
+                    s.onboarding = Some(match &s.engine {
+                        Some(engine) => walk.kept_in(engine.library_root()),
+                        None => walk,
+                    });
+                }
                 _ => {}
             }
             #[cfg(target_os = "linux")]
@@ -414,6 +421,10 @@ fn scene_onboarding_soniox(s: &mut App) {
     s.onboarding.as_mut().expect("the scene opened the walkthrough").local = false;
 }
 
+fn scene_onboarding_folder(s: &mut App) {
+    onboarding(s, app::WalkStep::Folder);
+}
+
 fn scene_onboarding_ready(s: &mut App) {
     onboarding(s, app::WalkStep::Ready);
 }
@@ -508,6 +519,8 @@ fn scene_settings(s: &mut App) {
         local: false,
         local_model: runola_core::config::LocalModel::Parakeet,
         language: "en".into(),
+        library: "~/Documents/Runola".into(),
+        library_was: "~/Documents/Runola".into(),
         microphone: Some("airpods".into()),
         microphones: fixtures::microphones(),
         problem: None,
@@ -544,6 +557,7 @@ const SCENES: &[Scene] = &[
     ("settings-local", scene_settings_local),
     ("settings-cohere", scene_settings_cohere),
     ("onboarding", scene_onboarding),
+    ("onboarding-folder", scene_onboarding_folder),
     ("onboarding-where", scene_onboarding_where),
     ("onboarding-model", scene_onboarding_model),
     ("onboarding-cohere", scene_onboarding_cohere),

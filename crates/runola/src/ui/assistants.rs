@@ -574,6 +574,8 @@ mod tests {
             local: false,
             local_model: runola_core::config::LocalModel::Parakeet,
             language: "en".into(),
+            library: "~/Documents/Runola".into(),
+            library_was: "~/Documents/Runola".into(),
             microphone: None,
             microphones: vec![],
             problem: None,

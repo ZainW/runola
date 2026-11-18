@@ -387,6 +387,9 @@ pub struct SettingsDraft {
     /// The model that transcribes on this machine, and the language it is told if it must be.
     pub local_model: runola_core::config::LocalModel,
     pub language: String,
+    /// The folder meetings are kept in, and the one they were in when the sheet opened.
+    pub library: std::path::PathBuf,
+    pub library_was: std::path::PathBuf,
     /// The microphone to record from, by id. `None` is the system's default.
     pub microphone: Option<String>,
     /// The microphones connected when the sheet opened, as (id, name).
@@ -430,6 +433,8 @@ pub struct NotesDraft {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkStep {
     Welcome,
+    /// The folder meetings are kept in.
+    Folder,
     /// On this computer, or with Soniox.
     Where,
     /// The model and language, or the Soniox key.
@@ -438,7 +443,8 @@ pub enum WalkStep {
 }
 
 impl WalkStep {
-    pub const ALL: [WalkStep; 4] = [WalkStep::Welcome, WalkStep::Where, WalkStep::Details, WalkStep::Ready];
+    pub const ALL: [WalkStep; 5] =
+        [WalkStep::Welcome, WalkStep::Folder, WalkStep::Where, WalkStep::Details, WalkStep::Ready];
 
     pub fn index(self) -> usize {
         WalkStep::ALL.iter().position(|s| *s == self).unwrap_or(0)
@@ -448,6 +454,12 @@ impl WalkStep {
 /// The first-run walkthrough, as chosen so far. Nothing is saved until it finishes.
 pub struct Onboarding {
     pub step: WalkStep,
+    /// The folder meetings are kept in, and the one they were in when the walkthrough opened:
+    /// the settings only name a folder once you choose a different one.
+    pub library: std::path::PathBuf,
+    pub library_was: std::path::PathBuf,
+    /// The default folder, offered back once you choose another.
+    pub default_library: Option<std::path::PathBuf>,
     /// Transcribe on this computer rather than with Soniox.
     pub local: bool,
     pub model: runola_core::config::LocalModel,
@@ -461,6 +473,9 @@ impl Onboarding {
     pub fn from(config: &runola_core::config::Config) -> Self {
         Onboarding {
             step: WalkStep::Welcome,
+            library: library_or_default(config),
+            library_was: library_or_default(config),
+            default_library: runola_core::config::default_library_dir().ok(),
             local: config.stt.engine == runola_core::config::SttEngine::Local,
             model: config.stt.local.model,
             language: config.stt.local.language.clone(),
@@ -468,6 +483,18 @@ impl Onboarding {
             problem: None,
         }
     }
+
+    /// The walkthrough as opened with meetings in `dir`.
+    pub fn kept_in(mut self, dir: &std::path::Path) -> Self {
+        (self.library, self.library_was) = (dir.to_path_buf(), dir.to_path_buf());
+        self
+    }
+}
+
+/// The folder the settings name for meetings, or the default. Without a home folder there is
+/// no engine either, so the made-up one is only ever shown, never used.
+pub fn library_or_default(config: &runola_core::config::Config) -> std::path::PathBuf {
+    config.library_dir().unwrap_or_else(|_| std::path::PathBuf::from("~/Documents/Runola"))
 }
 
 pub struct App {
@@ -730,6 +757,30 @@ impl App {
 
     pub fn is_recording(&self, id: &str) -> bool {
         self.live.as_ref().is_some_and(|l| l.id == id)
+    }
+
+    /// Keeps meetings in `dir` from now on and lists the ones there. Nothing changes if Runola
+    /// can't use it, and the reason is given.
+    pub fn move_library(&mut self, dir: &std::path::Path) -> Result<(), String> {
+        let Some(engine) = &mut self.engine else { return Ok(()) };
+        if engine.library_root() == dir {
+            return Ok(());
+        }
+        if self.live.is_some() {
+            return Err("Stop recording first, then choose where meetings are kept.".into());
+        }
+        self.commit_title();
+        self.finish_editing_notes();
+        if self.editing.is_some() {
+            return Err("Your note edits couldn’t be saved, so the folder stays as it is for now.".into());
+        }
+        let Some(engine) = &mut self.engine else { return Ok(()) };
+        let meetings = engine.move_library(dir).map_err(|e| format!("Couldn’t keep meetings there: {e:#}"))?;
+        self.close_player();
+        self.selected = None;
+        self.meetings = meetings;
+        self.filtered_for = None;
+        Ok(())
     }
 
     pub fn say(&mut self, message: impl Into<String>) {

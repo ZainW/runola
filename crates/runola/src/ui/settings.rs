@@ -1,5 +1,6 @@
 //! The settings sheet: the services Runola talks to, and what each one is sent.
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
@@ -55,7 +56,21 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
     } else {
         "You are recorded from this microphone. Everyone else is recorded from what the computer plays, whichever output that is."
     };
-    let recording = section(p, "Recording", system_audio, vec![picker]);
+    let folder = labelled(
+        p,
+        "Meetings are kept in",
+        folder_picker(p, "library", &draft.library, |s, tx| choose_library(s, tx, draft_folder)),
+        Some(if draft.library == draft.library_was {
+            ("Each meeting is a folder of plain files in here.".into(), p.tertiary)
+        } else {
+            (
+                "Meetings already recorded stay in the old folder. Move their folders here to keep them in the list."
+                    .into(),
+                p.amber,
+            )
+        }),
+    );
+    let recording = section(p, "Recording", system_audio, vec![labelled(p, "Microphone", picker, None), folder]);
 
     let engine = |key: &str, title: &str, local: bool| {
         ChromeButton::new(key, title).style(Chrome::Text).on(draft.local == local).build(p).on_press(
@@ -495,6 +510,76 @@ pub(crate) fn picker(
     r.child(icon(&I::CHEVRON_UP_DOWN, 11.0).color(p.tertiary)).on_press_tx(press)
 }
 
+/// The folder meetings are kept in, as a button that opens the system's folder picker.
+pub(crate) fn folder_picker(p: &Pal, key: &str, dir: &Path, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    let shown = tilde(dir);
+    row()
+        .key(key.to_string())
+        .role("button")
+        .label(format!("Meetings are kept in {shown}. Choose another folder"))
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(7.0)
+        .fill(p.paper)
+        .border(1.0, p.line)
+        .hover(p.hover)
+        .press(p.hover)
+        .child(icon(&I::FOLDER, 13.0).color(p.secondary))
+        .child(text(shown).font(mono(12.0, 400.0)).color(p.text).single_line().truncate().grow(1.0).shrink().min_w(0.0))
+        .child(text("Change…").font(ui(12.0, MEDIUM)).color(p.secondary).single_line())
+        .on_press_tx(press)
+}
+
+/// Where a draft keeps its chosen folder, and where it says why one can't be chosen.
+pub(crate) type FolderSlot = for<'a> fn(&'a mut App) -> Option<(&'a mut PathBuf, &'a mut Option<String>)>;
+
+/// Asks for a folder to keep meetings in, starting beside the current one, and puts the
+/// answer in `slot`. A folder already holding other things gets a `Runola` folder of its own
+/// inside, so meetings never mix with your files; the path shown says so.
+pub(crate) fn choose_library(s: &mut App, tx: &mut Tx, slot: FolderSlot) {
+    let Some((current, _)) = slot(s) else { return };
+    let start = current.parent().filter(|dir| dir.is_dir()).map(Path::to_path_buf).or_else(dirs_home);
+    let options = rune::FileDialogOptions {
+        title: "Choose where to keep meetings".into(),
+        directory: start,
+        ..Default::default()
+    };
+    tx.open_folder(options, move |s: &mut App, picked, _| {
+        let Some((dir, problem)) = slot(s) else { return };
+        match picked {
+            Ok(Some(picked)) => {
+                *dir = library_in(&picked);
+                *problem = None;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                *problem = Some(
+                    "This system has no folder picker. Set `library` in ~/.config/runola/config.toml instead.".into(),
+                )
+            }
+        }
+    });
+}
+
+/// The folder to keep meetings in when `picked` is chosen: `picked` itself if it is empty, is
+/// called Runola, or already holds meetings; else a `Runola` folder inside it.
+pub(crate) fn library_in(picked: &Path) -> PathBuf {
+    let empty = std::fs::read_dir(picked).map_or(true, |mut entries| entries.next().is_none());
+    let named = picked.file_name().is_some_and(|name| name.eq_ignore_ascii_case("runola"));
+    if empty || named || runola_core::store::Library::holds_meetings(picked) {
+        picked.to_path_buf()
+    } else {
+        picked.join("Runola")
+    }
+}
+
+fn draft_folder(s: &mut App) -> Option<(&mut PathBuf, &mut Option<String>)> {
+    s.settings.as_mut().map(|d| (&mut d.library, &mut d.problem))
+}
+
 /// Offers the models that transcribe on this computer.
 fn pick_local_model(s: &mut App, tx: &mut Tx) {
     let Some(draft) = &s.settings else { return };
@@ -682,18 +767,44 @@ fn notes_page(p: &Pal, k: &Kit, draft: &SettingsDraft, from_env: Option<&'static
     section(p, "Notes", &about, fields)
 }
 
-fn tilde(path: &std::path::Path) -> String {
+pub(crate) fn tilde(path: &Path) -> String {
     match dirs_home().and_then(|home| path.strip_prefix(home).ok().map(|rest| rest.to_path_buf())) {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }
 }
 
-fn dirs_home() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(std::path::PathBuf::from)
+fn dirs_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
 }
 
 fn capitalised(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::library_in;
+
+    #[test]
+    fn a_folder_of_other_things_gets_a_runola_folder_inside() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(library_in(tmp.path()), tmp.path(), "an empty folder is used as it is");
+        std::fs::write(tmp.path().join("taxes.pdf"), "").unwrap();
+        assert_eq!(library_in(tmp.path()), tmp.path().join("Runola"));
+        let named = tmp.path().join("runola");
+        std::fs::create_dir(&named).unwrap();
+        std::fs::write(named.join("x"), "").unwrap();
+        assert_eq!(library_in(&named), named, "a folder called Runola is meant for it");
+    }
+
+    #[test]
+    fn a_folder_that_already_holds_meetings_is_used_as_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        library.create("Standup", "2026-11-10T14:00:00[UTC]".parse().unwrap()).unwrap();
+        std::fs::write(tmp.path().join("notes.txt"), "").unwrap();
+        assert_eq!(library_in(tmp.path()), tmp.path());
+    }
 }

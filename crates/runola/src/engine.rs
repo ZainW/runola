@@ -2,6 +2,7 @@
 //! the background, and noticing when a call starts. Everything here goes through `runola-core`.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -114,6 +115,33 @@ impl Engine {
             _watcher: None,
             detector: MeetingDetector::default(),
         }
+    }
+
+    /// The folder meetings are kept in.
+    pub fn library_root(&self) -> &Path {
+        self.library.root()
+    }
+
+    /// Keeps meetings in `dir` from now on, and gives the meetings already there. Refused while
+    /// recording or writing up, since that meeting's folder is in the old one. The old folder
+    /// goes only if it is the default one Runola made on first launch and is still empty.
+    pub fn move_library(&mut self, dir: &Path) -> Result<Vec<Meeting>> {
+        if self.capture.is_some() {
+            anyhow::bail!("stop recording first, then choose where meetings are kept");
+        }
+        if !self.working.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            anyhow::bail!("wait until the meetings being written up are done, then choose again");
+        }
+        let library = Library::open(dir)?;
+        writable(dir)?;
+        let old = std::mem::replace(&mut self.library, library);
+        if old.root() != self.library.root()
+            && runola_core::config::default_library_dir().is_ok_and(|default| default == old.root())
+        {
+            // Fails, harmlessly, unless the folder is empty.
+            let _ = std::fs::remove_dir(old.root());
+        }
+        self.meetings()
     }
 
     /// Every meeting, newest first, without its notes or transcript.
@@ -599,6 +627,18 @@ fn place_voices(m: &mut Meeting, on_disk: &store::Meeting, transcript: &Transcri
     m.said = transcript.segments.clone();
     // Who the voices might be is worked out when the meeting is opened (`App::select`), not
     // here: searching loads every meeting, and guessing is the costly part of loading one.
+}
+
+/// Whether a file can be made in `dir`, checked with one that is new and gone again at once.
+fn writable(dir: &Path) -> Result<()> {
+    let probe = dir.join(format!(".runola-{}-{}", std::process::id(), Zoned::now().timestamp().as_nanosecond()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .with_context(|| format!("{} can't be written to", dir.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
 }
 
 #[cfg(test)]

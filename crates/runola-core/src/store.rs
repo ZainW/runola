@@ -155,6 +155,12 @@ impl Library {
         Ok(meeting)
     }
 
+    /// Whether `dir` already holds a meeting, judged from its first few hundred entries
+    /// without reading any of them, so even a home folder answers at once.
+    pub fn holds_meetings(dir: &Path) -> bool {
+        fs::read_dir(dir).is_ok_and(|entries| entries.take(500).flatten().any(|e| e.path().join(META).is_file()))
+    }
+
     /// Every meeting, newest first. Folders that aren't meetings are skipped, and so is a
     /// meeting whose `meeting.json` can't be read: one damaged folder must not hide the rest.
     /// A link in the library to a folder elsewhere counts: someone put it there on purpose.
