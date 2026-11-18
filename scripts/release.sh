@@ -6,7 +6,9 @@
 #
 # The workflow builds macOS and Linux from origin/master, then (only if every build passed)
 # bumps the version, tags, and publishes the GitHub release. Then it copies the release to the
-# website (scripts/mirror-release.sh), which is where scripts/get.sh installs from.
+# website (scripts/mirror-release.sh), which is where scripts/get.sh installs from, deploys the
+# site from the new tag, and has Claude Code check the site's copy against what changed, opening
+# a pull request if it's out of date (scripts/site-release.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -35,3 +37,6 @@ gh run watch -R "$REPO" "$RUN" --exit-status
 
 # The repository is private, so the website serves its own copy of the release.
 scripts/mirror-release.sh
+
+# Deploy the site as the tag has it, then check its copy against the release.
+scripts/site-release.sh
