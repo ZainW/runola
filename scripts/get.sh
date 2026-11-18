@@ -3,7 +3,7 @@
 # script a website points at:
 #   curl -fsSL https://runola.wania.app/install.sh | bash
 #
-# macOS (Apple silicon, 14.6 or later): Runola.app into ~/Applications (DEST=… to change).
+# macOS (Apple silicon, 27 or later): Runola.app into ~/Applications (DEST=… to change).
 # Linux (x86_64): the app, runola-cli, a desktop entry and an icon into ~/.local (PREFIX=… to
 # change).
 # Checks the download against the SHA-256 in the release's manifest. Nothing is built here: to
@@ -23,6 +23,14 @@ main() {
         Linux-aarch64 | Linux-arm64) key="linux-aarch64" ;;
         *) echo "No Runola build for $(uname -s) $(uname -m). Build it from source: https://github.com/$REPO" >&2; exit 1 ;;
     esac
+    if [[ "$key" == macos-* ]]; then
+        local os
+        os="$(sw_vers -productVersion)"
+        if [[ "$(printf '%s\n' 27 "$os" | sort -V | head -1)" != "27" ]]; then
+            echo "This Mac runs macOS $os, and Runola needs macOS 27 or later." >&2
+            exit 1
+        fi
+    fi
 
     local work
     work="$(mktemp -d)"
@@ -71,12 +79,6 @@ main() {
         rm -rf "$dest/Runola.app"
         ditto "$work/Runola.app" "$dest/Runola.app"
         echo "Installed $dest/Runola.app"
-        # Recording what the computer plays needs the system audio tap that came with 14.6.
-        local os
-        os="$(sw_vers -productVersion)"
-        if [[ "$(printf '%s\n' 14.6 "$os" | sort -V | head -1)" != "14.6" ]]; then
-            echo "This Mac runs macOS $os: Runola needs 14.6 or later to record the other side of a call."
-        fi
         open "$dest/Runola.app"
     else
         local prefix="${PREFIX:-$HOME/.local}"

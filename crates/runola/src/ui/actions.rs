@@ -442,6 +442,32 @@ fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
 }
 
 /// Saves the settings and closes the sheet. If saving fails the sheet stays, saying why.
+/// Looks for a new version now.
+pub fn check_for_updates(s: &mut App, _: &mut Tx) {
+    if let Some(line) = s.updater.check_now() {
+        s.say(line);
+    }
+}
+
+/// Puts a downloaded version in place, then starts it as this one quits. Not mid-recording: the
+/// meeting would be cut off.
+pub fn restart_to_update(s: &mut App, tx: &mut Tx) {
+    let Some(staged) = s.updater.ready().cloned() else { return };
+    if s.live.is_some() {
+        return s.say("Stop recording first, then restart to update.");
+    }
+    if s.engine.is_none() {
+        return s.say("This is a preview: nothing is updated.");
+    }
+    if let Err(e) = runola_core::update::install(&staged) {
+        return s.say(format!("{e:#}"));
+    }
+    match runola_core::update::start_installed(&crate::restart_args()) {
+        Ok(()) => tx.quit(),
+        Err(e) => s.say(format!("Runola {} is in place, but {e:#}. Quit and open it again.", staged.version)),
+    }
+}
+
 pub fn close_settings(s: &mut App, _: &mut Tx) {
     let Some(draft) = &mut s.settings else { return };
     if s.engine.is_some() {

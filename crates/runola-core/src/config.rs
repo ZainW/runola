@@ -22,6 +22,21 @@ pub struct Config {
     pub assistants: crate::assistants::AssistantsConfig,
     /// The first-run walkthrough was finished or skipped, so the window doesn't open it again.
     pub onboarded: bool,
+    pub updates: Updates,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Updates {
+    /// Look for a new version every few hours and download it, to be put in place on a
+    /// restart. Only release builds update.
+    pub automatic: bool,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Updates { automatic: true }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1044,5 +1059,20 @@ mod tests {
             .filter(|n| n.ends_with(crate::fsx::TEMP_SUFFIX))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_saved_config_reads_back() {
+        let mut config = Config::default();
+        config.onboarded = true;
+        config.updates.automatic = false;
+        config.stt.local.model = LocalModel::Cohere;
+        config.stt.local.language = "ja".into();
+        let text = toml::to_string_pretty(&config).expect("writes");
+        let back: Config = toml::from_str(&text).expect("reads");
+        assert!(back.onboarded);
+        assert!(!back.updates.automatic);
+        assert_eq!(back.stt.local.model, LocalModel::Cohere);
+        assert_eq!(back.stt.local.language, "ja");
     }
 }

@@ -59,6 +59,18 @@ static HANDLE: OnceLock<AppHandle<App>> = OnceLock::new();
 /// Remembers the app, so commands from outside can reach it.
 pub fn install(handle: AppHandle<App>) {
     let _ = HANDLE.set(handle);
+    // Ready before launch ends, so a button pressed while Runola wasn't running still lands.
+    #[cfg(target_os = "macos")]
+    notifications::setup();
+}
+
+/// Takes back an offer to run `command` that no longer applies, such as Record once the call
+/// has ended. Only macOS keeps notifications around to take back.
+pub fn withdraw(command: Command) {
+    #[cfg(target_os = "macos")]
+    notifications::withdraw(command);
+    #[cfg(not(target_os = "macos"))]
+    let _ = command;
 }
 
 /// Carries a command out in the running app.
@@ -155,24 +167,17 @@ pub fn window_showing() -> bool {
     HANDLE.get().is_some_and(|handle| handle.is_visible())
 }
 
-/// Posts a desktop notification, with one button if `action` is given. Pressing the button (or
-/// the notification itself) runs the command. Does nothing where `notify-send` is missing.
+/// Posts a desktop notification, with one button if `action` is given. Pressing the button runs
+/// the command; on Linux so does pressing the notification, and on macOS that opens Runola.
+/// Does nothing where `notify-send` is missing, or macOS isn't allowed to show them.
 pub fn notify(summary: &str, body: &str, action: Option<(&str, Command)>) {
     // Only a running app posts notifications; tests and headless renders have no handle.
     if HANDLE.get().is_none() {
         return;
     }
     if cfg!(target_os = "macos") {
-        // No button here: the words reach AppleScript as arguments, never as script text.
-        let script = [
-            "-e",
-            "on run argv",
-            "-e",
-            "display notification (item 2 of argv) with title (item 1 of argv)",
-            "-e",
-            "end run",
-        ];
-        let _ = std::process::Command::new("osascript").args(script).arg(summary).arg(body).spawn();
+        #[cfg(target_os = "macos")]
+        notifications::post(summary, body, action);
         return;
     }
     if !cfg!(target_os = "linux") {
@@ -207,6 +212,8 @@ pub struct TrayState {
     pub offer: Option<String>,
     /// The latest few meetings, by folder and title.
     pub recent: Vec<(String, String)>,
+    /// A new version downloaded and waiting for a restart.
+    pub update: Option<String>,
 }
 
 /// How many recent meetings the menu lists.
@@ -227,6 +234,7 @@ impl TrayState {
                 .take(RECENT)
                 .map(|m| (m.id.clone(), m.title.clone()))
                 .collect(),
+            update: s.updater.ready().map(|staged| staged.version.clone()),
         }
     }
 
@@ -259,6 +267,9 @@ impl TrayState {
             items.extend(self.recent.iter().map(|(id, title)| Action(short(title), TrayAction::Open(id.clone()))));
         }
         items.push(Separator);
+        if let Some(version) = &self.update {
+            items.push(Action(format!("Restart to Update to {version}"), TrayAction::Update));
+        }
         items.push(Action("Settings…".into(), TrayAction::Settings));
         items.push(Action("Quit Runola".into(), TrayAction::Quit));
         items
@@ -296,6 +307,8 @@ pub enum TrayAction {
     /// Show this meeting.
     Open(String),
     Settings,
+    /// Put the downloaded version in place and restart.
+    Update,
     Quit,
 }
 
@@ -323,6 +336,7 @@ pub fn perform(action: TrayAction) {
             });
             handle.open();
         }
+        TrayAction::Update => handle.update(crate::ui::actions::restart_to_update),
         TrayAction::Quit => run(Command::Quit),
     }
 }
@@ -498,6 +512,180 @@ mod tray {
             assert_eq!(icon.data[middle..middle + 4], [255, 0xB9, 0x5A, 0x33], "the middle is solid clay");
             assert_eq!(super::disc(22, true).data[middle + 1], 0xD2, "and red while recording");
         }
+    }
+}
+
+/// Notifications on macOS, through the User Notifications framework, so they come from Runola
+/// and can carry a button. macOS asks once whether Runola may show them, the first time one is
+/// posted.
+#[cfg(target_os = "macos")]
+mod notifications {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use block2::{DynBlock, RcBlock};
+    use objc2::rc::Retained;
+    use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{AnyThread, define_class, msg_send};
+    use objc2_foundation::{NSArray, NSBundle, NSError, NSSet, NSString};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
+        UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
+        UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions, UNNotificationRequest,
+        UNNotificationResponse, UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    };
+
+    use super::{Command, run};
+
+    define_class!(
+        /// Hears which notification was pressed, and lets them show while Runola is in front.
+        #[unsafe(super(NSObject))]
+        #[name = "RunolaNotificationDelegate"]
+        struct Delegate;
+
+        unsafe impl NSObjectProtocol for Delegate {}
+
+        unsafe impl UNUserNotificationCenterDelegate for Delegate {
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn will_present(
+                &self,
+                _center: &UNUserNotificationCenter,
+                _notification: &UNNotification,
+                done: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+            ) {
+                done.call((UNNotificationPresentationOptions::Banner
+                    | UNNotificationPresentationOptions::List
+                    | UNNotificationPresentationOptions::Sound,));
+            }
+
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn did_receive(
+                &self,
+                _center: &UNUserNotificationCenter,
+                response: &UNNotificationResponse,
+                done: &DynBlock<dyn Fn()>,
+            ) {
+                // A button's identifier is its command's name; anything else is the notification
+                // itself being pressed, which opens Runola. Dismissing it is told too, and ignored.
+                let pressed = response.actionIdentifier().to_string();
+                if let Some(command) = Command::parse(&pressed) {
+                    run(command);
+                // SAFETY: a constant the framework defines.
+                } else if pressed == unsafe { UNNotificationDefaultActionIdentifier }.to_string() {
+                    run(Command::Show);
+                }
+                done.call(());
+            }
+        }
+    );
+
+    /// The buttons registered so far, by the command each runs.
+    static BUTTONS: Mutex<Vec<(Command, String)>> = Mutex::new(Vec::new());
+    static POSTED: AtomicU64 = AtomicU64::new(0);
+
+    /// The buttons there are, so their categories are registered before anything is posted:
+    /// one registered just before posting can arrive too late, and the button is missing.
+    const BUTTONS_AT_LAUNCH: [(Command, &str); 3] =
+        [(Command::Start, "Record"), (Command::Stop, "Stop"), (Command::Show, "Show")];
+
+    fn center() -> Option<Retained<UNUserNotificationCenter>> {
+        // Outside an app bundle (`cargo run`) the framework throws, so don't ask it.
+        NSBundle::mainBundle().bundleIdentifier()?;
+        Some(UNUserNotificationCenter::currentNotificationCenter())
+    }
+
+    pub(super) fn setup() {
+        let Some(center) = center() else { return };
+        let delegate: Retained<Delegate> = {
+            let this = Delegate::alloc().set_ivars(());
+            // SAFETY: NSObject's plain initializer.
+            unsafe { msg_send![super(this), init] }
+        };
+        center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        // The center holds its delegate weakly, and this one is wanted for good.
+        std::mem::forget(delegate);
+        for (command, label) in BUTTONS_AT_LAUNCH {
+            register(&center, command, label);
+        }
+    }
+
+    pub(super) fn withdraw(command: Command) {
+        if let Some(center) = center() {
+            let id = NSString::from_str(&offer_id(command));
+            center.removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&[id]));
+        }
+    }
+
+    /// Offers to start or stop are one of a kind: a newer one replaces the one before, and
+    /// one that no longer applies can be taken back.
+    fn offer_id(command: Command) -> String {
+        format!("offer-{}", command.name())
+    }
+
+    /// Makes sure macOS knows the button for `command`, which lives in a category of its name.
+    fn register(center: &UNUserNotificationCenter, command: Command, label: &str) {
+        let mut buttons = BUTTONS.lock().unwrap_or_else(|e| e.into_inner());
+        if buttons.iter().any(|(known, shown)| *known == command && shown == label) {
+            return;
+        }
+        buttons.retain(|(known, _)| *known != command);
+        buttons.push((command, label.to_string()));
+        let categories: Vec<_> = buttons
+            .iter()
+            .map(|(command, label)| {
+                let name = NSString::from_str(command.name());
+                let button = UNNotificationAction::actionWithIdentifier_title_options(
+                    &name,
+                    &NSString::from_str(label),
+                    UNNotificationActionOptions::empty(),
+                );
+                UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+                    &name,
+                    &NSArray::from_retained_slice(&[button]),
+                    &NSArray::new(),
+                    UNNotificationCategoryOptions::empty(),
+                )
+            })
+            .collect();
+        center.setNotificationCategories(&NSSet::from_retained_slice(&categories));
+    }
+
+    pub(super) fn post(summary: &str, body: &str, action: Option<(&str, Command)>) {
+        let Some(center) = center() else {
+            log::info!("not in an app bundle, so no notification: {summary}");
+            return;
+        };
+        if let Some((label, command)) = action {
+            register(&center, command, label);
+        }
+        let (summary, body) = (summary.to_string(), body.to_string());
+        let category = action.map(|(_, command)| command.name());
+        let offer = action.map(|(_, command)| command).filter(|c| matches!(c, Command::Start | Command::Stop));
+        let poster = center.clone();
+        // Asking again once decided returns at once, without asking the person.
+        let then = RcBlock::new(move |allowed: Bool, _error: *mut NSError| {
+            if !allowed.as_bool() {
+                return;
+            }
+            let content = UNMutableNotificationContent::new();
+            content.setTitle(&NSString::from_str(&summary));
+            content.setBody(&NSString::from_str(&body));
+            content.setSound(Some(&UNNotificationSound::defaultSound()));
+            if let Some(category) = category {
+                content.setCategoryIdentifier(&NSString::from_str(category));
+            }
+            let id = match offer {
+                Some(command) => offer_id(command),
+                None => format!("note-{}", POSTED.fetch_add(1, Ordering::Relaxed)),
+            };
+            let request =
+                UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&id), &content, None);
+            poster.addNotificationRequest_withCompletionHandler(&request, None);
+        });
+        center.requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+            &then,
+        );
     }
 }
 

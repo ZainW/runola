@@ -13,6 +13,7 @@ mod engine;
 mod fixtures;
 mod service;
 mod ui;
+mod updates;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -33,6 +34,8 @@ fn setup(s: &mut App, waker: Waker) {
     if HEADLESS.load(Ordering::Relaxed) {
         return;
     }
+    let automatic = runola_core::config::Config::load_file().map_or(true, |config| config.updates.automatic);
+    s.updater.start(waker.clone(), automatic);
     match Engine::open(waker).and_then(|engine| Ok((engine.meetings()?, engine))) {
         Ok((meetings, engine)) => {
             s.meetings = meetings;
@@ -81,6 +84,14 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         Err(at) => tx.wake_at(at),
     }
     changed |= ui::settings::poll(s, tx);
+    let (updated, say, check_at) = s.updater.poll(clock);
+    changed |= updated;
+    if let Some(line) = say {
+        s.say(line);
+    }
+    if let Some(at) = check_at {
+        tx.wake_at(at);
+    }
     // The tray (Linux) or the menu bar item (macOS) shows what Runola is doing.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if s.engine.is_some() {
@@ -169,6 +180,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         // The offer goes with the call, and the window shows it going.
+        desktop::withdraw(desktop::Command::Start);
         if s.offer.take().is_some() {
             tx.animated();
             changed = true;
@@ -460,6 +472,17 @@ fn scene_settings_notes_custom(s: &mut App) {
     draft.notes.no_keyring = true;
 }
 
+fn scene_settings_updates(s: &mut App) {
+    scene_settings(s);
+    s.settings.as_mut().expect("the scene opened settings").page = app::Page::Updates;
+}
+
+/// A new version downloaded, waiting for a restart.
+fn scene_update_ready(s: &mut App) {
+    scene_after(s);
+    s.updater.made_up("0.2.0");
+}
+
 fn scene_offer(s: &mut App) {
     scene_after(s);
     s.offer = Some("Firefox".into());
@@ -531,6 +554,8 @@ const SCENES: &[Scene] = &[
     ("settings-notes-missing", scene_settings_notes_missing),
     ("settings-notes-custom", scene_settings_notes_custom),
     ("downloading", scene_downloading),
+    ("settings-updates", scene_settings_updates),
+    ("update-ready", scene_update_ready),
 ];
 
 /// Warnings, and what playback says it did, to the terminal and to `runola.log` in the state
@@ -576,7 +601,15 @@ impl log::Log for StderrLog {
     fn flush(&self) {}
 }
 
+/// What a restart after an update starts with: the service stays the service, and nothing a
+/// hotkey asked for (`--toggle`) is done again.
+pub fn restart_args() -> Vec<std::ffi::OsString> {
+    if SERVICE.load(Ordering::Relaxed) { vec!["service".into()] } else { Vec::new() }
+}
+
 fn main() -> std::process::ExitCode {
+    // Before an update can replace it.
+    runola_core::update::remember_exe();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let first = args.first().and_then(|a| a.to_str()).unwrap_or_default().to_string();
     // `runola list`, `runola mcp` and the rest are the command line, which needs no window.
@@ -600,6 +633,8 @@ fn main() -> std::process::ExitCode {
     // compositor hotkey runs. `runola service` with one running has nothing to do.
     let command = args.iter().find_map(|a| desktop::Command::from_flag(a));
     if !headless {
+        // Restarted after an update, the old Runola may still be answering for a moment.
+        runola_core::update::wait_for_previous();
         let request = match (service, command) {
             (true, _) => runola_core::control::Request::Ping,
             (false, command) => command.unwrap_or(desktop::Command::Show).request(),

@@ -313,10 +313,12 @@ pub enum Page {
     Notes,
     Assistants,
     CommandLine,
+    Updates,
 }
 
 impl Page {
-    pub const ALL: [Page; 5] = [Page::Recording, Page::Transcription, Page::Notes, Page::Assistants, Page::CommandLine];
+    pub const ALL: [Page; 6] =
+        [Page::Recording, Page::Transcription, Page::Notes, Page::Assistants, Page::CommandLine, Page::Updates];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -325,6 +327,7 @@ impl Page {
             Page::Notes => "Notes",
             Page::Assistants => "Assistants",
             Page::CommandLine => "Command line",
+            Page::Updates => "Updates",
         }
     }
 }
@@ -519,6 +522,8 @@ pub struct App {
     pub now: f64,
     /// Without an engine: the frame clock when pretend playback last moved.
     pub played_at: f64,
+    /// Looking for, downloading and holding a new version.
+    pub updater: crate::updates::Updater,
     /// The tray icon, where the desktop has a tray. It remembers what it last showed.
     #[cfg(target_os = "linux")]
     pub tray: Option<crate::desktop::Tray>,
@@ -561,6 +566,7 @@ impl Default for App {
             dark: None,
             now: 0.0,
             played_at: 0.0,
+            updater: Default::default(),
             #[cfg(target_os = "linux")]
             tray: None,
         }
@@ -784,6 +790,7 @@ impl App {
         }
         self.close_player();
         let source = self.offer.take();
+        crate::desktop::withdraw(crate::desktop::Command::Start);
         let meeting = match &mut self.engine {
             Some(engine) => match engine.start() {
                 Ok(meeting) => meeting,
@@ -813,6 +820,7 @@ impl App {
     /// Stops recording and begins writing up.
     pub fn stop(&mut self) {
         let Some(live) = self.live.take() else { return };
+        crate::desktop::withdraw(crate::desktop::Command::Stop);
         let seconds = (live.base + (self.now - live.since).max(0.0)) as u32;
         let notes = self.pad.text.clone();
         let outcome = self.engine.as_mut().map(|engine| engine.stop(&live.id, &notes));

@@ -211,6 +211,12 @@ enum Command {
         #[arg(value_enum)]
         state: Option<setup::OnOff>,
     },
+    /// Update Runola to the latest release.
+    Update {
+        /// Only say whether there is a newer version.
+        #[arg(long)]
+        check: bool,
+    },
     /// Print shell completions: `runola completions zsh > ~/.zfunc/_runola`.
     Completions { shell: clap_complete::Shell },
 
@@ -294,7 +300,35 @@ fn dispatch(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Mcp { access } => mcp::serve(access),
+        Command::Update { check } => update(check),
     }
+}
+
+fn update(check_only: bool) -> Result<()> {
+    use runola_core::update;
+    if !update::ENABLED {
+        return Err(Coded::new(
+            exit::FAILED,
+            "this Runola was built from source, so it updates from git: pull, then run scripts/install.sh",
+        )
+        .into());
+    }
+    let Some(release) = update::check()? else {
+        println!("Runola {} is the latest version.", update::VERSION);
+        return Ok(());
+    };
+    if check_only {
+        println!("Runola {} is out; this is {}. `runola update` installs it.", release.version, update::VERSION);
+        return Ok(());
+    }
+    eprintln!("Downloading Runola {}…", release.version);
+    let staged = update::download(&release)?;
+    update::install(&staged)?;
+    println!("Updated to Runola {}.", staged.version);
+    if runola_core::control::call(&runola_core::control::Request::Ping).is_ok() {
+        println!("Runola is running: quit it and open it again to use the new version.");
+    }
+    Ok(())
 }
 
 struct StderrLog;

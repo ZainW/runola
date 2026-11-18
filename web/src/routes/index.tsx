@@ -207,7 +207,7 @@ function Home() {
       </Chapter>
 
       <Chapter id="get" title="Runs on Linux and macOS" layout="text">
-        <p>Runola needs an Apple silicon Mac on macOS 14.6 or later, or x86_64 Linux with PipeWire.</p>
+        <p>Runola needs an Apple silicon Mac on macOS 27 or later, or x86_64 Linux with PipeWire.</p>
         <div {...stylex.props(styles.closingActions)}>
           <ButtonLink to="/download">Download</ButtonLink>
           <span {...stylex.props(styles.closingState)}>{releaseState(release)}</span>
