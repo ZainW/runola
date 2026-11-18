@@ -1,5 +1,5 @@
-//! Transcription on this machine, through transcribe.cpp: Parakeet for the words, Sortformer
-//! for who said them. Nothing leaves the computer; the cost is a model download the first
+//! Transcription on this machine, through transcribe.cpp: Parakeet or Cohere Transcribe for
+//! the words, Sortformer for who said them. Nothing leaves the computer; the cost is a model download the first
 //! time and minutes of processor time per meeting.
 
 pub mod models;
@@ -18,10 +18,19 @@ use crate::audio::{SAMPLE_RATE, SPEECH_RATE, TrackReader, to_speech_rate};
 const FRAME: usize = SPEECH_RATE as usize * 30 / 1000;
 /// The longest stretch handed to the recogniser at once.
 const MAX_CHUNK: usize = SPEECH_RATE as usize * 45;
+/// The same for a model without word timings: each piece's text is placed at the piece's
+/// start, so shorter pieces keep the transcript's times closer to what was said.
+const MAX_UNTIMED_CHUNK: usize = SPEECH_RATE as usize * 20;
+/// A piece shorter than this (400 ms) between two changes of speaker is joined to the one
+/// before: alone it is a fragment of a word, which a model without timings makes things up from.
+const SHORTEST_PIECE: usize = SPEECH_RATE as usize * 2 / 5;
 
 /// Transcribes on this machine. One is made per meeting: the models it loads stay loaded for
 /// both tracks and go when it does, so they don't hold on to memory between meetings.
 pub struct Local {
+    model: &'static models::ModelFile,
+    /// The language to tell a model that must be told it.
+    language: Option<String>,
     recogniser: PathBuf,
     diarizer: PathBuf,
     loaded: Mutex<Loaded>,
@@ -34,8 +43,34 @@ struct Loaded {
 }
 
 impl Local {
-    pub fn new(models: models::Paths) -> Self {
-        Self { recogniser: models.recogniser, diarizer: models.diarizer, loaded: Mutex::default() }
+    /// `model` is the recogniser at `models.recogniser`; `language` is passed to it as is.
+    pub fn new(model: &'static models::ModelFile, models: models::Paths, language: Option<&str>) -> Self {
+        Self {
+            model,
+            language: language.map(str::to_owned),
+            recogniser: models.recogniser,
+            diarizer: models.diarizer,
+            loaded: Mutex::default(),
+        }
+    }
+
+    fn run_options(&self) -> RunOptions {
+        RunOptions { language: self.language.clone(), ..RunOptions::default() }
+    }
+
+    /// Who is speaking when, over the whole track.
+    fn turns(&self, pcm: &[f32]) -> Result<Vec<SpeakerSegment>> {
+        // The whole track goes to the speaker model in one run, which is how it keeps track of
+        // who is who: it works through the audio a chunk at a time itself, carrying the voices
+        // it has heard so far. Cutting the track up here would number the voices afresh in
+        // every piece. Memory grows with the track: measured with `a_long_track`, the whole
+        // track peaks at 1.8 GB for an hour without this step, 2.3 GB with it, and 3.5 GB
+        // for two hours, so a five-hour call wants about 7 GB.
+        let mut session = self
+            .model(|l| &mut l.diarizer, &self.diarizer)
+            .and_then(|m| Ok(m.diarize_session()?))
+            .context("loading the speaker model")?;
+        session.run(pcm, &DiarizeOptions::default()).context("telling the speakers apart")
     }
 
     /// A model, loaded the first time it is asked for. Loading takes seconds and hundreds of
@@ -59,7 +94,12 @@ impl Local {
 
     fn transcribe_here(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>> {
         let pcm = speech_audio(audio)?;
-        let chunks = chunks(&pcm, &speech_regions(&pcm));
+        if self.model.word_timings { self.timed(&pcm, diarize) } else { self.untimed(&pcm, diarize) }
+    }
+
+    /// A model that times each word: the words first, then each goes to whoever was speaking.
+    fn timed(&self, pcm: &[f32], diarize: bool) -> Result<Vec<Utterance>> {
+        let chunks = chunks(pcm, &speech_regions(pcm), MAX_CHUNK);
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
@@ -67,10 +107,11 @@ impl Local {
             .model(|l| &mut l.recogniser, &self.recogniser)
             .and_then(|m| Ok(m.session()?))
             .context("loading the transcription model")?;
+        let options = self.run_options();
         let mut words = Vec::new();
         for chunk in chunks {
             let offset_ms = samples_to_ms(chunk.start);
-            let heard = session.run(&pcm[chunk.clone()], &RunOptions::default()).context("transcribing")?;
+            let heard = session.run(&pcm[chunk.clone()], &options).context("transcribing")?;
             if heard.words.is_empty() && !heard.text.trim().is_empty() {
                 // A model without word timings still says what was said, and roughly when.
                 words.push(Word {
@@ -86,21 +127,7 @@ impl Local {
             }));
         }
         drop(session);
-        // The whole track goes to the speaker model in one run, which is how it keeps track of
-        // who is who: it works through the audio a chunk at a time itself, carrying the voices
-        // it has heard so far. Cutting the track up here would number the voices afresh in
-        // every piece. Memory grows with the track: measured with `a_long_track`, the whole
-        // track peaks at 1.8 GB for an hour without this step, 2.3 GB with it, and 3.5 GB
-        // for two hours, so a five-hour call wants about 7 GB.
-        let turns = if diarize {
-            let mut session = self
-                .model(|l| &mut l.diarizer, &self.diarizer)
-                .and_then(|m| Ok(m.diarize_session()?))
-                .context("loading the speaker model")?;
-            session.run(&pcm, &DiarizeOptions::default()).context("telling the speakers apart")?
-        } else {
-            Vec::new()
-        };
+        let turns = if diarize { self.turns(pcm)? } else { Vec::new() };
         Ok(group(words.into_iter().filter(|w| !w.text.is_empty()).map(|w| Piece {
             speaker: speaker_of(&w, &turns),
             text: format!(" {}", w.text),
@@ -108,24 +135,62 @@ impl Local {
             end_ms: w.end_ms,
         })))
     }
+
+    /// A model that says only what was said in a piece, not when: who speaks when comes first,
+    /// and the speech is cut wherever the speaker changes, so each piece is one voice.
+    fn untimed(&self, pcm: &[f32], diarize: bool) -> Result<Vec<Utterance>> {
+        let regions = speech_regions(pcm);
+        if regions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let turns = if diarize { self.turns(pcm)? } else { Vec::new() };
+        let pieces = cut_at(chunks(pcm, &regions, MAX_UNTIMED_CHUNK), &changes(&turns));
+        let mut session = self
+            .model(|l| &mut l.recogniser, &self.recogniser)
+            .and_then(|m| Ok(m.session()?))
+            .context("loading the transcription model")?;
+        let options = self.run_options();
+        let mut heard = Vec::new();
+        for piece in pieces {
+            let said = session.run(&pcm[piece.clone()], &options).context("transcribing")?;
+            let span = Word {
+                text: said.text.trim().to_owned(),
+                start_ms: samples_to_ms(piece.start),
+                end_ms: samples_to_ms(piece.end),
+            };
+            if !span.text.is_empty() {
+                heard.push(Piece {
+                    speaker: speaker_of(&span, &turns),
+                    text: format!(" {}", span.text),
+                    start_ms: span.start_ms,
+                    end_ms: span.end_ms,
+                });
+            }
+        }
+        Ok(group(heard))
+    }
 }
 
 impl Engine for Local {
     fn name(&self) -> String {
-        format!("local:{}", models::RECOGNISER.name)
+        format!("local:{}", self.model.name)
     }
 
     /// The models by their hashes, so a model replaced under the same name isn't taken for
-    /// the one that made a kept transcript.
+    /// the one that made a kept transcript, and the language it was told.
     fn identity(&self) -> String {
-        let (recogniser, diarizer) = (models::RECOGNISER, models::DIARIZER);
-        format!(
+        let (recogniser, diarizer) = (self.model, models::DIARIZER);
+        let mut identity = format!(
             "local:{}@{} diarizer={}@{}",
             recogniser.name,
             &recogniser.sha256[..16],
             diarizer.name,
             &diarizer.sha256[..16]
-        )
+        );
+        if let Some(language) = &self.language {
+            identity.push_str(&format!(" language={language}"));
+        }
+        identity
     }
 
     fn parallel(&self) -> bool {
@@ -289,15 +354,54 @@ fn speech_regions(pcm: &[f32]) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// Packs speech regions into pieces short enough for the recogniser. A region longer than
-/// the limit is cut where it is quietest, never mid-word if that can be helped.
-fn chunks(pcm: &[f32], regions: &[Range<usize>]) -> Vec<Range<usize>> {
+/// Where the speaker changes, as sample offsets: halfway across the gap (or overlap) between one
+/// voice's turn and the next voice's.
+fn changes(turns: &[SpeakerSegment]) -> Vec<usize> {
+    let mut sorted: Vec<&SpeakerSegment> = turns.iter().collect();
+    sorted.sort_by_key(|turn| turn.t0_ms);
+    sorted
+        .windows(2)
+        .filter(|pair| pair[0].speaker_id != pair[1].speaker_id)
+        .map(|pair| {
+            let at_ms = (pair[0].t1_ms + pair[1].t0_ms).max(0) as u64 / 2;
+            (at_ms * SPEECH_RATE as u64 / 1000) as usize
+        })
+        .collect()
+}
+
+/// Cuts each chunk at every change of speaker inside it. A piece too short to hold a word is
+/// joined to the one before it in the same chunk.
+fn cut_at(chunks: Vec<Range<usize>>, changes: &[usize]) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    for chunk in chunks {
+        let mut pieces: Vec<Range<usize>> = Vec::new();
+        let mut start = chunk.start;
+        for &at in changes.iter().filter(|at| chunk.start < **at && **at < chunk.end) {
+            pieces.push(start..at);
+            start = at;
+        }
+        pieces.push(start..chunk.end);
+        let mut joined: Vec<Range<usize>> = Vec::new();
+        for piece in pieces {
+            match joined.last_mut() {
+                Some(last) if piece.len() < SHORTEST_PIECE || last.len() < SHORTEST_PIECE => last.end = piece.end,
+                _ => joined.push(piece),
+            }
+        }
+        out.extend(joined);
+    }
+    out
+}
+
+/// Packs speech regions into pieces no longer than `max` samples. A region longer than that is
+/// cut where it is quietest, never mid-word if that can be helped.
+fn chunks(pcm: &[f32], regions: &[Range<usize>], max: usize) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
     for region in regions {
         let mut start = region.start;
-        while region.end - start > MAX_CHUNK {
+        while region.end - start > max {
             // Look for the quietest 30 ms in the last 8 s before the limit.
-            let window = start + MAX_CHUNK - SPEECH_RATE as usize * 8..start + MAX_CHUNK;
+            let window = start + max - SPEECH_RATE as usize * 8..start + max;
             let level = |at: usize| pcm[at..(at + FRAME).min(pcm.len())].iter().map(|s| s * s).sum::<f32>();
             let cut =
                 window.step_by(FRAME).min_by(|a, b| level(*a).total_cmp(&level(*b))).expect("the window is not empty");
@@ -308,7 +412,7 @@ fn chunks(pcm: &[f32], regions: &[Range<usize>]) -> Vec<Range<usize>> {
             // Regions close together share a chunk, pauses and all, so sentences stay whole.
             Some(last)
                 if last.end <= start
-                    && region.end - last.start <= MAX_CHUNK
+                    && region.end - last.start <= max
                     && start - last.end < SPEECH_RATE as usize * 3 =>
             {
                 last.end = region.end
@@ -373,7 +477,7 @@ mod tests {
     fn long_speech_is_cut_at_its_quietest_moment() {
         // A minute of talk with one short lull at 40 s, inside the cut window.
         let pcm = [talk(40 * SECOND), hush(SECOND / 5), talk(20 * SECOND)].concat();
-        let pieces = chunks(&pcm, std::slice::from_ref(&(0..pcm.len())));
+        let pieces = chunks(&pcm, std::slice::from_ref(&(0..pcm.len())), MAX_CHUNK);
         assert_eq!(pieces.len(), 2);
         let (_, cut) = seconds(&pieces[0]);
         assert!((40.0..40.3).contains(&cut), "cut in the lull, not mid-word: {cut}");
@@ -385,7 +489,33 @@ mod tests {
     fn nearby_regions_share_a_chunk_and_distant_ones_do_not() {
         let (a, b, c) = (0..5 * SECOND, 6 * SECOND..9 * SECOND, 30 * SECOND..33 * SECOND);
         let pcm = talk(40 * SECOND);
-        assert_eq!(chunks(&pcm, &[a.clone(), b.clone(), c.clone()]), [0..9 * SECOND, c]);
+        assert_eq!(chunks(&pcm, &[a.clone(), b.clone(), c.clone()], MAX_CHUNK), [0..9 * SECOND, c]);
+    }
+
+    /// The engine the real-model tests use: Parakeet, or Cohere Transcribe in English with
+    /// `RUNOLA_LOCAL_MODEL=cohere`.
+    fn local_engine(dir: &Path) -> Local {
+        let cohere = std::env::var("RUNOLA_LOCAL_MODEL").is_ok_and(|m| m == "cohere");
+        let model = if cohere { &models::COHERE } else { &models::PARAKEET };
+        Local::new(model, models::ensure(dir, model, &mut |_, _| {}).unwrap(), cohere.then_some("en"))
+    }
+
+    #[test]
+    fn speech_is_cut_where_the_speaker_changes() {
+        let turn = |speaker_id, t0_ms, t1_ms| SpeakerSegment { t0_ms, t1_ms, speaker_id, p: 1.0 };
+        let turns = [turn(0, 0, 3000), turn(0, 3200, 5000), turn(1, 5400, 9000), turn(0, 8800, 12_000)];
+        let at = changes(&turns);
+        assert_eq!(at, [5200 * SECOND / 1000, 8900 * SECOND / 1000], "only between different voices");
+        let pieces = cut_at(vec![0..12 * SECOND, 20 * SECOND..25 * SECOND], &at);
+        assert_eq!(pieces, [0..at[0], at[0]..at[1], at[1]..12 * SECOND, 20 * SECOND..25 * SECOND]);
+        // A change a moment after another leaves a sliver, which joins its neighbour.
+        let sliver = cut_at(std::iter::once(0..10 * SECOND).collect(), &[4 * SECOND, 4 * SECOND + SECOND / 10]);
+        assert_eq!(sliver, [0..4 * SECOND + SECOND / 10, 4 * SECOND + SECOND / 10..10 * SECOND]);
+        assert_eq!(
+            cut_at(std::iter::once(0..SECOND).collect(), &[]),
+            Vec::from_iter(std::iter::once(0..SECOND)),
+            "one voice: nothing to cut"
+        );
     }
 
     /// The real models on real speech. `scripts/real-test.sh` points at both.
@@ -395,7 +525,7 @@ mod tests {
         let models = PathBuf::from(std::env::var("RUNOLA_MODELS").expect("RUNOLA_MODELS points at the models"));
         let samples =
             PathBuf::from(std::env::var("RUNOLA_SAMPLES").expect("RUNOLA_SAMPLES points at the sample audio"));
-        let engine = Local::new(models::ensure(&models, &mut |_, _| {}).unwrap());
+        let engine = local_engine(&models);
 
         let started = std::time::Instant::now();
         let speech = engine.transcribe_track(&samples.join("jfk.ogg"), false).unwrap();
@@ -464,7 +594,7 @@ mod tests {
         let models = PathBuf::from(std::env::var("RUNOLA_MODELS").expect("RUNOLA_MODELS points at the models"));
         let track = PathBuf::from(std::env::var("RUNOLA_LONG_TRACK").expect("RUNOLA_LONG_TRACK is a long recording"));
         let diarize = std::env::var_os("RUNOLA_NO_DIARIZE").is_none();
-        let engine = Local::new(models::ensure(&models, &mut |_, _| {}).unwrap());
+        let engine = local_engine(&models);
         let started = std::time::Instant::now();
         let heard = engine.transcribe_track(&track, diarize).unwrap();
         let mut speakers: Vec<&str> = heard.iter().map(|u| u.speaker.as_str()).collect();

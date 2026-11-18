@@ -572,6 +572,8 @@ mod tests {
             notes_key: TextEdit::new(""),
             notes: Default::default(),
             local: false,
+            local_model: runola_core::config::LocalModel::Parakeet,
+            language: "en".into(),
             microphone: None,
             microphones: vec![],
             problem: None,

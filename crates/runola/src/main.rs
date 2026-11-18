@@ -44,6 +44,11 @@ fn setup(s: &mut App, waker: Waker) {
             }
             s.engine = Some(engine);
             s.transcribes_here = Engine::transcribes_here();
+            // The first time, before anything else is asked of you: where meetings are transcribed.
+            match runola_core::config::Config::load_file() {
+                Ok(config) if !config.onboarded => s.onboarding = Some(app::Onboarding::from(&config)),
+                _ => {}
+            }
             #[cfg(target_os = "linux")]
             {
                 s.tray = desktop::Tray::start();
@@ -355,7 +360,50 @@ fn scene_downloading(s: &mut App) {
 
 fn scene_settings_local(s: &mut App) {
     scene_settings(s);
-    s.settings.as_mut().expect("the scene opened settings").local = true;
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    (draft.local, draft.page) = (true, app::Page::Transcription);
+}
+
+/// Cohere Transcribe chosen, told the meetings are in Japanese.
+fn scene_settings_cohere(s: &mut App) {
+    scene_settings_local(s);
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    (draft.local_model, draft.language) = (runola_core::config::LocalModel::Cohere, "ja".into());
+}
+
+/// The first-run walkthrough at `step`, over an empty library.
+fn onboarding(s: &mut App, step: app::WalkStep) {
+    scene_home(s);
+    let mut walk = app::Onboarding::from(&runola_core::config::Config::default());
+    walk.step = step;
+    s.onboarding = Some(walk);
+}
+
+fn scene_onboarding(s: &mut App) {
+    onboarding(s, app::WalkStep::Welcome);
+}
+
+fn scene_onboarding_where(s: &mut App) {
+    onboarding(s, app::WalkStep::Where);
+}
+
+fn scene_onboarding_model(s: &mut App) {
+    onboarding(s, app::WalkStep::Details);
+}
+
+fn scene_onboarding_cohere(s: &mut App) {
+    onboarding(s, app::WalkStep::Details);
+    let walk = s.onboarding.as_mut().expect("the scene opened the walkthrough");
+    walk.model = runola_core::config::LocalModel::Cohere;
+}
+
+fn scene_onboarding_soniox(s: &mut App) {
+    onboarding(s, app::WalkStep::Details);
+    s.onboarding.as_mut().expect("the scene opened the walkthrough").local = false;
+}
+
+fn scene_onboarding_ready(s: &mut App) {
+    onboarding(s, app::WalkStep::Ready);
 }
 
 /// Recording a call an assistant started, which the window says.
@@ -435,6 +483,8 @@ fn scene_settings(s: &mut App) {
         notes_key: TextEdit::new(""),
         notes: fixtures::notes(),
         local: false,
+        local_model: runola_core::config::LocalModel::Parakeet,
+        language: "en".into(),
         microphone: Some("airpods".into()),
         microphones: fixtures::microphones(),
         problem: None,
@@ -469,6 +519,13 @@ const SCENES: &[Scene] = &[
     ("offer", scene_offer),
     ("settings", scene_settings),
     ("settings-local", scene_settings_local),
+    ("settings-cohere", scene_settings_cohere),
+    ("onboarding", scene_onboarding),
+    ("onboarding-where", scene_onboarding_where),
+    ("onboarding-model", scene_onboarding_model),
+    ("onboarding-cohere", scene_onboarding_cohere),
+    ("onboarding-soniox", scene_onboarding_soniox),
+    ("onboarding-ready", scene_onboarding_ready),
     ("settings-notes", scene_settings_notes),
     ("settings-notes-local", scene_settings_notes_local),
     ("settings-notes-missing", scene_settings_notes_missing),

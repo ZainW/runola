@@ -20,6 +20,8 @@ pub struct Config {
     pub stt: Stt,
     pub notes: Notes,
     pub assistants: crate::assistants::AssistantsConfig,
+    /// The first-run walkthrough was finished or skipped, so the window doesn't open it again.
+    pub onboarded: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -34,7 +36,7 @@ pub struct CaptureConfig {
 pub enum SttEngine {
     /// Cloud: audio is uploaded to Soniox and deleted after transcription.
     Soniox,
-    /// On this machine, with Parakeet and Sortformer. Nothing is uploaded.
+    /// On this machine, with the model in `[stt.local]` and Sortformer. Nothing is uploaded.
     #[default]
     Local,
 }
@@ -43,7 +45,106 @@ pub enum SttEngine {
 #[serde(default, deny_unknown_fields)]
 pub struct Stt {
     pub engine: SttEngine,
+    pub local: LocalConfig,
     pub soniox: SonioxConfig,
+}
+
+/// The model that hears the words when transcribing on this machine. Either way Sortformer
+/// tells the voices apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalModel {
+    /// NVIDIA Parakeet TDT 0.6b v3: fast, 25 European languages, found by itself.
+    #[default]
+    Parakeet,
+    /// Cohere Transcribe 03-2026: more accurate, several times slower, 14 languages, told
+    /// which one in `language`.
+    Cohere,
+}
+
+impl LocalModel {
+    pub const ALL: [LocalModel; 2] = [LocalModel::Parakeet, LocalModel::Cohere];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LocalModel::Parakeet => "Parakeet",
+            LocalModel::Cohere => "Cohere Transcribe",
+        }
+    }
+
+    /// Roughly what its first use downloads, the speaker model included.
+    pub fn download_size(self) -> &'static str {
+        match self {
+            LocalModel::Parakeet => "880 MB",
+            LocalModel::Cohere => "2.6 GB",
+        }
+    }
+
+    /// One line on what choosing it means.
+    pub fn about(self) -> &'static str {
+        match self {
+            LocalModel::Parakeet => {
+                "Fast, even on an ordinary laptop. 25 European languages, recognised by itself, with each word timed."
+            }
+            LocalModel::Cohere => {
+                "More accurate, and several times slower: best with a recent Mac or a strong processor. 14 languages, including Arabic, Chinese, Japanese and Korean; you say which one meetings are in."
+            }
+        }
+    }
+
+    /// Whether it needs to be told the language, and so shows a choice of one.
+    pub fn needs_language(self) -> bool {
+        self == LocalModel::Cohere
+    }
+}
+
+/// The languages Cohere Transcribe takes, as (ISO code, name).
+pub const COHERE_LANGUAGES: [(&str, &str); 14] = [
+    ("en", "English"),
+    ("ar", "Arabic"),
+    ("zh", "Chinese"),
+    ("nl", "Dutch"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("es", "Spanish"),
+    ("vi", "Vietnamese"),
+];
+
+/// The name of a language Cohere Transcribe takes, or the code itself.
+pub fn language_name(code: &str) -> &str {
+    COHERE_LANGUAGES.iter().find(|(c, _)| *c == code).map_or(code, |(_, name)| name)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalConfig {
+    pub model: LocalModel,
+    /// What meetings are spoken in, as an ISO code, for a model that must be told. Parakeet
+    /// finds it by itself and ignores this.
+    pub language: String,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        Self { model: LocalModel::default(), language: "en".to_owned() }
+    }
+}
+
+impl LocalConfig {
+    /// The language to tell the model, when it needs telling: the one chosen if the model takes
+    /// it, else English.
+    pub fn language_hint(&self) -> Option<&str> {
+        self.model.needs_language().then(|| {
+            let chosen = self.language.trim();
+            if COHERE_LANGUAGES.iter().any(|(code, _)| *code == chosen) { chosen } else { "en" }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,6 +589,18 @@ mod tests {
         assert_eq!(config.stt.soniox.model, "stt-async-v6");
         assert_eq!(config.notes.base_url, notes::ZEN_BASE_URL);
         assert!(config.soniox().is_err(), "no key yet");
+        assert_eq!(config.stt.local.model, LocalModel::Parakeet);
+        assert_eq!(config.stt.local.language_hint(), None, "Parakeet finds the language itself");
+        assert!(!config.onboarded);
+    }
+
+    #[test]
+    fn cohere_is_told_a_language_it_takes() {
+        let chosen = load(Some("[stt.local]\nmodel = \"cohere\"\nlanguage = \"ja\"\n"), &[]).unwrap();
+        assert_eq!(chosen.stt.local.model, LocalModel::Cohere);
+        assert_eq!(chosen.stt.local.language_hint(), Some("ja"));
+        let unknown = load(Some("[stt.local]\nmodel = \"cohere\"\nlanguage = \"tlh\"\n"), &[]).unwrap();
+        assert_eq!(unknown.stt.local.language_hint(), Some("en"), "one it doesn't take falls back to English");
     }
 
     #[test]

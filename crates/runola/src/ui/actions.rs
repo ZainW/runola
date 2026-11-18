@@ -269,6 +269,8 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
             None => crate::fixtures::notes(),
         },
         local: config.stt_engine() == SttEngine::Local,
+        local_model: config.stt.local.model,
+        language: config.stt.local.language.clone(),
         microphone: config.capture.microphone,
         microphones,
         problem,
@@ -446,6 +448,8 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
         let mut config = Config::load_file().unwrap_or_default();
         config.capture.microphone = draft.microphone.clone();
         config.stt.engine = if draft.local { SttEngine::Local } else { SttEngine::Soniox };
+        config.stt.local.model = draft.local_model;
+        config.stt.local.language = draft.language.clone();
         config.stt.soniox.api_key = draft.soniox_key.text.trim().to_string();
         config.notes.base_url = draft.notes_url.text.trim().to_string();
         config.notes.model = draft.notes_model.text.trim().to_string();
@@ -484,6 +488,15 @@ pub fn select_offset(s: &mut App, by: isize) {
 }
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape && s.onboarding.is_some() {
+        tx.instant();
+        crate::ui::onboarding::skip(s, tx);
+        return true;
+    }
+    // The walkthrough is modal: shortcuts wait until it is done; its key field still types.
+    if s.onboarding.is_some() {
+        return false;
+    }
     if ev.key == Key::Escape && s.settings.is_some() {
         tx.instant();
         close_settings(s, tx);

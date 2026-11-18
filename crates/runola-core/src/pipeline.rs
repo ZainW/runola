@@ -227,7 +227,7 @@ fn transcribe_with(
             soniox.clean_up_earlier();
             stt::transcribe(&soniox, &tracks, meeting)
         }
-        SttEngine::Local => transcribe_here(&tracks, meeting, on_step, cancel),
+        SttEngine::Local => transcribe_here(&config.stt.local, &tracks, meeting, on_step, cancel),
     }
 }
 
@@ -242,6 +242,7 @@ pub fn clean_up_remote(config: &Config) {
 /// Transcribes on this machine, fetching the models first if this is the first time.
 #[cfg(feature = "local")]
 fn transcribe_here(
+    local: &crate::config::LocalConfig,
     tracks: &Tracks<'_>,
     partials: &dyn Partials,
     on_step: &mut dyn FnMut(Step),
@@ -249,7 +250,8 @@ fn transcribe_here(
 ) -> Result<stt::Transcript> {
     use stt::local::{Local, models};
     let mut last = None;
-    let models = models::ensure(&models::dir()?, &mut |received, total| {
+    let recogniser = models::recogniser(local.model);
+    let models = models::ensure(&models::dir()?, recogniser, &mut |received, total| {
         let percent = (received * 100 / total.max(1)).min(100) as u8;
         if last != Some(percent) {
             last = Some(percent);
@@ -259,11 +261,17 @@ fn transcribe_here(
     on_step(Step::Transcribing);
     // One local job at a time, across every Runola: each wants gigabytes and every core.
     let _slot = jobs::admit(Kind::Local, cancel)?;
-    stt::transcribe(&Local::new(models), tracks, partials)
+    stt::transcribe(&Local::new(recogniser, models, local.language_hint()), tracks, partials)
 }
 
 #[cfg(not(feature = "local"))]
-fn transcribe_here(_: &Tracks<'_>, _: &dyn Partials, _: &mut dyn FnMut(Step), _: &Cancel) -> Result<stt::Transcript> {
+fn transcribe_here(
+    _: &crate::config::LocalConfig,
+    _: &Tracks<'_>,
+    _: &dyn Partials,
+    _: &mut dyn FnMut(Step),
+    _: &Cancel,
+) -> Result<stt::Transcript> {
     anyhow::bail!("This build of Runola has no local engine. Choose Soniox in Settings.")
 }
 

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
-use runola_core::config::{Config, NotesProvider};
+use runola_core::config::{Config, LocalModel, NotesProvider};
 use runola_core::notes::local::{self, Preset};
 use runola_core::notes::templates;
 
@@ -71,12 +71,48 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         "Soniox",
         false,
     ));
+    let again = row().w_full().pt(6.0).child(
+        action_button(p, "onboarding-again", None, "Walk through setup again", false, true)
+            .on_press_tx(crate::ui::onboarding::again),
+    );
     let transcription = if draft.local {
+        let model = draft.local_model;
+        let mut fields = vec![
+            choice,
+            labelled(
+                p,
+                "Model",
+                self::picker(p, "local-model", "Model", model.name().to_string(), None, pick_local_model),
+                Some((
+                    format!("{} Downloads about {} the first time.", model.about(), model.download_size()),
+                    p.tertiary,
+                )),
+            ),
+        ];
+        if model.needs_language() {
+            fields.push(labelled(
+                p,
+                "Meetings are spoken in",
+                self::picker(
+                    p,
+                    "local-language",
+                    "Meetings are spoken in",
+                    runola_core::config::language_name(&draft.language).to_string(),
+                    None,
+                    pick_local_language,
+                ),
+                Some((
+                    "Cohere Transcribe has to be told the language, and transcribes only that one.".into(),
+                    p.tertiary,
+                )),
+            ));
+        }
+        fields.push(again);
         section(
             p,
             "Transcription",
-            "Recordings never leave this computer. The first meeting downloads about 880 MB of models. It tells at most four voices apart, and on a slow computer a long meeting takes a few minutes.",
-            vec![choice],
+            "Recordings never leave this computer. It tells at most four voices apart, and on a slow computer a long meeting takes a few minutes.",
+            fields,
         )
     } else {
         section(
@@ -102,6 +138,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
                     &draft.soniox_key,
                     |s| &mut s.soniox_key,
                 ),
+                again,
             ],
         )
     };
@@ -363,7 +400,7 @@ fn running(p: &Pal, notes: &NotesDraft, via: NotesVia) -> Option<(String, Color)
 }
 
 /// A button that opens a menu of choices, showing the current one.
-fn picker(
+pub(crate) fn picker(
     p: &Pal,
     key: &str,
     label: &str,
@@ -390,6 +427,30 @@ fn picker(
         r = r.child(text(status).font(ui(12.0, 400.0)).color(color).single_line());
     }
     r.child(icon(&I::CHEVRON_UP_DOWN, 11.0).color(p.tertiary)).on_press_tx(press)
+}
+
+/// Offers the models that transcribe on this computer.
+fn pick_local_model(s: &mut App, tx: &mut Tx) {
+    let Some(draft) = &s.settings else { return };
+    let chosen = draft.local_model;
+    let menu = rune::PopupMenu::new().items(LocalModel::ALL.iter().map(|m| {
+        rune::PopupItem::new(format!("{m:?}"), format!("{} · {}", m.name(), m.download_size())).checked(*m == chosen)
+    }));
+    tx.popup_menu(menu, "local-model", |s: &mut App, picked, _| {
+        let (Some(picked), Some(draft)) = (picked, &mut s.settings) else { return };
+        if let Some(model) = LocalModel::ALL.into_iter().find(|m| format!("{m:?}") == picked) {
+            draft.local_model = model;
+        }
+    });
+}
+
+fn pick_local_language(s: &mut App, tx: &mut Tx) {
+    let Some(draft) = &s.settings else { return };
+    tx.popup_menu(crate::ui::onboarding::language_menu(&draft.language), "local-language", |s: &mut App, picked, _| {
+        if let (Some(code), Some(draft)) = (picked, &mut s.settings) {
+            draft.language = code.to_string();
+        }
+    });
 }
 
 /// A control with its label above and a remark under it.
