@@ -2,7 +2,7 @@
 //! what. It saves only when finished; skipping it keeps the defaults. Settings → Transcription
 //! opens it again.
 
-use rune::{El, PopupItem, PopupMenu, Tx, col, el, icon, row, text};
+use rune::{El, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
 use runola_core::config::{COHERE_LANGUAGES, Config, LocalModel, SttEngine, language_name};
 
@@ -79,6 +79,7 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
                 .width(None)
                 .label("Soniox API key")
                 .secure()
+                .on_submit(next)
                 .on_edit(|s: &mut App| &mut s.onboarding.as_mut().expect("the walkthrough is open").soniox_key);
             (
                 "Your Soniox key",
@@ -145,6 +146,8 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
         list = list.child(part);
     }
     content = content.child(list);
+    // In a short window the step scrolls and the buttons stay put.
+    let content = content.shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
 
     let mut footer = row().w_full().gap(8.0).center_y();
     footer = match walk.step {
@@ -159,11 +162,10 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
         None => footer.child(el().grow(1.0)),
     };
     footer = match walk.step {
-        WalkStep::Welcome => {
-            footer.child(action_button(p, "onboard-next", None, "Get started", true, true).on_press_tx(next))
-        }
+        WalkStep::Welcome => footer
+            .child(action_button(p, "onboard-next", None, "Get started", true, true).autofocus().on_press_tx(next)),
         WalkStep::Ready => {
-            footer.child(action_button(p, "onboard-finish", None, "Start using Runola", true, true).on_press_tx(finish))
+            footer.child(action_button(p, "onboard-next", None, "Start using Runola", true, true).on_press_tx(finish))
         }
         _ => footer.child(action_button(p, "onboard-next", None, "Continue", true, true).on_press_tx(next)),
     };
@@ -185,7 +187,8 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
         .child(progress)
         .child(content)
         .child(footer)
-        .modal_tx(true, |s: &mut App, tx: &mut Tx| skip(s, tx));
+        // A stray click outside shouldn't end the walkthrough for good; Escape and Skip still do.
+        .modal_tx(false, |s: &mut App, tx: &mut Tx| skip(s, tx));
     vec![
         el().key("onboarding-scrim")
             .absolute(0.0, 0.0)
@@ -235,7 +238,7 @@ fn choice(
         mark = mark.fill(p.paper);
     }
     let mut heading =
-        row().gap(8.0).center_y().child(text(title.to_string()).font(ui(13.5, SEMIBOLD)).color(p.text).single_line());
+        row().gap(8.0).center_y().child(text(title.to_string()).font(ui(13.0, SEMIBOLD)).color(p.text).single_line());
     if let Some(badge) = badge {
         heading = heading.child(
             el().h(20.0)
@@ -256,7 +259,7 @@ fn choice(
     if let Some(meta) = meta {
         words = words.child(text(meta).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
     }
-    row()
+    let card = row()
         .key(key.to_string())
         .role("radio")
         .label(title.to_string())
@@ -267,16 +270,16 @@ fn choice(
         .radius(10.0)
         .fill(if chosen { p.paper } else { p.elevated })
         .border(1.0, if chosen { p.accent } else { p.line })
-        .hover(p.hover)
-        .press(p.hover)
         .child(el().pt(1.0).child(mark))
-        .child(words)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-            tx.instant();
-            if let Some(walk) = &mut s.onboarding {
-                pick(walk);
-            }
-        })
+        .child(words);
+    // The chosen card keeps its fill under the pointer, as the current Settings page does.
+    let card = if chosen { card } else { card.hover(p.hover).press(p.hover) };
+    card.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        tx.instant();
+        if let Some(walk) = &mut s.onboarding {
+            pick(walk);
+        }
+    })
 }
 
 /// The language picker, for a model that must be told.
