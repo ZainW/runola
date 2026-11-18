@@ -1,5 +1,5 @@
-//! The first-run walkthrough: what Runola does, then where meetings are transcribed and with
-//! what. It saves only when finished; skipping it keeps the defaults. Settings → Transcription
+//! The first-run walkthrough: what Runola does, where meetings are kept, then where they are
+//! transcribed and with what. It saves only when finished; skipping it keeps the defaults. Settings → Transcription
 //! opens it again.
 
 use rune::{El, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text};
@@ -20,9 +20,36 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
             vec![
                 point(p, &I::MIC, "You are recorded from your microphone, everyone else from what the computer plays."),
                 point(p, &I::FOLDER, "Each meeting is a plain folder: your notes, the transcript, the written-up notes and the audio."),
-                point(p, &I::GEAR, "Two choices and you’re set. Everything here can be changed later in Settings."),
+                point(p, &I::GEAR, "A few choices and you’re set. Everything here can be changed later in Settings."),
             ],
         ),
+        WalkStep::Folder => {
+            let mut body = vec![crate::ui::settings::folder_picker(p, "onboard-library", &walk.library, |s, tx| {
+                crate::ui::settings::choose_library(s, tx, walk_folder)
+            })];
+            match walk.default_library.clone().filter(|dir| *dir != walk.library) {
+                Some(default) => body.push(
+                    row().w_full().child(
+                        ChromeButton::new("onboard-library-default", "Use the default folder")
+                            .style(Chrome::Text)
+                            .build(p)
+                            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                                tx.instant();
+                                if let Some(walk) = &mut s.onboarding {
+                                    walk.library = default.clone();
+                                    walk.problem = None;
+                                }
+                            }),
+                    ),
+                ),
+                None => body.push(note(p, "Pick a folder that already holds other files and Runola makes its own folder inside it.")),
+            }
+            (
+                "Where should meetings be kept?",
+                "Every meeting gets its own folder in here. Any folder works, including one you back up or sync.".into(),
+                body,
+            )
+        }
         WalkStep::Where => (
             "Where should meetings be transcribed?",
             "Transcription turns the recording into text and works out who said what. The notes are written from that text afterwards.".into(),
@@ -107,10 +134,12 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
             if let Some(size) = size {
                 transcription.push_str(&format!(" The first meeting downloads about {size}."));
             }
+            let folder = crate::ui::settings::tilde(&walk.library);
             (
                 "You’re set",
                 format!("Start a meeting with New meeting, or {}. Runola can also offer to record when a call starts.", keys("⌘N")),
                 vec![
+                    summary(p, "Meetings", &format!("Kept in {folder}.")),
                     summary(p, "Transcription", &transcription),
                     summary(
                         p,
@@ -282,6 +311,10 @@ fn choice(
     })
 }
 
+fn walk_folder(s: &mut App) -> Option<(&mut std::path::PathBuf, &mut Option<String>)> {
+    s.onboarding.as_mut().map(|w| (&mut w.library, &mut w.problem))
+}
+
 /// The language picker, for a model that must be told.
 fn language(p: &Pal, code: &str) -> El {
     col()
@@ -334,6 +367,7 @@ fn next(s: &mut App, tx: &mut Tx) {
     tx.instant();
     if let Some(walk) = &mut s.onboarding {
         walk.step = WalkStep::ALL[(walk.step.index() + 1).min(WalkStep::ALL.len() - 1)];
+        walk.problem = None;
     }
 }
 
@@ -349,7 +383,18 @@ fn back(s: &mut App, tx: &mut Tx) {
 fn finish(s: &mut App, _: &mut Tx) {
     let Some(walk) = &mut s.onboarding else { return };
     if s.engine.is_some() {
+        let (library, changed) = (walk.library.clone(), walk.library != walk.library_was);
+        if let Err(why) = s.move_library(&library) {
+            if let Some(walk) = &mut s.onboarding {
+                walk.problem = Some(why);
+            }
+            return;
+        }
+        let Some(walk) = &mut s.onboarding else { return };
         let mut config = Config::load_file().unwrap_or_default();
+        if changed {
+            config.library = Some(library);
+        }
         config.stt.engine = if walk.local { SttEngine::Local } else { SttEngine::Soniox };
         config.stt.local.model = walk.model;
         config.stt.local.language = walk.language.clone();
@@ -395,5 +440,9 @@ pub fn again(s: &mut App, tx: &mut Tx) {
         Some(_) => Config::load_file().unwrap_or_default(),
         None => Config::default(),
     };
-    s.onboarding = Some(Onboarding::from(&config));
+    let walk = Onboarding::from(&config);
+    s.onboarding = Some(match &s.engine {
+        Some(engine) => walk.kept_in(engine.library_root()),
+        None => walk,
+    });
 }

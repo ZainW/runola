@@ -241,6 +241,10 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         },
         None => (Config::default(), None),
     };
+    let library = match &s.engine {
+        Some(engine) => engine.library_root().to_path_buf(),
+        None => crate::app::library_or_default(&config),
+    };
     let microphones = match &s.engine {
         Some(_) => {
             runola_core::capture::microphones().unwrap_or_default().into_iter().map(|m| (m.id, m.name)).collect()
@@ -271,6 +275,8 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         local: config.stt_engine() == SttEngine::Local,
         local_model: config.stt.local.model,
         language: config.stt.local.language.clone(),
+        library: library.clone(),
+        library_was: library,
         microphone: config.capture.microphone,
         microphones,
         problem,
@@ -469,9 +475,23 @@ pub fn restart_to_update(s: &mut App, tx: &mut Tx) {
 }
 
 pub fn close_settings(s: &mut App, _: &mut Tx) {
+    let Some(draft) = &s.settings else { return };
+    // Compared with the folder at opening, not the engine's, so a retry after a failed save
+    // still saves the folder already moved to.
+    let library = draft.library.clone();
+    let moved = library != draft.library_was;
+    if let Err(why) = s.move_library(&library) {
+        if let Some(draft) = &mut s.settings {
+            draft.problem = Some(why);
+        }
+        return;
+    }
     let Some(draft) = &mut s.settings else { return };
     if s.engine.is_some() {
         let mut config = Config::load_file().unwrap_or_default();
+        if moved {
+            config.library = Some(library);
+        }
         config.capture.microphone = draft.microphone.clone();
         config.stt.engine = if draft.local { SttEngine::Local } else { SttEngine::Soniox };
         config.stt.local.model = draft.local_model;

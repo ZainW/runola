@@ -136,6 +136,13 @@ pub fn language_name(code: &str) -> &str {
     COHERE_LANGUAGES.iter().find(|(c, _)| *c == code).map_or(code, |(_, name)| name)
 }
 
+/// Where meetings go unless you say otherwise: `Runola` in the documents folder, or in the home
+/// folder where the system names none.
+pub fn default_library_dir() -> Result<PathBuf> {
+    let documents = dirs::document_dir().or_else(dirs::home_dir).context("could not find a home folder")?;
+    Ok(documents.join("Runola"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocalConfig {
@@ -470,11 +477,10 @@ impl Config {
     }
 
     pub fn library_dir(&self) -> Result<PathBuf> {
-        if let Some(dir) = &self.library {
-            return Ok(dir.clone());
+        match &self.library {
+            Some(dir) => Ok(dir.clone()),
+            None => default_library_dir(),
         }
-        let documents = dirs::document_dir().or_else(dirs::home_dir).context("could not find a home folder")?;
-        Ok(documents.join("Runola"))
     }
 
     /// The engine meetings are transcribed with: Soniox only once it is both chosen and given
