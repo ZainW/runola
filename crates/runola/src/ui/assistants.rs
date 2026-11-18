@@ -283,7 +283,9 @@ pub(crate) fn switch_row(
                 .child(text(title.to_string()).font(ui(12.5, MEDIUM)).color(p.text).wrap())
                 .child(text(about.to_string()).font(ui(11.5, 400.0)).color(p.secondary).wrap()),
         )
-        .child(el().a11y_hidden().child(Switch::new(on).build(k)))
+        // The kit's switch is focusable on its own, which made it take the click and do
+        // nothing with it: the row is the control.
+        .child(el().a11y_hidden().child(Switch::new(on).build(k).focusable(false)))
 }
 
 /// Something to copy: a command or the lines to paste into a file.
