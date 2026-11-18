@@ -250,7 +250,9 @@ fn note(p: &Pal, line: &str) -> El {
     text(line.to_string()).font(ui(12.0, 400.0)).color(p.tertiary).wrap()
 }
 
-/// A row that is a switch: all of it toggles, not only the small switch drawn at its end.
+/// A row that is a switch: all of it toggles, not only the small switch drawn at its end. The
+/// switch handles its own press too, since it is what the keyboard focuses and what a click on
+/// it lands on.
 pub(crate) fn switch_row(
     p: &Pal,
     k: &Kit,
@@ -260,6 +262,8 @@ pub(crate) fn switch_row(
     on: bool,
     flip: impl Fn(&mut App) + 'static,
 ) -> El {
+    let flip = std::rc::Rc::new(flip);
+    let toggle = flip.clone();
     row()
         .key(key.to_string())
         .role("switch")
@@ -273,7 +277,7 @@ pub(crate) fn switch_row(
         .center_y()
         .hover(p.hover)
         .press(p.hover)
-        .on_press(flip)
+        .on_press(move |s: &mut App| flip(s))
         .child(
             col()
                 .grow(1.0)
@@ -283,9 +287,7 @@ pub(crate) fn switch_row(
                 .child(text(title.to_string()).font(ui(12.5, MEDIUM)).color(p.text).wrap())
                 .child(text(about.to_string()).font(ui(11.5, 400.0)).color(p.secondary).wrap()),
         )
-        // The kit's switch is focusable on its own, which made it take the click and do
-        // nothing with it: the row is the control.
-        .child(el().a11y_hidden().child(Switch::new(on).build(k).focusable(false)))
+        .child(el().a11y_hidden().child(Switch::new(on).on_toggle(move |s: &mut App| toggle(s)).build(k)))
 }
 
 /// Something to copy: a command or the lines to paste into a file.
