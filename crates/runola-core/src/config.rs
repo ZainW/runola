@@ -1063,8 +1063,7 @@ mod tests {
 
     #[test]
     fn a_saved_config_reads_back() {
-        let mut config = Config::default();
-        config.onboarded = true;
+        let mut config = Config { onboarded: true, ..Config::default() };
         config.updates.automatic = false;
         config.stt.local.model = LocalModel::Cohere;
         config.stt.local.language = "ja".into();
