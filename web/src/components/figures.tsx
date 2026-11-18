@@ -147,10 +147,12 @@ export function NotesPair() {
 }
 
 const ENGINE_ROWS = [
-  ['Runs on', 'Soniox’s servers', 'Your processor, with Parakeet and Sortformer'],
-  ['Your audio', 'Uploaded when the call ends, then deleted once it’s transcribed', 'Never leaves the computer'],
-  ['Speakers', 'Tells many voices apart', 'Up to four voices'],
-  ['Setup', 'A Soniox API key', 'About 880 MB of models, downloaded once'],
+  ['Runs on', 'Your processor: Parakeet or Cohere Transcribe for the words, Sortformer for the voices', 'Soniox’s servers'],
+  ['Your audio', 'Never leaves the computer', 'Uploaded when the call ends, then deleted once it’s transcribed'],
+  ['Speakers', 'Up to four voices', 'Tells many voices apart'],
+  ['Languages', '25 European languages with Parakeet, or one of 14 you pick with Cohere', 'Many more'],
+  ['Speed', 'A long meeting takes a few minutes', 'Faster'],
+  ['Setup', 'About 880 MB of models, downloaded once (2.6 GB for Cohere)', 'A Soniox API key, billed by the hour of audio'],
 ] as const
 
 /** The two transcription engines, side by side. */
@@ -163,23 +165,23 @@ export function EngineTable() {
           <tr>
             <td {...stylex.props(styles.cell, styles.corner)} />
             <th scope="col" {...stylex.props(styles.cell, styles.engine)}>
-              Soniox
+              On this computer
               <span {...stylex.props(styles.engineNote)}>The default</span>
             </th>
             <th scope="col" {...stylex.props(styles.cell, styles.engine)}>
-              On this machine
-              <span {...stylex.props(styles.engineNote)}>Nothing uploaded</span>
+              Soniox
+              <span {...stylex.props(styles.engineNote)}>In the cloud</span>
             </th>
           </tr>
         </thead>
         <tbody>
-          {ENGINE_ROWS.map(([name, soniox, local]) => (
+          {ENGINE_ROWS.map(([name, local, soniox]) => (
             <tr key={name}>
               <th scope="row" {...stylex.props(styles.cell, styles.ruled, styles.rowHead)}>
                 {name}
               </th>
-              <td {...stylex.props(styles.cell, styles.ruled)}>{soniox}</td>
               <td {...stylex.props(styles.cell, styles.ruled)}>{local}</td>
+              <td {...stylex.props(styles.cell, styles.ruled)}>{soniox}</td>
             </tr>
           ))}
         </tbody>

@@ -42,11 +42,8 @@ builds `Runola.app`, signs it ad hoc and puts it in `~/Applications`. macOS need
 
 On a Mac the first recording asks for the microphone and for system audio recording. Runola
 has to run as the app bundle for macOS to ask at all, so use the script rather than `cargo run`.
-There is no call detection and no menu-bar icon on macOS yet: start recordings from the window
-or with `Runola.app/Contents/MacOS/Runola --toggle`.
-
-The macOS build is type-checked from Linux (`scripts/check-macos.sh`) but has not been built
-or run on a Mac.
+The menu bar item has the same commands as the Linux tray, and Runola offers to record when a
+meeting app opens the microphone (the first offer asks to send notifications).
 
 ### Without building
 
@@ -83,6 +80,12 @@ archives with a `latest.json` on GitHub. Then `scripts/mirror-release.sh` copies
 from. It runs on your machine, with your `gh` and `wrangler` logins, because the repository has
 no Cloudflare token. Nothing runs on push or merge.
 
+Last, `scripts/site-release.sh` deploys the website from the new tag, then has Claude Code
+(`claude -p`) read what changed since the previous release and check the site's copy and this
+README against it. If anything is out of date it opens a pull request with the fixes; once that
+is merged, `scripts/site-release.sh --deploy-master` puts it live. Without `claude` installed,
+or with `SITE_COPY=0`, it only deploys.
+
 The Mac app is signed with a Developer ID, notarized and stapled by the private action
 [`ZainW/macos-sign`](https://github.com/ZainW/macos-sign), with the same certificate as Mdow. It
 reads five repository secrets: `CSC_LINK` (the `.p12`, base64), `CSC_KEY_PASSWORD`, `APPLE_ID`,
@@ -105,7 +108,7 @@ swap the secret; changing one without the other strands every installed copy.
 
 Two tracks, kept apart so Runola knows you from everyone else:
 
-- **You**: one microphone, chosen in Settings (or the system's default). If the chosen one is
+- **Me**: one microphone, chosen in Settings (or the system's default). If the chosen one is
   unplugged, the default is used and the meeting says so.
 - **Everyone else**: whatever the computer plays, on any output. On Linux that is the default
   output's monitor in PipeWire; on macOS it is a system audio tap.
@@ -114,17 +117,19 @@ Two tracks, kept apart so Runola knows you from everyone else:
 
 ## Where your audio goes
 
-Transcription has two engines, chosen in Settings:
+Transcription has two engines. A walkthrough on first launch asks which (Settings →
+Transcription runs it again):
 
-- **Soniox** (the default): each recording is uploaded when the call ends, transcribed, and
-  deleted there. Fast, and it tells many speakers apart.
-- **On this machine**: Parakeet for the words and Sortformer for the speakers, through
-  transcribe.cpp. Nothing is uploaded. The first meeting downloads about 880 MB of models into
-  your data folder (`~/.local/share/runola/models`, or `~/Library/Application Support/runola/models`
-  on macOS); after that a meeting transcribes many times faster than it
-  ran. It tells at most four voices apart.
+- **On this computer** (the default): Sortformer for the speakers and, for the words, Parakeet
+  (25 European languages) or Cohere Transcribe (14 languages, one picked ahead, more accurate and
+  several times slower), through transcribe.cpp. Nothing is uploaded. The first meeting downloads
+  the models into your data folder (`~/.local/share/runola/models`, or
+  `~/Library/Application Support/runola/models` on macOS): about 880 MB with Parakeet, 2.6 GB
+  with Cohere. It tells at most four voices apart.
+- **Soniox**: each recording is uploaded when the call ends, transcribed, and deleted there.
+  Fast, and it tells many speakers apart. It is used only once chosen and given a key.
 
-Either way your microphone is "You" and everyone else comes from the system audio.
+Either way your microphone is "Me" and everyone else comes from the system audio.
 
 ## Who writes the notes
 
@@ -150,8 +155,8 @@ added to the instructions. More in [docs/notes.md](docs/notes.md).
 cargo run -p runola        # your library, recording for real
 ```
 
-Add a Soniox key in Settings (Ctrl+,), and choose who writes the notes there, or use the
-environment variables below.
+The first launch walks through choosing the transcription engine; choose who writes the notes in
+Settings (Ctrl+,), or use the environment variables below.
 A meeting that fails to write up keeps its recording and can be retried.
 
 ### Without the window

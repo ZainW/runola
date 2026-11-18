@@ -237,13 +237,26 @@ function Released({ release }: { release: Release }) {
           The first run
         </h2>
         <ul {...stylex.props(styles.list)}>
-          <li>On a Mac, the first recording asks for the microphone and for system audio recording.</li>
           <li>
-            Add a Soniox key and a key for the notes model in Settings. To keep audio on your computer, switch
-            transcription to On this machine and skip the Soniox key.
+            A short walkthrough asks where meetings should be transcribed. On this computer is the default: pick
+            Parakeet or Cohere Transcribe, and the model downloads with the first meeting. To use Soniox instead,
+            paste its key. Settings → Transcription runs the walkthrough again.
           </li>
           <li>
-            Bind <Code>runola --toggle</Code> to a key to start and stop a recording without opening the window.
+            If OpenCode is running on your computer, it writes the notes and needs no key. Otherwise choose a model in
+            Settings → Notes: LM Studio, Ollama or any OpenAI-compatible endpoint.
+          </li>
+          <li>
+            On a Mac, the first recording asks for the microphone and for system audio recording, and the first call
+            Runola notices asks to send notifications.
+          </li>
+          <li>
+            Start and stop recordings from the window, the menu bar or tray, or a key bound to{' '}
+            <Code>runola --toggle</Code>.
+          </li>
+          <li>
+            Runola updates itself. When a new version has downloaded, Restart to Update appears in the sidebar. It
+            never restarts during a recording.
           </li>
           <li>
             To ask Claude Code, Codex or Cursor about your meetings, see{' '}

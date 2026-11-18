@@ -110,7 +110,8 @@ function Home() {
               Start a recording from the window, or from a key you bind to <Code>runola --toggle</Code>.
             </p>
             <p>
-              On Linux there’s a tray icon too, and Runola offers to record when a meeting app opens the microphone.
+              The menu bar on a Mac, or the tray on Linux, has the same controls. When a meeting app opens the
+              microphone, Runola offers to record with a notification.
             </p>
           </>
         }
@@ -134,7 +135,7 @@ function Home() {
           While you type, Runola records two tracks. One is your microphone. The other is whatever the computer plays,
           so it works with whichever app the call is in, and your voice is never mixed up with anyone else’s.
         </p>
-        <p>Nothing is transcribed while you talk. Until the call ends, the recording doesn’t leave your machine.</p>
+        <p>Nothing is transcribed while you talk, and unless you choose Soniox, the recording never leaves your machine.</p>
       </Chapter>
 
       <Chapter
@@ -145,6 +146,7 @@ function Home() {
         note={
           <>
             <p>Chips under the title name what transcribed the audio and which model wrote the notes.</p>
+            <p>A meeting you didn’t name is titled from its notes.</p>
             <p>If a write-up goes wrong, the recording is still there and you can run it again.</p>
           </>
         }
@@ -175,7 +177,7 @@ function Home() {
           playback starts from that moment.
         </p>
         <p>
-          Your microphone is always You. Everyone else is told apart by voice, and renaming Speaker 3 once renames
+          Your microphone is always Me. Everyone else is told apart by voice, and renaming Speaker 3 once renames
           them through the whole meeting.
         </p>
       </Chapter>
@@ -186,15 +188,17 @@ function Home() {
         layout="text"
         note={
           <p>
-            The model that writes the notes never gets audio. It reads your notes and the transcript, and it can be
-            any OpenAI-compatible endpoint, including one on the same computer.
+            The model that writes the notes never gets audio. It reads your notes and the transcript. It can be the
+            OpenCode already running on your computer, a model in LM Studio or Ollama, or any OpenAI-compatible
+            endpoint.
           </p>
         }
         figure={<EngineTable />}
       >
         <p>
-          Transcription has two engines, and you pick one in Settings. Soniox is the default. It needs less setup and
-          copes with a crowded call. The other engine runs on your own machine and uploads nothing.
+          The first time Runola opens, it asks where meetings should be transcribed. The default is your own
+          computer, with Parakeet or Cohere Transcribe, and nothing is uploaded. Soniox, in the cloud, is faster and
+          copes with a crowded call, but needs an account. You can switch in Settings at any time.
         </p>
       </Chapter>
 
