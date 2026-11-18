@@ -384,6 +384,9 @@ pub struct SettingsDraft {
     pub notes: NotesDraft,
     /// Transcribe on this machine instead of with Soniox.
     pub local: bool,
+    /// The model that transcribes on this machine, and the language it is told if it must be.
+    pub local_model: runola_core::config::LocalModel,
+    pub language: String,
     /// The microphone to record from, by id. `None` is the system's default.
     pub microphone: Option<String>,
     /// The microphones connected when the sheet opened, as (id, name).
@@ -421,6 +424,50 @@ pub struct NotesDraft {
     pub templates: Vec<(String, String)>,
     /// There is no keyring, so keys are saved in the settings file.
     pub no_keyring: bool,
+}
+
+/// The steps of the first-run walkthrough.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkStep {
+    Welcome,
+    /// On this computer, or with Soniox.
+    Where,
+    /// The model and language, or the Soniox key.
+    Details,
+    Ready,
+}
+
+impl WalkStep {
+    pub const ALL: [WalkStep; 4] = [WalkStep::Welcome, WalkStep::Where, WalkStep::Details, WalkStep::Ready];
+
+    pub fn index(self) -> usize {
+        WalkStep::ALL.iter().position(|s| *s == self).unwrap_or(0)
+    }
+}
+
+/// The first-run walkthrough, as chosen so far. Nothing is saved until it finishes.
+pub struct Onboarding {
+    pub step: WalkStep,
+    /// Transcribe on this computer rather than with Soniox.
+    pub local: bool,
+    pub model: runola_core::config::LocalModel,
+    pub language: String,
+    pub soniox_key: TextEdit,
+    /// Why saving failed, if it did.
+    pub problem: Option<String>,
+}
+
+impl Onboarding {
+    pub fn from(config: &runola_core::config::Config) -> Self {
+        Onboarding {
+            step: WalkStep::Welcome,
+            local: config.stt.engine == runola_core::config::SttEngine::Local,
+            model: config.stt.local.model,
+            language: config.stt.local.language.clone(),
+            soniox_key: TextEdit::new(config.stt.soniox.api_key.clone()),
+            problem: None,
+        }
+    }
 }
 
 pub struct App {
@@ -468,6 +515,8 @@ pub struct App {
     /// A passing message, and when it goes away on the frame clock.
     pub toast: Option<(String, f64)>,
     pub settings: Option<SettingsDraft>,
+    /// The first-run walkthrough, while it shows.
+    pub onboarding: Option<Onboarding>,
     /// `Some` once you pick an appearance; otherwise the system's.
     pub dark: Option<bool>,
     pub now: f64,
@@ -513,6 +562,7 @@ impl Default for App {
             on_call: false,
             toast: None,
             settings: None,
+            onboarding: None,
             dark: None,
             now: 0.0,
             played_at: 0.0,

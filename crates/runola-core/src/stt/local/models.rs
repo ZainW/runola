@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+use crate::config::LocalModel;
+
 pub struct ModelFile {
     /// What it is called in the transcript's `engine` field and on disk.
     pub name: &'static str,
@@ -16,17 +18,40 @@ pub struct ModelFile {
     pub bytes: u64,
     /// What it must hash to. transcribe.cpp parses these files, so nothing else is loaded.
     pub sha256: &'static str,
+    /// Whether it says when each word was spoken. One that doesn't is given each speaker's
+    /// turn on its own, so its words can still be put in the right mouth.
+    pub word_timings: bool,
 }
 
 /// NVIDIA Parakeet TDT 0.6b v3: 25 European languages, with word timings. 740 MB. Q8_0 is
 /// the quantization transcribe.cpp tests on every backend, Metal included.
-pub const RECOGNISER: ModelFile = ModelFile {
+pub const PARAKEET: ModelFile = ModelFile {
     name: "parakeet-tdt-0.6b-v3",
     file: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
     url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/d8d8c32cb2017c57e5307767343e97870f8a7f53/parakeet-tdt-0.6b-v3-Q8_0.gguf",
     bytes: 739_508_576,
     sha256: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
+    word_timings: true,
 };
+
+/// Cohere Transcribe 03-2026: 2B parameters, 14 languages, more accurate than Parakeet and
+/// several times slower. No timings, and it must be told the language. 2.4 GB, Q8_0 as above.
+pub const COHERE: ModelFile = ModelFile {
+    name: "cohere-transcribe-03-2026",
+    file: "cohere-transcribe-03-2026-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf/resolve/7353b6040bdc1be9e5a3823d99d5fe12afe88264/cohere-transcribe-03-2026-Q8_0.gguf",
+    bytes: 2_410_655_232,
+    sha256: "931916663432fd895423a4291a8400221802b288967ca2d435fc5e3141c9e71e",
+    word_timings: false,
+};
+
+/// The recogniser file for a model chosen in the settings.
+pub fn recogniser(model: LocalModel) -> &'static ModelFile {
+    match model {
+        LocalModel::Parakeet => &PARAKEET,
+        LocalModel::Cohere => &COHERE,
+    }
+}
 
 /// NVIDIA Streaming Sortformer: tells up to four speakers apart. 139 MB.
 pub const DIARIZER: ModelFile = ModelFile {
@@ -35,10 +60,8 @@ pub const DIARIZER: ModelFile = ModelFile {
     url: "https://huggingface.co/handy-computer/diar_streaming_sortformer_4spk-v2.1-gguf/resolve/60ebab3ef7cae9869be0abcde13360347e96ba03/diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf",
     bytes: 139_310_336,
     sha256: "a5dacdc650790266c7a362e54e6bf51952015487edaa606c4e11632bc32442a9",
+    word_timings: false,
 };
-
-/// Roughly what the first use downloads, for telling people before they wait.
-pub const DOWNLOAD_SIZE: &str = "880 MB";
 
 pub struct Paths {
     pub recogniser: PathBuf,
@@ -55,8 +78,8 @@ pub fn dir() -> Result<PathBuf> {
 
 /// Whether both models are already on disk, at the size they should be. Cheap: it reads no
 /// model, so a damaged one is only found by [`ensure`].
-pub fn present(dir: &Path) -> bool {
-    [RECOGNISER, DIARIZER]
+pub fn present(dir: &Path, recogniser: &ModelFile) -> bool {
+    [recogniser, &DIARIZER]
         .iter()
         .all(|model| std::fs::metadata(dir.join(model.file)).is_ok_and(|m| m.len() == model.bytes))
 }
@@ -68,18 +91,18 @@ pub fn present(dir: &Path) -> bool {
 /// Every Runola on the computer may ask at once: each model has a lock, so one downloads it and
 /// the rest wait, then find it there. A model is checked against its SHA-256 once, after the
 /// download (or the first time it is seen); after that a note of the file's size and change
-/// time says it was checked, so 880 MB isn't read again for every meeting. A file whose size
+/// time says it was checked, so a gigabyte isn't read again for every meeting. A file whose size
 /// or change time no longer matches is checked again, and fetched again if it is wrong.
-pub fn ensure(dir: &Path, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Paths> {
-    ensure_these(dir, &[RECOGNISER, DIARIZER], on_progress)?;
-    Ok(Paths { recogniser: dir.join(RECOGNISER.file), diarizer: dir.join(DIARIZER.file) })
+pub fn ensure(dir: &Path, recogniser: &ModelFile, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Paths> {
+    ensure_these(dir, &[recogniser, &DIARIZER], on_progress)?;
+    Ok(Paths { recogniser: dir.join(recogniser.file), diarizer: dir.join(DIARIZER.file) })
 }
 
-fn ensure_these(dir: &Path, models: &[ModelFile], on_progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+fn ensure_these(dir: &Path, models: &[&ModelFile], on_progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     // Measured against everything there may be to fetch, so the figure never falls back when
     // the second download starts.
-    let maybe: Vec<&ModelFile> = models.iter().filter(|model| !trusted(dir, model)).collect();
+    let maybe: Vec<&ModelFile> = models.iter().copied().filter(|model| !trusted(dir, model)).collect();
     let expected: u64 = maybe.iter().map(|model| model.bytes).sum();
     let mut done = 0;
     for model in maybe {
@@ -329,7 +352,7 @@ mod tests {
         let error = download(&url, &sha256(&body), 1000, &path, STALL, &mut |_, _| {}).unwrap_err();
         assert!(format!("{error:#}").contains("may not survive a power cut"), "{error:#}");
         assert!(path.exists(), "the rename had happened, and the error says so");
-        assert!(!stamp_path(dir.path(), &RECOGNISER).exists(), "so it is checked in full next time");
+        assert!(!stamp_path(dir.path(), &PARAKEET).exists(), "so it is checked in full next time");
     }
 
     fn no_temporary_files(dir: &Path) -> bool {
@@ -340,7 +363,7 @@ mod tests {
 
     #[test]
     fn the_models_are_pinned() {
-        for model in [RECOGNISER, DIARIZER] {
+        for model in [PARAKEET, COHERE, DIARIZER] {
             assert!(!model.url.contains("/resolve/main/"), "{} follows a branch", model.name);
             assert_eq!(model.sha256.len(), 64);
         }
@@ -359,6 +382,7 @@ mod tests {
             url: Box::leak(url.to_owned().into_boxed_str()),
             bytes: body.len() as u64,
             sha256: Box::leak(sha256(body).into_boxed_str()),
+            word_timings: true,
         }
     }
 
@@ -384,15 +408,15 @@ mod tests {
         let body: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
         let (url, fetched) = serve_counting(body.clone(), Duration::ZERO);
         let model = fake(&url, &body);
-        ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| {}).unwrap();
+        ensure_these(dir.path(), &[&model], &mut |_, _| {}).unwrap();
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(trusted(dir.path(), &model), "checked once, noted");
-        ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| panic!("nothing to fetch")).unwrap();
+        ensure_these(dir.path(), &[&model], &mut |_, _| panic!("nothing to fetch")).unwrap();
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
         // A model put there by hand, right but never checked here, is checked once and kept.
         let other = tempfile::tempdir().unwrap();
         std::fs::write(other.path().join(model.file), &body).unwrap();
-        ensure_these(other.path(), std::slice::from_ref(&model), &mut |_, _| panic!("nothing to fetch")).unwrap();
+        ensure_these(other.path(), &[&model], &mut |_, _| panic!("nothing to fetch")).unwrap();
         assert!(trusted(other.path(), &model));
     }
 
@@ -402,7 +426,7 @@ mod tests {
         let body: Vec<u8> = (0..50_000u32).map(|i| (i % 241) as u8).collect();
         let (url, fetched) = serve_counting(body.clone(), Duration::ZERO);
         let model = fake(&url, &body);
-        ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| {}).unwrap();
+        ensure_these(dir.path(), &[&model], &mut |_, _| {}).unwrap();
         // Damaged in place, the same size: its change time gives it away.
         let path = dir.path().join(model.file);
         let mut bytes = std::fs::read(&path).unwrap();
@@ -410,12 +434,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&path, &bytes).unwrap();
         assert!(!trusted(dir.path(), &model));
-        ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| {}).unwrap();
+        ensure_these(dir.path(), &[&model], &mut |_, _| {}).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), body);
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 2);
         // Cut short (a full disk, say), it is fetched again too, without reading it.
         std::fs::write(&path, &body[..10]).unwrap();
-        ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| {}).unwrap();
+        ensure_these(dir.path(), &[&model], &mut |_, _| {}).unwrap();
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 3);
         // And one the engine couldn't load is checked again.
         distrust(&path);
@@ -432,7 +456,7 @@ mod tests {
         std::fs::write(dir.path().join(format!(".{}.123-0-0{}", model.file, crate::fsx::TEMP_SUFFIX)), b"x").unwrap();
         std::thread::scope(|scope| {
             for _ in 0..6 {
-                scope.spawn(|| ensure_these(dir.path(), std::slice::from_ref(&model), &mut |_, _| {}).unwrap());
+                scope.spawn(|| ensure_these(dir.path(), &[&model], &mut |_, _| {}).unwrap());
             }
         });
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1, "one download, the rest waited for it");

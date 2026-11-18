@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use runola_core::config::{Config, NotesProvider, SttEngine};
+use runola_core::config::{COHERE_LANGUAGES, Config, LocalModel, NotesProvider, SttEngine};
 use runola_core::keys::{self, Secret, Source};
 use runola_core::notes::local::{self, Preset};
 use runola_core::notes::{self, Found, templates};
@@ -23,6 +23,12 @@ pub struct SetupArgs {
     /// How to transcribe: `local` (on this machine) or `soniox`.
     #[arg(long, value_enum)]
     engine: Option<Engine>,
+    /// The model for transcribing on this machine: `parakeet` (the default) or `cohere`.
+    #[arg(long, value_enum)]
+    local_model: Option<LocalModelArg>,
+    /// What meetings are spoken in, as an ISO code, for Cohere Transcribe (which must be told).
+    #[arg(long)]
+    language: Option<String>,
     /// Where meetings go.
     #[arg(long)]
     library: Option<PathBuf>,
@@ -51,6 +57,33 @@ pub enum NotesVia {
 pub enum Engine {
     Local,
     Soniox,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum LocalModelArg {
+    Parakeet,
+    Cohere,
+}
+
+impl From<LocalModelArg> for LocalModel {
+    fn from(arg: LocalModelArg) -> Self {
+        match arg {
+            LocalModelArg::Parakeet => LocalModel::Parakeet,
+            LocalModelArg::Cohere => LocalModel::Cohere,
+        }
+    }
+}
+
+/// A language Cohere Transcribe takes, by code or name.
+fn cohere_language(wanted: &str) -> Result<&'static str> {
+    COHERE_LANGUAGES
+        .iter()
+        .find(|(code, name)| code.eq_ignore_ascii_case(wanted) || name.eq_ignore_ascii_case(wanted))
+        .map(|(code, _)| *code)
+        .with_context(|| {
+            let all: Vec<&str> = COHERE_LANGUAGES.iter().map(|(code, _)| *code).collect();
+            format!("Cohere Transcribe doesn't take \"{wanted}\"; it takes {}", all.join(", "))
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -436,12 +469,18 @@ pub fn doctor() -> Result<()> {
     println!("Transcription");
     match config.stt_engine() {
         SttEngine::Local => {
-            let present = local_models_present();
+            let model = config.stt.local.model;
+            let present = local_models_present(model);
+            let with = match config.stt.local.language_hint() {
+                Some(language) => format!("{} ({})", model.name(), runola_core::config::language_name(language)),
+                None => model.name().to_owned(),
+            };
             report(&match present {
-                Some(true) => Check::Good("on this machine; the models are downloaded".into()),
-                Some(false) => {
-                    Check::Note("on this machine; the first meeting downloads about 880 MB of models".into())
-                }
+                Some(true) => Check::Good(format!("on this machine with {with}; the models are downloaded")),
+                Some(false) => Check::Note(format!(
+                    "on this machine with {with}; the first meeting downloads about {} of models",
+                    model.download_size()
+                )),
                 None => Check::Bad(
                     "this build has no on-device engine".into(),
                     "choose Soniox: `runola setup --engine soniox`".into(),
@@ -491,14 +530,17 @@ pub fn doctor() -> Result<()> {
 }
 
 /// Whether the on-device engine's models are on disk, or `None` without that engine.
-fn local_models_present() -> Option<bool> {
+fn local_models_present(model: runola_core::config::LocalModel) -> Option<bool> {
     #[cfg(feature = "local")]
     {
         use runola_core::stt::local::models;
-        Some(models::dir().is_ok_and(|dir| models::present(&dir)))
+        Some(models::dir().is_ok_and(|dir| models::present(&dir, models::recogniser(model))))
     }
     #[cfg(not(feature = "local"))]
-    None
+    {
+        let _ = model;
+        None
+    }
 }
 
 // MARK: Setup
@@ -548,6 +590,7 @@ pub fn setup(args: SetupArgs) -> Result<()> {
             }
             notes = Some(chosen);
         }
+        let language = args.language.as_deref().map(cohere_language).transpose()?;
         let template = match args.template {
             Some(template) => Some(
                 templates::find(&template, templates::dir().as_deref())
@@ -563,6 +606,13 @@ pub fn setup(args: SetupArgs) -> Result<()> {
             if let Some(engine) = engine {
                 config.stt.engine = engine;
             }
+            if let Some(model) = args.local_model {
+                config.stt.local.model = model.into();
+            }
+            if let Some(language) = language {
+                config.stt.local.language = language.to_owned();
+            }
+            config.onboarded = true;
             if let Some(notes) = &notes {
                 notes.apply(config);
             }
@@ -614,7 +664,7 @@ pub fn setup(args: SetupArgs) -> Result<()> {
 
     println!("\n3  Transcription");
     let engines = [
-        ("On this machine", "nothing leaves it; downloads about 880 MB once; tells up to four voices apart"),
+        ("On this machine", "nothing leaves it; downloads a model once; tells up to four voices apart"),
         ("Soniox", "faster, tells more voices apart; audio is uploaded when a call ends, then deleted"),
     ];
     let current = usize::from(config.stt.engine == SttEngine::Soniox);
@@ -630,6 +680,32 @@ pub fn setup(args: SetupArgs) -> Result<()> {
     })?;
     if config.stt.engine == SttEngine::Soniox {
         ask_key(Key::Soniox, &mut config)?;
+    } else {
+        let models: Vec<String> =
+            LocalModel::ALL.iter().map(|m| format!("downloads about {}; {}", m.download_size(), m.about())).collect();
+        let shown: Vec<(&str, &str)> =
+            LocalModel::ALL.iter().zip(&models).map(|(m, about)| (m.name(), about.as_str())).collect();
+        let current = LocalModel::ALL.iter().position(|m| *m == config.stt.local.model).unwrap_or(0);
+        let default = args
+            .local_model
+            .and_then(|wanted| LocalModel::ALL.iter().position(|m| *m == LocalModel::from(wanted)))
+            .unwrap_or(current);
+        let model = LocalModel::ALL[term::choose("   Which model? (Parakeet suits most people.)", &shown, default)?];
+        let mut language = None;
+        if model.needs_language() {
+            let shown: Vec<(&str, &str)> = COHERE_LANGUAGES.iter().map(|(code, name)| (*name, *code)).collect();
+            let wanted = args.language.as_deref().and_then(|w| cohere_language(w).ok());
+            let current = wanted.unwrap_or(config.stt.local.language.as_str());
+            let default = COHERE_LANGUAGES.iter().position(|(code, _)| *code == current).unwrap_or(0);
+            language = Some(COHERE_LANGUAGES[term::choose("   What are your meetings spoken in?", &shown, default)?].0);
+        }
+        config = Config::update(|config| {
+            config.stt.local.model = model;
+            if let Some(language) = language {
+                config.stt.local.language = language.to_owned();
+            }
+            Ok(())
+        })?;
     }
 
     println!("\n4  Notes");
@@ -696,6 +772,10 @@ pub fn setup(args: SetupArgs) -> Result<()> {
         }
     }
 
+    Config::update(|config| {
+        config.onboarded = true;
+        Ok(())
+    })?;
     println!("\nAll set. Try:");
     println!("  runola record \"Weekly sync\"   record, Ctrl-C to stop; the notes follow");
     println!("  runola show                   read the latest meeting");

@@ -6,6 +6,7 @@ pub mod assistants;
 pub mod components;
 pub mod icons;
 pub mod meeting;
+pub mod onboarding;
 pub mod settings;
 pub mod sidebar;
 pub mod theme;
@@ -75,6 +76,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(draft) = &s.settings {
         for layer in settings::sheet(s, p, k, draft) {
+            root = root.child(layer);
+        }
+    }
+    if let Some(walk) = &s.onboarding {
+        for layer in onboarding::sheet(p, k, walk) {
             root = root.child(layer);
         }
     }
