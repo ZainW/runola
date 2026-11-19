@@ -11,6 +11,7 @@ use runola_core::config::{COHERE_LANGUAGES, Config, LocalModel, NotesProvider, S
 use runola_core::keys::{self, Secret, Source};
 use runola_core::notes::local::{self, Preset};
 use runola_core::notes::{self, Found, templates};
+use runola_core::retention::KeepAudio;
 
 use crate::term::{self, tilde};
 use crate::{clients, system};
@@ -42,6 +43,61 @@ pub struct SetupArgs {
     /// customer-call, lecture, or one of yours in ~/.config/runola/templates.
     #[arg(long)]
     template: Option<String>,
+    /// How long a written-up meeting keeps its audio: `forever`, `90d`, `30d` or `7d`. After
+    /// that the running Runola deletes it, keeping the transcript and notes.
+    #[arg(long, value_parser = keep_audio)]
+    keep_audio: Option<KeepAudio>,
+    /// Whether to offer to record when a meeting app starts using the microphone.
+    #[arg(long, value_enum)]
+    offer_to_record: Option<OnOff>,
+}
+
+fn keep_audio(text: &str) -> Result<KeepAudio, String> {
+    KeepAudio::parse(text).ok_or_else(|| format!("\"{text}\" isn't one of forever, 90d, 30d or 7d"))
+}
+
+/// Saves how long recordings are kept and whether calls are offered, when asked to, and says
+/// how many recordings a shorter time will remove.
+fn save_recording_choices(keep_audio: Option<KeepAudio>, offer_to_record: Option<OnOff>) -> Result<()> {
+    if keep_audio.is_none() && offer_to_record.is_none() {
+        return Ok(());
+    }
+    let config = Config::update(|config| {
+        if let Some(keep) = keep_audio {
+            config.capture.keep_audio = keep;
+        }
+        if let Some(offer) = offer_to_record {
+            config.capture.offer_to_record = offer == OnOff::On;
+        }
+        Ok(())
+    })?;
+    if let Some(keep) = keep_audio.filter(|k| k.days().is_some())
+        && let Some(going) = due_now(&config, keep)
+    {
+        println!("{}", going_line(keep, &going));
+    }
+    Ok(())
+}
+
+/// The meetings whose audio `keep` would take now, if that can be told: the settings are saved
+/// already, so this never fails setup. A folder that isn't there yet holds nothing to count,
+/// and isn't made just to count it.
+fn due_now(config: &Config, keep: KeepAudio) -> Option<Vec<runola_core::retention::Due>> {
+    let dir = config.library_dir().ok().filter(|dir| dir.is_dir())?;
+    let library = runola_core::store::Library::open(dir).ok()?;
+    Some(runola_core::retention::due(&library.meetings().ok()?, keep, &jiff::Zoned::now())).filter(|d| !d.is_empty())
+}
+
+/// What setup says about the audio a shorter time will delete. A running Runola looks every few
+/// hours, so it may not be at once.
+fn going_line(keep: KeepAudio, going: &[runola_core::retention::Due]) -> String {
+    let bytes = going.iter().map(|d| d.bytes).sum();
+    let meetings = if going.len() == 1 { "1 meeting".to_string() } else { format!("{} meetings", going.len()) };
+    format!(
+        "The audio of {meetings} older than {} ({}) will be deleted within a few hours, or when Runola next starts. Transcripts and notes stay.",
+        keep.name(),
+        runola_core::retention::size(bytes)
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -547,6 +603,7 @@ fn local_models_present(model: runola_core::config::LocalModel) -> Option<bool> 
 
 pub fn setup(args: SetupArgs) -> Result<()> {
     let interactive = term::interactive() && !args.yes;
+    let recording = (args.keep_audio, args.offer_to_record);
     // What is shown and asked comes from the settings as read now. Each answer is saved on its
     // own, into the settings as they are on disk then, so a change made elsewhere meanwhile (in
     // the window, or by an assistant) isn't overwritten with what was read here.
@@ -621,6 +678,7 @@ pub fn setup(args: SetupArgs) -> Result<()> {
             }
             Ok(())
         })?;
+        save_recording_choices(recording.0, recording.1)?;
         println!("Saved {}.", tilde(&Config::path()?));
         return doctor();
     }
@@ -772,6 +830,7 @@ pub fn setup(args: SetupArgs) -> Result<()> {
         }
     }
 
+    save_recording_choices(recording.0, recording.1)?;
     Config::update(|config| {
         config.onboarded = true;
         Ok(())
@@ -1040,6 +1099,21 @@ pub fn autostart(state: Option<OnOff>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counting_what_a_shorter_time_deletes_never_makes_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("not yet");
+        let config = Config { library: Some(missing.clone()), ..Config::default() };
+        assert!(due_now(&config, KeepAudio::Days30).is_none());
+        assert!(!missing.exists(), "not made just to be counted");
+        let going = [runola_core::retention::Due { id: "a".into(), bytes: 2_000_000 }];
+        let line = going_line(KeepAudio::Days30, &going);
+        assert!(
+            line.starts_with("The audio of 1 meeting older than 30 days (2 MB) will be deleted within a few hours"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn a_notes_choice_changes_only_who_writes_them() {

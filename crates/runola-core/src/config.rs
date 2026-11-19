@@ -53,11 +53,22 @@ impl Default for Updates {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CaptureConfig {
     /// The id of the microphone to record from. Unset means the system's default.
     pub microphone: Option<String>,
+    /// Offer to record when a meeting app starts using the microphone.
+    pub offer_to_record: bool,
+    /// How long a meeting keeps its audio once it is written up. Its transcript and notes
+    /// stay either way.
+    pub keep_audio: crate::retention::KeepAudio,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        CaptureConfig { microphone: None, offer_to_record: true, keep_audio: crate::retention::KeepAudio::Forever }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,11 +175,14 @@ pub struct LocalConfig {
     /// What meetings are spoken in, as an ISO code, for a model that must be told. Parakeet
     /// finds it by itself and ignores this.
     pub language: String,
+    /// Show a rough transcript while the call is on, heard by Parakeet on this computer. It is
+    /// only shown, never kept: the notes come from the full transcript after the call.
+    pub live: bool,
 }
 
 impl Default for LocalConfig {
     fn default() -> Self {
-        Self { model: LocalModel::default(), language: "en".to_owned() }
+        Self { model: LocalModel::default(), language: "en".to_owned(), live: false }
     }
 }
 
@@ -367,6 +381,12 @@ impl Config {
         crate::fsx::Lock::wait(&path.with_file_name(format!(".{name}.lock")))
     }
 
+    /// The settings file alone, without the keyring or the environment: cheap enough to read
+    /// each time a setting is about to matter, so a change made anywhere counts at once.
+    pub fn peek() -> Result<Self> {
+        Self::read_file(&Self::path()?)
+    }
+
     /// The config file and the keyring, without the environment on top. This is what settings
     /// screens edit, so a key that only lives in the environment is never saved.
     pub fn load_file() -> Result<Self> {
@@ -507,6 +527,12 @@ impl Config {
         }
     }
 
+    /// Whether to show a rough transcript during calls: turned on, and transcribing on this
+    /// computer. Audio is never streamed to Soniox.
+    pub fn live_transcript(&self) -> bool {
+        self.stt.local.live && self.stt_engine() == SttEngine::Local
+    }
+
     pub fn soniox(&self) -> Result<Soniox> {
         let config = &self.stt.soniox;
         if config.api_key.is_empty() {
@@ -627,6 +653,18 @@ mod tests {
         assert_eq!(config.stt.local.model, LocalModel::Parakeet);
         assert_eq!(config.stt.local.language_hint(), None, "Parakeet finds the language itself");
         assert!(!config.onboarded);
+        assert!(config.capture.offer_to_record, "calls are offered, as before there was a choice");
+        assert_eq!(config.capture.keep_audio, crate::retention::KeepAudio::Forever);
+    }
+
+    #[test]
+    fn recording_settings_read_back() {
+        let config = load(Some("[capture]\noffer_to_record = false\nkeep_audio = \"30d\"\n"), &[]).unwrap();
+        assert!(!config.capture.offer_to_record);
+        assert_eq!(config.capture.keep_audio, crate::retention::KeepAudio::Days30);
+        let written = toml::to_string(&config).unwrap();
+        assert!(written.contains("keep_audio = \"30d\""), "{written}");
+        assert!(load(Some("[capture]\nkeep_audio = \"12d\"\n"), &[]).is_err(), "only the periods offered");
     }
 
     #[test]
@@ -636,6 +674,14 @@ mod tests {
         assert_eq!(chosen.stt.local.language_hint(), Some("ja"));
         let unknown = load(Some("[stt.local]\nmodel = \"cohere\"\nlanguage = \"tlh\"\n"), &[]).unwrap();
         assert_eq!(unknown.stt.local.language_hint(), Some("en"), "one it doesn't take falls back to English");
+    }
+
+    #[test]
+    fn the_rough_transcript_is_off_unless_turned_on_and_never_with_soniox() {
+        assert!(!load(None, &[]).unwrap().live_transcript(), "off to begin with");
+        assert!(load(Some("[stt.local]\nlive = true\n"), &[]).unwrap().live_transcript());
+        let soniox = "[stt]\nengine = \"soniox\"\n[stt.local]\nlive = true\n[stt.soniox]\napi_key = \"k\"\n";
+        assert!(!load(Some(soniox), &[]).unwrap().live_transcript(), "audio is never streamed to Soniox");
     }
 
     #[test]

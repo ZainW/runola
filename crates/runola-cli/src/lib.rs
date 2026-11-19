@@ -100,6 +100,19 @@ enum Command {
     /// Stop recording, and write the meeting up.
     Stop,
 
+    /// Make a meeting from a recording made elsewhere (a Zoom or Meet download, a voice memo,
+    /// a video), then write it up. The file is only read: it stays where it is, unchanged.
+    Import {
+        /// M4A, MP3, WAV, FLAC, Ogg, Opus, WebM, MP4 or MOV.
+        file: std::path::PathBuf,
+        /// Name for the meeting, instead of one made from the file's name.
+        #[arg(long)]
+        title: Option<String>,
+        /// The kind of meeting to write the notes for, kept with it (`runola setup` lists them).
+        #[arg(long)]
+        template: Option<String>,
+    },
+
     /// List meetings, newest first.
     List {
         /// Only meetings since then: 7d, 2w, 24h, or a date such as 2026-11-01.
@@ -117,6 +130,31 @@ enum Command {
         words: Vec<String>,
         #[arg(long, default_value_t = 30)]
         limit: usize,
+        #[command(flatten)]
+        json: Json,
+    },
+    /// Ask the notes model a question about your meetings, or one of them. Only the parts of
+    /// meetings that mention the question's words are sent, with their notes.
+    Ask {
+        #[arg(required = true)]
+        question: Vec<String>,
+        /// Ask about this meeting alone, rather than all of them.
+        #[arg(long)]
+        meeting: Option<String>,
+        #[command(flatten)]
+        json: Json,
+    },
+    /// List the action items from every meeting's notes: open ones, unless asked otherwise.
+    Todo {
+        /// Done ones as well as open ones.
+        #[arg(long, conflicts_with = "done")]
+        all: bool,
+        /// Only the ones ticked off.
+        #[arg(long)]
+        done: bool,
+        /// Only yours: for "Me", "You", or your name.
+        #[arg(long)]
+        mine: bool,
         #[command(flatten)]
         json: Json,
     },
@@ -234,6 +272,7 @@ fn parse_access(words: &str) -> Result<BTreeSet<Access>, String> {
 
 /// Runs the command line on `args` (without the program name) and says how it went.
 pub fn run(args: Vec<OsString>) -> ExitCode {
+    quiet_when_the_reader_goes();
     log::set_logger(&StderrLog).ok();
     log::set_max_level(log::LevelFilter::Warn);
     let cli = match Cli::try_parse_from(std::iter::once(OsString::from("runola")).chain(args)) {
@@ -273,8 +312,11 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Toggle => meetings::toggle(),
         Command::Start { title } => meetings::start(title),
         Command::Stop => meetings::stop(),
+        Command::Import { file, title, template } => meetings::import(&file, title, template.as_deref()),
         Command::List { since, limit, json } => meetings::list(since.as_deref(), limit, json.json),
         Command::Search { words, limit, json } => meetings::search(&words.join(" "), limit, json.json),
+        Command::Ask { question, meeting, json } => meetings::ask(&question.join(" "), meeting.as_deref(), json.json),
+        Command::Todo { all, done, mine, json } => meetings::todo(all, done, mine, json.json),
         Command::Show { meeting, notes, mine, transcript, json } => {
             meetings::show(&meeting, meetings::Part::pick(notes, mine, transcript), json.json)
         }
@@ -296,8 +338,13 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Cli(command) => setup::cli(command),
         Command::Autostart { state } => setup::autostart(state),
         Command::Completions { shell } => {
-            clap_complete::generate(shell, &mut Cli::command(), "runola", &mut std::io::stdout());
-            Ok(())
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "runola", &mut script);
+            use std::io::Write as _;
+            match std::io::stdout().lock().write_all(&script) {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+                _ => Ok(()),
+            }
         }
         Command::Mcp { access } => mcp::serve(access),
         Command::Update { check } => update(check),
@@ -339,15 +386,50 @@ impl log::Log for StderrLog {
     }
 
     fn log(&self, record: &log::Record) {
+        // What the audio decoders note about a file's layout is for their developers.
+        if record.target().starts_with("symphonia") {
+            return;
+        }
         eprintln!("{}: {}", record.level().as_str().to_lowercase(), record.args());
     }
 
     fn flush(&self) {}
 }
 
+/// A reader that stops early, as `runola todo | head` does, closes the pipe under the output,
+/// and `println!` then panics. That is not a failure: the command ends there, quietly and
+/// successfully, as other command-line tools do. (The signal itself stays ignored, so writes to
+/// the running Runola's socket still fail as errors rather than ending the process.)
+fn quiet_when_the_reader_goes() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied());
+        if message.is_some_and(stdout_closed) {
+            std::process::exit(0);
+        }
+        before(info);
+    }));
+}
+
+/// Whether a panic says stdout's reader went away.
+fn stdout_closed(message: &str) -> bool {
+    message.starts_with("failed printing to stdout") && message.contains(&format!("os error {}", libc::EPIPE))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_reader_gone_from_stdout_counts_as_the_end() {
+        assert!(stdout_closed("failed printing to stdout: Broken pipe (os error 32)"));
+        assert!(!stdout_closed("failed printing to stdout: No space left on device (os error 28)"));
+        assert!(!stdout_closed("called `Option::unwrap()` on a `None` value"));
+    }
 
     #[test]
     fn the_command_line_is_well_formed() {

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, rich, row, text};
 use rune_kit::{Kit, TextInput};
 
-use crate::app::{App, Meeting, Stage};
+use crate::app::{App, Meeting, Panel, Stage, View};
 use crate::ui::actions;
 use crate::ui::components::{Chrome, ChromeButton, clock, keys, length, level_bar, message};
 use crate::ui::icons as I;
@@ -16,7 +16,16 @@ use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, ui};
 
 pub fn sidebar(s: &App, p: &Pal, k: &Kit, dark: bool) -> El {
     let mut c = col().key("sidebar").w(s.sidebar_width).h_full().min_h(0.0).fill(p.chrome);
-    c = c.child(el().px(8.0).pt(2.0).pb(6.0).child(if s.live.is_some() { recording(s, p) } else { new_meeting(p) }));
+    let mut start = col().px(8.0).pt(2.0).pb(6.0).gap(1.0);
+    start = match s.live.is_some() {
+        true => start.child(recording(s, p)),
+        false => start.child(new_meeting(p)).child(import_recording(p)),
+    };
+    if let Some(import) = &s.import {
+        start = start.child(crate::ui::import::sidebar_row(s, p, import));
+    }
+    c = c.child(start);
+    c = c.child(pages(s, p));
     c = c.child(row().key("filter-row").pl(10.0).pr(10.0).pt(4.0).center_y().child(filter_box(s, p, k)));
     c = c.child(list(s, p));
     c.child(footer(s, p, dark))
@@ -42,6 +51,81 @@ fn new_meeting(p: &Pal) -> El {
         .child(el().grow(1.0))
         .child(text(keys("⌘N")).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
         .on_press_tx(actions::new_meeting)
+}
+
+/// The other way in: a recording made elsewhere, made into a meeting.
+fn import_recording(p: &Pal) -> El {
+    row()
+        .key("import-recording")
+        .w_full()
+        .role("button")
+        .label("Import recording…")
+        .h(30.0)
+        .px(10.0)
+        .gap(9.0)
+        .center_y()
+        .radius(8.0)
+        .hover(p.hover)
+        .press(p.hover)
+        .hover_group()
+        .help(format!("Make a meeting from a recording or video file  {}", keys("⌘O")))
+        .child(el().size(20.0, 20.0).center().child(icon(&I::IMPORT, 13.0).color(p.secondary).group_color(p.text)))
+        .child(text("Import recording…").font(ui(12.5, MEDIUM)).color(p.secondary).group_color(p.text).single_line())
+        .child(el().grow(1.0))
+        .child(text(keys("⌘O")).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
+        .on_press_tx(actions::import_recording)
+}
+
+/// The pages across the whole library: what is to be done, and who you meet.
+fn pages(s: &App, p: &Pal) -> El {
+    let (open, _) = s.overview.open_count();
+    let on_people = matches!(s.view, View::People | View::Person(_)) && s.selected.is_none();
+    col()
+        .key("pages")
+        .w_full()
+        .px(8.0)
+        .pb(4.0)
+        .gap(1.0)
+        .child(
+            page_row(
+                p,
+                "nav-items",
+                &I::CHECKLIST,
+                "Action items",
+                open,
+                s.view == View::ActionItems && s.selected.is_none(),
+            )
+            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                tx.instant();
+                s.show_view(View::ActionItems);
+            }),
+        )
+        .child(page_row(p, "nav-people", &I::PEOPLE, "People", s.people.len(), on_people).on_press_tx(
+            |s: &mut App, tx: &mut Tx| {
+                tx.instant();
+                s.show_view(View::People);
+            },
+        ))
+}
+
+fn page_row(p: &Pal, key: &str, glyph: &'static rune::Icon, title: &str, count: usize, on: bool) -> El {
+    let mut r = row()
+        .key(key.to_string())
+        .role("button")
+        .label(title.to_string())
+        .w_full()
+        .h(30.0)
+        .px(10.0)
+        .gap(9.0)
+        .center_y()
+        .radius(7.0)
+        .child(el().size(20.0, 20.0).center().child(icon(glyph, 14.0).color(if on { p.text } else { p.secondary })))
+        .child(text(title.to_string()).font(ui(13.0, MEDIUM)).color(p.text).single_line())
+        .child(el().grow(1.0));
+    if count > 0 {
+        r = r.child(text(count.to_string()).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+    }
+    if on { r.fill(p.selected) } else { r.hover(p.hover).press(p.hover) }
 }
 
 /// What is being recorded, wherever you are in the library.
@@ -111,7 +195,8 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
         .placeholder("Search meetings")
         .on_edit(|s: &mut App| &mut s.filter)
         .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
-            rune::Key::Escape => {
+            // Empty, Escape goes on to put away a sidebar floating over the card.
+            rune::Key::Escape if !s.filter.text.is_empty() || s.floating() != Some(Panel::Sidebar) => {
                 tx.instant();
                 s.filter.clear();
                 tx.focus("library", false);
@@ -337,8 +422,9 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         .child(card)
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
-            s.select(&id);
-            tx.focus("library", false);
+            if actions::pick_from_list(s, &id) {
+                tx.focus("library", false);
+            }
         })
         .on_secondary_press(move |s: &mut App, at, tx: &mut Tx| {
             tx.instant();

@@ -104,6 +104,12 @@ icon!(
     "to-now",
     r#"<circle cx="8" cy="8" r="5" stroke="currentColor" stroke-width="1.4" fill="none"/><circle cx="8" cy="8" r="1.9" fill="currentColor"/>"#
 );
+// An arrow down to a line: on to the latest of a list that grows.
+icon!(
+    TO_LATEST,
+    "to-latest",
+    r#"<path d="M8 2.8v7.6M4.8 7.4L8 10.6l3.2-3.2M4.2 13.2h7.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);
 icon!(STOP, "stop", r#"<rect x="4" y="4" width="8" height="8" rx="1.8" fill="currentColor"/>"#);
 icon!(
     MIC,
@@ -130,4 +136,47 @@ icon!(
     CHECK,
     "check",
     r#"<path d="M3.5 8.4l2.9 2.9 6.1-6.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);
+icon!(
+    IMPORT,
+    "import",
+    r#"<path d="M8 2.6v7M5.3 7L8 9.7 10.7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M2.8 10.2v1.4c0 .9.7 1.6 1.6 1.6h7.2c.9 0 1.6-.7 1.6-1.6v-1.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#
+);
+// An arrow coming round again: try again.
+icon!(
+    RETRY,
+    "retry",
+    r#"<path d="M13.6 8a5.6 5.6 0 1 1-5.6-5.6c1.57 0 3.07.62 4.19 1.71L13.6 5.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M13.6 2.4v3h-3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);
+icon!(
+    ASK,
+    "ask",
+    r#"<path d="M2.6 4c0-.9.7-1.6 1.6-1.6h7.6c.9 0 1.6.7 1.6 1.6v5.2c0 .9-.7 1.6-1.6 1.6H7l-3 2.6v-2.6h0c-.8 0-1.4-.7-1.4-1.6z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M5.2 5.4h5.6M5.2 7.6h3.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#
+);
+icon!(
+    NOTES,
+    "notes",
+    r#"<path d="M3 4.5h10M3 8h10M3 11.5h6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#
+);
+// A ticked box beside two lines: the action items.
+icon!(
+    CHECKLIST,
+    "checklist",
+    r#"<rect x="2.2" y="2.6" width="4.6" height="4.6" rx="1.2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M3.3 4.9l1 1 1.6-1.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="2.2" y="8.8" width="4.6" height="4.6" rx="1.2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M9.2 4.9h4.6M9.2 11.1h4.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#
+);
+// Two heads: the people in your meetings.
+icon!(
+    PEOPLE,
+    "people",
+    r#"<circle cx="6" cy="5.6" r="2.3" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M1.9 13c.4-2.2 2-3.5 4.1-3.5s3.7 1.3 4.1 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/><path d="M10.4 3.6a2.2 2.2 0 0 1 0 4.2M12 9.8c1.1.5 1.9 1.6 2.1 3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#
+);
+icon!(
+    CHEVRON_LEFT,
+    "chevron-left",
+    r#"<path d="M9.8 3.8L5.6 8l4.2 4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);
+icon!(
+    CHEVRON_RIGHT,
+    "chevron-right",
+    r#"<path d="M6.2 3.8L10.4 8l-4.2 4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
 );

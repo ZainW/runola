@@ -115,6 +115,18 @@ Two tracks, kept apart so Runola knows you from everyone else:
 
 `runola microphones` lists the microphones and their ids.
 
+### Importing a recording
+
+A recording made elsewhere (a Zoom or Meet download, a voice memo, the sound of a video) can
+become a meeting too: **Import recording…** under New meeting (Ctrl+O, ⌘O on a Mac), a file
+dropped on the window, or `runola import <file> [--title …] [--template …]`. It reads M4A, MP3,
+WAV, FLAC, Ogg, Opus, WebM, MP4 and MOV, in Rust, with no ffmpeg. The sound is copied into the
+meeting's folder as one track; the file itself is never changed or moved. The meeting is named
+from the file name, starts when the file says it was made (or else when it was last changed),
+and is then written up like any other. With no microphone of yours in it, the speakers are told
+apart but nobody is "Me". A file that can't be read leaves nothing in the library. Dropping a
+file doesn't work under Wayland yet: the windowing library doesn't report file drags there.
+
 ## Where your audio goes
 
 Transcription has two engines. A walkthrough on first launch asks which (Settings →
@@ -130,6 +142,10 @@ Transcription runs it again):
   Fast, and it tells many speakers apart. It is used only once chosen and given a key.
 
 Either way your microphone is "Me" and everyone else comes from the system audio.
+
+With the engine on this computer, Settings → Transcription can also show a rough transcript
+during the call, heard by Parakeet in short pieces. It is only shown, never saved or sent: the
+transcript made after the call replaces it, and the notes are written from that one.
 
 ## Who writes the notes
 
@@ -158,6 +174,29 @@ cargo run -p runola        # your library, recording for real
 The first launch walks through choosing the transcription engine; choose who writes the notes in
 Settings (Ctrl+,), or use the environment variables below.
 A meeting that fails to write up keeps its recording and can be retried.
+
+Recordings are kept forever unless Settings → Recording (or `runola setup --keep-audio 30d`)
+says 90, 30 or 7 days. After that the running Runola deletes a meeting's audio and keeps its
+transcript, notes and details; it checks when it starts and every few hours. Audio is never
+deleted from a meeting not yet written up, one whose write-up failed, one being recorded or
+worked on, or one kept from assistants; an imported one counts from when it was imported.
+Settings asks before a shorter time deletes anything, and shows how much room the meetings
+folder takes. The same page turns off the offer to record when a call starts
+(`runola setup --offer-to-record off`).
+
+### Action items and people
+
+Above the meetings in the sidebar, **Action items** collects the `## Action items` section of
+every meeting's notes, open ones first, newest meeting first, with a box to tick each off (the
+same box is in the meeting's notes). Ticks are kept beside the notes in `action-items.json`, and
+follow their item by its words when the notes are written again. **Mine** keeps the ones for
+"Me", "You" or your name; **Copy open items** copies them as a Markdown checklist.
+
+**People** lists everyone you named in a meeting, each with their meetings and open action
+items. Renaming someone there renames them in every meeting they were in, after saying how many;
+renaming "Dana" to "Dana K." puts the two together. Only names count: voices aren't matched
+across meetings. A tick, a rename or a move to the trash can be undone from the message that
+says it was done (or ⌘Z / Ctrl+Z while it shows).
 
 ### Without the window
 
@@ -211,8 +250,11 @@ The app is also the command line: `runola <command>`. `runola help` lists the co
 
 ```sh
 runola record "Weekly sync"    # Ctrl-C stops; the notes follow
+runola import ~/Downloads/zoom_0.mp4  # a recording made elsewhere, written up the same way
 runola show                    # the latest meeting's notes and transcript
 runola search pricing          # titles, notes and what was said
+runola todo                    # open action items from every meeting (--all, --done, --mine)
+runola ask "what did we agree on pricing?"  # the notes model answers, citing meetings
 runola export last -o notes.md # notes as Markdown (--format txt|json, --transcript)
 runola speaker last s1 Priya   # name a voice
 runola doctor                  # check everything, and say how to fix what won't work
@@ -264,6 +306,9 @@ Meetings are plain folders under `~/Documents/Runola`. Settings live in
 `~/.config/runola/config.toml`:
 
 ```toml
+[capture]
+keep_audio = "30d"                     # or "forever" (the default), "90d", "7d"
+
 [stt.soniox]
 language_hints = ["en"]
 

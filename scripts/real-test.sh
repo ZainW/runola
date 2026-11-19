@@ -72,8 +72,29 @@ if [ -n "$checkout" ]; then
     for clip in jfk multitalker-2spk-mix dots-full; do
         [ -f "$samples/$clip.ogg" ] || ffmpeg -v error -y -i "$checkout/samples/$clip.wav" -ar 48000 -ac 1 -c:a libopus -b:a 32k "$samples/$clip.ogg"
     done
+    # A recording made elsewhere, to import: stereo AAC at 44.1 kHz, as a phone saves one.
+    [ -f "$samples/multitalker-2spk-mix.m4a" ] || ffmpeg -v error -y -i "$checkout/samples/multitalker-2spk-mix.wav" -ar 44100 -ac 2 -c:a aac -b:a 96k "$samples/multitalker-2spk-mix.m4a"
     RUNOLA_MODELS="$PWD/target/models" RUNOLA_SAMPLES="$samples" \
-        cargo test "$@" -p runola-core -- --ignored --nocapture real_speech a_call_is_written_up
+        cargo test "$@" -p runola-core -- --ignored --nocapture real_speech a_call_is_written_up an_imported_recording \
+        --skip real_speech_heard_live
+    # The rough transcript: five minutes of speech heard in windows against the same speech
+    # transcribed whole (what it costs, and what the window edges lose), one test at a time
+    # since each measures the whole process.
+    RUNOLA_MODELS="$PWD/target/models" RUNOLA_SAMPLES="$samples" \
+        cargo test "$@" -p runola-core -- --ignored --nocapture real_speech_heard_live
+    # Then during a real recording, with speech playing into the sink and a stand-in
+    # microphone made of it, so both sides talk all the time.
+    [ -n "$player" ] && kill "$player" 2>/dev/null || true
+    mic_module=$(pactl load-module module-remap-source master="$sink.monitor" source_name="$mic" source_properties=device.description="$mic")
+    pw-play --target "$sink" "$checkout/samples/dots-full.wav" &
+    player=$!
+    sleep 0.5
+    RUNOLA_MODELS="$PWD/target/models" RUNOLA_TEST_MIC="$mic" PIPEWIRE_NODE="$sink" \
+        cargo test "$@" -p runola-core -- --ignored --nocapture a_call_is_heard_live
+    kill "$player" 2>/dev/null || true
+    player=""
+    pactl unload-module "$mic_module"
+    mic_module=""
 else
     echo "transcribe.cpp's samples aren't checked out: skipping the local engine tests"
 fi

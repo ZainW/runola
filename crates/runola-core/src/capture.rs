@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -21,7 +21,7 @@ use crate::store::{MIC_TRACK, SYSTEM_TRACK, TrackStats};
 mod awake;
 
 /// Plenty for speech, about 14 MB an hour per track.
-const BITRATE: i32 = 32_000;
+pub(crate) const BITRATE: i32 = 32_000;
 /// A track that falls this far behind the clock has a hole in it.
 const GAP_SAMPLES: u64 = SAMPLE_RATE as u64 / 10;
 /// A recording won't start with less free space than this: two tracks take about 28 MB an
@@ -191,10 +191,118 @@ struct Meters {
     system: AtomicU32,
 }
 
+/// A copy of the audio as it is saved, for something that listens to the call while it is on
+/// (the rough transcript some turn on). It is offered and never waited for: a listener that
+/// falls behind misses audio, and the recording misses nothing.
+#[derive(Clone)]
+pub struct Listener {
+    audio: mpsc::SyncSender<Heard>,
+    gauge: Arc<Gauge>,
+}
+
+/// The listening end of a [`Listener`].
+pub struct Hearing {
+    audio: Receiver<Heard>,
+    gauge: Arc<Gauge>,
+}
+
+/// Some of one track, as it was saved.
+pub struct Heard {
+    pub track: Track,
+    /// Where in the track the samples end, at 48 kHz. Where audio stopped arriving the encoder
+    /// saved silence, so a jump since the last `Heard` of the track is silence, unless `missed`
+    /// says the listener missed it.
+    pub end: u64,
+    pub samples: Vec<f32>,
+    /// Samples of this track the listener missed, for want of room, just before these.
+    pub missed: u64,
+}
+
+/// What is waiting for a listener, and what it has missed.
+struct Gauge {
+    /// Samples waiting, both tracks together, and how many may.
+    queued: AtomicU64,
+    room: u64,
+    /// Samples missed per track since the last piece handed over.
+    missed: [AtomicU64; 2],
+    /// Buffers the listener is done with, so steady listening allocates nothing.
+    spare: Mutex<Vec<Vec<f32>>>,
+}
+
+/// Room for this many pieces, whatever their length: more than the sample budget fills with
+/// the shortest chunks a backend sends (about 10 ms).
+const LISTENER_SLOTS: usize = 4096;
+
+impl Listener {
+    /// A listener with room for `room` of audio (both tracks together) waiting to be heard;
+    /// past that, audio is dropped and counted.
+    pub fn new(room: Duration) -> (Listener, Hearing) {
+        let (tx, rx) = mpsc::sync_channel(LISTENER_SLOTS);
+        let gauge = Arc::new(Gauge {
+            queued: AtomicU64::new(0),
+            room: (room.as_secs_f64() * SAMPLE_RATE as f64) as u64,
+            missed: Default::default(),
+            spare: Mutex::new(Vec::new()),
+        });
+        (Listener { audio: tx, gauge: gauge.clone() }, Hearing { audio: rx, gauge })
+    }
+
+    pub(crate) fn offer(&self, track: Track, end: u64, samples: &[f32]) {
+        let (gauge, n) = (&*self.gauge, samples.len() as u64);
+        let missed = &gauge.missed[slot(track)];
+        // Full: the copy isn't even made.
+        if gauge.queued.load(Ordering::Relaxed) + n > gauge.room {
+            missed.fetch_add(n, Ordering::Relaxed);
+            return;
+        }
+        let mut buffer = gauge.spare.try_lock().ok().and_then(|mut spare| spare.pop()).unwrap_or_default();
+        buffer.clear();
+        buffer.extend_from_slice(samples);
+        let heard = Heard { track, end, samples: buffer, missed: missed.swap(0, Ordering::Relaxed) };
+        gauge.queued.fetch_add(n, Ordering::Relaxed);
+        if let Err(e) = self.audio.try_send(heard) {
+            // Out of slots, or no longer listening: either way the recording goes on without it.
+            let heard = match e {
+                mpsc::TrySendError::Full(heard) | mpsc::TrySendError::Disconnected(heard) => heard,
+            };
+            gauge.queued.fetch_sub(n, Ordering::Relaxed);
+            missed.fetch_add(heard.missed + n, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Hearing {
+    /// The next piece, if one is waiting.
+    pub fn try_recv(&self) -> Option<Heard> {
+        self.audio.try_recv().ok().map(|heard| self.taken(heard))
+    }
+
+    /// The next piece, waiting up to `timeout` for one.
+    pub fn recv_timeout(&self, timeout: Duration) -> std::result::Result<Heard, RecvTimeoutError> {
+        self.audio.recv_timeout(timeout).map(|heard| self.taken(heard))
+    }
+
+    fn taken(&self, heard: Heard) -> Heard {
+        self.gauge.queued.fetch_sub(heard.samples.len() as u64, Ordering::Relaxed);
+        heard
+    }
+
+    /// Gives a piece's buffer back once it has been heard.
+    pub fn recycle(&self, samples: Vec<f32>) {
+        if let Ok(mut spare) = self.gauge.spare.try_lock()
+            && spare.len() < SPARE_BUFFERS
+        {
+            spare.push(samples);
+        }
+    }
+}
+
 /// What the encoder thread tells the rest of the app while it runs.
 #[derive(Default)]
 struct Status {
     meters: Meters,
+    /// Who else hears the audio as it is saved, if anyone.
+    listener: Option<Listener>,
     /// What has gone wrong so far without ending the recording.
     problems: Mutex<Vec<String>>,
     /// How far in the audio stopped being saved, if it did.
@@ -237,6 +345,11 @@ impl Capture {
     /// `microphone`, or from the system's default one. A chosen microphone that is not
     /// connected falls back to the default, and says so in the recording's problems.
     pub fn start(dir: &Path, microphone: Option<&str>) -> Result<Self> {
+        Self::start_heard_by(dir, microphone, None)
+    }
+
+    /// The same, also offering the audio to `listener` as it is saved.
+    pub fn start_heard_by(dir: &Path, microphone: Option<&str>, listener: Option<Listener>) -> Result<Self> {
         ensure_room(dir, free_space)?;
         let open = |name: &str| -> Result<TrackWriter<BufWriter<File>>> {
             let path = dir.join(name);
@@ -247,7 +360,7 @@ impl Capture {
         let (events, inbox) = handoff(AUDIO_QUEUE);
         let started = Instant::now();
         let backend = platform::start(events, microphone)?;
-        let status = Arc::new(Status::default());
+        let status = Arc::new(Status { listener, ..Status::default() });
         let writer = {
             let status = status.clone();
             let dir = dir.to_path_buf();
@@ -446,7 +559,12 @@ fn write_tracks<W: Sink>(
                     Track::System => (&mut system, &status.meters.system),
                 };
                 match writer.write(at, &samples) {
-                    Ok(level) => meter.store(level.to_bits(), Ordering::Relaxed),
+                    Ok(level) => {
+                        meter.store(level.to_bits(), Ordering::Relaxed);
+                        if let Some(listener) = &status.listener {
+                            listener.offer(track, writer.ogg.samples(), &samples);
+                        }
+                    }
                     Err(e) => failed = Some((at, e)),
                 }
                 if track == Track::Mic && samples.iter().any(|&s| s != 0.0) {
@@ -693,6 +811,46 @@ mod tests {
         assert!(!recording.system.has_audio());
         assert_eq!(recording.problems, ["system audio is unavailable"]);
         assert!(f32::from_bits(status.meters.mic.load(Ordering::Relaxed)) > 0.4);
+    }
+
+    #[test]
+    fn a_listener_hears_what_is_saved_and_is_told_what_it_missed() {
+        let (tx, rx) = handoff(AUDIO_QUEUE);
+        let started = Instant::now() - secs(10.0);
+        tx.audio(Track::Mic, started + secs(1.0), loud(SECOND));
+        // Two seconds later than the first chunk accounts for: the hole is saved as silence.
+        tx.audio(Track::Mic, started + secs(4.0), loud(SECOND));
+        // There is room for 2.5 s waiting: this second doesn't fit, and isn't copied.
+        tx.audio(Track::System, started + secs(1.0), loud(SECOND));
+        for _ in 0..3 {
+            tx.audio(Track::System, started + secs(1.0), loud(SECOND / 10));
+        }
+        drop(tx);
+        let (listener, hearing) = Listener::new(secs(2.5));
+        let status = Status { listener: Some(listener), ..Status::default() };
+        let (mic, system) =
+            (TrackWriter::new(Shared::default()).unwrap(), TrackWriter::new(Shared::default()).unwrap());
+        let recording = write_tracks(rx, mic, system, started, &status, &|| None).unwrap();
+        assert!(recording.problems.is_empty(), "missing what it can't take is no problem: {:?}", recording.problems);
+        let mut heard = Vec::new();
+        while let Some(piece) = hearing.try_recv() {
+            heard.push((piece.track, piece.end, piece.samples.len(), piece.missed));
+            hearing.recycle(piece.samples);
+        }
+        let (s, tenth) = (SECOND as u64, SECOND as u64 / 10);
+        assert_eq!(
+            heard,
+            [
+                (Track::Mic, s, SECOND, 0),
+                (Track::Mic, 4 * s, SECOND, 0),
+                (Track::System, s + tenth, SECOND / 10, s),
+                (Track::System, s + 2 * tenth, SECOND / 10, 0),
+                (Track::System, s + 3 * tenth, SECOND / 10, 0),
+            ],
+            "where each piece ends in its track, silence included, and the second it missed"
+        );
+        assert_eq!(status.listener.as_ref().unwrap().gauge.queued.load(Ordering::Relaxed), 0, "all taken");
+        assert_eq!(hearing.gauge.spare.lock().unwrap().len(), 5, "and the buffers are kept for reuse");
     }
 
     /// A disk that fills up after `room` bytes.

@@ -14,8 +14,9 @@ use runola_core::stt::{Progress, Segment, YOU};
 use runola_core::time_left::TimeLeft;
 
 use crate::engine::{Engine, Update};
+use crate::ui::theme::{CARD_MIN_WIDTH, GUTTER};
 pub use runola_core::search::Snippet;
-use runola_core::search::{Index, Needle};
+use runola_core::search::{Index, Needle, Place};
 
 /// Who said a line: you (the microphone), or one of the voices on the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,14 +66,15 @@ pub enum Stage {
 
 #[derive(Clone, Debug)]
 pub struct Meeting {
-    /// The meeting's folder name.
+    /// The meeting's folder name, which changes when it is renamed, and its id, which doesn't.
     pub id: String,
+    pub uid: String,
     pub title: String,
     /// The sidebar section it falls under: "Today", "Yesterday", …
     pub day: &'static str,
     /// When it started, as the sidebar shows it: "14:00", "Thu".
     pub when: String,
-    /// The full date for the card: "Tue 10 Nov · 14:00".
+    /// The full date for the card, in [`DATE_FORMAT`]: "Tue 10 Nov · 14:00".
     pub date: String,
     pub minutes: u32,
     /// How long the recording runs, for the player.
@@ -104,6 +106,10 @@ pub struct Meeting {
     pub unread: bool,
     /// Why writing it up last failed.
     pub problem: Option<String>,
+    /// It has a transcript on disk, so a failed write-up failed at the notes.
+    pub transcribed: bool,
+    /// This write-up transcribes on this computer, whatever Settings choose.
+    pub here_once: bool,
     /// What went wrong while it was recorded, such as a track that couldn't be read back.
     pub recording_problems: Vec<String>,
     /// How far the local engine's models have downloaded, in percent, while they are being fetched.
@@ -122,9 +128,29 @@ pub struct Meeting {
     pub template: Option<String>,
     /// The finished notes were changed by hand since they were written.
     pub edited: bool,
+    /// The name of the file it was imported from, for one not recorded here.
+    pub imported: Option<String>,
+    /// The recording was deleted, after this many days, keeping the transcript and notes.
+    pub audio_removed: Option<u32>,
+    /// The names given to its voices, by speaker id, as `meeting.json` has them: your own voice
+    /// too, which the notes may name as an owner.
+    pub speakers: std::collections::BTreeMap<String, String>,
+}
+
+/// "PR" for Priya Raman: the first letters of the first and last words.
+pub fn initials(name: &str) -> String {
+    let mut words = name.split_whitespace();
+    let first = words.next().and_then(|w| w.chars().next());
+    let last = words.last().and_then(|w| w.chars().next());
+    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
 }
 
 impl Meeting {
+    /// Whether there is a recording to play.
+    pub fn playable(&self) -> bool {
+        self.seconds > 0 && self.audio_removed.is_none()
+    }
+
     pub fn voice_name(&self, voice: Voice) -> String {
         match voice {
             Voice::You => "Me".to_string(),
@@ -140,12 +166,7 @@ impl Meeting {
         match voice {
             Voice::You => "M".to_string(),
             Voice::Other(i) => match self.others.get(i) {
-                Some(name) if !name.is_empty() => {
-                    let mut words = name.split_whitespace();
-                    let first = words.next().and_then(|w| w.chars().next());
-                    let last = words.last().and_then(|w| w.chars().next());
-                    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
-                }
+                Some(name) if !name.is_empty() => initials(name),
                 _ => format!("S{}", i + 1),
             },
         }
@@ -186,8 +207,14 @@ impl Meeting {
 
     /// Reads the finished notes from their Markdown, keeping only the times inside the meeting.
     pub fn read_doc(&mut self) {
+        self.doc = crate::doc::parse(&self.markdown, self.length_ms());
+    }
+
+    /// How long the meeting is, in milliseconds, as far as the times its notes cite can go;
+    /// `None` when that isn't known.
+    pub fn length_ms(&self) -> Option<u64> {
         let end = self.transcript.last().map_or(0, |t| t.at).max(self.seconds);
-        self.doc = crate::doc::parse(&self.markdown, (end > 0).then_some(end as u64 * 1000));
+        (end > 0).then_some(end as u64 * 1000)
     }
 
     /// The line of the transcript said at `ms` into the meeting: the last one started by then,
@@ -205,19 +232,46 @@ impl Meeting {
 
     /// Looks for `needle` in the meeting, searching its texts through `index`. A match in the
     /// title needs no explaining; a match anywhere else comes with the words around it.
-    pub fn find(&self, index: &Index, needle: &Needle) -> Option<Option<Snippet>> {
+    pub fn find_where(&self, index: &Index, needle: &Needle) -> Option<Match> {
         if self.title.to_lowercase().contains(&needle.text) {
-            return Some(None);
+            return Some(Match { place: Place::Title, snippet: None, line: None });
         }
-        let snippet = match index.find(needle)? {
-            0 => self.notes.lines().find_map(|line| Snippet::around(line, &needle.text, None)),
-            1 => self.markdown.lines().find_map(|line| Snippet::around(line, &needle.text, None)),
+        self.found_at(index.find(needle)?, needle)
+    }
+
+    /// Up to `limit` places `needle` is in the meeting: the title, then your notes, the
+    /// finished notes and each line of the transcript that says it.
+    pub fn find_all(&self, index: &Index, needle: &Needle, limit: usize) -> Vec<Match> {
+        let mut found = Vec::new();
+        if self.title.to_lowercase().contains(&needle.text) {
+            found.push(Match { place: Place::Title, snippet: None, line: None });
+        }
+        let left = limit.saturating_sub(found.len());
+        found.extend(index.find_all(needle, left).into_iter().filter_map(|at| self.found_at(at, needle)));
+        found
+    }
+
+    /// The match in the text at `at` of [`Meeting::index`].
+    fn found_at(&self, at: usize, needle: &Needle) -> Option<Match> {
+        // A heading's or a point's marks aren't worth showing in front of the words.
+        let in_lines = |text: &str| {
+            text.lines().find_map(|line| {
+                Snippet::around(line.trim_start_matches(['#', '-', '*', '•', ' ']), &needle.text, None)
+            })
+        };
+        let (place, snippet, line) = match at {
+            0 => (Place::MyNotes, in_lines(&self.notes), None),
+            1 => (Place::Notes, in_lines(&self.markdown), None),
             n => {
                 let t = self.transcript.get(n - 2)?;
-                Snippet::around(&t.text, &needle.text, Some(&self.voice_name(t.voice)))
+                (
+                    Place::Transcript,
+                    Snippet::around(&t.text, &needle.text, Some(&self.voice_name(t.voice))),
+                    Some(n - 2),
+                )
             }
         };
-        snippet.map(Some)
+        Some(Match { place, snippet: Some(snippet?), line })
     }
 
     /// The meeting as a document to copy or save, with what was said if `transcript`.
@@ -257,10 +311,73 @@ impl Meeting {
 
 pub type Stamp = ((usize, usize), (usize, usize), usize, (usize, usize));
 
+/// Why a meeting has no notes when another Runola got to it first.
+pub const WRITTEN_ELSEWHERE: &str = "Another Runola (the command line, or an assistant) is writing it up.";
+/// Why a meeting has no notes when neither track heard anything.
+pub const SILENT: &str = "Nothing was recorded: the microphone and the system audio were both silent.";
+
+/// How the meeting page writes a meeting's date, wherever it comes from.
+pub const DATE_FORMAT: &str = "%a %-d %b · %H:%M";
+
+/// A panel beside the card, which a narrow window can squeeze out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    Sidebar,
+    Transcript,
+}
+
+/// A meeting just moved to the trash, kept until the toast offering to undo that goes.
+pub struct InTrash {
+    pub meeting: Meeting,
+    /// Where it was in the list, and whether it was open.
+    pub at: usize,
+    pub open: bool,
+    /// Where the engine put it. `None` for made-up meetings.
+    pub trashed: Option<crate::engine::Trashed>,
+}
+
+/// Waits for a pause in typing before searching again.
+#[derive(Default)]
+pub struct Typing(Option<(String, f64)>);
+
+impl Typing {
+    /// How long typing has to pause, in seconds.
+    const PAUSE: f64 = 0.1;
+
+    /// Whether to search for `text` now, at `clock`, having last searched for `before`, or else
+    /// when to look again. A first search and clearing are at once; typing waits for a pause.
+    pub fn due(&mut self, text: &str, before: Option<&str>, clock: f64) -> Result<(), f64> {
+        let typing = before.is_some_and(|before| before != text) && !text.is_empty();
+        if !typing {
+            self.0 = None;
+            return Ok(());
+        }
+        let since = match &self.0 {
+            Some((seen, since)) if seen == text => *since,
+            _ => {
+                self.0 = Some((text.to_owned(), clock));
+                clock
+            }
+        };
+        let due = since + Self::PAUSE;
+        if clock >= due { Ok(()) } else { Err(due) }
+    }
+}
+
+/// Where a search matched in a meeting, and the words around it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Match {
+    pub place: Place,
+    /// None for the title, which is shown whole.
+    pub snippet: Option<Snippet>,
+    /// The transcript line, by position, for a match in what was said.
+    pub line: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NotesTab {
     #[default]
-    Enhanced,
+    Notes,
     Mine,
 }
 
@@ -314,6 +431,69 @@ pub struct Live {
     pub call_ended: bool,
     /// An assistant that started it, which the window says.
     pub started_by: Option<String>,
+    /// The rough transcript, when it is turned on in Settings.
+    pub rough: Option<Rough>,
+    /// While the rough transcript is scrolled up from its bottom: how many lines it had then, so
+    /// newer ones can be pointed out.
+    pub rough_away: Option<usize>,
+}
+
+/// A rough transcript heard while the call is on. It lives only here, in memory, and goes when
+/// the recording stops: the full transcript made after the call replaces it, and the notes are
+/// written from that one, never from this.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rough {
+    pub state: RoughState,
+    /// In the order they were said.
+    pub lines: Vec<RoughLine>,
+    /// Changes whenever the rest does, so it is only copied again when it has.
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+// A build without the on-device engine only shows these in scenes.
+#[cfg_attr(not(feature = "local"), allow(dead_code))]
+pub enum RoughState {
+    /// The models are being downloaded: how far, in percent, once known.
+    GettingModels(Option<u8>),
+    Starting,
+    Listening,
+    /// It stopped; the recording goes on.
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RoughKind {
+    /// Said into your microphone.
+    Me,
+    /// Heard from the computer.
+    Others,
+    /// Audio skipped to keep up.
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoughLine {
+    /// Stays the line's while others are put in around it.
+    pub id: u64,
+    pub kind: RoughKind,
+    /// Seconds into the recording that it starts and ends.
+    pub at: u32,
+    pub until: u32,
+    pub text: String,
+}
+
+/// Downloading the models the rough transcript needs, from Settings.
+#[derive(Debug, Clone, Default, PartialEq)]
+// A build without the on-device engine never downloads them.
+#[cfg_attr(not(feature = "local"), allow(dead_code))]
+pub enum ModelFetch {
+    #[default]
+    Idle,
+    /// How far, in percent, once known.
+    Fetching(Option<u8>),
+    Done,
+    Failed(String),
 }
 
 /// The speeds a recording can be played at, in the order the speed button goes through them.
@@ -376,8 +556,8 @@ pub struct Playback {
     pub playing: bool,
 }
 
-/// A moment a point of the notes was followed to: its line of the transcript is lit until
-/// `until`, then fades.
+/// A moment a point of the notes, a search or an answer was followed to: its line of the
+/// transcript is lit until `until`, then fades.
 pub struct Cited {
     pub id: String,
     /// The line, by its place in the transcript.
@@ -385,6 +565,17 @@ pub struct Cited {
     /// On the frame clock.
     pub until: f64,
     pub fading: bool,
+}
+
+/// What the card shows: a meeting (or nothing), or one of the pages across the library.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Meetings,
+    ActionItems,
+    People,
+    /// One person's page, by [`runola_core::people::Person::key`].
+    Person(String),
 }
 
 /// The pages of the settings sheet, down its sidebar.
@@ -476,8 +667,57 @@ pub struct SettingsDraft {
     pub microphone: Option<String>,
     /// The microphones connected when the sheet opened, as (id, name).
     pub microphones: Vec<(String, String)>,
+    /// Calls, keeping recordings, and what the meetings folder takes.
+    pub recording: RecordingDraft,
+    /// Show a rough transcript during the call.
+    pub live: bool,
+    /// How much the rough transcript still has to download before it can start, in bytes, as
+    /// of when the sheet opened; and how downloading it is going.
+    pub live_download: u64,
+    pub live_fetch: ModelFetch,
     /// Why saving failed, if it did.
     pub problem: Option<String>,
+}
+
+/// The Recording page, besides the microphone and the folder. Each choice here is saved as it
+/// is made.
+pub struct RecordingDraft {
+    /// Offer to record when a meeting app starts using the microphone.
+    pub offer_to_record: bool,
+    pub keep_audio: runola_core::retention::KeepAudio,
+    /// Another time to keep recordings for, being counted or waiting to be confirmed.
+    pub asked: Option<KeepAsked>,
+    /// What the meetings folder takes, or why it couldn't be measured, once known; and the
+    /// measuring under way.
+    pub footprint: Option<Result<runola_core::retention::Footprint, String>>,
+    pub measuring: Option<std::sync::mpsc::Receiver<Result<runola_core::retention::Footprint, String>>>,
+}
+
+impl RecordingDraft {
+    pub fn of(capture: &runola_core::config::CaptureConfig) -> Self {
+        RecordingDraft {
+            offer_to_record: capture.offer_to_record,
+            keep_audio: capture.keep_audio,
+            asked: None,
+            footprint: None,
+            measuring: None,
+        }
+    }
+}
+
+impl Default for RecordingDraft {
+    fn default() -> Self {
+        RecordingDraft::of(&runola_core::config::CaptureConfig::default())
+    }
+}
+
+/// A time to keep recordings for that would delete some now. Confirming deletes exactly the
+/// ones counted, which is what was shown.
+pub struct KeepAsked {
+    pub keep: runola_core::retention::KeepAudio,
+    /// The meetings it would take audio from now, once counted.
+    pub due: Option<Vec<runola_core::retention::Due>>,
+    pub counting: Option<std::sync::mpsc::Receiver<Result<Vec<runola_core::retention::Due>, String>>>,
 }
 
 /// Who writes the notes, as the Notes page offers it.
@@ -579,6 +819,39 @@ pub fn library_or_default(config: &runola_core::config::Config) -> std::path::Pa
     config.library_dir().unwrap_or_else(|_| std::path::PathBuf::from("~/Documents/Runola"))
 }
 
+/// A recording made elsewhere, being made into a meeting.
+#[derive(Clone, Debug)]
+pub struct Import {
+    /// The file's name.
+    pub name: String,
+    /// What the meeting will be called, from the file's name.
+    pub title: String,
+    /// How much of it has been read, 0 to 1.
+    pub progress: f32,
+    /// Asked to stop, and waiting for the engine to say it has.
+    pub stopping: bool,
+    /// Why it couldn't be imported. Nothing was added to the library.
+    pub failed: Option<String>,
+}
+
+impl Import {
+    /// A file just chosen, about to be read.
+    pub fn of(file: &std::path::Path) -> Import {
+        Import {
+            name: file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            title: runola_core::import::title_from(file),
+            progress: 0.0,
+            stopping: false,
+            failed: None,
+        }
+    }
+
+    /// Being read, rather than stopped or failed.
+    pub fn running(&self) -> bool {
+        self.failed.is_none()
+    }
+}
+
 pub struct App {
     pub engine: Option<Engine>,
     /// Why there is no engine although this is not a headless run: the settings or the library
@@ -586,12 +859,45 @@ pub struct App {
     pub unavailable: Option<String>,
     /// Whether meetings are transcribed on this machine, as last read from the settings.
     pub transcribes_here: bool,
+    /// Whether the local engine's models are on disk, so transcribing here downloads nothing.
+    pub models_here: bool,
     /// The write-up banner as last shown: the meeting, its stage, and its title.
     pub banner: Option<(String, String, String)>,
     pub meetings: Vec<Meeting>,
     pub selected: Option<String>,
+    /// What the card shows when no meeting is open.
+    pub view: View,
+    /// Every meeting's action items and people, as last read on the indexer's thread.
+    pub overview: runola_core::overview::Overview,
+    pub people: Vec<runola_core::people::Person>,
+    pub indexer: Option<crate::overview::Indexer>,
+    /// The library has been read at least once.
+    pub indexed: bool,
+    /// On the frame clock, when the library was last asked to be read.
+    pub scanned_at: f64,
+    /// Which action items the page shows, and whether only yours.
+    pub show: runola_core::overview::Show,
+    pub mine: bool,
+    pub person_rename: Option<crate::overview::PersonRename>,
+    /// Asked of the indexer so far, and the first answer that knows of the last change made here.
+    pub scan_seq: u64,
+    pub fresh_from: u64,
+    /// Why the library couldn't be read for the pages, if it couldn't.
+    pub overview_problem: Option<String>,
+    /// Items ticked or unticked on a page since it opened, by meeting and words, which stay
+    /// where they were until the page changes, so the next click lands where it was aimed.
+    pub lingering: Vec<(String, String)>,
+    /// What the toast's Undo button undoes, while the toast shows.
+    pub undo: Option<crate::overview::Undo>,
+    /// The page a meeting was opened from, and the row to come back to.
+    pub came_from: Option<(View, String)>,
     pub live: Option<Live>,
     pub playback: Option<Playback>,
+    /// The recording being imported, or the one that just failed to, until dismissed. Its card
+    /// shows while no meeting is open.
+    pub import: Option<Import>,
+    /// Files are being dragged over the window, and it would take them.
+    pub dropping: bool,
     /// Without an engine: when the current stage of writing up ends, on the frame clock.
     pub stage_ends: Option<f64>,
     pub tab: NotesTab,
@@ -599,14 +905,31 @@ pub struct App {
     pub sidebar_width: f32,
     pub transcript_visible: bool,
     pub transcript_width: f32,
+    /// The window's width, as the view last read it from layout; 0 before the first layout.
+    /// The view fills it in ([`App::laid_out_at`]), so the actions that show and hide panels
+    /// see what it saw.
+    pub window_width: std::cell::Cell<f32>,
+    /// How many times that width has changed.
+    pub resizes: std::cell::Cell<u32>,
+    /// A panel called up in a window too narrow to keep it beside the card, and
+    /// [`App::resizes`] then. It floats over the card until it is dismissed or the window is
+    /// resized.
+    pub peek: Option<(Panel, u32)>,
     /// The width when a resize drag started.
     pub drag_from: f32,
     pub filter: TextEdit,
     /// What the filter found, by meeting, and the filter text it was found for.
     pub hits: std::collections::HashMap<String, Option<Snippet>>,
+    /// The transcript line the filter found in a meeting, where that is what matched.
+    pub hit_lines: std::collections::HashMap<String, usize>,
     pub filtered_for: Option<String>,
-    /// What the filter last read, and on the frame clock when: a search waits for a pause in typing.
-    pub typed: Option<(String, f64)>,
+    /// A search waits for a pause in typing.
+    pub typed: Typing,
+    /// The meeting the filter opened by itself, which it replaces with a better match as the
+    /// words grow, and the words it last opened one for. Any other way of opening a meeting
+    /// clears it.
+    pub auto_opened: Option<String>,
+    pub auto_for: String,
     /// Each searched meeting's texts, lowercased, and what they were made from.
     pub indexes: std::collections::HashMap<String, (Stamp, Index)>,
     pub find: TextEdit,
@@ -637,9 +960,18 @@ pub struct App {
     pub on_call: bool,
     /// A passing message, and when it goes away on the frame clock.
     pub toast: Option<(String, f64)>,
+    /// The pointer is on the toast, so it stays until the pointer leaves.
+    pub toast_held: bool,
+    /// A meeting being taken back out of the trash, which comes back when the engine says so.
+    pub restoring: Option<InTrash>,
     pub settings: Option<SettingsDraft>,
     /// The first-run walkthrough, while it shows.
     pub onboarding: Option<Onboarding>,
+    /// The ⌘K palette, while it is open.
+    pub palette: Option<crate::palette::Palette>,
+    /// The line to scroll to once the transcript is on screen, after a search jumped to it
+    /// (which lights it as `cited`).
+    pub scroll_to_line: Option<usize>,
     /// `Some` once you pick an appearance; otherwise the system's.
     pub dark: Option<bool>,
     pub now: f64,
@@ -647,6 +979,8 @@ pub struct App {
     pub played_at: f64,
     /// Looking for, downloading and holding a new version.
     pub updater: crate::updates::Updater,
+    /// When, on the frame clock, to next delete recordings older than Settings keeps them.
+    pub sweep_at: f64,
     /// The tray icon, where the desktop has a tray. It remembers what it last showed.
     #[cfg(target_os = "linux")]
     pub tray: Option<crate::desktop::Tray>,
@@ -658,22 +992,46 @@ impl Default for App {
             engine: None,
             unavailable: None,
             transcribes_here: false,
+            models_here: false,
             banner: None,
             meetings: Vec::new(),
             selected: None,
+            view: View::Meetings,
+            overview: Default::default(),
+            people: Vec::new(),
+            indexer: None,
+            indexed: false,
+            scanned_at: 0.0,
+            show: Default::default(),
+            mine: false,
+            person_rename: None,
+            scan_seq: 0,
+            fresh_from: 0,
+            overview_problem: None,
+            lingering: Vec::new(),
+            undo: None,
+            came_from: None,
             live: None,
             playback: None,
+            import: None,
+            dropping: false,
             stage_ends: None,
             tab: NotesTab::default(),
             sidebar_visible: true,
             sidebar_width: 300.0,
             transcript_visible: true,
             transcript_width: 380.0,
+            window_width: Default::default(),
+            resizes: Default::default(),
+            peek: None,
             drag_from: 0.0,
             filter: TextEdit::new(""),
             hits: Default::default(),
+            hit_lines: Default::default(),
             filtered_for: None,
-            typed: None,
+            typed: Typing::default(),
+            auto_opened: None,
+            auto_for: String::new(),
             indexes: Default::default(),
             find: TextEdit::new(""),
             followed: None,
@@ -690,12 +1048,17 @@ impl Default for App {
             offer: None,
             on_call: false,
             toast: None,
+            toast_held: false,
+            restoring: None,
             settings: None,
             onboarding: None,
+            palette: None,
+            scroll_to_line: None,
             dark: None,
             now: 0.0,
             played_at: 0.0,
             updater: Default::default(),
+            sweep_at: 0.0,
             #[cfg(target_os = "linux")]
             tray: None,
         }
@@ -725,6 +1088,9 @@ impl App {
             self.close_player();
         }
         self.selected = Some(id.to_string());
+        self.auto_opened = None;
+        self.view = View::Meetings;
+        self.came_from = None;
         self.find.clear();
         self.renaming = None;
         let engine = self.engine.as_ref();
@@ -745,27 +1111,11 @@ impl App {
         self.meetings.iter().filter(|m| !filtering || self.hits.contains_key(&m.id)).collect()
     }
 
-    /// How long typing in the filter has to pause before it searches, in seconds.
-    const TYPING_PAUSE: f64 = 0.1;
-
     /// Whether the filter should search now, at `clock`, or else when to look again. Clearing
     /// it, and meetings changing under it, search at once; typing waits for a pause.
     pub fn search_due(&mut self, clock: f64) -> Result<(), f64> {
         let text = self.filter.text.trim().to_lowercase();
-        let typing = self.filtered_for.as_deref().is_some_and(|before| before != text) && !text.is_empty();
-        if !typing {
-            self.typed = None;
-            return Ok(());
-        }
-        let since = match &self.typed {
-            Some((seen, since)) if *seen == text => *since,
-            _ => {
-                self.typed = Some((text, clock));
-                clock
-            }
-        };
-        let due = since + Self::TYPING_PAUSE;
-        if clock >= due { Ok(()) } else { Err(due) }
+        self.typed.due(&text, self.filtered_for.as_deref(), clock)
     }
 
     /// Searches again if the filter's text, or the meetings, changed since the last search.
@@ -781,23 +1131,14 @@ impl App {
         let narrowing = !changed
             && self.filtered_for.as_deref().is_some_and(|before| !before.is_empty() && needle.text.contains(before));
         let before = std::mem::take(&mut self.hits);
+        self.hit_lines.clear();
         let candidate = |m: &Meeting| !narrowing || before.contains_key(&m.id);
         if !needle.text.is_empty() {
-            // A meeting is read in full the first time a search may find something in it; one
-            // whose files can't contain the words is passed over (its title is in memory).
-            if let Some(engine) = &self.engine {
-                let unread: Vec<String> =
-                    self.meetings.iter().filter(|m| !m.loaded && candidate(m)).map(|m| m.id.clone()).collect();
-                if !unread.is_empty() {
-                    let wanted = engine.might_say(unread, &needle.text);
-                    engine.load_all(self.meetings.iter_mut().filter(|m| wanted.contains(&m.id)).collect());
-                }
-            }
-            self.index_loaded();
+            self.read_for(&needle, candidate);
             let (empty, indexes) = (Index::default(), &self.indexes);
             let find = |m: &&Meeting| {
                 let index = indexes.get(&m.id).filter(|_| m.loaded).map_or(&empty, |(_, index)| index);
-                Some((m.id.clone(), m.find(index, &needle)?))
+                Some((m.id.clone(), m.find_where(index, &needle)?))
             };
             let candidates: Vec<&Meeting> = self.meetings.iter().filter(|m| candidate(m)).collect();
             // A few meetings at a time on every core: a word in none of them reads them all.
@@ -809,16 +1150,41 @@ impl App {
                     .chunks(chunk)
                     .map(|part| scope.spawn(move || part.iter().filter_map(find).collect::<Vec<_>>()))
                     .collect();
-                workers.into_iter().flat_map(|w| w.join().expect("a search thread panicked")).collect()
+                workers
+                    .into_iter()
+                    .flat_map(|w| w.join().expect("a search thread panicked"))
+                    .map(|(id, found)| {
+                        if let Some(line) = found.line {
+                            self.hit_lines.insert(id.clone(), line);
+                        }
+                        (id, found.snippet)
+                    })
+                    .collect()
             });
         }
         self.filtered_for = Some(needle.text);
         true
     }
 
+    /// Reads in full, and indexes, the meetings `candidate` picks that a search for `needle`
+    /// may find something in. A meeting is read the first time a search may find something in
+    /// it; one whose files can't contain the words is passed over (its title is in memory).
+    /// Returns whether a meeting's texts had changed since they were last indexed.
+    pub fn read_for(&mut self, needle: &Needle, candidate: impl Fn(&Meeting) -> bool) -> bool {
+        if let Some(engine) = &self.engine {
+            let unread: Vec<String> =
+                self.meetings.iter().filter(|m| !m.loaded && candidate(m)).map(|m| m.id.clone()).collect();
+            if !unread.is_empty() {
+                let wanted = engine.might_say(unread, &needle.text);
+                engine.load_all(self.meetings.iter_mut().filter(|m| wanted.contains(&m.id)).collect());
+            }
+        }
+        self.index_loaded()
+    }
+
     /// Indexes the meetings read in full that are new to it or whose texts changed, on every
     /// core at once: the first search reads hundreds. Returns whether any had changed.
-    fn index_loaded(&mut self) -> bool {
+    pub fn index_loaded(&mut self) -> bool {
         let indexes = &self.indexes;
         let mut changed = false;
         let stale: Vec<&Meeting> = self
@@ -887,12 +1253,95 @@ impl App {
 
     pub fn say(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), self.now + 3.5));
+        (self.undo, self.toast_held) = (None, false);
+    }
+
+    /// Notes the window's width as layout found it.
+    pub fn laid_out_at(&self, width: f32) {
+        if width != self.window_width.get() {
+            self.window_width.set(width);
+            self.resizes.set(self.resizes.get() + 1);
+        }
+    }
+
+    /// Whether each panel sits beside the card, `[sidebar, transcript]`, as the window's width
+    /// allows: the card keeps [`CARD_MIN_WIDTH`] to read in, so the transcript gives way
+    /// first, then the sidebar.
+    pub fn docked(&self) -> [bool; 2] {
+        let transcript = self.transcript_visible && self.open().is_some();
+        let width = self.window_width.get();
+        if width <= 0.0 {
+            return [self.sidebar_visible, transcript];
+        }
+        let room = |sidebar: bool, transcript: bool| {
+            let left = if sidebar { self.sidebar_width } else { GUTTER };
+            let right = if transcript { self.transcript_width + GUTTER } else { 0.0 };
+            width - left - GUTTER - right
+        };
+        let transcript = transcript && room(self.sidebar_visible, true) >= CARD_MIN_WIDTH;
+        let sidebar = self.sidebar_visible && room(true, transcript) >= CARD_MIN_WIDTH;
+        [sidebar, transcript]
+    }
+
+    /// The panel floating over the card, if one was called up in a window this wide and there
+    /// is no room for it beside the card.
+    pub fn floating(&self) -> Option<Panel> {
+        let docked = self.docked();
+        let (panel, resizes) = self.peek?;
+        let here = panel == Panel::Sidebar || self.open().is_some();
+        (resizes == self.resizes.get() && !docked[panel as usize] && here).then_some(panel)
+    }
+
+    /// Whether a panel can be seen, beside the card or over it.
+    pub fn showing(&self, panel: Panel) -> bool {
+        self.docked()[panel as usize] || self.floating() == Some(panel)
+    }
+
+    /// Hides a panel that shows, or shows one that doesn't. One that won't fit beside the card,
+    /// or would push the other panel out, floats over it instead.
+    pub fn toggle_panel(&mut self, panel: Panel) {
+        if self.floating() == Some(panel) {
+            self.peek = None;
+        } else if self.docked()[panel as usize] {
+            *self.wants(panel) = false;
+            self.peek = None;
+        } else {
+            self.show_panel(panel);
+        }
+    }
+
+    /// Shows a panel: beside the card where there is room, otherwise over it. The transcript
+    /// needs a meeting open.
+    pub fn show_panel(&mut self, panel: Panel) {
+        if panel == Panel::Transcript && self.open().is_none() {
+            return;
+        }
+        let before = self.docked();
+        let wanted = std::mem::replace(self.wants(panel), true);
+        let after = self.docked();
+        let other = 1 - panel as usize;
+        if after[panel as usize] && !(before[other] && !after[other]) {
+            return;
+        }
+        if before[other] && !after[other] {
+            *self.wants(panel) = wanted;
+        }
+        self.peek = Some((panel, self.resizes.get()));
+    }
+
+    fn wants(&mut self, panel: Panel) -> &mut bool {
+        match panel {
+            Panel::Sidebar => &mut self.sidebar_visible,
+            Panel::Transcript => &mut self.transcript_visible,
+        }
     }
 
     /// Plays the open meeting's recording from `at` seconds, or from where it was left.
     /// Playing from a chosen moment brings the transcript back to it.
     pub fn play(&mut self, at: Option<f64>) {
-        let Some((id, length)) = self.open().map(|m| (m.id.clone(), m.seconds as f64)) else { return };
+        let Some((id, length)) = self.open().filter(|m| m.playable()).map(|m| (m.id.clone(), m.seconds as f64)) else {
+            return;
+        };
         if self.live.is_some() {
             return self.say("Playback waits until the recording stops, or it would record itself.");
         }
@@ -912,7 +1361,9 @@ impl App {
 
     /// Moves the open meeting's playhead to `at` seconds, playing on if it was playing.
     pub fn seek(&mut self, at: f64) {
-        let Some((id, length)) = self.open().map(|m| (m.id.clone(), m.seconds as f64)) else { return };
+        let Some((id, length)) = self.open().filter(|m| m.playable()).map(|m| (m.id.clone(), m.seconds as f64)) else {
+            return;
+        };
         if self.live.is_some() {
             return self.say("Playback waits until the recording stops, or it would record itself.");
         }
@@ -998,7 +1449,7 @@ impl App {
         }
     }
 
-    fn close_player(&mut self) {
+    pub(crate) fn close_player(&mut self) {
         if let Some(engine) = &mut self.engine {
             engine.close_player();
         }
@@ -1041,6 +1492,8 @@ impl App {
             problems: Vec::new(),
             call_ended: false,
             started_by: None,
+            rough: self.engine.as_ref().and_then(|engine| engine.rough(None)),
+            rough_away: None,
         });
         self.select(&id);
     }
@@ -1077,8 +1530,7 @@ impl App {
                 warnings = stopped.problems;
                 if stopped.silent {
                     m.stage = Stage::Unfinished;
-                    m.problem =
-                        Some("Nothing was recorded: the microphone and the system audio were both silent.".into());
+                    m.problem = Some(SILENT.into());
                 } else {
                     m.stage = Stage::Transcribing;
                 }
@@ -1097,18 +1549,90 @@ impl App {
     /// Starts (or retries) writing up a meeting that has audio but no notes. Asking again while
     /// it is under way does nothing.
     pub fn write_up(&mut self, id: &str) {
+        self.write_up_with(id, false);
+    }
+
+    /// [`App::write_up`], transcribing on this computer this once. Settings stay as they are.
+    pub fn write_up_here(&mut self, id: &str) {
+        self.write_up_with(id, true);
+    }
+
+    fn write_up_with(&mut self, id: &str, here: bool) {
         let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
         if m.working() {
             return;
         }
         m.problem = None;
-        m.stage = Stage::Transcribing;
+        // With a transcript already, only the notes are written.
+        m.stage = if m.heard_by.is_some() { Stage::Writing } else { Stage::Transcribing };
+        m.here_once = here;
         (m.step, m.time_left) = (None, TimeLeft::default());
         match &self.engine {
+            Some(engine) if here => {
+                engine.write_up_here(id);
+            }
             Some(engine) => {
                 engine.write_up(id);
             }
             None => self.stage_ends = Some(self.now + 1.6),
+        }
+    }
+
+    /// Imports a recording made elsewhere as a new meeting, showing how it goes on its card;
+    /// once it is in, it is written up like any other. One at a time, and not while recording.
+    /// Says whether it started; when it didn't, a toast said why.
+    pub fn import(&mut self, file: std::path::PathBuf) -> bool {
+        let import = Import::of(&file);
+        if self.live.is_some() {
+            self.say("Stop recording first, then import.");
+            return false;
+        }
+        if let Some(busy) = self.import.as_ref().filter(|i| i.running()) {
+            self.say(format!("One recording at a time: {} is still being imported.", busy.name));
+            return false;
+        }
+        if let Some(why) = self.unavailable.clone() {
+            self.say(why);
+            return false;
+        }
+        if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.import(file)) {
+            self.say(format!("Couldn’t import {}: {e:#}", import.name));
+            return false;
+        }
+        self.show_import();
+        self.import = Some(import);
+        true
+    }
+
+    /// Opens the import's card, in place of the open meeting or the page across the library.
+    pub fn show_import(&mut self) {
+        self.commit_title();
+        if self.editing.is_some() {
+            self.finish_editing_notes();
+        }
+        self.close_player();
+        self.selected = None;
+        self.renaming = None;
+        self.view = View::Meetings;
+        (self.came_from, self.person_rename) = (None, None);
+    }
+
+    /// Whether the card shows the import (or home): no meeting open, and no page across the
+    /// library picked.
+    pub fn import_in_sight(&self) -> bool {
+        self.selected.is_none() && self.view == View::Meetings
+    }
+
+    /// Stops the import under way, or puts away the one that failed.
+    pub fn dismiss_import(&mut self) {
+        let Some(import) = &mut self.import else { return };
+        match (&self.engine, import.running()) {
+            // It goes once the engine says it has stopped, having cleared away what it made.
+            (Some(engine), true) => {
+                import.stopping = true;
+                engine.stop_import();
+            }
+            _ => self.import = None,
         }
     }
 
@@ -1121,12 +1645,21 @@ impl App {
         let tray = crate::desktop::menu_bar::showing();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let tray = false;
-        tray || self.live.is_some() || self.meetings.iter().any(Meeting::working)
+        tray || self.live.is_some()
+            || self.meetings.iter().any(Meeting::working)
+            || self.import.as_ref().is_some_and(Import::running)
     }
 
     /// Lands news from a write-up running in the background.
     pub fn apply(&mut self, update: Update) {
         match update {
+            Update::Restored(id, outcome) => {
+                let Some(undo) = self.restoring.take_if(|undo| undo.meeting.id == id) else { return };
+                match outcome {
+                    Ok(()) => self.put_back(undo),
+                    Err(e) => self.say(format!("Couldn’t take the meeting out of the trash: {e}.")),
+                }
+            }
             Update::Step(id, step) => {
                 // Writing notes again leaves the meeting on screen as it is.
                 let now = self.now;
@@ -1146,6 +1679,52 @@ impl App {
                 }
             }
             Update::Renamed(id, new_id, title) => self.follow_rename(&id, &new_id, &title),
+            Update::Importing(done) => {
+                if let Some(import) = &mut self.import {
+                    import.progress = done;
+                }
+            }
+            Update::ImportStopped => self.import = None,
+            Update::Imported(Ok(id)) => {
+                let watching = self.import_in_sight();
+                self.import = None;
+                self.refresh();
+                if watching {
+                    self.select(&id);
+                }
+                self.write_up(&id);
+            }
+            Update::Imported(Err(why)) => {
+                let in_sight = self.import_in_sight();
+                let Some(import) = &mut self.import else { return };
+                import.failed = Some(why.clone());
+                if !in_sight || !crate::desktop::window_showing() {
+                    crate::desktop::notify(
+                        &format!("{} wasn’t imported", import.name),
+                        &why,
+                        Some(("Show", crate::desktop::Command::Show)),
+                    );
+                }
+            }
+            Update::Audio { removed, days, restored } => {
+                for id in &removed {
+                    if let Some(m) = self.meeting_mut(id) {
+                        m.audio_removed = Some(days);
+                    }
+                }
+                for id in &restored {
+                    if let Some(m) = self.meeting_mut(id) {
+                        m.audio_removed = None;
+                    }
+                }
+                // The sweep never takes what is in the player, but a player left on a meeting
+                // without audio would only fail.
+                if self.playback.as_ref().is_some_and(|p| removed.contains(&p.id)) {
+                    self.close_player();
+                }
+                // What the folder takes is measured again, if Settings shows it.
+                crate::ui::settings::measure(self);
+            }
             Update::Elsewhere(id) => {
                 let Some(engine) = &self.engine else { return };
                 let fresh = engine.reload(&id);
@@ -1156,12 +1735,14 @@ impl App {
                 }
                 if m.stage != Stage::Done {
                     m.stage = Stage::Unfinished;
-                    m.problem = Some("Another Runola (the command line, or an assistant) is writing it up.".into());
+                    m.problem = Some(WRITTEN_ELSEWHERE.into());
                 }
                 self.filtered_for = None;
             }
             Update::Finished(id, outcome) => {
                 let Some(engine) = &self.engine else { return };
+                // Transcribing here once fetches the models.
+                self.models_here = Engine::local_models_present();
                 let open = self.selected.as_deref() == Some(id.as_str());
                 let fresh = engine.reload(&id);
                 let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
@@ -1201,7 +1782,7 @@ impl App {
                     );
                 } else {
                     if open {
-                        self.tab = NotesTab::Enhanced;
+                        self.tab = NotesTab::Notes;
                     }
                     if !open || !crate::desktop::window_showing() {
                         // You are elsewhere: say the notes are ready.
@@ -1271,15 +1852,44 @@ impl App {
         if self.playback.as_ref().is_some_and(|p| p.id == id) {
             self.close_player();
         }
-        if let Some(Err(e)) = self.engine.as_mut().map(|engine| engine.trash(id)) {
-            return self.say(format!("Couldn’t delete the meeting: {e:#}"));
-        }
-        self.meetings.retain(|m| m.id != id);
-        if self.selected.as_deref() == Some(id) {
+        let trashed = match self.engine.as_mut().map(|engine| engine.trash(id)) {
+            Some(Err(e)) => return self.say(format!("Couldn’t delete the meeting: {e:#}")),
+            Some(Ok(trashed)) => Some(trashed),
+            None => None,
+        };
+        let Some(at) = self.meetings.iter().position(|m| m.id == id) else { return };
+        let meeting = self.meetings.remove(at);
+        let open = self.selected.as_deref() == Some(id);
+        if open {
             self.selected = None;
         }
         self.filtered_for = None;
-        self.say("Moved to the trash");
+        let undo = crate::overview::Undo::Trash(Box::new(InTrash { meeting, at, open, trashed }));
+        self.say_undoably("Moved to the trash", undo);
+    }
+
+    /// Brings back a meeting moved to the trash, as it was, and opens it if it was open; the
+    /// toast's Undo ([`App::undo`]) does this for the last one. The folder is moved back in the
+    /// background, since finding it can mean reading the whole trash; the meeting returns when
+    /// the engine says it is back ([`Update::Restored`]).
+    pub fn untrash(&mut self, mut undo: InTrash) {
+        // What it was opened from has done its job.
+        self.peek = None;
+        if let (Some(engine), Some(trashed)) = (&self.engine, undo.trashed.take()) {
+            engine.restore(&undo.meeting.id, trashed);
+            self.restoring = Some(undo);
+            return;
+        }
+        self.put_back(undo);
+    }
+
+    fn put_back(&mut self, undo: InTrash) {
+        let id = undo.meeting.id.clone();
+        self.meetings.insert(undo.at.min(self.meetings.len()), undo.meeting);
+        self.filtered_for = None;
+        if undo.open {
+            self.select(&id);
+        }
     }
 
     /// The open meeting's transcript as text: `[12:34] Priya: We ship on Friday.`
@@ -1317,7 +1927,7 @@ impl App {
         }
         self.stage_ends = next;
         if next.is_none() {
-            self.tab = NotesTab::Enhanced;
+            self.tab = NotesTab::Notes;
         }
         true
     }
@@ -1417,6 +2027,10 @@ impl App {
             None => true,
         };
         if let Some(m) = self.meeting_mut(&id) {
+            match name.is_empty() {
+                true => m.speakers.remove(&Voice::Other(index).id()),
+                false => m.speakers.insert(Voice::Other(index).id(), name.clone()),
+            };
             if let Some(slot) = m.others.get_mut(index) {
                 *slot = name;
             }
@@ -1673,6 +2287,204 @@ mod tests {
     }
 
     #[test]
+    fn an_import_started_from_a_page_shows_its_card_and_one_finished_there_leaves_you_there() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.show_view(View::People);
+        app.person_rename =
+            Some(crate::overview::PersonRename { key: "dana".into(), edit: TextEdit::new("D"), confirming: false });
+        assert!(app.import("Weekly sync.m4a".into()));
+        assert_eq!((app.view.clone(), app.person_rename.is_none()), (View::Meetings, true));
+        assert!(app.import_in_sight(), "its card shows, and its row is the one selected");
+
+        // Gone back to a page while it runs, finishing doesn't take you away from it.
+        app.show_view(View::ActionItems);
+        assert!(!app.import_in_sight());
+        app.apply(Update::Imported(Ok("dana".into())));
+        assert_eq!((app.view.clone(), app.selected.as_deref()), (View::ActionItems, None));
+
+        // Watching its card, the new meeting opens.
+        assert!(app.import("Standup.m4a".into()));
+        app.apply(Update::Imported(Ok("crit".into())));
+        assert_eq!(app.selected.as_deref(), Some("crit"));
+    }
+
+    #[test]
+    fn an_import_keeps_runola_open_and_waits_its_turn() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        assert!(app.import("Weekly sync (2026-11-10 14:02 GMT-5).m4a".into()));
+        assert!(app.selected.is_none(), "its card shows");
+        let import = app.import.clone().unwrap();
+        assert_eq!(
+            (import.title.as_str(), import.name.as_str()),
+            ("Weekly sync", "Weekly sync (2026-11-10 14:02 GMT-5).m4a")
+        );
+        assert!(app.outlives_its_window(), "closing the window mustn't drop it");
+        assert!(!app.import("b.mp3".into()), "one at a time");
+        assert!(app.toast.as_ref().unwrap().0.starts_with("One recording at a time"));
+
+        // Failed, it no longer holds Runola open, and the next can start.
+        app.import.as_mut().unwrap().failed = Some("damaged".into());
+        assert!(!app.outlives_its_window());
+        assert!(app.import("b.mp3".into()));
+
+        // Not while recording: the way in is hidden then, and the keys and drops agree.
+        app.import = None;
+        app.start();
+        assert!(!app.import("c.mp3".into()));
+        assert!(app.import.is_none());
+        assert_eq!(app.toast.as_ref().unwrap().0, "Stop recording first, then import.");
+    }
+
+    #[test]
+    fn a_meeting_moved_to_the_trash_can_be_brought_back() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        let order: Vec<String> = app.meetings.iter().map(|m| m.id.clone()).collect();
+        app.select("dana");
+        app.trash("dana");
+        assert!(app.meeting("dana").is_none() && app.undo.is_some());
+        assert_eq!(app.toast.as_ref().unwrap().0, "Moved to the trash");
+        app.undo();
+        assert_eq!(app.meetings.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), order, "back in its place");
+        assert_eq!(app.selected.as_deref(), Some("dana"), "and open again");
+        assert!(app.toast.is_none() && app.undo.is_none());
+
+        // From a floating sidebar, the meeting comes back without the sidebar over it.
+        app.laid_out_at(700.0);
+        app.trash("dana");
+        app.toggle_panel(Panel::Sidebar);
+        app.undo();
+        assert_eq!((app.selected.as_deref(), app.floating()), (Some("dana"), None));
+
+        // Anything said after it takes the offer away.
+        app.trash("crit");
+        app.say("Notes copied");
+        app.undo();
+        assert!(app.meeting("crit").is_none());
+    }
+
+    #[test]
+    fn a_narrow_window_puts_the_panels_away_transcript_first() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        app.laid_out_at(1240.0);
+        assert_eq!(app.docked(), [true, true]);
+        app.laid_out_at(1100.0);
+        assert_eq!(app.docked(), [true, false], "the transcript gives way first");
+        app.laid_out_at(700.0);
+        assert_eq!(app.docked(), [false, false], "then the sidebar");
+
+        // Called back, a panel floats over the card, and goes again when asked.
+        app.laid_out_at(900.0);
+        app.toggle_panel(Panel::Transcript);
+        assert_eq!(app.floating(), Some(Panel::Transcript));
+        app.toggle_panel(Panel::Transcript);
+        assert_eq!((app.floating(), app.docked()), (None, [true, false]));
+
+        // With the sidebar put away, the transcript has the room; bringing the sidebar back
+        // floats it rather than pushing the transcript out.
+        app.toggle_panel(Panel::Sidebar);
+        assert_eq!(app.docked(), [false, true]);
+        app.toggle_panel(Panel::Sidebar);
+        assert_eq!((app.floating(), app.docked()), (Some(Panel::Sidebar), [false, true]));
+        app.laid_out_at(1240.0);
+        app.peek = None;
+        app.toggle_panel(Panel::Sidebar);
+        assert_eq!(app.docked(), [true, true], "where there is room it sits beside the card again");
+
+        // A floating panel goes with the width it was called up at: widened, it docks, and
+        // hiding it hides it, in one press.
+        app.laid_out_at(900.0);
+        app.toggle_panel(Panel::Transcript);
+        assert_eq!(app.floating(), Some(Panel::Transcript));
+        app.laid_out_at(1240.0);
+        assert_eq!((app.floating(), app.docked()), (None, [true, true]));
+        app.toggle_panel(Panel::Transcript);
+        assert_eq!((app.showing(Panel::Transcript), app.floating()), (false, None));
+        app.transcript_visible = true;
+
+        // Narrowed again after widening, a sidebar that floated once doesn't come back by itself.
+        app.laid_out_at(700.0);
+        app.toggle_panel(Panel::Sidebar);
+        assert_eq!(app.floating(), Some(Panel::Sidebar));
+        app.laid_out_at(1000.0);
+        app.laid_out_at(700.0);
+        assert_eq!(app.floating(), None);
+
+        // With no meeting open there is no transcript to call up, now or once one opens.
+        app.laid_out_at(1240.0);
+        (app.sidebar_visible, app.transcript_visible) = (true, true);
+        app.selected = None;
+        app.toggle_panel(Panel::Transcript);
+        assert!(app.peek.is_none_or(|(panel, _)| panel != Panel::Transcript));
+        app.select("roadmap");
+        assert_eq!(app.docked(), [true, true]);
+        app.toggle_panel(Panel::Transcript);
+        assert_eq!((app.showing(Panel::Transcript), app.floating()), (false, None), "hidden in one press");
+    }
+
+    /// A refused Soniox key, from a stand-in Soniox, lands on the meeting as the window shows it:
+    /// a transcription failure, with Settings and transcribing here to offer.
+    #[test]
+    fn a_failed_soniox_transcription_offers_to_transcribe_here() {
+        use runola_core::store::{Status, TrackStats};
+        static SONIOX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        SONIOX.set(format!("http://{}/v1", server.server_addr())).unwrap();
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let _ = request.respond(tiny_http::Response::from_string("{}").with_status_code(401));
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let mut on_disk = library.create("Planning", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        let track = std::fs::File::create(on_disk.mic_track()).unwrap();
+        let mut writer = runola_core::audio::OggOpusWriter::new(track, 32_000).unwrap();
+        writer.push(&tone).unwrap();
+        writer.finish().unwrap();
+        (on_disk.meta.mic, on_disk.meta.status) = (TrackStats { peak: 0.4 }, Status::Recorded);
+        on_disk.save().unwrap();
+
+        let engine = Engine::on_library(library, Arc::new(|| {}));
+        let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        let id = app.meetings[0].id.clone();
+        app.meeting_mut(&id).unwrap().stage = Stage::Transcribing;
+        app.engine.as_ref().unwrap().write_up_with(&id, |meeting, on_step| {
+            let mut config = runola_core::config::Config::default();
+            config.stt.engine = runola_core::config::SttEngine::Soniox;
+            config.stt.soniox.api_key = "refused".into();
+            config.stt.soniox.base_url = SONIOX.get().unwrap().clone();
+            runola_core::pipeline::write_up(&config, meeting, on_step)
+        });
+        let started = Instant::now();
+        while app.meeting(&id).unwrap().working() && started.elapsed() < Duration::from_secs(20) {
+            for update in app.engine.as_ref().unwrap().updates() {
+                app.apply(update);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let m = app.meeting(&id).unwrap();
+        let problem = m.problem.clone().unwrap_or_default();
+        assert_eq!(m.stage, Stage::Unfinished);
+        assert!(problem.contains("Soniox rejected the API key"), "{problem}");
+        assert!(!m.transcribed, "it failed at the transcript");
+        assert_eq!(crate::ui::meeting::can_transcribe_here(&app, m), cfg!(feature = "local"));
+        app.transcribes_here = true;
+        assert!(!crate::ui::meeting::can_transcribe_here(&app, app.meeting(&id).unwrap()), "already here");
+    }
+
+    #[test]
+    fn transcribing_here_once_leaves_the_settings_alone() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.write_up_here("retro");
+        let m = app.meeting("retro").unwrap();
+        assert!(m.here_once && m.stage == Stage::Transcribing && m.problem.is_none());
+        assert!(!app.transcribes_here);
+    }
+
+    #[test]
     fn progress_from_the_engine_lands_on_the_meeting_and_a_new_write_up_starts_it_afresh() {
         use runola_core::notes::Writing;
         let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
@@ -1922,7 +2734,11 @@ mod tests {
         app.filtered_for = None;
         app.refilter();
         let found = app.hits["dana"].clone().unwrap();
-        assert_eq!((found.text.as_str(), &found.text[found.hit.0..found.hit.1]), ("- The zebra crossing", "zebra"));
+        assert_eq!(
+            (found.text.as_str(), &found.text[found.hit.0..found.hit.1]),
+            ("The zebra crossing", "zebra"),
+            "the point's mark is left out"
+        );
     }
 
     #[test]
@@ -2215,5 +3031,22 @@ mod tests {
         }
         let mean = total / (word.len() - 1) as f64;
         println!("window     backspacing \"{word}\": mean {mean:>6.2} ms, worst {worst:>6.2} ms per keystroke");
+
+        // The palette, typed into from a window that has read nothing yet: the first letter
+        // reads what may hold it, and each letter after looks only where the last one matched.
+        for word in ["pricing", "zebra crossing"] {
+            app.meetings.iter_mut().for_each(|m| m.loaded = false);
+            app.palette = Some(crate::palette::Palette::new(&app));
+            let (mut worst, mut total) = (0.0f64, 0.0);
+            for end in 1..=word.len() {
+                app.palette.as_mut().unwrap().query = TextEdit::new(&word[..end]);
+                let started = Instant::now();
+                crate::palette::search_now(&mut app);
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                (worst, total) = (worst.max(ms), total + ms);
+            }
+            let mean = total / word.len() as f64;
+            println!("palette    typing \"{word}\" cold: mean {mean:>6.2} ms, worst {worst:>6.2} ms per keystroke");
+        }
     }
 }

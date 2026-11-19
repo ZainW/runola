@@ -67,13 +67,35 @@ fn transcript() -> Vec<Turn> {
     ]
 }
 
+/// The made-up meetings' "today": Tuesday 10 November 2026, where it is now 15:00.
+const TODAY: i8 = 10;
+const NOW: (i8, i8) = (15, 0);
+
+/// When a made-up meeting started, `days_ago` before [`TODAY`], as the card writes it.
+fn date(days_ago: i8, hour: i8, minute: i8) -> String {
+    jiff::civil::date(2026, 11, TODAY - days_ago).at(hour, minute, 0, 0).strftime(crate::app::DATE_FORMAT).to_string()
+}
+
 fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, stage: Stage) -> Meeting {
+    // The sidebar's "now", "Thu" or "16:00" read back into a date and time. A meeting this
+    // week is put at the hour it is now; its day is what the sidebar shows.
+    let days_ago = match day {
+        "Today" => 0,
+        "Yesterday" => 1,
+        // Days back from a Tuesday.
+        _ => ["Tue", "Mon", "Sun", "Sat", "Fri", "Thu", "Wed"].iter().position(|d| *d == when).unwrap_or(6) as i8,
+    };
+    let (hour, minute) = match when.split_once(':') {
+        Some((h, m)) => (h.parse().unwrap_or(NOW.0), m.parse().unwrap_or(NOW.1)),
+        None => NOW,
+    };
     Meeting {
         id: id.to_string(),
+        uid: id.to_string(),
         title: title.to_string(),
         day,
         when: when.to_string(),
-        date: format!("{day} · {when}"),
+        date: date(days_ago, hour, minute),
         minutes,
         seconds: minutes * 60 + 10,
         stage,
@@ -92,6 +114,8 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         written_by: None,
         unread: false,
         problem: None,
+        transcribed: stage == Stage::Done,
+        here_once: false,
         downloading: None,
         step: None,
         time_left: Default::default(),
@@ -101,6 +125,9 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         recording_problems: Vec::new(),
         template: None,
         edited: false,
+        imported: None,
+        audio_removed: None,
+        speakers: Default::default(),
     }
 }
 
@@ -159,11 +186,7 @@ pub fn blank(id: String) -> Meeting {
 /// written again keep the transcript and the names.
 pub fn write_up(m: &mut Meeting) {
     if m.transcript.is_empty() {
-        m.others = others();
-        m.has_you = true;
-        m.transcript = transcript();
-        m.said = said(&m.transcript);
-        m.guess_names();
+        transcribe(m);
     }
     m.markdown = ENHANCED.to_string();
     m.read_doc();
@@ -171,32 +194,130 @@ pub fn write_up(m: &mut Meeting) {
     m.written_by = Some("glm-5.3".into());
 }
 
+/// Gives a made-up meeting the roadmap meeting's transcript.
+pub fn transcribe(m: &mut Meeting) {
+    m.others = others();
+    m.speakers = m
+        .others
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| !n.is_empty())
+        .map(|(i, n)| (Voice::Other(i).id(), n.clone()))
+        .collect();
+    m.has_you = true;
+    m.transcript = transcript();
+    m.said = said(&m.transcript);
+    m.transcribed = true;
+    m.heard_by = Some("Soniox".into());
+    m.guess_names();
+}
+
 /// The roadmap meeting, written up.
 pub fn roadmap() -> Meeting {
     let mut m = brief("roadmap", TITLE, "Today", "14:00", 47, Stage::Done);
-    m.date = "Tue 10 Nov · 14:00".into();
     m.notes = NOTES.to_string();
     write_up(&mut m);
     m
 }
 
+/// Gives a made-up meeting finished notes and named voices.
+fn written(mut m: Meeting, others: &[&str], markdown: &str) -> Meeting {
+    m.others = others.iter().map(|name| name.to_string()).collect();
+    m.speakers = m.others.iter().enumerate().map(|(i, name)| (Voice::Other(i).id(), name.clone())).collect();
+    m.has_you = true;
+    m.markdown = markdown.to_string();
+    m.read_doc();
+    m
+}
+
+const DANA: &str = "\
+## Growth path
+- **Wants to lead the Hamburg rollout.** Agreed she shadows Marcus on the pilot first.
+
+## Action items
+- Dana: draft the rollout plan by Friday
+- Me: ask Marcus about shadowing on the pilot
+- Me: book a follow-up for December
+";
+
+const CRIT: &str = "\
+## Empty states
+- **Too much copy** on the first-run screen. One line, one button.
+
+## Action items
+### Corin
+- cut the first-run copy to one line
+### Priya Raman
+- check the empty states with the Hamburg team
+
+**Risks:**
+- The Hamburg pilot may slip a week if the copy changes again
+";
+
+const KICKOFF: &str = "\
+## Scope
+- **Twenty seats**, SSO on day one.
+
+## Action items
+- **Dana K.**: send the pilot agreement to legal
+- Marcus: set up the staging tenant
+- You: share the onboarding checklist with Hamburg
+";
+
 pub fn library() -> Vec<Meeting> {
-    let mut dana = brief("dana", "1:1 Dana", "Today", "11:30", 26, Stage::Done);
+    let mut dana = written(brief("dana", "1:1 Dana", "Today", "11:30", 26, Stage::Done), &["Dana"], DANA);
     dana.unread = true;
+    let crit = written(
+        brief("crit", "Design crit: onboarding empty states", "Yesterday", "16:00", 52, Stage::Done),
+        &["Priya Raman", "Corin"],
+        CRIT,
+    );
+    let kickoff = written(
+        brief("kickoff", "Hamburg pilot kickoff", "This week", "Thu", 64, Stage::Done),
+        &["Dana K.", "Marcus Feld", "Speaker 3"],
+        KICKOFF,
+    );
     let mut standup = brief("standup", "Standup", "This week", "Wed", 11, Stage::Unfinished);
     standup.interrupted = true;
-    let mut retro = brief("retro", "Retro: checkout incident", "This week", "Tue", 38, Stage::Unfinished);
-    retro.problem = Some("Soniox needs an API key. Add one in Settings, or set SONIOX_API_KEY.".into());
+    let mut retro = brief("retro", "Retro: checkout incident", "This week", "Fri", 38, Stage::Unfinished);
+    retro.problem = Some(
+        "The microphone track couldn't be transcribed: uploading audio to Soniox: Soniox rejected the API key".into(),
+    );
     vec![
         roadmap(),
         dana,
-        brief("crit", "Design crit: onboarding empty states", "Yesterday", "16:00", 52, Stage::Done),
+        crit,
         brief("untitled", "Untitled meeting", "Yesterday", "09:12", 3, Stage::Done),
-        brief("kickoff", "Hamburg pilot kickoff", "This week", "Thu", 64, Stage::Done),
+        retro,
+        kickoff,
         brief("interview", "Interview: staff engineer (loop 2 of 4)", "This week", "Wed", 58, Stage::Done),
         standup,
-        retro,
     ]
+}
+
+/// The library seen whole, as the indexer would read it from these meetings on disk: each
+/// started on a fixed day, so scenes look the same whenever they are drawn.
+pub fn overview(meetings: &[Meeting]) -> runola_core::overview::Overview {
+    let started = |id: &str| match id {
+        "roadmap" => "2026-11-10T14:00",
+        "dana" => "2026-11-10T11:30",
+        "crit" => "2026-11-09T16:00",
+        "untitled" => "2026-11-09T09:12",
+        "kickoff" => "2026-11-05T10:00",
+        "interview" => "2026-11-04T15:00",
+        "standup" => "2026-11-04T09:30",
+        _ => "2026-11-03T13:00",
+    };
+    let entries = meetings
+        .iter()
+        .map(|m| {
+            let at: jiff::civil::DateTime = started(&m.id).parse().expect("a made-up date");
+            let at = at.to_zoned(jiff::tz::TimeZone::UTC).expect("a made-up date in UTC");
+            let speakers = m.speakers.clone();
+            runola_core::overview::Entry::new(&m.id, &m.title, at, m.minutes as u64 * 60_000, speakers, &m.markdown)
+        })
+        .collect();
+    runola_core::overview::Overview::new(entries, Default::default())
 }
 
 /// The Notes page with OpenCode and LM Studio running here, as found on a typical machine.
@@ -240,9 +361,53 @@ pub fn notes() -> crate::app::NotesDraft {
     }
 }
 
+/// What a made-up meetings folder takes: a few months of meetings, most of it audio.
+pub fn footprint() -> runola_core::retention::Footprint {
+    runola_core::retention::Footprint { total: 2_430_000_000, audio: 2_310_000_000 }
+}
+
+/// The made-up meetings old enough for `keep` to take their audio: a few months' worth.
+pub fn due(keep: runola_core::retention::KeepAudio) -> Vec<runola_core::retention::Due> {
+    let count = match keep.days() {
+        None => 0,
+        Some(days) if days >= 90 => 4,
+        Some(days) if days >= 30 => 12,
+        Some(_) => 19,
+    };
+    (0..count).map(|i| runola_core::retention::Due { id: format!("made-up-{i}"), bytes: 85_000_000 }).collect()
+}
+
 /// Microphones for the settings sheet, as (id, name).
 pub fn microphones() -> Vec<(String, String)> {
     [("airpods", "AirPods Pro"), ("builtin", "MacBook Pro Microphone"), ("display", "Studio Display Microphone")]
         .map(|(id, name)| (id.to_string(), name.to_string()))
         .to_vec()
+}
+
+/// Who answers questions in headless scenes.
+pub const ANSWERED_BY: &str = "glm-5.3";
+
+/// What the notes model would answer about pricing: about the roadmap meeting when it is
+/// `meeting`, else across the library. The sources and the answer citing them.
+pub fn answer(meeting: Option<&str>) -> (Vec<runola_core::notes::ask::Source>, String) {
+    let source = |n: usize, id: &str, title: &str, date: &str| runola_core::notes::ask::Source {
+        n,
+        id: id.into(),
+        uid: id.into(),
+        title: title.into(),
+        date: date.into(),
+    };
+    let roadmap = source(1, "roadmap", TITLE, "Tue 10 Nov");
+    match meeting {
+        Some(_) => (
+            vec![roadmap],
+            "**$12 per seat, billed annually** at launch [M1 01:12]. Monthly billing can come later if churn looks fine [M1 01:12].\n\n- Priya is confirming with finance by Thursday that the margin holds once SSO support costs are added [M1 02:30; M1 02:51].\n- A pilot discount for Hamburg was turned down for now, to revisit after the pilot numbers [M1 13:15]."
+                .into(),
+        ),
+        None => (
+            vec![roadmap, source(2, "kickoff", "Hamburg pilot kickoff", "Thu 5 Nov")],
+            "Pricing was settled in the roadmap review: **$12 per seat, annual only** at launch [M1 01:12], with finance to confirm the margin by Thursday [M1 02:51].\n\n- Hamburg asked for a discounted 20-seat pilot, which was declined for now [M1 13:02; M1 13:15].\n- The kickoff notes don’t mention pricing [M2]."
+                .into(),
+        ),
+    }
 }

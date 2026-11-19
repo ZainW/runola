@@ -2,7 +2,7 @@
 //! the background, and noticing when a call starts. Everything here goes through `runola-core`.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -13,13 +13,140 @@ use rune::Waker;
 use runola_core::capture::Capture;
 use runola_core::config::Config;
 use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
+use runola_core::import;
+use runola_core::jobs::{Cancel, Cancelled};
 use runola_core::pipeline::{self, Step};
 use runola_core::playback::Player;
+use runola_core::retention::{self, KeepAudio};
 use runola_core::store::{self, DEFAULT_TITLE, Library, Status};
 use runola_core::stt::{Transcript, YOU};
 
-use crate::app::{Meeting, Stage, Turn, Voice};
+use crate::app::{Meeting, ModelFetch, Rough, Stage, Turn, Voice};
 use crate::doc;
+
+/// The rough transcript during a call, where this build transcribes on this computer.
+#[cfg(feature = "local")]
+mod live {
+    use std::sync::{Arc, Mutex};
+
+    use rune::Waker;
+    use runola_core::capture::{Hearing, Listener};
+    use runola_core::stt::local::live::{Kind, State};
+    use runola_core::stt::local::models;
+
+    use crate::app::{ModelFetch, Rough, RoughKind, RoughLine, RoughState};
+
+    pub use runola_core::stt::local::live::LiveTranscript as Transcript;
+
+    pub fn listener() -> Option<(Listener, Hearing)> {
+        Some(runola_core::stt::local::live::listener())
+    }
+
+    pub fn start(hearing: Hearing) -> Option<Transcript> {
+        match models::dir().and_then(|dir| Transcript::start(dir, hearing)) {
+            Ok(transcript) => Some(transcript),
+            Err(e) => {
+                log::warn!("couldn't start the rough transcript: {e:#}");
+                None
+            }
+        }
+    }
+
+    pub fn rough(transcript: &Transcript, revision: Option<u64>) -> Option<Rough> {
+        let now = transcript.snapshot(revision)?;
+        Some(Rough {
+            state: match now.state {
+                State::GettingModels(percent) => RoughState::GettingModels(percent),
+                State::Starting => RoughState::Starting,
+                State::Listening => RoughState::Listening,
+                State::Failed(why) => RoughState::Failed(why),
+            },
+            lines: now
+                .lines
+                .into_iter()
+                .map(|line| RoughLine {
+                    id: line.id,
+                    kind: match line.kind {
+                        Kind::Me => RoughKind::Me,
+                        Kind::Others => RoughKind::Others,
+                        Kind::Skipped => RoughKind::Skipped,
+                    },
+                    at: (line.start_ms / 1000) as u32,
+                    until: line.end_ms.div_ceil(1000) as u32,
+                    text: line.text,
+                })
+                .collect(),
+            revision: now.revision,
+        })
+    }
+
+    pub fn missing() -> u64 {
+        models::dir().map_or(0, |dir| models::missing(&dir, &models::PARAKEET))
+    }
+
+    /// Downloads the models, saying how far it has got in `state` and waking the window
+    /// whenever that changes.
+    pub fn fetch(state: Arc<Mutex<ModelFetch>>, waker: Waker) {
+        let set = move |now: ModelFetch| {
+            *state.lock().unwrap_or_else(|e| e.into_inner()) = now;
+            waker();
+        };
+        std::thread::spawn(move || {
+            let mut shown = None;
+            let fetched = models::dir().and_then(|dir| {
+                models::ensure(&dir, &models::PARAKEET, &mut |got, of| {
+                    let percent = (got * 100 / of.max(1)).min(100) as u8;
+                    if shown != Some(percent) {
+                        shown = Some(percent);
+                        set(ModelFetch::Fetching(Some(percent)));
+                    }
+                })
+            });
+            match fetched {
+                Ok(_) => set(ModelFetch::Done),
+                Err(e) => {
+                    log::warn!("couldn't download the models for the rough transcript: {e:#}");
+                    set(ModelFetch::Failed(format!("{e:#}")));
+                }
+            }
+        });
+    }
+}
+
+/// This build has no engine of its own, so there is never a rough transcript.
+#[cfg(not(feature = "local"))]
+mod live {
+    use std::sync::{Arc, Mutex};
+
+    use rune::Waker;
+    use runola_core::capture::{Hearing, Listener};
+
+    use crate::app::{ModelFetch, Rough};
+
+    pub enum Transcript {}
+
+    pub fn listener() -> Option<(Listener, Hearing)> {
+        None
+    }
+
+    pub fn start(_: Hearing) -> Option<Transcript> {
+        None
+    }
+
+    pub fn rough(transcript: &Transcript, _: Option<u64>) -> Option<Rough> {
+        match *transcript {}
+    }
+
+    pub fn missing() -> u64 {
+        0
+    }
+
+    pub fn fetch(state: Arc<Mutex<ModelFetch>>, waker: Waker) {
+        *state.lock().unwrap_or_else(|e| e.into_inner()) =
+            ModelFetch::Failed("this copy of Runola can't transcribe on this computer".into());
+        waker();
+    }
+}
 
 /// News from a write-up running in the background.
 pub enum Update {
@@ -30,6 +157,21 @@ pub enum Update {
     Renamed(String, String, String),
     /// Another Runola (the command line, an assistant) got to the meeting first.
     Elsewhere(String),
+    /// How much of the file being imported has been read, 0 to 1.
+    Importing(f32),
+    /// The import is done: the new meeting's id, or why there is none.
+    Imported(Result<String, String>),
+    /// The import was stopped, and left nothing.
+    ImportStopped,
+    /// These meetings' recordings were deleted, after so many days; those `restored` were
+    /// noted as deleted by a removal that was cut off, and keep theirs after all.
+    Audio {
+        removed: Vec<String>,
+        days: u32,
+        restored: Vec<String>,
+    },
+    /// A meeting moved to the trash is back in the library, or couldn't be brought back.
+    Restored(String, Result<(), String>),
 }
 
 /// A recording in progress.
@@ -70,8 +212,14 @@ pub struct Engine {
     capture: Option<(String, Capture)>,
     /// Held while recording, so no other Runola writes the meeting up underneath it.
     claim: Option<store::Claim>,
+    /// The rough transcript of the recording in progress, when it is turned on.
+    live: Option<live::Transcript>,
+    /// Downloading the rough transcript's models, when Settings asked for it.
+    fetch: Arc<Mutex<ModelFetch>>,
     /// The meeting being played back.
     player: Option<(String, Player)>,
+    /// The meeting in the player, shared with sweeps, which never delete its audio.
+    playing: Arc<Mutex<Option<String>>>,
     /// How fast recordings play, which a new player starts at.
     speed: f64,
     /// Saves the speed in the settings off the window's thread, since saving reads the
@@ -82,10 +230,12 @@ pub struct Engine {
     /// The meetings this process is writing up, or will once those before them are done. A
     /// second start of one of them is let go: it would only find the meeting claimed.
     working: Arc<Mutex<HashSet<String>>>,
+    /// Stops the import under way, while there is one.
+    importing: Arc<Mutex<Option<Cancel>>>,
     waker: Waker,
     mic_events: Receiver<MicEvent>,
     /// Kept alive so detection keeps running. `None` where it isn't available.
-    _watcher: Option<Watcher>,
+    watcher: Option<Watcher>,
     detector: MeetingDetector,
 }
 
@@ -102,7 +252,7 @@ impl Engine {
         })
         .ok();
         let speed = crate::app::nearest_speed(config.playback.speed as f64);
-        Ok(Engine { _watcher: watcher, mic_events, speed, ..Engine::on(library, waker) })
+        Ok(Engine { watcher, mic_events, speed, ..Engine::on(library, waker) })
     }
 
     /// An engine on `library` that notices no calls.
@@ -112,17 +262,27 @@ impl Engine {
             library,
             capture: None,
             claim: None,
+            live: None,
+            fetch: Arc::default(),
             player: None,
+            playing: Arc::default(),
             speed: 1.0,
             speed_saver: None,
             updates_tx,
             updates_rx,
             working: Arc::default(),
+            importing: Arc::default(),
             waker,
             mic_events: channel().1,
-            _watcher: None,
+            watcher: None,
             detector: MeetingDetector::default(),
         }
+    }
+
+    /// An engine on `library` alone, for tests elsewhere in the window.
+    #[cfg(test)]
+    pub fn on_library(library: Library, waker: Waker) -> Engine {
+        Engine::on(library, waker)
     }
 
     /// The folder meetings are kept in.
@@ -139,6 +299,9 @@ impl Engine {
         }
         if !self.working.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             anyhow::bail!("wait until the meetings being written up are done, then choose again");
+        }
+        if self.importing.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            anyhow::bail!("wait until the recording being imported is in, then choose again");
         }
         let library = Library::open(dir)?;
         writable(dir)?;
@@ -231,9 +394,15 @@ impl Engine {
         };
         let claim = on_disk.claim().map_err(discard)?;
         // Read afresh each time, so a microphone just chosen in Settings is the one used.
-        let microphone = Config::load().ok().and_then(|config| config.capture.microphone);
-        let capture = Capture::start(on_disk.dir(), microphone.as_deref()).map_err(discard)?;
+        let config = Config::load().ok();
+        let microphone = config.as_ref().and_then(|config| config.capture.microphone.clone());
+        // The rough transcript never holds the recording up: it hears only what the recording
+        // offers it, and gets its models and starts on a thread of its own.
+        let (listener, hearing) = config.filter(Config::live_transcript).and_then(|_| live::listener()).unzip();
+        let capture = Capture::start_heard_by(on_disk.dir(), microphone.as_deref(), listener).map_err(discard)?;
         self.claim = Some(claim);
+        // Only once the recording has started, so a recording that couldn't start downloads nothing.
+        self.live = hearing.and_then(live::start);
         let mut m = summary(&on_disk, &now);
         m.stage = Stage::Recording;
         m.interrupted = false;
@@ -256,9 +425,44 @@ impl Engine {
         })
     }
 
+    /// The rough transcript of the recording in progress, if it is on and has changed since
+    /// `revision`.
+    pub fn rough(&self, revision: Option<u64>) -> Option<Rough> {
+        live::rough(self.live.as_ref()?, revision)
+    }
+
+    /// How much the rough transcript has to download before it can start, in bytes.
+    pub fn rough_download() -> u64 {
+        live::missing()
+    }
+
+    /// Downloads what the rough transcript needs, in the background, unless that is under way.
+    /// [`Engine::rough_fetch`] says how it is going.
+    pub fn fetch_rough_models(&self) {
+        let mut fetch = self.fetch.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*fetch, ModelFetch::Fetching(_)) {
+            return;
+        }
+        *fetch = ModelFetch::Fetching(None);
+        live::fetch(self.fetch.clone(), self.waker.clone());
+    }
+
+    pub fn rough_fetch(&self) -> ModelFetch {
+        self.fetch.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Stops the rough transcript of the recording in progress, as when it is turned off in
+    /// Settings mid-call. What it heard goes with it; the recording goes on.
+    pub fn stop_rough(&mut self) {
+        self.live = None;
+    }
+
     /// Stops recording, saves what is known about it, and starts writing it up.
     pub fn stop(&mut self, id: &str, notes: &str) -> Result<Stopped> {
         let (_, capture) = self.capture.take().context("nothing is being recorded")?;
+        // The rough transcript goes with the call. Nothing it heard is kept: the write-up below
+        // transcribes the recording in full, as it would without it.
+        self.live = None;
         // Stopped before anything else can fail: a capture that is only dropped keeps recording.
         let recording = capture.stop();
         // Held until what is known about the recording is saved, so nobody else (the command
@@ -296,10 +500,77 @@ impl Engine {
         Ok(Stopped { problems: recording.problems, silent, discarded: false })
     }
 
+    /// Makes a meeting from a recording made elsewhere, on another thread. How much has been
+    /// read, and then the new meeting (or why there is none), arrive as [`Update`]s; writing
+    /// it up is the window's to start. One at a time.
+    pub fn import(&self, file: PathBuf) -> Result<()> {
+        let cancel = Cancel::default();
+        {
+            let mut importing = self.importing.lock().unwrap_or_else(|e| e.into_inner());
+            if importing.is_some() {
+                anyhow::bail!("another recording is being imported");
+            }
+            *importing = Some(cancel.clone());
+        }
+        let (library, tx, waker, importing) =
+            (self.library.clone(), self.updates_tx.clone(), self.waker.clone(), self.importing.clone());
+        std::thread::spawn(move || {
+            let mut ended = Ended { importing, tx: tx.clone(), waker: waker.clone(), update: None };
+            let mut said = 0.0;
+            let outcome = import::import(
+                &library,
+                &file,
+                &import::Options::default(),
+                &mut |done| {
+                    // A percent at a time is all the window shows.
+                    if done - said >= 0.01 || done >= 1.0 {
+                        said = done;
+                        let _ = tx.send(Update::Importing(done));
+                        waker();
+                    }
+                },
+                &cancel,
+            );
+            ended.update = Some(match outcome {
+                Ok(meeting) => Update::Imported(Ok(meeting.id())),
+                Err(e) if e.is::<Cancelled>() => Update::ImportStopped,
+                Err(e) => {
+                    log::warn!("couldn't import {}: {e:#}", file.display());
+                    Update::Imported(Err(match e.downcast_ref::<import::Unreadable>() {
+                        Some(said) => said.0.clone(),
+                        None => format!("{e:#}"),
+                    }))
+                }
+            });
+        });
+        Ok(())
+    }
+
+    /// Stops the import under way. What it had made goes; [`Update::ImportStopped`] follows.
+    pub fn stop_import(&self) {
+        if let Some(cancel) = self.importing.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            cancel.cancel();
+        }
+    }
+
     /// Writes a meeting up on another thread. Progress and the outcome arrive as [`Update`]s.
     /// Does nothing if this process is already writing it up.
     pub fn write_up(&self, id: &str) -> bool {
         self.in_background(id, |meeting, on_step| pipeline::write_up(&Config::load()?, meeting, on_step))
+    }
+
+    /// [`Engine::write_up`], transcribing on this computer this once, whatever Settings choose.
+    pub fn write_up_here(&self, id: &str) -> bool {
+        self.in_background(id, |meeting, on_step| {
+            let mut config = Config::load()?;
+            config.stt.engine = runola_core::config::SttEngine::Local;
+            pipeline::write_up(&config, meeting, on_step)
+        })
+    }
+
+    /// Whether Runola notices calls starting here, to offer to record them.
+    pub fn detects_calls(&self) -> bool {
+        self.watcher.is_some()
     }
 
     /// Writes a meeting's notes again, with its speakers' names as they are now, on another thread.
@@ -358,6 +629,34 @@ impl Engine {
         true
     }
 
+    /// Deletes, on another thread, the recordings older than Settings keeps them, or only those
+    /// of `only` (the meetings Settings showed when you confirmed), leaving the meetings this
+    /// process is working on and the one in the player. Also takes back the note on a meeting
+    /// whose removal was cut off before it deleted anything. What changed arrives as an
+    /// [`Update::Audio`].
+    pub fn sweep_audio(&self, only: Option<Vec<String>>) {
+        let keep = Config::peek().map_or_else(|_| KeepAudio::Forever, |config| config.capture.keep_audio);
+        let (library, tx, waker, working, playing) = (
+            self.library.clone(),
+            self.updates_tx.clone(),
+            self.waker.clone(),
+            self.working.clone(),
+            self.playing.clone(),
+        );
+        let recording = self.capture.as_ref().map(|(id, _)| id.clone());
+        std::thread::spawn(move || {
+            match sweep_in(&library, keep, only.as_deref(), &playing, recording.as_deref(), &working) {
+                Ok(swept) if !swept.removed.is_empty() || !swept.restored.is_empty() => {
+                    let days = keep.days().unwrap_or_default();
+                    let _ = tx.send(Update::Audio { removed: swept.removed, days, restored: swept.restored });
+                    waker();
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("couldn't look for recordings to remove: {e:#}"),
+            }
+        });
+    }
+
     /// Whether the settings say to transcribe on this machine.
     pub fn transcribes_here() -> bool {
         Config::load().is_ok_and(|config| config.stt_engine() == runola_core::config::SttEngine::Local)
@@ -371,6 +670,11 @@ impl Engine {
         Ok(())
     }
 
+    /// Wakes the window from another thread.
+    pub fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
     /// Moves to `at` seconds into a meeting's recording, playing on if it was.
     pub fn seek(&mut self, id: &str, at: f64) -> Result<()> {
         self.player_for(id)?.seek(at);
@@ -379,10 +683,23 @@ impl Engine {
 
     fn player_for(&mut self, id: &str) -> Result<&Player> {
         if self.player.as_ref().is_none_or(|(playing, _)| playing != id) {
-            let on_disk = self.find(id)?;
-            let player = Player::open(&on_disk.mic_track(), &on_disk.system_track())?;
-            player.set_speed(self.speed);
-            self.player = Some((id.to_string(), player));
+            // Named as playing before its files are opened, under the lock a sweep holds while it
+            // deletes: either the sweep leaves this meeting, or its files are gone before this
+            // opens them and playing fails plainly.
+            let shared = self.playing.clone();
+            let mut playing = shared.lock().unwrap_or_else(|e| e.into_inner());
+            *playing = Some(id.to_string());
+            let opened = self.find(id).and_then(|m| Player::open(&m.mic_track(), &m.system_track()));
+            match opened {
+                Ok(player) => {
+                    player.set_speed(self.speed);
+                    self.player = Some((id.to_string(), player));
+                }
+                Err(e) => {
+                    *playing = self.player.as_ref().map(|(id, _)| id.clone());
+                    return Err(e);
+                }
+            }
         }
         Ok(&self.player.as_ref().expect("a player was just ensured").1)
     }
@@ -426,6 +743,7 @@ impl Engine {
 
     pub fn close_player(&mut self) {
         self.player = None;
+        *self.playing.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Where playback is, in seconds, and whether it is still going.
@@ -484,6 +802,11 @@ impl Engine {
         Ok(on_disk.notes_predate_names())
     }
 
+    /// Ticks an action item off, or back on, beside the meeting's notes.
+    pub fn mark_action_item(&self, id: &str, index: usize, owner: Option<&str>, text: &str, done: bool) -> Result<()> {
+        self.find(id)?.mark_action_item(index, owner, text, done)
+    }
+
     pub fn keep_from_assistants(&self, id: &str, keep: bool) -> Result<()> {
         self.find(id)?.set_keep_from_assistants(keep)
     }
@@ -498,6 +821,8 @@ impl Engine {
         let mut on_disk = self.find(id)?;
         // Not while someone else is writing it up: their transcript would land on the clean slate.
         let claim = on_disk.claim()?;
+        // Read again now it is ours: its audio may have gone since it was loaded.
+        on_disk.reload()?;
         on_disk.forget_write_up()?;
         drop(claim);
         Ok(())
@@ -509,8 +834,9 @@ impl Engine {
         self.find(id).is_ok_and(|m| m.claimed_elsewhere())
     }
 
-    /// Moves a meeting's folder to the trash, where it can still be recovered.
-    pub fn trash(&mut self, id: &str) -> Result<()> {
+    /// Moves a meeting's folder to the trash, where it can still be recovered, and says where
+    /// it went for [`Engine::restore`].
+    pub fn trash(&mut self, id: &str) -> Result<Trashed> {
         if self.busy_elsewhere(id) {
             anyhow::bail!("it is being recorded or written up elsewhere");
         }
@@ -520,9 +846,127 @@ impl Engine {
         if self.player.as_ref().is_some_and(|(playing, _)| playing == id) {
             self.player = None;
         }
-        let moved = trash::delete(self.library.root().join(id)).context("moving the meeting to the trash");
+        // As the trash will record it, so it can be found there again.
+        let dir = std::fs::canonicalize(self.library.root().join(id)).context("finding the meeting's folder")?;
+        let moved = to_trash(&dir).context("moving the meeting to the trash");
         drop(claim);
-        moved
+        Ok(Trashed { dir, in_trash: moved? })
+    }
+
+    /// Puts a meeting moved to the trash back where it was, on another thread: finding it can
+    /// mean reading everything in the trash. How it went arrives as [`Update::Restored`].
+    pub fn restore(&self, id: &str, trashed: Trashed) {
+        let (id, tx, waker) = (id.to_string(), self.updates_tx.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let outcome = restore_now(&trashed).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Update::Restored(id, outcome));
+            waker();
+        });
+    }
+
+    /// Whether the local engine's models for the chosen model are on disk already. Never,
+    /// built without the local engine.
+    pub fn local_models_present() -> bool {
+        #[cfg(feature = "local")]
+        {
+            use runola_core::stt::local::models;
+            let Ok(config) = Config::load() else { return false };
+            models::dir().is_ok_and(|dir| models::present(&dir, models::recogniser(config.stt.local.model)))
+        }
+        #[cfg(not(feature = "local"))]
+        false
+    }
+
+    /// [`Engine::write_up`] with a job of the test's choosing, such as one with its own settings.
+    #[cfg(test)]
+    pub fn write_up_with(&self, id: &str, job: Job) -> bool {
+        self.in_background(id, job)
+    }
+}
+
+/// Puts a meeting's folder back from the trash, unless something else has taken its place.
+fn restore_now(trashed: &Trashed) -> Result<()> {
+    if trashed.dir.exists() {
+        anyhow::bail!("another meeting has its folder now");
+    }
+    from_trash(trashed)
+}
+
+/// A meeting's folder in the trash.
+pub struct Trashed {
+    /// Where it was, and goes back to.
+    dir: std::path::PathBuf,
+    /// Where it is now, where the trash says.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    in_trash: Option<std::path::PathBuf>,
+}
+
+/// Moves `dir` to the trash, returning where it went when the trash says.
+#[cfg(target_os = "macos")]
+fn to_trash(dir: &Path) -> Result<Option<std::path::PathBuf>> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let path = dir.to_str().context("the folder's name isn't UTF-8")?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    let mut put = None;
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut put))
+        .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
+    Ok(put.and_then(|url| url.path()).map(|path| std::path::PathBuf::from(path.to_string())))
+}
+
+/// Moves `dir` to the trash, which keeps where it came from.
+#[cfg(not(target_os = "macos"))]
+fn to_trash(dir: &Path) -> Result<Option<std::path::PathBuf>> {
+    trash::delete(dir)?;
+    Ok(None)
+}
+
+/// The folder moved back from where the Trash put it. macOS guards the Trash: without Full
+/// Disk Access the move may be refused, and then the Finder's Put Back still works.
+#[cfg(target_os = "macos")]
+fn from_trash(trashed: &Trashed) -> Result<()> {
+    let from = trashed.in_trash.as_deref().context("the Trash didn’t say where it put it")?;
+    // Asking whether it is there can be refused as well, so only the move itself says.
+    std::fs::rename(from, &trashed.dir).map_err(|e| {
+        log::warn!("couldn't move {} back out of the Trash: {e}", from.display());
+        match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow::anyhow!("it isn’t in the Trash any more"),
+            _ => anyhow::anyhow!(
+                "macOS didn’t let Runola into the Trash. It’s still there: choose Put Back on it in the Finder"
+            ),
+        }
+    })
+}
+
+/// The newest item in the trash that came from the folder, put back.
+#[cfg(not(target_os = "macos"))]
+fn from_trash(trashed: &Trashed) -> Result<()> {
+    let item = trash::os_limited::list()?
+        .into_iter()
+        .filter(|item| item.original_path() == trashed.dir)
+        .max_by_key(|item| item.time_deleted)
+        .context("it isn’t in the trash any more")?;
+    Ok(trash::os_limited::restore_all([item])?)
+}
+
+/// Says an import ended, however it did, as it goes: one that died some way nobody planned
+/// for would otherwise leave its card waiting, and every import after it refused.
+struct Ended {
+    importing: Arc<Mutex<Option<Cancel>>>,
+    tx: Sender<Update>,
+    waker: Waker,
+    /// How it went, once it is known.
+    update: Option<Update>,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        *self.importing.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let update = self.update.take().unwrap_or_else(|| {
+            Update::Imported(Err("The import stopped unexpectedly. The file may be damaged.".into()))
+        });
+        let _ = self.tx.send(update);
+        (self.waker)();
     }
 }
 
@@ -551,7 +995,7 @@ fn load_from(root: &std::path::Path, m: &mut Meeting) {
 
 /// Something done to a meeting on disk, reporting its steps as it goes. It reads the settings
 /// itself, afresh each time, so a key just added in Settings is used.
-type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
+pub type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
 
 /// Does `job` to a meeting the caller has taken on, here and now, and says how it went.
 fn run(
@@ -616,13 +1060,20 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         Status::Recorded | Status::Transcribed => (Stage::Unfinished, false),
         Status::Enhanced => (Stage::Done, false),
     };
-    let problem = m.meta.failed.as_ref().filter(|_| stage == Stage::Unfinished).map(|f| f.reason.clone());
+    let silent = m.meta.status == Status::Recorded && !m.meta.mic.has_audio() && !m.meta.system.has_audio();
+    let problem = match &m.meta.failed {
+        Some(failed) if stage == Stage::Unfinished => Some(failed.reason.clone()),
+        // Kept for its notes, but there is nothing to write up.
+        _ if silent => Some(crate::app::SILENT.to_string()),
+        _ => None,
+    };
     Meeting {
         id: m.id(),
+        uid: m.uid(),
         title: m.meta.title.clone(),
         day,
         when,
-        date: started.strftime("%a %-d %b · %H:%M").to_string(),
+        date: started.strftime(crate::app::DATE_FORMAT).to_string(),
         minutes: m.meta.duration_ms.div_ceil(60_000) as u32,
         seconds: (m.meta.duration_ms / 1000) as u32,
         stage,
@@ -641,6 +1092,8 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         written_by: m.meta.enhanced_with.clone(),
         unread: false,
         problem,
+        transcribed: matches!(m.meta.status, Status::Transcribed | Status::Enhanced),
+        here_once: false,
         recording_problems: m.meta.problems.clone(),
         downloading: None,
         step: None,
@@ -650,6 +1103,9 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         kept: m.meta.keep_from_assistants,
         template: m.meta.template.clone(),
         edited: m.meta.notes_edited,
+        imported: m.meta.imported.as_ref().map(|from| from.file.clone()),
+        audio_removed: m.meta.audio_removed.map(|r| r.after_days),
+        speakers: m.meta.speakers.clone(),
     }
 }
 
@@ -684,6 +1140,27 @@ fn place_voices(m: &mut Meeting, on_disk: &store::Meeting, transcript: &Transcri
     m.said = transcript.segments.clone();
     // Who the voices might be is worked out when the meeting is opened (`App::select`), not
     // here: searching loads every meeting, and guessing is the costly part of loading one.
+}
+
+/// A sweep of `library` (see [`retention::sweep`]) that leaves the meeting `playing`, the one
+/// `recording`, and those being written up in `working`. Whether one is playing is asked just
+/// before its files go, and held until they have.
+fn sweep_in(
+    library: &Library,
+    keep: KeepAudio,
+    only: Option<&[String]>,
+    playing: &Mutex<Option<String>>,
+    recording: Option<&str>,
+    working: &Mutex<HashSet<String>>,
+) -> Result<retention::Swept> {
+    let hold = |id: &str| {
+        let held = playing.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = held.as_deref() == Some(id)
+            || recording == Some(id)
+            || working.lock().unwrap_or_else(|e| e.into_inner()).contains(id);
+        (!busy).then_some(held)
+    };
+    retention::sweep(library, keep, &Zoned::now(), only, hold)
 }
 
 /// Whether a file can be made in `dir`, checked with one that is new and gone again at once.
@@ -785,6 +1262,15 @@ mod tests {
         assert_eq!((m.stage, m.interrupted), (Stage::Unfinished, true));
     }
 
+    #[test]
+    fn a_silent_recording_still_reads_as_silent_after_a_restart() {
+        let (_tmp, library) = library();
+        let mut on_disk = library.create("Nobody spoke", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        on_disk.modify(|meta| meta.status = Status::Recorded).unwrap();
+        let m = summary(&on_disk, &at("2026-11-10T15:00:00[UTC]"));
+        assert_eq!((m.stage, m.problem.as_deref()), (Stage::Unfinished, Some(crate::app::SILENT)));
+    }
+
     /// Write-ups done by the tests below, in order, and a gate that holds them until opened.
     static DONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -839,6 +1325,47 @@ mod tests {
         assert_eq!(ours, ["Recorded", "Half done", "Cut short"], "one after another, oldest first");
     }
 
+    /// The news from an import, waited for.
+    fn imported(engine: &Engine) -> Update {
+        let started = Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(30) {
+            if let Some(update) = engine.updates().into_iter().find(|u| !matches!(u, Update::Importing(_))) {
+                return update;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the import never said how it went");
+    }
+
+    #[test]
+    fn an_import_always_says_how_it_went_and_frees_the_way_for_the_next() {
+        let (tmp, library) = library();
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../runola-core/tests/media");
+        let engine = Engine::on(library, Arc::new(|| {}));
+        // Damaged where the decoders assert, and panic: a WebM with its EBML header broken.
+        let mut webm = std::fs::read(media.join("tone.webm")).unwrap();
+        webm[4] = 0;
+        let damaged = tmp.path().join("damaged.webm");
+        std::fs::write(&damaged, webm).unwrap();
+        engine.import(damaged).unwrap();
+        assert!(engine.import(media.join("tone.m4a")).is_err(), "one at a time");
+        assert!(matches!(imported(&engine), Update::Imported(Err(why)) if why.contains("damaged")));
+        engine.import(media.join("tone.m4a")).unwrap();
+        let Update::Imported(Ok(id)) = imported(&engine) else { panic!("the next import goes ahead") };
+        assert!(engine.reload(&id).is_ok());
+
+        // However the thread ends, even in a way nobody planned for, the window hears.
+        *engine.importing.lock().unwrap() = Some(Cancel::default());
+        drop(Ended {
+            importing: engine.importing.clone(),
+            tx: engine.updates_tx.clone(),
+            waker: engine.waker.clone(),
+            update: None,
+        });
+        assert!(matches!(imported(&engine), Update::Imported(Err(_))));
+        assert!(engine.importing.lock().unwrap().is_none(), "and another can start");
+    }
+
     #[test]
     fn a_second_write_up_while_the_first_runs_is_let_go() {
         let (_tmp, library) = library();
@@ -864,6 +1391,37 @@ mod tests {
         assert_eq!(app_name("Firefox"), "Firefox");
     }
 
+    /// Moves a meeting to the real trash, so only with a throwaway one: `scripts/real-test.sh`.
+    #[test]
+    #[ignore = "uses the desktop's trash; run scripts/real-test.sh"]
+    fn a_real_meeting_comes_back_from_the_trash() {
+        let data = std::env::var("XDG_DATA_HOME").unwrap_or_default();
+        assert!(data.contains("runola-real-test"), "the trash must be the throwaway one");
+        std::fs::create_dir_all(&data).unwrap();
+        // Beside the trash, on the same disk, as a library in your home folder is.
+        let tmp = tempfile::tempdir_in(&data).unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let m = library.create("Thrown away", at("2026-11-10T09:00:00.41[UTC]")).unwrap();
+        std::fs::write(m.dir().join("notes.md"), "keep me").unwrap();
+        let mut engine = Engine::on(library, Arc::new(|| {}));
+        let trashed = engine.trash(&m.id()).unwrap();
+        assert!(!m.dir().exists(), "moved out of the library");
+        let back = |engine: &Engine, trashed| {
+            engine.restore(&m.id(), trashed);
+            loop {
+                if let Some(Update::Restored(_, outcome)) = engine.updates().pop() {
+                    return outcome;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let dir = trashed.dir.clone();
+        back(&engine, trashed).unwrap();
+        assert_eq!(std::fs::read_to_string(m.dir().join("notes.md")).unwrap(), "keep me", "back as it was");
+        let again = Trashed { dir, in_trash: None };
+        assert!(back(&engine, again).is_err(), "and only once");
+    }
+
     #[test]
     fn a_meeting_being_written_up_here_is_not_moved_to_the_trash() {
         let (_tmp, library) = library();
@@ -874,5 +1432,47 @@ mod tests {
         assert!(engine.trash(&m.id()).is_err());
         assert!(m.dir().is_dir(), "left where the write-up expects it");
         drop(claim);
+    }
+
+    /// A written-up meeting with audio, recorded long ago.
+    fn old_meeting(library: &Library, title: &str, started: &str) -> store::Meeting {
+        let mut m = library.create(title, at(started)).unwrap();
+        std::fs::write(m.mic_track(), b"audio").unwrap();
+        m.modify(|meta| meta.status = Status::Recorded).unwrap();
+        let said = runola_core::stt::Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hi".into() };
+        m.set_transcript(&Transcript { engine: "local:parakeet".into(), segments: vec![said] }).unwrap();
+        m.set_enhanced("## Notes", "model").unwrap();
+        m
+    }
+
+    #[test]
+    fn a_sweep_leaves_what_plays_records_or_is_written_up_at_that_moment() {
+        let (_tmp, library) = library();
+        let playing = old_meeting(&library, "Playing", "2026-01-05T09:00:00[UTC]");
+        let working = old_meeting(&library, "Working", "2026-01-06T09:00:00[UTC]");
+        let free = old_meeting(&library, "Free", "2026-01-07T09:00:00[UTC]");
+        let shared = Mutex::new(Some(playing.id()));
+        let busy = Mutex::new(HashSet::from([working.id()]));
+        let swept = sweep_in(&library, KeepAudio::Days30, None, &shared, None, &busy).unwrap();
+        assert_eq!(swept.removed, vec![free.id()]);
+        for kept in [&playing, &working] {
+            assert!(kept.mic_track().is_file(), "{}", kept.meta.title);
+        }
+        // Once it stops playing, it goes like any other.
+        *shared.lock().unwrap() = None;
+        let swept = sweep_in(&library, KeepAudio::Days30, None, &shared, None, &busy).unwrap();
+        assert_eq!(swept.removed, vec![playing.id()]);
+    }
+
+    #[test]
+    fn write_up_again_never_clears_a_meeting_whose_audio_went_after_it_was_listed() {
+        let (_tmp, library) = library();
+        let m = old_meeting(&library, "Old", "2026-01-05T09:00:00[UTC]");
+        let engine = Engine::on(library.clone(), Arc::new(|| {}));
+        // The window listed it with audio; then a sweep took it.
+        sweep_in(&library, KeepAudio::Days30, None, &Mutex::new(None), None, &Mutex::default()).unwrap();
+        assert!(engine.forget_write_up(&m.id()).is_err());
+        let read = store::Meeting::load(m.dir()).unwrap();
+        assert!(read.transcript().unwrap().is_some() && read.enhanced().unwrap().is_some());
     }
 }

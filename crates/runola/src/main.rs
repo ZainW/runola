@@ -11,6 +11,8 @@ mod desktop;
 mod doc;
 mod engine;
 mod fixtures;
+mod overview;
+mod palette;
 mod service;
 mod ui;
 mod updates;
@@ -39,7 +41,7 @@ fn setup(s: &mut App, waker: Waker) {
     }
     let automatic = runola_core::config::Config::load_file().map_or(true, |config| config.updates.automatic);
     s.updater.start(waker.clone(), automatic);
-    match Engine::open(waker).and_then(|engine| Ok((engine.meetings()?, engine))) {
+    match Engine::open(waker.clone()).and_then(|engine| Ok((engine.meetings()?, engine))) {
         Ok((meetings, engine)) => {
             s.meetings = meetings;
             // A write-up cut off by quitting, or a recording cut off by a crash, carries on.
@@ -48,9 +50,11 @@ fn setup(s: &mut App, waker: Waker) {
                     (m.stage, m.problem) = (Stage::Transcribing, None);
                 }
             }
+            s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.speed = engine.speed();
             s.engine = Some(engine);
             s.transcribes_here = Engine::transcribes_here();
+            s.models_here = Engine::local_models_present();
             // The first time, before anything else is asked of you: where meetings are kept and
             // where they are transcribed.
             match runola_core::config::Config::load_file() {
@@ -82,10 +86,19 @@ fn setup(s: &mut App, waker: Waker) {
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     s.now = clock;
     let mut changed = false;
+    // Read while the pointer is on it, or while nobody can see it, it waits.
+    let unseen = !HEADLESS.load(Ordering::Relaxed) && !desktop::window_showing();
+    if let Some((_, until)) = &mut s.toast
+        && (s.toast_held || unseen)
+    {
+        *until = until.max(clock + 2.0);
+    }
     if matches!(&s.toast, Some((_, until)) if *until <= clock) {
         // Unprompted commits cut; the toast should leave as it came.
         tx.animated();
         s.toast = None;
+        // What it offered goes with it.
+        (s.undo, s.toast_held) = (None, false);
         changed = true;
     } else if let Some((_, until)) = &s.toast {
         tx.wake_at(*until);
@@ -106,9 +119,20 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             tx.wake_at(if cited.fading { gone } else { cited.until });
         }
     }
+    // Anything that changes the meetings forgets the last search; the library is read again too.
+    let meetings_changed = s.filtered_for.is_none();
     match s.search_due(clock) {
-        Ok(()) => changed |= s.refilter(),
+        Ok(()) if s.refilter() => {
+            changed = true;
+            // A filter that finds something opens the best of it, when nothing is open.
+            palette::open_top_hit(s);
+        }
+        Ok(()) => {}
         Err(at) => tx.wake_at(at),
+    }
+    changed |= palette::poll(s, tx);
+    if let Some(line) = s.scroll_to_line.take() {
+        tx.scroll_center_in(ui::transcript::TURNS, ui::transcript::turn_key(line));
     }
     changed |= ui::settings::poll(s, tx);
     let (updated, say, check_at) = s.updater.poll(clock);
@@ -144,9 +168,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed |= before != s.selected;
     }
     changed |= if s.engine.is_some() { poll_engine(s, clock, tx) } else { poll_made_up(s, clock, tx) };
+    changed |= s.poll_overview(meetings_changed || s.filtered_for.is_none(), tx);
     ui::transcript::follow(s, tx);
     changed
 }
+
+/// How often, in seconds, recordings past their time are looked for.
+const SWEEP_EVERY: f64 = 6.0 * 3600.0;
 
 /// The real library: read the recorder, save the notepad, and land background news.
 fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
@@ -161,8 +189,12 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         let problems_changed = live.problems != recording.problems;
         (live.base, live.since, live.mic, live.system) = (recording.seconds, clock, recording.mic, recording.system);
         live.problems = recording.problems;
+        if let Some(rough) = engine.rough(live.rough.as_ref().map(|rough| rough.revision)) {
+            live.rough = Some(rough);
+            changed = true;
+        }
         tx.wake_after(tick);
-        changed = showing || problems_changed;
+        changed |= showing || problems_changed;
         if recording.failed {
             // The disk filled up, say: keep what was saved and write it up.
             s.stop();
@@ -176,13 +208,22 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             tx.wake_after(tick);
         }
     }
+    // Recordings older than Settings keeps them go a moment after starting, then a few times
+    // a day, on their own thread.
+    if clock >= s.sweep_at {
+        engine.sweep_audio(None);
+        s.sweep_at = clock + SWEEP_EVERY;
+    }
+    tx.wake_at(s.sweep_at);
     let updates = engine.updates();
     let detected = engine.detect();
     if detected.settling {
         // A call has to stay open for a few seconds before it counts; look again then.
         tx.wake_after(Duration::from_millis(4200));
     }
-    if let Some(app) = detected.started.filter(|_| s.live.is_none()) {
+    // Read when a call starts, so turning offers off anywhere counts at once.
+    let offers = || runola_core::config::Config::peek().map_or(true, |config| config.capture.offer_to_record);
+    if let Some(app) = detected.started.filter(|_| s.live.is_none() && offers()) {
         desktop::notify(
             &format!("{app} is on a call"),
             "Record it with Runola?",
@@ -261,6 +302,18 @@ fn poll_made_up(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         };
         live.mic = (0.04 + wave(0.9, 0.55)) as f32;
         live.system = (0.05 + wave(0.5, -0.2)) as f32;
+        // A made-up rough transcript hears another line every few seconds.
+        if let Some(rough) =
+            live.rough.as_mut().filter(|r| r.state == app::RoughState::Listening && !r.lines.is_empty())
+        {
+            while rough.revision < 1 + (clock / 3.0) as u64 {
+                let last = rough.lines.last().map_or(0, |line| line.until);
+                let mut line = rough.lines[rough.revision as usize % rough.lines.len()].clone();
+                (line.id, line.at, line.until) = (1000 + rough.revision, last + 2, last + 6);
+                rough.lines.push(line);
+                rough.revision += 1;
+            }
+        }
         tx.wake_after(Duration::from_millis(120));
         changed = true;
     }
@@ -284,6 +337,94 @@ fn poll_made_up(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
 
 fn library(s: &mut App) {
     s.meetings = fixtures::library();
+    s.overview = fixtures::overview(&s.meetings);
+    s.people = s.overview.people();
+    s.indexed = true;
+}
+
+/// Some action items already ticked off, here and in a meeting's notes.
+fn ticked(s: &mut App) {
+    library(s);
+    s.mark_item("roadmap", 1, Some("Marcus"), "dry-run the migration script on staging", true);
+    s.mark_item("dana", 2, Some("Me"), "book a follow-up for December", true);
+    s.mark_item("kickoff", 0, Some("Dana K."), "send the pilot agreement to legal", true);
+    (s.toast, s.undo) = (None, None);
+}
+
+/// Notes that group their action items under a heading per person, then go on to risks.
+fn scene_notes_grouped(s: &mut App) {
+    ticked(s);
+    s.select("crit");
+}
+
+/// A meeting opened from the Action items page, which it offers to go back to.
+fn scene_from_action_items(s: &mut App) {
+    scene_action_items(s);
+    s.open_from_page("kickoff", "m-kickoff-false".into());
+}
+
+/// An item just ticked on the page: it stays where it was, and the toast offers to undo.
+fn scene_action_items_ticked(s: &mut App) {
+    scene_action_items(s);
+    s.mark_item("dana", 0, Some("Dana"), "draft the rollout plan by Friday", true);
+}
+
+fn scene_action_items(s: &mut App) {
+    ticked(s);
+    s.show_view(app::View::ActionItems);
+}
+
+/// Every item, done ones under the open ones, kept to yours.
+fn scene_action_items_mine(s: &mut App) {
+    scene_action_items(s);
+    (s.show, s.mine) = (runola_core::overview::Show::All, true);
+}
+
+fn scene_action_items_done(s: &mut App) {
+    scene_action_items(s);
+    s.show = runola_core::overview::Show::Done;
+}
+
+/// A meeting's notes with their action items ticked off where the page ticked them.
+fn scene_after_ticked(s: &mut App) {
+    ticked(s);
+    s.select("roadmap");
+}
+
+fn scene_people(s: &mut App) {
+    ticked(s);
+    s.show_view(app::View::People);
+}
+
+fn scene_person(s: &mut App) {
+    ticked(s);
+    s.show_view(app::View::Person("dana".into()));
+}
+
+/// Priya renamed everywhere, waiting for a yes.
+fn scene_person_rename(s: &mut App) {
+    ticked(s);
+    s.show_view(app::View::Person("priya raman".into()));
+    s.person_rename = Some(overview::PersonRename {
+        key: "priya raman".into(),
+        edit: TextEdit::new("Priya Raman-Shah"),
+        confirming: true,
+    });
+}
+
+/// Dana said to be Dana K., which puts the two together.
+fn scene_person_merge(s: &mut App) {
+    scene_person(s);
+    s.person_rename =
+        Some(overview::PersonRename { key: "dana".into(), edit: TextEdit::new("Dana K."), confirming: true });
+}
+
+/// The name being typed.
+fn scene_person_renaming(s: &mut App) {
+    scene_person(s);
+    let mut edit = TextEdit::new("Dana Kim");
+    edit.focused = true;
+    s.person_rename = Some(overview::PersonRename { key: "dana".into(), edit, confirming: false });
 }
 
 fn scene_home(s: &mut App) {
@@ -309,6 +450,67 @@ fn scene_search(s: &mut App) {
     library(s);
     s.filter = TextEdit::new("discount");
     s.refilter();
+    palette::open_top_hit(s);
+}
+
+/// The filter found words only said in a meeting: it opens there, at the line, lit.
+fn scene_search_line(s: &mut App) {
+    library(s);
+    s.filter = TextEdit::new("twenty seats");
+    s.refilter();
+    palette::open_top_hit(s);
+}
+
+/// The palette over the open meeting, before anything is typed.
+fn scene_palette(s: &mut App) {
+    scene_after(s);
+    s.palette = Some(palette::Palette::new(s));
+}
+
+/// Words typed: what the meetings say, then the commands, then asking.
+fn scene_palette_results(s: &mut App) {
+    scene_palette(s);
+    type_in_palette(s, "pilot");
+}
+
+fn type_in_palette(s: &mut App, words: &str) {
+    let needle = runola_core::search::Needle::new(words);
+    let found = palette::find(s, &needle);
+    let p = s.palette.as_mut().expect("the scene opened the palette");
+    p.query = TextEdit::new(words);
+    (p.found, p.searched_for) = (found, Some(needle.text));
+}
+
+/// A question asked about the open meeting, `shown` of the way through its answer.
+fn asked(s: &mut App, everywhere: bool, shown: f64) {
+    scene_palette(s);
+    let question = "What did we agree on pricing?";
+    type_in_palette(s, question);
+    s.palette.as_mut().expect("the scene opened the palette").everywhere = everywhere;
+    palette::made_up_answer(s, shown);
+}
+
+/// The answer streaming in.
+fn scene_ask_answering(s: &mut App) {
+    asked(s, false, 0.45);
+}
+
+/// The answer done, with the moments it cites.
+fn scene_ask_answer(s: &mut App) {
+    asked(s, false, 1.0);
+}
+
+/// Asked across every meeting.
+fn scene_ask_all(s: &mut App) {
+    asked(s, true, 1.0);
+}
+
+/// Nobody is set up to answer: the Ask row says so and leads to Settings.
+fn scene_ask_no_provider(s: &mut App) {
+    scene_palette(s);
+    type_in_palette(s, "what did Hamburg ask for?");
+    s.palette.as_mut().expect("the scene opened the palette").model =
+        Some(Err("The notes model needs an API key. Add one in Settings, or set OPENCODE_API_KEY.".into()));
 }
 
 fn scene_playing(s: &mut App) {
@@ -421,8 +623,56 @@ fn scene_during(s: &mut App) {
         problems: Vec::new(),
         call_ended: false,
         started_by: None,
+        rough: None,
+        rough_away: None,
     });
     s.select("roadmap");
+}
+
+/// The rough transcript on, twelve minutes into the call.
+fn scene_live(s: &mut App) {
+    scene_during(s);
+    let lines = [
+        (false, 744, "So on pricing, the thing we keep hearing is that the starter tier is too thin to be worth it."),
+        (true, 751, "Right, and the jump to team is steep."),
+        (false, 755, "Exactly. Priya had the numbers on how many trials stall at that step."),
+        (false, 768, "It was about a third of them, mostly teams of two or three people who never invite anyone else."),
+        (true, 779, "Then a smaller team plan might do more than a discount."),
+        (false, 786, "Maybe. I'd want to see what it does to the annual deals before we commit to anything like that."),
+        (true, 797, "Fair. Can you pull the last two quarters?"),
+        (false, 802, "Yeah, I'll have it by Thursday."),
+    ];
+    let live = s.live.as_mut().expect("the scene is recording");
+    live.rough = Some(app::Rough {
+        state: app::RoughState::Listening,
+        lines: lines
+            .iter()
+            .enumerate()
+            .map(|(i, &(me, at, text))| app::RoughLine {
+                id: i as u64,
+                kind: if me { app::RoughKind::Me } else { app::RoughKind::Others },
+                at,
+                until: at + 5,
+                text: text.into(),
+            })
+            .collect(),
+        revision: 1,
+    });
+}
+
+/// The rough transcript on, its models still downloading.
+fn scene_live_models(s: &mut App) {
+    scene_during(s);
+    let live = s.live.as_mut().expect("the scene is recording");
+    live.rough = Some(app::Rough { state: app::RoughState::GettingModels(Some(42)), lines: Vec::new(), revision: 1 });
+}
+
+/// The rough transcript fell behind and skipped some of the call.
+fn scene_live_skipped(s: &mut App) {
+    scene_live(s);
+    let rough = s.live.as_mut().and_then(|live| live.rough.as_mut()).expect("the scene has a rough transcript");
+    let skipped = app::RoughLine { id: 99, kind: app::RoughKind::Skipped, at: 791, until: 796, text: String::new() };
+    rough.lines.insert(6, skipped);
 }
 
 fn scene_no_mic(s: &mut App) {
@@ -440,6 +690,36 @@ fn scene_working(s: &mut App) {
     m.notes = m.notes.lines().take(4).collect::<Vec<_>>().join("\n");
 }
 
+/// A Meet recording a third read, its card open.
+fn scene_import_progress(s: &mut App) {
+    library(s);
+    let mut import = app::Import::of(std::path::Path::new("Q1 roadmap review (2026-11-10 14:00 GMT-5).mp4"));
+    import.progress = 0.34;
+    s.import = Some(import);
+}
+
+/// A file that wasn’t a recording Runola reads: the card says why, and that nothing was added.
+fn scene_import_failed(s: &mut App) {
+    library(s);
+    let mut import = app::Import::of(std::path::Path::new("Board call.wma"));
+    import.failed = Some(runola_core::import::detect(&[0x30, 0x26, 0xB2, 0x75]).unwrap_err().0);
+    s.import = Some(import);
+}
+
+/// An imported recording being transcribed: one track, nobody is "Me".
+fn scene_imported(s: &mut App) {
+    scene_working(s);
+    let m = s.meeting_mut("roadmap").expect("the roadmap meeting is in the library");
+    m.imported = Some("Q1 roadmap review (2026-11-10 14:00 GMT-5).mp4".into());
+    m.notes.clear();
+}
+
+/// A recording dragged over the window.
+fn scene_import_drop(s: &mut App) {
+    scene_after(s);
+    s.dropping = true;
+}
+
 fn scene_interrupted(s: &mut App) {
     library(s);
     s.select("standup");
@@ -448,6 +728,29 @@ fn scene_interrupted(s: &mut App) {
 fn scene_failed(s: &mut App) {
     library(s);
     s.select("retro");
+}
+
+/// Writing the notes failed after the transcript came back.
+fn scene_notes_failed(s: &mut App) {
+    library(s);
+    let m = s.meeting_mut("retro").expect("the retro meeting is in the library");
+    fixtures::transcribe(m);
+    m.problem = Some("The notes model needs an API key. Add one in Settings, or set OPENCODE_API_KEY.".into());
+    s.select("retro");
+}
+
+/// A meeting just moved to the trash, with the toast offering it back.
+fn scene_trashed(s: &mut App) {
+    library(s);
+    s.select("dana");
+    s.trash("dana");
+}
+
+/// The transcript called up over the card in a window too narrow for it: try `--size 760x700`.
+fn scene_transcript_floating(s: &mut App) {
+    scene_after(s);
+    // As called up at the width the window is first laid out at.
+    s.peek = Some((app::Panel::Transcript, 1));
 }
 
 fn scene_downloading(s: &mut App) {
@@ -610,6 +913,22 @@ fn scene_update_ready(s: &mut App) {
     s.updater.made_up("0.2.0");
 }
 
+/// Choosing to keep recordings for 30 days, which asks first: some are older.
+fn scene_settings_keep(s: &mut App) {
+    scene_settings(s);
+    let keep = runola_core::retention::KeepAudio::Days30;
+    s.settings.as_mut().expect("the scene opened settings").recording.asked =
+        Some(app::KeepAsked { keep, due: Some(fixtures::due(keep)), counting: None });
+}
+
+/// A meeting whose recording was deleted for its age: its notes and transcript, no player.
+fn scene_audio_removed(s: &mut App) {
+    scene_after(s);
+    if let Some(m) = s.meeting_mut("roadmap") {
+        m.audio_removed = Some(30);
+    }
+}
+
 fn scene_offer(s: &mut App) {
     scene_after(s);
     s.offer = Some("Firefox".into());
@@ -639,8 +958,27 @@ fn scene_settings(s: &mut App) {
         library_was: "~/Documents/Runola".into(),
         microphone: Some("airpods".into()),
         microphones: fixtures::microphones(),
+        recording: app::RecordingDraft { footprint: Some(Ok(fixtures::footprint())), ..Default::default() },
+        live: false,
+        live_download: 0,
+        live_fetch: app::ModelFetch::Idle,
         problem: None,
     });
+}
+
+/// The rough transcript turned on, and its download failed.
+fn scene_settings_live_failed(s: &mut App) {
+    scene_settings_live(s);
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    draft.live = true;
+    draft.live_fetch = app::ModelFetch::Failed("downloading the parakeet-tdt-0.6b-v3 model: connecting".into());
+}
+
+/// The rough transcript about to be turned on, before the models are here.
+fn scene_settings_live(s: &mut App) {
+    scene_settings_local(s);
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    draft.live_download = 878_818_912;
 }
 
 /// A named starting state for headless renders.
@@ -649,6 +987,9 @@ type Scene = (&'static str, fn(&mut App));
 const SCENES: &[Scene] = &[
     ("home", scene_home),
     ("during", scene_during),
+    ("live", scene_live),
+    ("live-models", scene_live_models),
+    ("live-skipped", scene_live_skipped),
     ("assistant-recording", scene_assistant_recording),
     ("settings-assistants", scene_settings_assistants),
     ("settings-command-line", scene_settings_command_line),
@@ -658,6 +999,13 @@ const SCENES: &[Scene] = &[
     ("mine", scene_mine),
     ("find", scene_find),
     ("search", scene_search),
+    ("search-line", scene_search_line),
+    ("palette", scene_palette),
+    ("palette-results", scene_palette_results),
+    ("ask-answering", scene_ask_answering),
+    ("ask-answer", scene_ask_answer),
+    ("ask-all", scene_ask_all),
+    ("ask-no-provider", scene_ask_no_provider),
     ("playing", scene_playing),
     ("cited", scene_cited),
     ("cited-hover", scene_cited_hover),
@@ -671,12 +1019,21 @@ const SCENES: &[Scene] = &[
     ("names-changed", scene_names_changed),
     ("rewrite-failed", scene_rewrite_failed),
     ("no-transcript", scene_no_transcript),
+    ("import-progress", scene_import_progress),
+    ("import-failed", scene_import_failed),
+    ("imported", scene_imported),
+    ("import-drop", scene_import_drop),
     ("interrupted", scene_interrupted),
     ("failed", scene_failed),
+    ("notes-failed", scene_notes_failed),
+    ("trashed", scene_trashed),
+    ("transcript-floating", scene_transcript_floating),
     ("offer", scene_offer),
     ("settings", scene_settings),
     ("settings-local", scene_settings_local),
     ("settings-cohere", scene_settings_cohere),
+    ("settings-live", scene_settings_live),
+    ("settings-live-failed", scene_settings_live_failed),
     ("onboarding", scene_onboarding),
     ("onboarding-folder", scene_onboarding_folder),
     ("onboarding-where", scene_onboarding_where),
@@ -695,7 +1052,21 @@ const SCENES: &[Scene] = &[
     ("fetching", scene_fetching),
     ("writing-parts", scene_writing_parts),
     ("settings-updates", scene_settings_updates),
+    ("settings-keep", scene_settings_keep),
+    ("audio-removed", scene_audio_removed),
     ("update-ready", scene_update_ready),
+    ("action-items", scene_action_items),
+    ("action-items-mine", scene_action_items_mine),
+    ("action-items-done", scene_action_items_done),
+    ("action-items-ticked", scene_action_items_ticked),
+    ("from-action-items", scene_from_action_items),
+    ("notes-grouped", scene_notes_grouped),
+    ("after-ticked", scene_after_ticked),
+    ("people", scene_people),
+    ("person", scene_person),
+    ("person-renaming", scene_person_renaming),
+    ("person-rename", scene_person_rename),
+    ("person-merge", scene_person_merge),
 ];
 
 /// Warnings, and what playback says it did, to the terminal and to `runola.log` in the state
@@ -721,7 +1092,9 @@ fn log_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
 
 impl log::Log for StderrLog {
     fn enabled(&self, meta: &log::Metadata) -> bool {
-        meta.level() <= log::Level::Warn || meta.target().starts_with("runola_core::playback")
+        // The audio decoders' notes on a file's layout are for their developers.
+        (meta.level() <= log::Level::Warn && !meta.target().starts_with("symphonia"))
+            || meta.target().starts_with("runola_core::playback")
     }
 
     fn log(&self, record: &log::Record) {

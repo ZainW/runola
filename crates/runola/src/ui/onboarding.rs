@@ -408,6 +408,7 @@ fn finish(s: &mut App, _: &mut Tx) {
         }
     }
     s.transcribes_here = s.engine.is_some() && crate::engine::Engine::transcribes_here();
+    s.models_here = s.engine.is_some() && crate::engine::Engine::local_models_present();
     s.onboarding = None;
 }
 

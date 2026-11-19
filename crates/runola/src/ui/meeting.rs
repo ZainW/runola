@@ -10,8 +10,8 @@ use runola_core::pipeline::{Step, percent};
 use runola_core::stt::Progress;
 use runola_core::time_left;
 
-use crate::app::{App, Meeting, NotesTab, Renaming, Stage, Voice};
-use crate::doc::{Block, Kind};
+use crate::app::{App, Meeting, NotesTab, Page, Panel, Renaming, SILENT, Stage, Voice, WRITTEN_ELSEWHERE};
+use crate::doc::{Block, Doc, Kind};
 use crate::ui::components::{
     Chrome, ChromeButton, action_button, chip, clock, keys, length, level_bar, message, rule, voice_disc,
 };
@@ -23,19 +23,32 @@ use crate::ui::{actions, transcript};
 pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let body = match m.stage {
         Stage::Recording => pad(s, p, k),
-        Stage::Transcribing | Stage::Writing => {
-            col().w_full().gap(22.0).child(writing_up(s, p, k, m)).child(own_notes(p, &m.notes, false))
+        Stage::Transcribing | Stage::Writing => col()
+            .w_full()
+            .gap(22.0)
+            .child(writing_up(s, p, k, m))
+            .child(own_notes(p, &m.notes, "No notes taken. The notes will be written from the transcript alone.")),
+        Stage::Unfinished => {
+            let none = if m.transcribed {
+                "No notes taken. The notes will be written from the transcript alone."
+            } else {
+                "No notes taken. Once it’s transcribed, the notes are written from the transcript alone."
+            };
+            col().w_full().gap(22.0).child(unfinished(s, p, m)).child(own_notes(p, &m.notes, none))
         }
-        Stage::Unfinished => col().w_full().gap(22.0).child(unfinished(p, m)).child(own_notes(p, &m.notes, false)),
         Stage::Done => match s.tab {
-            NotesTab::Enhanced if s.editing.as_ref().is_some_and(|e| e.id == m.id) => notes_editor(s, p, k),
-            NotesTab::Enhanced if !m.doc.is_empty() => enhanced(s, p, m),
-            NotesTab::Enhanced => el().w_full().pt(24.0).center().child(message(
+            NotesTab::Notes if s.editing.as_ref().is_some_and(|e| e.id == m.id) => notes_editor(s, p, k),
+            NotesTab::Notes if !m.doc.is_empty() => enhanced(s, p, m),
+            NotesTab::Notes => el().w_full().pt(24.0).center().child(message(
                 p,
                 Some(&I::PEN),
                 &["The notes came back empty. Your own notes and the transcript are still here."],
             )),
-            NotesTab::Mine => own_notes(p, &m.notes, true),
+            NotesTab::Mine => own_notes(
+                p,
+                &m.notes,
+                "You didn’t take notes in this meeting. The notes were written from the transcript alone.",
+            ),
         },
     };
     let page = col()
@@ -44,6 +57,7 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .px(36.0)
         .pt(30.0)
         .pb(48.0)
+        .child(back(s, p))
         .child(header(s, p, k, m))
         .child(tab_bar(s, p, m))
         .child(el().w_full().pt(22.0).child(body));
@@ -54,6 +68,24 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .min_h(0.0)
         .child(page)
         .scroll(ScrollSpec { stick_bottom: false })
+}
+
+/// Back to the page the meeting was opened from, if it was.
+fn back(s: &App, p: &Pal) -> El {
+    let Some((view, _)) = &s.came_from else { return el() };
+    let title = match view {
+        crate::app::View::ActionItems => "Action items".to_string(),
+        crate::app::View::Person(key) => s.person(key).map_or("People".to_string(), |p| p.name.clone()),
+        _ => "People".to_string(),
+    };
+    el().ml(-10.0).mt(-12.0).pb(10.0).child(
+        ChromeButton::new("back-to-page", title).icon(&I::CHEVRON_LEFT, 12.0).style(Chrome::Text).build(p).on_press_tx(
+            |s: &mut App, tx: &mut Tx| {
+                tx.instant();
+                s.back_to_page(tx);
+            },
+        ),
+    )
 }
 
 fn header(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
@@ -248,7 +280,7 @@ fn outdated_names(p: &Pal, k: &Kit, m: &Meeting) -> El {
             .fill(p.hover)
             .hover(p.selected)
             .help("Only the notes are written again. The transcript stays as it is.")
-            .child(icon(&I::PEN, 11.0).color(p.text))
+            .child(icon(if m.problem.is_some() { &I::RETRY } else { &I::PEN }, 11.0).color(p.text))
             .child(
                 text(if m.problem.is_some() { "Try again" } else { "Rewrite notes" })
                     .font(ui(12.0, MEDIUM))
@@ -319,6 +351,11 @@ fn facts(s: &App, p: &Pal, m: &Meeting) -> El {
             .help("Only your notes and the transcript were sent."),
         );
     }
+    if let Some(file) = &m.imported {
+        r = r.child(chip(p, Some(&I::IMPORT), &format!("From {file}"), p.secondary, None, false).help(
+            "Imported from this file, which was left as it was. It has no microphone track, so nobody in it is “Me”.",
+        ));
+    }
     for problem in &m.recording_problems {
         // What went wrong while it recorded stays said, since it explains a gap in the transcript.
         let short = problem.split(':').next().unwrap_or(problem);
@@ -339,7 +376,7 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                     .help(keys("Stop and write notes  ⇧⌘R"))
                     .on_press_tx(actions::stop),
             );
-            if s.transcript_visible {
+            if s.docked()[Panel::Transcript as usize] {
                 r = r.child(text(keys("⇧⌘R")).font(mono(11.0, 400.0)).color(p.tertiary).single_line().pl(4.0));
             } else {
                 // With the panel hidden, the clock and levels move here so they are never out of sight.
@@ -367,15 +404,24 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
         Stage::Transcribing | Stage::Writing => {
             r = r.child(action_button(p, "copy", Some(&I::COPY), "Copy notes", true, false)).child(folder());
         }
+        // Without the recording, only notes can be written, and only from a transcript.
+        Stage::Unfinished if m.audio_removed.is_some() && m.heard_by.is_none() => r = r.child(folder()),
         Stage::Unfinished => {
-            let title = match (&m.problem, m.interrupted) {
-                (Some(_), _) => "Try again",
-                (None, true) => "Write up what was recorded",
-                (None, false) => "Write up",
+            let (glyph, title) = match (m.problem.as_deref(), m.interrupted, m.audio_removed) {
+                (_, _, Some(_)) => (&I::PEN, "Write notes"),
+                (Some(WRITTEN_ELSEWHERE), _, _) => (&I::RETRY, "Check again"),
+                (Some(_), _, _) => (&I::RETRY, "Try again"),
+                (None, true, _) => (&I::PEN, "Write up what was recorded"),
+                (None, false, _) => (&I::PEN, "Write up"),
             };
-            r = r
-                .child(action_button(p, "write-up", Some(&I::PEN), title, true, true).on_press_tx(actions::write_up))
-                .child(folder());
+            // Silent, there is nothing to write up. Where the fix is in Settings, the box
+            // under the tabs leads with that, and trying again unchanged steps back.
+            if m.problem.as_deref() != Some(SILENT) {
+                let lead = !needs_settings(m);
+                r = r
+                    .child(action_button(p, "write-up", Some(glyph), title, lead, true).on_press_tx(actions::write_up));
+            }
+            r = r.child(folder());
         }
         Stage::Done => {
             r = r
@@ -397,7 +443,7 @@ fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
     let mut r = row().key("notes-tabs").w_full().gap(2.0).pb(8.0).center_y();
     let done = m.stage == Stage::Done;
     let tabs: &[(NotesTab, &str, &str)] = if done {
-        &[(NotesTab::Enhanced, "Enhanced", "⌘1"), (NotesTab::Mine, "My notes", "⌘2")]
+        &[(NotesTab::Notes, "Notes", "⌘1"), (NotesTab::Mine, "My notes", "⌘2")]
     } else {
         &[(NotesTab::Mine, "My notes", "⌘2")]
     };
@@ -413,7 +459,7 @@ fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
         );
     }
     let editing = s.editing.as_ref().is_some_and(|e| e.id == m.id);
-    if done && s.tab == NotesTab::Enhanced && !editing && !m.markdown.trim().is_empty() {
+    if done && s.tab == NotesTab::Notes && !editing && !m.markdown.trim().is_empty() {
         r = r.child(el().grow(1.0)).child(
             ChromeButton::new("edit-notes", "Edit")
                 .icon(&I::PEN, 12.0)
@@ -579,72 +625,49 @@ fn line(p: &Pal, m: &Meeting, block: &Block, shown: bool, marked: Option<usize>)
 const MOST_TIMES: usize = 3;
 
 /// The finished notes. A point that cites moments is one Tab stop, which Enter or Space takes
-/// to its first moment; the pointer can pick any of its chips.
+/// to its first moment; the pointer can pick any of its chips. The action items are drawn with
+/// a box to tick each off, in place of the lines their sections take, once, where the first of
+/// them is.
 fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
     let doc = &m.doc;
-    let marked = s.marked_line();
-    let hovered = s.note_hover.as_ref().filter(|(id, _)| *id == m.id).map(|(_, i)| *i);
     let mut c = col().key("enhanced").w_full().max_w(READING_WIDTH);
-    let mut first = true;
-    let mut index = 0;
-    for section in &doc.sections {
-        if !section.heading.is_empty() {
-            c = c.child(
-                text(section.heading.clone())
-                    .font(serif(19.0, BOLD).lines(1.3))
-                    .color(p.text)
-                    .wrap()
-                    .selectable(true)
-                    .pt(if first { 0.0 } else { 24.0 })
-                    .pb(8.0),
-            );
-        }
-        first = false;
-        for block in &section.blocks {
-            let i = index;
-            index += 1;
-            let cites = marked.is_some() && block.at.iter().any(|&ms| m.turn_at(ms) == marked);
-            let text = line(p, m, block, hovered == Some(i), marked);
-            let mut b = match block.kind {
-                Kind::Bullet => row()
-                    .w_full()
-                    .gap(10.0)
-                    .items_start()
-                    .pb(7.0)
-                    .child(el().size(5.0, 5.0).radius(2.5).mt(10.5).ml(2.0).fill(if cites {
-                        p.accent
-                    } else {
-                        p.tertiary
-                    }))
-                    .child(text.grow(1.0).shrink().min_w(0.0)),
-                Kind::Paragraph => el().w_full().pb(10.0).child(text.w_full()),
-            };
-            if let Some(&ms) = block.at.first() {
-                let id = m.id.clone();
-                b = b
-                    .key(format!("note-{i}"))
-                    .role("button")
-                    .label(format!("Go to {} in the transcript", clock((ms / 1000) as u32)))
-                    .radius(6.0)
-                    .focusable(true)
-                    .on_key(move |s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
-                        let go =
-                            matches!(&ev.key, rune::Key::Enter) || matches!(&ev.key, rune::Key::Text(t) if t == " ");
-                        if go {
-                            transcript::show_moment(s, tx, ms);
+    let mut notes = Notes { first: true, index: 0 };
+    let found = crate::overview::items_of(m);
+    if found.items.is_empty() {
+        c = notes.sections(c, s, p, m, doc);
+    } else {
+        let lines: Vec<&str> = m.markdown.lines().collect();
+        let part = |lines: &[&str]| crate::doc::parse(&lines.join("\n"), m.length_ms());
+        let mut from = 0;
+        for (n, section) in found.sections.iter().enumerate() {
+            c = notes.sections(c, s, p, m, &part(&lines[from..section.start]));
+            if n == 0 {
+                let title = part(&lines[section.start..=section.start])
+                    .sections
+                    .into_iter()
+                    .next()
+                    .map(|s| {
+                        if s.heading.is_empty() {
+                            s.blocks
+                                .first()
+                                .map(|b| b.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                                .unwrap_or_default()
+                        } else {
+                            s.heading
                         }
-                        go
                     })
-                    .on_hover_change(move |s: &mut App, inside: bool, _: &mut Tx| {
-                        if inside {
-                            s.note_hover = Some((id.clone(), i));
-                        } else if s.note_hover.as_ref().is_some_and(|(_, at)| *at == i) {
-                            s.note_hover = None;
-                        }
-                    });
+                    .unwrap_or_default();
+                c = c.child(heading(p, title.trim().trim_end_matches(':'), notes.first)).child(action_items(
+                    s,
+                    p,
+                    m,
+                    &found.items,
+                ));
+                notes.first = false;
             }
-            c = c.child(b);
+            from = section.end;
         }
+        c = notes.sections(c, s, p, m, &part(&lines[from.min(lines.len())..]));
     }
     if doc.marked {
         c = c.child(
@@ -661,15 +684,160 @@ fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
     c
 }
 
-fn own_notes(p: &Pal, notes: &str, alone: bool) -> El {
+fn heading(p: &Pal, title: &str, first: bool) -> El {
+    text(title.to_string())
+        .font(serif(19.0, BOLD).lines(1.3))
+        .color(p.text)
+        .wrap()
+        .selectable(true)
+        .pt(if first { 0.0 } else { 24.0 })
+        .pb(8.0)
+}
+
+/// Where drawing the notes has got to, across the parts the action items split them into.
+struct Notes {
+    /// Nothing drawn yet, so the next heading needs no room above it.
+    first: bool,
+    /// The next point's place in the notes, which its key and hover go by.
+    index: usize,
+}
+
+impl Notes {
+    /// The sections of `part` of the notes, inked as the whole notes mark your words.
+    fn sections(&mut self, mut c: El, s: &App, p: &Pal, m: &Meeting, part: &Doc) -> El {
+        let marked = s.marked_line();
+        let hovered = s.note_hover.as_ref().filter(|(id, _)| *id == m.id).map(|(_, i)| *i);
+        for section in &part.sections {
+            if !section.heading.is_empty() {
+                c = c.child(heading(p, &section.heading, self.first));
+            }
+            self.first &= section.heading.is_empty() && section.blocks.is_empty();
+            for block in &section.blocks {
+                self.first = false;
+                let i = self.index;
+                self.index += 1;
+                c = c.child(point(p, m, block, i, hovered == Some(i), marked));
+            }
+        }
+        c
+    }
+}
+
+/// One point or paragraph of the notes, `i` in order, leading to the moments it cites.
+fn point(p: &Pal, m: &Meeting, block: &Block, i: usize, hovered: bool, marked: Option<usize>) -> El {
+    let cites = marked.is_some() && block.at.iter().any(|&ms| m.turn_at(ms) == marked);
+    let text = line(p, m, block, hovered, marked);
+    let mut b = match block.kind {
+        Kind::Bullet => row()
+            .w_full()
+            .gap(10.0)
+            .items_start()
+            .pb(7.0)
+            .child(el().size(5.0, 5.0).radius(2.5).mt(10.5).ml(2.0).fill(if cites { p.accent } else { p.tertiary }))
+            .child(text.grow(1.0).shrink().min_w(0.0)),
+        Kind::Paragraph => el().w_full().pb(10.0).child(text.w_full()),
+    };
+    if let Some(&ms) = block.at.first() {
+        let id = m.id.clone();
+        b = b
+            .key(format!("note-{i}"))
+            .role("button")
+            .label(format!("Go to {} in the transcript", clock((ms / 1000) as u32)))
+            .radius(6.0)
+            .focusable(true)
+            .on_key(move |s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+                let go = matches!(&ev.key, rune::Key::Enter) || matches!(&ev.key, rune::Key::Text(t) if t == " ");
+                if go {
+                    transcript::show_moment(s, tx, ms);
+                }
+                go
+            })
+            .on_hover_change(move |s: &mut App, inside: bool, _: &mut Tx| {
+                if inside {
+                    s.note_hover = Some((id.clone(), i));
+                } else if s.note_hover.as_ref().is_some_and(|(_, at)| *at == i) {
+                    s.note_hover = None;
+                }
+            });
+    }
+    b
+}
+
+/// The action items in the notes, each with a box shared with the Action items page.
+fn action_items(s: &App, p: &Pal, m: &Meeting, items: &[runola_core::action_items::Item]) -> El {
+    let done = crate::overview::done_in(s, m, items);
+    let mut c = col().key("action-items").w_full();
+    for (index, item) in items.iter().enumerate() {
+        let look =
+            crate::ui::action_items::Look { done: done[index], yours: s.overview.is_yours(item), marked: m.doc.marked };
+        let moments = item_moments(m, &item.at, s.marked_line());
+        let times = (!moments.is_empty()).then(|| item_times(p, index, &moments));
+        c = c.child(crate::ui::action_items::action_row(p, &m.id, index, item, look, times));
+    }
+    c
+}
+
+/// One of the times shown under an action item: where it goes, what it says, and whether the
+/// transcript is at that moment (or, for the last one shown, any it counts).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Moment {
+    pub ms: u64,
+    pub label: String,
+    pub here: bool,
+}
+
+/// The times an action item cites, as a point's are shown: none past the meeting's end, at
+/// most [`MOST_TIMES`], the last counting the rest ("12:20 +2").
+pub(crate) fn item_moments(m: &Meeting, at: &[u64], marked: Option<usize>) -> Vec<Moment> {
+    let length = m.length_ms();
+    let at: Vec<u64> = at.iter().copied().filter(|&ms| length.is_none_or(|end| ms <= end)).collect();
+    let is_here = |ms: u64| marked.is_some() && m.turn_at(ms) == marked;
+    let more = at.len().saturating_sub(MOST_TIMES);
+    at.iter()
+        .take(MOST_TIMES)
+        .enumerate()
+        .map(|(i, &ms)| {
+            let last = i + 1 == MOST_TIMES && more > 0;
+            let mut label = clock((ms / 1000) as u32);
+            if last {
+                label.push_str(&format!(" +{more}"));
+            }
+            let here = is_here(ms) || last && at[MOST_TIMES..].iter().any(|&ms| is_here(ms));
+            Moment { ms, label, here }
+        })
+        .collect()
+}
+
+/// The moments an action item was drawn from, under it, each going there as a point's do.
+fn item_times(p: &Pal, index: usize, moments: &[Moment]) -> El {
+    let mut r = row().gap(2.0).ml(-4.0);
+    for (n, moment) in moments.iter().enumerate() {
+        let ms = moment.ms;
+        let (fill, ink) =
+            if moment.here { (p.accent.alpha(0.1), p.accent_ink) } else { (p.hover.alpha(0.0), p.secondary) };
+        let go = format!("Go to {} in the transcript", clock((ms / 1000) as u32));
+        r = r.child(
+            el().key(format!("item-{index}-at-{n}"))
+                .role("button")
+                .label(go.clone())
+                .help(go)
+                .px(5.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(fill)
+                .hover(if moment.here { fill } else { p.hover })
+                .child(text(moment.label.clone()).font(mono(11.5, 400.0)).color(ink).single_line())
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| transcript::show_moment(s, tx, ms)),
+        );
+    }
+    r
+}
+
+/// Your own notes, or `none` when you took none.
+fn own_notes(p: &Pal, notes: &str, none: &str) -> El {
     let lines: Vec<&str> = notes.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() {
-        let line = if alone {
-            "You didn’t take notes in this meeting. The enhanced notes were written from the transcript alone."
-        } else {
-            "No notes taken. The notes will be written from the transcript alone."
-        };
-        return text(line).font(ui(13.0, 400.0)).color(p.secondary).wrap().max_w(420.0);
+        return text(none.to_string()).font(ui(13.0, 400.0)).color(p.secondary).wrap().max_w(420.0);
     }
     let mut c = col().key("own-notes").w_full().max_w(READING_WIDTH).gap(2.0);
     for line in lines {
@@ -679,7 +847,7 @@ fn own_notes(p: &Pal, notes: &str, alone: bool) -> El {
 }
 
 /// A boxed status line with an explanation under it, and `under` that if there is one.
-fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String, under: Option<El>) -> El {
+pub(crate) fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String, under: Option<El>) -> El {
     row()
         .key(key.to_string())
         .role("status")
@@ -748,7 +916,7 @@ pub fn writing_up_state(s: &App, m: &Meeting) -> WritingUp {
         (Stage::Transcribing, None, Some(Step::Transcribing(Progress::Fetching))) => {
             state("Fetching the transcript from Soniox…".into(), at_soniox, None, "Fetching the transcript from Soniox")
         }
-        (Stage::Transcribing, None, _) if s.transcribes_here => state(
+        (Stage::Transcribing, None, _) if s.transcribes_here || m.here_once => state(
             format!("Transcribing {audio} of audio on this machine…"),
             "Nothing is uploaded.",
             None,
@@ -794,26 +962,99 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .live_region(rune::LiveRegion::Off)
 }
 
-/// Why there are no notes yet, and that nothing recorded has been lost.
-fn unfinished(p: &Pal, m: &Meeting) -> El {
-    let (title, detail) = match (&m.problem, m.interrupted) {
-        (Some(problem), _) => {
-            ("This meeting wasn’t written up.".to_string(), format!("{problem} The recording is safe."))
+/// Why there are no notes yet, that nothing recorded has been lost, and what to do about it.
+fn unfinished(s: &App, p: &Pal, m: &Meeting) -> El {
+    let problem = m.problem.as_deref().map(sentence);
+    let (title, detail) = match (m.problem.as_deref(), m.interrupted, m.transcribed) {
+        (Some(SILENT), _, _) => {
+            ("Nothing was recorded.", "The microphone and the system audio were both silent.".into())
         }
-        (None, true) => (
-            "The recording stopped before the meeting ended.".to_string(),
-            "What was captured is still here and can be written up.".to_string(),
+        (Some(WRITTEN_ELSEWHERE), _, _) => (
+            "This meeting is being written up elsewhere.",
+            format!("{WRITTEN_ELSEWHERE} Once it’s done, check again to see the notes here."),
         ),
-        (None, false) => {
-            ("This meeting hasn’t been written up yet.".to_string(), "The recording is on disk, waiting.".to_string())
+        (Some(_), true, _) => (
+            "The recording stopped before the meeting ended.",
+            format!("{} What was captured is safe.", problem.unwrap_or_default()),
+        ),
+        (Some(_), false, false) => {
+            ("This meeting wasn’t transcribed.", format!("{} The recording is safe.", problem.unwrap_or_default()))
         }
+        (Some(_), false, true) => (
+            "The notes weren’t written.",
+            format!("{} The recording and its transcript are safe.", problem.unwrap_or_default()),
+        ),
+        (None, true, _) => (
+            "The recording stopped before the meeting ended.",
+            "What was captured is still here and can be written up.".into(),
+        ),
+        (None, false, _) => ("This meeting hasn’t been written up yet.", "The recording is on disk, waiting.".into()),
     };
-    let mut b = status_box(p, "unfinished", icon(&I::WARNING, 15.0).color(p.amber), title, detail, None);
-    if m.problem.as_deref().is_some_and(|problem| problem.contains("Settings")) {
-        b = b.child(
-            action_button(p, "open-settings", Some(&I::GEAR), "Settings", false, true)
-                .on_press_tx(actions::open_settings),
+    let mut fixes = row().key("fixes").gap(8.0).center_y().flex_wrap();
+    let mut any = false;
+    if needs_settings(m) {
+        // Straight to what needs changing: the step that failed. The one thing to press.
+        let page = if m.transcribed { Page::Notes } else { Page::Transcription };
+        fixes = fixes.child(
+            action_button(p, "open-settings", Some(&I::GEAR), "Settings", true, true)
+                .help(format!("Open Settings at {}", page.title()))
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| actions::open_settings_at(s, tx, page)),
         );
+        any = true;
     }
-    b
+    if can_transcribe_here(s, m) {
+        let mut why = "Transcribes just this meeting here. Nothing is uploaded, and Settings don’t change.".to_string();
+        if !s.models_here {
+            why.push_str(" The first time downloads the models (about 880 MB).");
+        }
+        fixes = fixes.child(
+            action_button(p, "transcribe-here", Some(&I::MIC), "Transcribe on this computer instead", false, true)
+                .help(why)
+                .on_press_tx(actions::write_up_here),
+        );
+        any = true;
+    }
+    let lead = icon(&I::WARNING, 15.0).color(p.amber);
+    status_box(p, "unfinished", lead, title.to_string(), detail, any.then_some(fixes))
+}
+
+/// The problem as a sentence, ending in a full stop, so another can follow it.
+fn sentence(problem: &str) -> String {
+    let problem = problem.trim();
+    if problem.ends_with(['.', '!', '?']) { problem.to_string() } else { format!("{problem}.") }
+}
+
+/// A write-up failed for want of something only Settings can change, such as a key.
+fn needs_settings(m: &Meeting) -> bool {
+    m.problem.as_deref().is_some_and(|problem| problem.contains("Settings") || problem.contains("API key"))
+}
+
+/// Transcription with Soniox failed, so this computer could do it instead, where it can.
+pub fn can_transcribe_here(s: &App, m: &Meeting) -> bool {
+    cfg!(feature = "local")
+        && !s.transcribes_here
+        && !m.transcribed
+        && m.problem.as_deref().is_some_and(|problem| problem != SILENT && problem != WRITTEN_ELSEWHERE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_action_items_times_are_shown_as_a_points_are() {
+        let m = crate::fixtures::roadmap();
+        let labels = |moments: &[Moment]| moments.iter().map(|m| m.label.clone()).collect::<Vec<_>>();
+        // Past the end of the 47-minute meeting is dropped, and past three are counted.
+        let at = [42_000, 740_000, 845_000, 1_200_000, 1_500_000, 9_000_000];
+        let moments = item_moments(&m, &at, None);
+        assert_eq!(labels(&moments), ["00:42", "12:20", "14:05 +2"]);
+        assert!(moments.iter().all(|m| !m.here));
+        // The transcript at a moment it cites lights that time; at one it counts, the last.
+        let at_line = |ms| m.turn_at(ms);
+        let lit = |marked| item_moments(&m, &at, marked).iter().map(|m| m.here).collect::<Vec<_>>();
+        assert_eq!(lit(at_line(740_000)), [false, true, false]);
+        assert_eq!(lit(at_line(1_500_000)), [false, false, true]);
+        assert!(item_moments(&m, &[9_000_000], None).is_empty(), "nothing to show past the end");
+    }
 }

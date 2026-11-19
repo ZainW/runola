@@ -11,6 +11,8 @@ pub const HEADER_HEIGHT: f32 = 40.0;
 /// The margin between a card and the window's edges, and between cards.
 pub const GUTTER: f32 = 8.0;
 pub const CARD_RADIUS: f32 = 12.0;
+/// The narrowest the meeting's card gets beside the panels. Narrower, and a panel gives way.
+pub const CARD_MIN_WIDTH: f32 = 440.0;
 /// Room for the close, minimise and zoom buttons at the left of the header. Elsewhere the
 /// system draws its own title bar, so the header starts at the gutter.
 pub const TRAFFIC_LIGHTS_WIDTH: f32 = if cfg!(target_os = "macos") { 76.0 } else { 8.0 };
@@ -26,6 +28,9 @@ pub struct Pal {
     pub paper: Color,
     /// Things that float: buttons on paper, menus, sheets.
     pub elevated: Color,
+    /// What floats over everything, the ⌘K palette: in the dark a step lighter again, so it
+    /// lifts off a dimmed window.
+    pub raised: Color,
     /// Recessed areas inside the paper.
     pub well: Color,
     pub text: Color,
@@ -70,6 +75,7 @@ impl Pal {
             chrome: pick("#F3F1EB", "#131313"),
             paper: pick("#FDFCF9", "#1B1B1B"),
             elevated: pick("#FFFFFF", "#242424"),
+            raised: pick("#FFFFFF", "#2B2B2B"),
             well: pick("#F5F3ED", "#161616"),
             text: pick("#1E1C19", "#ECECEC"),
             secondary: pick("#6B665E", "#A3A3A3"),

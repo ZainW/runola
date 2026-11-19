@@ -22,6 +22,9 @@ keyring = "4.2"
 sha2 = "0.10"
 # Checks the signature on a release's manifest before updating from it.
 ed25519-dalek = { version = "3", default-features = false }
+# Reads recordings made elsewhere, for importing: pure Rust, no ffmpeg. Opus it only unwraps;
+# libopus, already linked for recording, decodes it.
+symphonia = { version = "0.5.5", default-features = false, features = ["aac", "adpcm", "aiff", "alac", "caf", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 
 [features]
 default = ["local"]

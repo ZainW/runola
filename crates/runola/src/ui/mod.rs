@@ -1,12 +1,17 @@
 //! The window: a header across the top, the sidebar, the meeting on a card of paper, and its
 //! transcript on a second card beside it.
 
+pub mod action_items;
 pub mod actions;
 pub mod assistants;
 pub mod components;
+pub mod home;
 pub mod icons;
+pub mod import;
 pub mod meeting;
 pub mod onboarding;
+pub mod palette;
+pub mod people;
 pub mod settings;
 pub mod sidebar;
 pub mod theme;
@@ -18,11 +23,11 @@ use std::rc::Rc;
 use rune::{Cursor, Cx, Drag, El, Phase, Tx, col, el, row, text};
 use rune_kit::Kit;
 
-use crate::app::App;
+use crate::app::{App, Panel};
 use crate::ui::components::{Chrome, ChromeButton, keys};
 use crate::ui::icons as I;
 use crate::ui::theme::{
-    CARD_RADIUS, GUTTER, HEADER_HEIGHT, MEDIUM, Pal, SEMIBOLD, TRAFFIC_LIGHTS_WIDTH, serif, shade, ui,
+    CARD_MIN_WIDTH, CARD_RADIUS, GUTTER, HEADER_HEIGHT, MEDIUM, Pal, TRAFFIC_LIGHTS_WIDTH, shade, ui,
 };
 
 /// The palette and rune-kit theme for one appearance, built once.
@@ -51,23 +56,59 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = s.dark.unwrap_or_else(|| cx.system_dark());
     let look = look(dark);
     let (p, k) = (&look.p, &*look.k);
+    if let Some(width) = cx.layout_with("root", |[_, _, w, _]| w.round()) {
+        s.laid_out_at(width);
+    }
+    let [sidebar_docked, transcript_docked] = s.docked();
     let mut body = row().key("body").w_full().grow(1.0).min_h(0.0);
-    if s.sidebar_visible {
+    if sidebar_docked {
         body = body.child(sidebar::sidebar(s, p, k, dark));
     }
     let mut card_wrap =
         row().key("card-wrap").grow(1.0).shrink().min_w(0.0).h_full().pr(GUTTER).pb(GUTTER).child(card(s, p, k));
-    if s.sidebar_visible {
+    if sidebar_docked {
         card_wrap = card_wrap.child(sidebar_handle());
     } else {
         card_wrap = card_wrap.pl(GUTTER);
     }
     body = body.child(card_wrap);
-    if let Some(m) = s.open().filter(|_| s.transcript_visible) {
+    if let Some(m) = s.open().filter(|_| transcript_docked) {
         body = body
             .child(row().key("transcript-column").h_full().pr(GUTTER).pb(GUTTER).child(transcript::panel(s, p, k, m)));
     }
-    let mut root = col().key("root").w_full().h_full().fill(p.chrome).child(header(s, p)).child(body);
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(p.chrome)
+        .child(header(s, p))
+        .child(body)
+        // A recording dropped anywhere on the window is imported.
+        .on_drop_files(actions::import_dropped)
+        .accepts_files(|file: &std::path::Path| {
+            file.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| runola_core::import::EXTENSIONS.iter().any(|known| known.eq_ignore_ascii_case(e)))
+        })
+        // Not while recording, when importing isn't offered.
+        .on_drop_hover(|s: &mut App, over, tx: &mut Tx| {
+            tx.animated();
+            s.dropping = over && s.live.is_none();
+        })
+        .on_drop_rejected(|s: &mut App, files, _| {
+            let name = files.first().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned());
+            s.say(format!(
+                "{} isn’t a recording Runola can import. It reads {}.",
+                name.unwrap_or_else(|| "That".into()),
+                runola_core::import::READS
+            ));
+        });
+    if let Some(panel) = s.floating() {
+        root = root.child(floating(s, p, k, dark, panel));
+    }
+    if s.dropping {
+        root = root.child(import::drop_layer(p));
+    }
     if let Some(app) = s.offer.as_ref().filter(|_| s.live.is_none()) {
         root = root.child(offer(p, app));
     }
@@ -84,11 +125,50 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             root = root.child(layer);
         }
     }
+    if let Some(palette) = &s.palette {
+        for layer in palette::layers(s, p, k, palette) {
+            root = root.child(layer);
+        }
+    }
     // Above the settings sheet, so what its buttons say isn't drawn under the scrim.
     if let Some((message, _)) = &s.toast {
-        root = root.child(toast(p, message));
+        root = root.child(toast(s, p, message));
     }
     root
+}
+
+/// A panel called up in a window too narrow for it, over the card. A click outside it, or
+/// Escape, puts it away.
+fn floating(s: &App, p: &Pal, k: &Kit, dark: bool, panel: Panel) -> El {
+    let inner = match (panel, s.open()) {
+        (Panel::Transcript, Some(m)) => transcript::panel(s, p, k, m),
+        _ => sidebar::sidebar(s, p, k, dark).radius(CARD_RADIUS).border(1.0, p.line).clip_rounded(CARD_RADIUS),
+    };
+    // A light scrim sets the card back, and in the dark, where a shadow doesn't read, a pale
+    // ring lifts the panel off it.
+    let layer = row()
+        .key("floating-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .pt(HEADER_HEIGHT)
+        .px(GUTTER)
+        .pb(GUTTER)
+        .fill(shade(if p.dark { 0.3 } else { 0.08 }));
+    let layer = if panel == Panel::Transcript { layer.justify_end() } else { layer };
+    let ring = if p.dark { p.text.alpha(0.16) } else { p.line };
+    layer.child(
+        el().key(format!("floating-{}", if panel == Panel::Sidebar { "sidebar" } else { "transcript" }))
+            .h_full()
+            .radius(CARD_RADIUS)
+            .shadow(6.0, 24.0, shade(if p.dark { 0.5 } else { 0.16 }))
+            .child(inner)
+            .child(el().absolute(0.0, 0.0).w_full().h_full().radius(CARD_RADIUS).border(1.0, ring).inert())
+            .modal_tx(true, |s: &mut App, tx: &mut Tx| {
+                tx.instant();
+                s.peek = None;
+            }),
+    )
 }
 
 /// The toast and the call pills drop in from under the header and go back up, a little faster.
@@ -168,29 +248,56 @@ fn call_ended(p: &Pal) -> El {
         )
 }
 
-fn toast(p: &Pal, message: &str) -> El {
-    row()
+/// A passing message, with Undo when what it says can be taken back. It stays while the
+/// pointer is on it.
+fn toast(s: &App, p: &Pal, message: &str) -> El {
+    let undo = s.undo.is_some();
+    let mut t = row()
+        .key("toast")
+        .role("status")
+        .min_h(30.0)
+        .pl(14.0)
+        .pr(if undo { 4.0 } else { 14.0 })
+        .py(if undo { 3.0 } else { 6.0 })
+        .gap(10.0)
+        .radius(16.0)
+        .center_y()
+        .fill(p.elevated)
+        .border(1.0, p.line)
+        .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
+        .child(text(message.to_string()).font(ui(12.5, MEDIUM)).color(p.text).wrap().max_w(520.0));
+    if undo {
+        t = t
+            .child(
+                ChromeButton::new("toast-undo", "Undo")
+                    .style(Chrome::Text)
+                    .hint(keys("⌘Z"))
+                    .on(true)
+                    .build(p)
+                    .h(24.0)
+                    .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                        tx.instant();
+                        s.undo();
+                    }),
+            )
+            .on_hover_change(|s: &mut App, over: bool, _: &mut Tx| s.toast_held = over);
+    }
+    // Over the card, clear of the panels beside it or floating over it.
+    let [sidebar, transcript] = s.docked();
+    let floating = s.floating();
+    let left = if sidebar || floating == Some(Panel::Sidebar) { s.sidebar_width + GUTTER } else { 24.0 };
+    let right = if transcript || floating == Some(Panel::Transcript) { s.transcript_width + GUTTER } else { 24.0 };
+    let layer = row()
         .key("toast-layer")
         .absolute(0.0, HEADER_HEIGHT + 10.0)
         .w_full()
         .justify_center()
-        .px(24.0)
-        .inert()
+        .pl(left)
+        .pr(right)
         .transition(from_header())
-        .child(
-            row()
-                .key("toast")
-                .role("status")
-                .min_h(30.0)
-                .px(14.0)
-                .py(6.0)
-                .radius(15.0)
-                .center_y()
-                .fill(p.elevated)
-                .border(1.0, p.line)
-                .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
-                .child(text(message.to_string()).font(ui(12.5, MEDIUM)).color(p.text).wrap().max_w(520.0)),
-        )
+        .child(t);
+    // A toast with nothing to press lets the pointer through to what is under it.
+    if undo { layer } else { layer.inert() }
 }
 
 fn header(s: &App, p: &Pal) -> El {
@@ -208,6 +315,7 @@ fn header(s: &App, p: &Pal) -> El {
             ChromeButton::new("toggle-sidebar", "Toggle Sidebar")
                 .icon(&I::SIDEBAR, 15.0)
                 .hint(keys("⌘\\"))
+                .on(s.showing(Panel::Sidebar))
                 .build(p)
                 .on_press_tx(actions::toggle_sidebar),
         )
@@ -220,13 +328,13 @@ fn header(s: &App, p: &Pal) -> El {
                 .width(200.0)
                 .build(p)
                 .mr(6.0)
-                .on_press_tx(actions::focus_filter),
+                .on_press_tx(crate::palette::open),
         )
         .child(
             ChromeButton::new("transcript-toggle", "Transcript")
                 .icon(&I::TRANSCRIPT, 15.0)
                 .hint(keys("⌘L"))
-                .on(s.transcript_visible && open)
+                .on(open && s.showing(Panel::Transcript))
                 .enabled(open)
                 .build(p)
                 .on_press_tx(actions::toggle_transcript),
@@ -234,9 +342,13 @@ fn header(s: &App, p: &Pal) -> El {
 }
 
 fn card(s: &App, p: &Pal, k: &Kit) -> El {
-    let inner = match s.open() {
-        Some(m) => meeting::detail(s, p, k, m),
-        None => placeholder(p),
+    let inner = match (s.open(), &s.view, &s.import) {
+        (Some(m), _, _) => meeting::detail(s, p, k, m),
+        (None, crate::app::View::ActionItems, _) => action_items::page(s, p),
+        (None, crate::app::View::People, _) => people::list(s, p),
+        (None, crate::app::View::Person(key), _) => people::page(s, p, k, key),
+        (None, crate::app::View::Meetings, Some(import)) => import::card(p, k, import),
+        (None, crate::app::View::Meetings, None) => home::home(s, p, k),
     };
     col()
         .key("card")
@@ -254,24 +366,22 @@ fn card(s: &App, p: &Pal, k: &Kit) -> El {
         .child(inner)
 }
 
-fn placeholder(p: &Pal) -> El {
-    col()
-        .key("placeholder")
-        .w_full()
-        .h_full()
-        .center()
-        .gap(10.0)
-        .child(text("Runola").font(serif(30.0, SEMIBOLD)).color(p.text))
-        .child(text("Pick a meeting, or start a new one.").font(ui(13.0, 400.0)).color(p.secondary))
-        .child(text("Runola also offers to record when a call starts.").font(ui(12.0, 400.0)).color(p.tertiary))
-}
-
 /// The sidebar's right edge, in the gutter beside the card.
 fn sidebar_handle() -> El {
     el().key("sidebar-resize").w(8.0).h_full().absolute(-4.0, 0.0).cursor(Cursor::ResizeColumn).on_drag(
         |s: &mut App, d: &mut Drag, _: &mut Tx| match d.phase {
             Phase::Down => s.drag_from = s.sidebar_width,
-            Phase::Move => s.sidebar_width = (s.drag_from + d.dx).clamp(240.0, 440.0),
+            Phase::Move => {
+                // Not so wide that the card, or the transcript beside it, would have to give way.
+                let transcript = if s.docked()[1] { s.transcript_width + GUTTER } else { 0.0 };
+                let window = s.window_width.get();
+                let widest = if window > 0.0 {
+                    (window - GUTTER - CARD_MIN_WIDTH - transcript).clamp(240.0, 440.0)
+                } else {
+                    440.0
+                };
+                s.sidebar_width = (s.drag_from + d.dx).clamp(240.0, widest);
+            }
             Phase::Up => {}
         },
     )

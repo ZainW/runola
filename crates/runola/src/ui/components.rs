@@ -160,9 +160,10 @@ fn off_mac(mac: &str) -> String {
     let mut chars = mac.chars().peekable();
     while let Some(c) = chars.next() {
         if !matches!(c, '⌃' | '⌥' | '⇧' | '⌘') {
-            out.push_str(if c == '↩' { "Enter" } else { "" });
-            if c != '↩' {
-                out.push(c);
+            match c {
+                '↩' => out.push_str("Enter"),
+                '⇥' => out.push_str("Tab"),
+                c => out.push(c),
             }
             continue;
         }
@@ -234,6 +235,25 @@ pub fn action_button(
     }
 }
 
+/// A secondary button for an action that deletes something: red words, never the fill that
+/// marks the one primary action.
+pub fn destructive_button(p: &Pal, key: impl Into<String>, title: &str) -> El {
+    row()
+        .key(key.into())
+        .role("button")
+        .label(title.to_string())
+        .h(30.0)
+        .px(12.0)
+        .center_y()
+        .radius(8.0)
+        .fill(p.elevated)
+        .border(1.0, p.line)
+        .child(text(title.to_string()).font(ui(12.5, SEMIBOLD)).color(p.red).single_line())
+        .hover(p.hover)
+        .press(p.hover)
+        .press_scale(0.98)
+}
+
 /// A small rounded tag: durations, engines, states.
 pub fn chip(p: &Pal, glyph: Option<&'static Icon>, label: &str, tint: Color, fill: Option<Color>, is_mono: bool) -> El {
     let mut c = row().h(22.0).px(8.0).gap(5.0).center_y().radius(6.0).fill(fill.unwrap_or(p.hover));
@@ -253,6 +273,28 @@ pub fn voice_disc(p: &Pal, initials: &str, color: Color, size: f32) -> El {
         .a11y_hidden()
         .child(text(initials.to_string()).font(ui(size * 0.42, SEMIBOLD)).color(color).single_line())
         .child(el().absolute(0.0, 0.0).size(size, size).radius(size / 2.0).border(1.0, p.line).inert())
+}
+
+/// A box to tick an action item off with, in a hit area larger than it looks. Ticked, it fills
+/// with the accent.
+pub fn checkbox(p: &Pal, key: impl Into<String>, label: &str, done: bool) -> El {
+    let mut tick = el().size(16.0, 16.0).radius(4.5).center();
+    tick = if done {
+        tick.fill(p.accent).child(icon(&crate::ui::icons::CHECK, 11.0).color(p.paper))
+    } else {
+        tick.border(1.3, p.strong_line).fill(p.elevated)
+    };
+    el().key(key.into())
+        .role("checkbox")
+        .label(label.to_string())
+        .checked(done)
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .hover(p.hover)
+        .press(p.selected)
+        .help(if done { "Mark as not done" } else { "Mark as done" })
+        .child(tick)
 }
 
 /// A hairline rule.
@@ -301,6 +343,7 @@ mod tests {
         assert_eq!(super::off_mac("⇧⌘R"), "Ctrl+Shift+R");
         assert_eq!(super::off_mac("⌘,"), "Ctrl+,");
         assert_eq!(super::off_mac("⌘↩ to stop"), "Ctrl+Enter to stop");
+        assert_eq!(super::off_mac("⇥"), "Tab");
     }
 
     #[test]

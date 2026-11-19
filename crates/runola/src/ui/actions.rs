@@ -4,31 +4,66 @@ use rune::{Key, KeyEvent, PopupItem, PopupMenu, TextEdit, Tx};
 use runola_core::config::{Config, NotesProvider, SttEngine};
 use runola_core::notes::local::Preset;
 
-use crate::app::{App, NotesTab, NotesVia, SettingsDraft, Stage};
+use crate::app::{App, NotesTab, NotesVia, Page, Panel, SettingsDraft, Stage};
 
 pub fn toggle_sidebar(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    s.sidebar_visible = !s.sidebar_visible;
+    s.toggle_panel(Panel::Sidebar);
 }
 
 pub fn toggle_transcript(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    s.transcript_visible = !s.transcript_visible;
+    s.toggle_panel(Panel::Transcript);
 }
 
 /// Shows the sidebar and puts the caret in its filter.
 pub fn focus_filter(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    s.sidebar_visible = true;
+    if !s.showing(Panel::Sidebar) {
+        s.show_panel(Panel::Sidebar);
+    }
     tx.focus("filter/input", true);
     tx.select_all_text("filter/input");
 }
 
 pub fn new_meeting(s: &mut App, tx: &mut Tx) {
     tx.instant();
+    s.peek = None;
     s.start();
     if s.live.is_some() {
         tx.focus("pad", true);
+    }
+}
+
+/// Asks for a recording made elsewhere and makes a meeting of it.
+pub fn import_recording(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    if s.live.is_some() {
+        return s.say("Stop recording first, then import.");
+    }
+    // The desktop portal matches its patterns by case, and cameras save `.MOV`.
+    let upper: Vec<String> = runola_core::import::EXTENSIONS.iter().map(|e| e.to_uppercase()).collect();
+    let extensions: Vec<&str> =
+        runola_core::import::EXTENSIONS.iter().copied().chain(upper.iter().map(String::as_str)).collect();
+    let options =
+        rune::FileDialogOptions { title: "Import a recording".into(), directory: downloads(), ..Default::default() }
+            .filter("Recordings and videos", &extensions);
+    tx.open_file(options, |s: &mut App, picked, _| match picked {
+        Ok(Some(file)) => {
+            s.import(file);
+        }
+        Ok(None) => {}
+        Err(e) => s.say(format!("Couldn’t show the file chooser: {e}")),
+    });
+}
+
+/// Files dropped on the window: the first recording among them is imported.
+pub fn import_dropped(s: &mut App, files: &[std::path::PathBuf], tx: &mut Tx) {
+    tx.instant();
+    s.dropping = false;
+    let Some(first) = files.first() else { return };
+    if s.import(first.clone()) && files.len() > 1 {
+        s.say("One recording at a time: the first is being imported.");
     }
 }
 
@@ -42,6 +77,14 @@ pub fn write_up(s: &mut App, tx: &mut Tx) {
     tx.instant();
     if let Some(id) = s.selected.clone() {
         s.write_up(&id);
+    }
+}
+
+/// Writes up the open meeting, transcribing it on this computer this once.
+pub fn write_up_here(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    if let Some(id) = s.selected.clone() {
+        s.write_up_here(&id);
     }
 }
 
@@ -132,7 +175,7 @@ fn downloads() -> Option<std::path::PathBuf> {
 /// Opens the open meeting's finished notes for editing.
 pub fn edit_notes(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    s.tab = NotesTab::Enhanced;
+    s.tab = NotesTab::Notes;
     s.edit_notes();
     if s.editing.is_some() {
         tx.focus("notes-editor", true);
@@ -206,6 +249,7 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
     let id = m.id.clone();
     let idle = !m.working() && !s.is_recording(&id);
     let kept = m.kept;
+    let audio = m.audio_removed.is_none();
     let (has_notes, has_transcript) = (!m.markdown.trim().is_empty(), !m.transcript.is_empty());
     // The title can be changed while recording, but not while a write-up reads the folder.
     let renamable = !m.working();
@@ -218,7 +262,8 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         .item(PopupItem::new("save", "Save as Markdown…").enabled(has_notes || has_transcript))
         .item(PopupItem::new("folder", "Show in Folder").enabled(m.dir.is_some()))
         .separator()
-        .item(PopupItem::new("again", "Write Up Again").enabled(idle && m.stage == Stage::Done))
+        // From the start means transcribing again, which needs the recording.
+        .item(PopupItem::new("again", "Write Up Again").enabled(idle && m.stage == Stage::Done && audio))
         .item(PopupItem::new("template", "Notes For…").enabled(idle))
         .separator()
         .item(PopupItem::new("keep", "Keep from Assistants").checked(kept))
@@ -253,7 +298,12 @@ pub fn dismiss_offer(s: &mut App, _: &mut Tx) {
     s.offer = None;
 }
 
-pub fn open_settings(s: &mut App, _: &mut Tx) {
+pub fn open_settings(s: &mut App, tx: &mut Tx) {
+    open_settings_at(s, tx, Page::Recording);
+}
+
+/// Opens Settings on `page`.
+pub fn open_settings_at(s: &mut App, _: &mut Tx, page: Page) {
     // The file as written, so a key that only lives in the environment is never saved.
     let (config, problem) = match &s.engine {
         Some(_) => match Config::load_file() {
@@ -280,7 +330,7 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         None => crate::fixtures::assistants(),
     };
     s.settings = Some(SettingsDraft {
-        page: crate::app::Page::Recording,
+        page,
         assistants: opening.assistants,
         access: opening.access,
         clients: opening.clients,
@@ -301,10 +351,15 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         language: config.stt.local.language.clone(),
         library: library.clone(),
         library_was: library,
-        microphone: config.capture.microphone,
+        microphone: config.capture.microphone.clone(),
         microphones,
+        recording: crate::app::RecordingDraft::of(&config.capture),
+        live: config.stt.local.live,
+        live_download: if s.engine.is_some() { crate::engine::Engine::rough_download() } else { 0 },
+        live_fetch: s.engine.as_ref().map(crate::engine::Engine::rough_fetch).unwrap_or_default(),
         problem,
     });
+    crate::ui::settings::measure(s);
 }
 
 /// The menu id that stands for "whatever the system's default microphone is". Menu ids can't
@@ -511,6 +566,8 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
         return;
     }
     let Some(draft) = &mut s.settings else { return };
+    // Whether the rough transcript is on now; without an engine, as the sheet says.
+    let mut rough = draft.live && draft.local;
     if s.engine.is_some() {
         let mut config = Config::load_file().unwrap_or_default();
         if moved {
@@ -520,6 +577,7 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
         config.stt.engine = if draft.local { SttEngine::Local } else { SttEngine::Soniox };
         config.stt.local.model = draft.local_model;
         config.stt.local.language = draft.language.clone();
+        config.stt.local.live = draft.live;
         config.stt.soniox.api_key = draft.soniox_key.text.trim().to_string();
         config.notes.base_url = draft.notes_url.text.trim().to_string();
         config.notes.model = draft.notes_model.text.trim().to_string();
@@ -538,12 +596,24 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
             draft.problem = Some(format!("Couldn’t save: {e:#}"));
             return;
         }
+        rough = config.live_transcript();
     }
     s.transcribes_here = s.engine.is_some() && crate::engine::Engine::transcribes_here();
+    s.models_here = s.engine.is_some() && crate::engine::Engine::local_models_present();
     s.settings = None;
+    // Turned off during a call, it stops now. Turned on, it starts with the next call.
+    if !rough {
+        if let Some(engine) = &mut s.engine {
+            engine.stop_rough();
+        }
+        if let Some(live) = &mut s.live {
+            (live.rough, live.rough_away) = (None, None);
+        }
+    }
 }
 
-/// Moves the selection up or down the sidebar's list.
+/// Moves the selection up or down the sidebar's list. A meeting the filter found in what was
+/// said opens at that line.
 pub fn select_offset(s: &mut App, by: isize) {
     let ids: Vec<String> = s.visible().iter().map(|m| m.id.clone()).collect();
     if ids.is_empty() {
@@ -554,7 +624,40 @@ pub fn select_offset(s: &mut App, by: isize) {
         Some(i) => (i as isize + by).clamp(0, ids.len() as isize - 1) as usize,
         None => 0,
     };
-    s.select(&ids[next]);
+    open_from_list(s, &ids[next], false);
+}
+
+/// Opens a meeting picked in the sidebar: at the line the filter found, while it filters.
+/// `float` as for [`crate::palette::jump`]: true for a press, false for the arrow keys.
+pub fn open_from_list(s: &mut App, id: &str, float: bool) {
+    let line = s.hit_lines.get(id).copied().filter(|_| !s.filter.text.trim().is_empty());
+    match line {
+        Some(line) if s.selected.as_deref() != Some(id) => crate::palette::jump(s, id, Some(line), float),
+        _ => s.select(id),
+    }
+}
+
+/// A meeting pressed in the sidebar's list. A sidebar floating over the card goes once it has
+/// done its job; a transcript floated to show the line the filter found stays, and keeps the
+/// keyboard. Returns whether the list should have it.
+pub fn pick_from_list(s: &mut App, id: &str) -> bool {
+    open_from_list(s, id, true);
+    if s.floating() == Some(Panel::Sidebar) {
+        s.peek = None;
+    }
+    s.floating() != Some(Panel::Transcript)
+}
+
+/// Whether `key` (lowercase, with ⌘ or Ctrl held) is one of the window's shortcuts.
+fn is_shortcut(key: &str, shift: bool, editing: bool, undo: bool) -> bool {
+    match key {
+        "k" | "f" | "l" | "n" | "o" | "," | "\\" | "1" | "2" => true,
+        "r" | "c" => shift,
+        "e" => !editing,
+        // Only while the toast offers to undo; otherwise ⌘Z is the field's.
+        "z" => undo && !shift,
+        _ => false,
+    }
 }
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -567,19 +670,37 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.onboarding.is_some() {
         return false;
     }
+    // A question asked inside the sheet goes first.
+    if ev.key == Key::Escape && crate::ui::settings::dismiss_question(s) {
+        tx.instant();
+        return true;
+    }
+    // Renaming someone everywhere asks first, as a dialog does: Enter renames, Escape doesn't.
+    if matches!(ev.key, Key::Escape | Key::Enter)
+        && s.settings.is_none()
+        && s.person_rename.as_ref().is_some_and(|r| r.confirming)
+    {
+        tx.instant();
+        match ev.key {
+            Key::Enter => s.confirm_person_rename(),
+            _ => s.person_rename = None,
+        }
+        return true;
+    }
     if ev.key == Key::Escape && s.settings.is_some() {
         tx.instant();
         close_settings(s, tx);
         return true;
     }
-    // The player's keys are for the player in sight, not behind Settings.
-    let player_keys = s.settings.is_none();
+    // The player's keys are for the player in sight, not behind the settings sheet or the
+    // palette.
+    let player_keys = s.settings.is_none() && s.palette.is_none();
     // Space plays and pauses. It only gets here when no field has the keyboard.
     if player_keys
         && matches!(&ev.key, Key::Text(t) if t == " ")
         && !ev.mods.ctrl
         && !ev.mods.cmd
-        && s.open().is_some_and(|m| m.seconds > 0)
+        && s.open().is_some_and(|m| m.playable())
     {
         toggle_play(s, tx);
         return true;
@@ -588,7 +709,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if player_keys
         && matches!(ev.key, Key::Left | Key::Right)
         && !(ev.mods.ctrl || ev.mods.cmd || ev.mods.alt)
-        && s.open().is_some_and(|m| m.seconds > 0)
+        && s.open().is_some_and(|m| m.playable())
     {
         let forward = ev.key == Key::Right;
         tx.instant();
@@ -605,10 +726,23 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if ev.mods.ctrl => t.to_lowercase(),
         _ => return false,
     };
+    if !is_shortcut(&key, ev.mods.shift, s.editing.is_some(), s.undo.is_some()) {
+        return false;
+    }
+    // A shortcut the palette's field doesn't take still arrives here, open or not: ⌘K closes
+    // the palette, and anything else closes it first, so nothing changes behind it.
+    if s.palette.is_some() {
+        crate::palette::close(s, tx);
+        if key == "k" {
+            return true;
+        }
+    }
     match key.as_str() {
-        "k" => focus_filter(s, tx),
+        "k" => crate::palette::open(s, tx),
+        "f" => focus_filter(s, tx),
         "l" => toggle_transcript(s, tx),
         "n" => new_meeting(s, tx),
+        "o" => import_recording(s, tx),
         "r" if ev.mods.shift => stop(s, tx),
         "c" if ev.mods.shift => copy_notes(s, tx),
         "," => {
@@ -616,10 +750,32 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             open_settings(s, tx);
         }
         "\\" => toggle_sidebar(s, tx),
-        "1" => set_tab(s, tx, NotesTab::Enhanced),
+        "1" => set_tab(s, tx, NotesTab::Notes),
         "2" => set_tab(s, tx, NotesTab::Mine),
         "e" if s.editing.is_none() => edit_notes(s, tx),
+        "z" if s.undo.is_some() && !ev.mods.shift => {
+            tx.instant();
+            s.undo();
+        }
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_shortcuts_are_known_so_the_palette_closes_before_them() {
+        for key in ["k", "f", "l", "n", "o", ",", "\\", "1", "2", "e"] {
+            assert!(super::is_shortcut(key, false, false, false), "{key}");
+        }
+        assert!(super::is_shortcut("r", true, false, false) && super::is_shortcut("c", true, false, false));
+        // ⌘C, ⌘V and ⌘A are the field's; ⌘E is the editor's while editing; ⌘Z is the field's
+        // unless the toast offers to undo.
+        for key in ["c", "v", "a", "r", "x", "z"] {
+            assert!(!super::is_shortcut(key, false, false, false), "{key}");
+        }
+        assert!(!super::is_shortcut("e", false, true, false));
+        assert!(super::is_shortcut("z", false, false, true) && !super::is_shortcut("z", true, false, true));
+    }
 }

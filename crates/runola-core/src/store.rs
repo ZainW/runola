@@ -7,10 +7,16 @@
 //!     notes.md         what you typed during the meeting
 //!     enhanced.md      the notes Runola wrote from yours plus the transcript
 //!     transcript.json  who said what, when
+//!     action-items.json which action items are ticked off (see `action_items`)
 //!     mic.partial.json one track's transcript, while a write-up that failed part-way waits
 //!     mic.ogg          your microphone
 //!     system.ogg       everything the computer played
 //! ```
+//!
+//! An imported recording (a Zoom download, a voice memo) is one mixed track with nobody's
+//! microphone apart, so it is kept as `system.ogg` alone, and `meeting.json` names the file it
+//! came from. Older Runolas read it as a recording with the microphone silent: one track,
+//! diarized into speakers, which is what it is.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -100,6 +106,58 @@ pub struct Meta {
     /// The kind of meeting the notes are written for, when it isn't the one Settings chooses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// Made from a recording imported from a file, rather than recorded here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported: Option<Imported>,
+    /// The audio was deleted for being older than Settings keeps recordings. The transcript and
+    /// notes stay, but it can never be transcribed again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_removed: Option<AudioRemoved>,
+}
+
+impl Meta {
+    /// A meeting about to be recorded: nothing in it yet.
+    pub fn new(title: String, started_at: Zoned) -> Meta {
+        Meta {
+            title,
+            started_at,
+            duration_ms: 0,
+            status: Status::Recording,
+            mic: TrackStats::default(),
+            system: TrackStats::default(),
+            speakers: BTreeMap::new(),
+            transcribed_with: None,
+            enhanced_with: None,
+            enhanced_names: None,
+            notes_edited: false,
+            keep_from_assistants: false,
+            problems: Vec::new(),
+            failed: None,
+            template: None,
+            imported: None,
+            audio_removed: None,
+        }
+    }
+}
+
+/// Where an imported meeting's audio came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Imported {
+    /// The file's name, never its path.
+    pub file: String,
+    /// What it was, as people call it: "M4A", "WebM".
+    pub format: String,
+    /// When it was imported. Keeping recordings counts from here for it, not from when it was
+    /// recorded, so an old file isn't deleted the day it comes in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<jiff::Timestamp>,
+}
+
+/// When a meeting's audio was deleted, and how long recordings were kept then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioRemoved {
+    pub at: jiff::Timestamp,
+    pub after_days: u32,
 }
 
 /// A write-up that failed.
@@ -131,28 +189,57 @@ impl Library {
         let title = clean_title(title);
         let dir = free_dir(&self.root, &folder_name(&started_at, &title), None)?;
         fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let meeting = Meeting {
-            dir,
-            meta: Meta {
-                title,
-                started_at,
-                duration_ms: 0,
-                status: Status::Recording,
-                mic: TrackStats::default(),
-                system: TrackStats::default(),
-                speakers: BTreeMap::new(),
-                transcribed_with: None,
-                enhanced_with: None,
-                enhanced_names: None,
-                notes_edited: false,
-                keep_from_assistants: false,
-                problems: Vec::new(),
-                failed: None,
-                template: None,
-            },
-        };
+        let meeting = Meeting { dir, meta: Meta::new(title, started_at) };
         meeting.save()?;
         Ok(meeting)
+    }
+
+    /// A hidden folder in the library to build a meeting in, out of sight until
+    /// [`Library::adopt`] moves it into place whole. Dropped without that, it goes, with
+    /// whatever was put in it. Ones a crash left behind are cleared away here, once old.
+    pub fn stage(&self) -> Result<Staged> {
+        let six_hours = std::time::Duration::from_secs(6 * 60 * 60);
+        if let Ok(entries) = fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > six_hours));
+                if entry.file_name().to_string_lossy().starts_with(STAGING) && stale {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let now = jiff::Timestamp::now().as_nanosecond();
+        let name = format!("{STAGING}{}-{now:x}", std::process::id());
+        let dir = self.root.join(name);
+        fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        Ok(Staged { dir: Some(dir) })
+    }
+
+    /// Makes a staged folder a meeting: writes `meta` into it and moves it into the library
+    /// under the meeting's name, in one step, so the library never holds half of it.
+    pub fn adopt(&self, mut staged: Staged, mut meta: Meta) -> Result<Meeting> {
+        let from = staged.dir().to_path_buf();
+        meta.title = clean_title(&meta.title);
+        let name = folder_name(&meta.started_at, &meta.title);
+        write_atomic(&from.join(META), &serde_json::to_string_pretty(&meta)?)?;
+        // Another meeting may take the name between looking and moving: then the next one.
+        let mut last = None;
+        for _ in 0..5 {
+            let dir = free_dir(&self.root, &name, None)?;
+            match rename_new(&from, &dir) {
+                Ok(()) => {
+                    staged.dir = None;
+                    let _ = crate::fsx::sync_dir(&self.root);
+                    return Ok(Meeting { dir, meta });
+                }
+                Err(e) if dir.exists() => last = Some(e),
+                Err(e) => return Err(e).with_context(|| format!("moving the new meeting to {}", dir.display())),
+            }
+        }
+        Err(last.map_or_else(|| anyhow::anyhow!("no free name"), anyhow::Error::from))
+            .with_context(|| format!("moving the new meeting into {}", self.root.display()))
     }
 
     /// Whether `dir` already holds a meeting, judged from its first few hundred entries
@@ -173,6 +260,8 @@ impl Library {
         // cores at once.
         let load = |part: &[PathBuf]| -> Vec<Meeting> {
             part.iter()
+                // A meeting still being put together (see [`Library::stage`]) isn't one yet.
+                .filter(|dir| !dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(STAGING)))
                 .filter(|dir| dir.join(META).is_file())
                 .filter_map(|dir| match Meeting::load(dir) {
                     Ok(meeting) => Some(meeting),
@@ -259,6 +348,41 @@ pub fn resolve_in(meetings: &[Meeting], query: &str) -> Result<Meeting> {
     }
 }
 
+/// What a folder a meeting is being put together in starts with. Meeting folders start
+/// with a date, so never with this.
+const STAGING: &str = ".importing-";
+
+/// A folder a meeting is being put together in: see [`Library::stage`].
+#[derive(Debug)]
+pub struct Staged {
+    dir: Option<PathBuf>,
+}
+
+impl Staged {
+    pub fn dir(&self) -> &Path {
+        self.dir.as_deref().expect("a staged folder is only emptied when adopted")
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take()
+            && let Err(e) = fs::remove_dir_all(&dir)
+        {
+            log::warn!("couldn't remove {}: {e}", dir.display());
+        }
+    }
+}
+
+/// Renames `from` to `to`, which must not exist. A plain rename would replace an empty
+/// folder there; this never replaces anything.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
+}
+
 /// A file name of its own, not a path: no separators, no `.` or `..`.
 fn is_plain_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
@@ -270,6 +394,9 @@ thread_local! {
     /// Makes this thread's next [`Meeting::modify`] fail, as a crash between saving a file and
     /// recording it in `meeting.json` would.
     pub(crate) static FAIL_NEXT_MODIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes this thread's next audio file deletion fail, as a file the system won't let go
+    /// of would.
+    pub(crate) static FAIL_NEXT_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Debug, Clone)]
@@ -315,6 +442,73 @@ impl Meeting {
 
     pub fn system_track(&self) -> PathBuf {
         self.dir.join(SYSTEM_TRACK)
+    }
+
+    /// The audio files in the folder: both tracks, and any piece of one a write-up cut off to
+    /// send in parts and didn't get to remove.
+    pub fn audio_files(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(&self.dir) else { return Vec::new() };
+        let cut = |name: &str| [".mic.part", ".system.part"].iter().any(|stem| name.starts_with(stem));
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.ends_with(".ogg") && (name == MIC_TRACK || name == SYSTEM_TRACK || cut(&name))
+            })
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.path())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Deletes the audio, keeping the transcript and notes, and notes that it went. Noted
+    /// first, so nothing tries to transcribe the meeting again once a file is gone. If not one
+    /// file could be deleted, the note is taken back: the recording is all still there. The
+    /// caller holds the [`Claim`]. Returns how many bytes were freed.
+    pub fn remove_audio(&mut self, after_days: u32, _claim: &Claim) -> Result<u64> {
+        let removed = AudioRemoved { at: jiff::Timestamp::now(), after_days };
+        let marked_here = self.meta.audio_removed.is_none();
+        if marked_here {
+            self.modify(|meta| meta.audio_removed = Some(removed))?;
+        }
+        let (mut freed, mut deleted) = (0, 0);
+        for file in self.audio_files() {
+            let size = fs::metadata(&file).map_or(0, |m| m.len());
+            #[cfg(test)]
+            if FAIL_NEXT_REMOVE.with(|fail| fail.replace(false)) {
+                return self.unmark_unless(deleted, marked_here, anyhow::anyhow!("{} is held", file.display()));
+            }
+            if let Err(e) = remove_if_there(&file) {
+                return self.unmark_unless(deleted, marked_here, e);
+            }
+            freed += size;
+            deleted += 1;
+        }
+        Ok(freed)
+    }
+
+    /// After a removal failed: takes back the note that the audio went if none of it did.
+    fn unmark_unless(&mut self, deleted: usize, marked_here: bool, why: anyhow::Error) -> Result<u64> {
+        if deleted == 0 && marked_here {
+            self.modify(|meta| meta.audio_removed = None)?;
+        }
+        Err(why)
+    }
+
+    /// Whether the audio is noted as removed though every track that heard anything is still
+    /// here: a removal cut off before it deleted anything.
+    pub fn removal_unfinished(&self) -> bool {
+        let there = |heard: bool, path: PathBuf| !heard || path.is_file();
+        self.meta.audio_removed.is_some()
+            && (self.meta.mic.has_audio() || self.meta.system.has_audio())
+            && there(self.meta.mic.has_audio(), self.mic_track())
+            && there(self.meta.system.has_audio(), self.system_track())
+    }
+
+    /// Takes back the note that the audio went, after [`Self::removal_unfinished`].
+    pub fn unmark_audio_removed(&mut self, _claim: &Claim) -> Result<()> {
+        self.modify(|meta| meta.audio_removed = None)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -504,7 +698,7 @@ impl Meeting {
     }
 
     /// One of the meeting's own locks, waited for. `None` without a lock folder.
-    fn hold(&self, what: &str) -> Result<Option<Held>> {
+    pub(crate) fn hold(&self, what: &str) -> Result<Option<Held>> {
         self.lock_path(what).map(|path| Held::wait(&path)).transpose()
     }
 
@@ -655,6 +849,15 @@ impl Meeting {
     /// notes, so the meeting can be written up afresh (with another engine, say). Speaker
     /// names go too: a new transcript numbers its voices anew.
     pub fn forget_write_up(&mut self) -> Result<()> {
+        // As it is on disk now, not as this was loaded: the audio may have gone since.
+        let on_disk = Meeting::load(&self.dir).ok().and_then(|m| m.meta.audio_removed);
+        if let Some(removed) = on_disk.or(self.meta.audio_removed) {
+            bail!(
+                "the recording of \"{}\" was removed after {} days, so it can't be written up again from the start; its notes can still be written again",
+                self.meta.title,
+                removed.after_days
+            );
+        }
         for name in [TRANSCRIPT, ENHANCED, ENHANCED_NEW, NOTES_PARTS] {
             remove_if_there(&self.dir.join(name))?;
         }

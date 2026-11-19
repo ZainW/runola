@@ -427,6 +427,163 @@ pub fn search(query: &str, limit: usize, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Asks the notes model about one meeting or all of them, printing the answer as it arrives
+/// with each citation written out, then the meetings it cites.
+pub fn ask(question: &str, meeting: Option<&str>, json: bool) -> Result<()> {
+    use runola_core::notes::ask::{self, Event, Scope};
+    let (config, library) = open_library()?;
+    let writer = config.notes_writer()?;
+    let (one, all);
+    let scope = match meeting {
+        Some(query) => {
+            one = find(&library, query)?;
+            Scope::Meeting(&one)
+        }
+        None => {
+            all = library.meetings()?;
+            Scope::All(&all)
+        }
+    };
+    let mut printed = String::new();
+    let mut sources = Vec::new();
+    let mut out = std::io::stdout();
+    let answer = writer.ask(scope, question, &mut |event| match event {
+        Event::Sources(found) => {
+            sources = found.to_vec();
+            if !json {
+                let what = match found {
+                    [one] => format!("Reading {}…", one.title),
+                    many => format!("Reading {} meetings…", many.len()),
+                };
+                eprintln!("{what}");
+            }
+        }
+        Event::Text(text) if !json => {
+            let shown = ask::plain(ask::settled(text), &sources);
+            match shown.strip_prefix(printed.as_str()) {
+                Some(more) => {
+                    let _ = write!(out, "{more}");
+                }
+                // Started over, after the model said it was too long.
+                None => {
+                    let _ = write!(out, "\n{shown}");
+                }
+            }
+            let _ = out.flush();
+            printed = shown;
+        }
+        Event::Text(_) => {}
+    })?;
+    if json {
+        #[derive(Serialize)]
+        struct Asked<'a> {
+            question: &'a str,
+            answer: &'a str,
+            plain: String,
+            sources: &'a [ask::Source],
+        }
+        let plain = ask::plain(&answer.text, &answer.sources);
+        let asked = Asked { question: question.trim(), answer: &answer.text, plain, sources: &answer.sources };
+        println!("{}", serde_json::to_string_pretty(&asked)?);
+        return Ok(());
+    }
+    let whole = ask::plain(&answer.text, &answer.sources);
+    if let Some(rest) = whole.strip_prefix(printed.as_str()) {
+        println!("{rest}");
+    } else {
+        println!("\n{whole}");
+    }
+    let cited: Vec<&ask::Source> = answer
+        .sources
+        .iter()
+        .filter(|s| {
+            ask::pieces(&answer.text, answer.sources.len())
+                .iter()
+                .any(|p| matches!(p, ask::Piece::Cite(c) if c.iter().any(|c| c.source == s.n)))
+        })
+        .collect();
+    if !cited.is_empty() {
+        println!();
+        for source in cited {
+            println!("  {} · {} · runola show {}", source.title, source.date, source.uid);
+        }
+    }
+    Ok(())
+}
+
+// MARK: Action items
+
+#[derive(Serialize)]
+struct TodoJson {
+    meeting: String,
+    title: String,
+    started_at: String,
+    owner: Option<String>,
+    text: String,
+    done: bool,
+    mine: bool,
+}
+
+pub fn todo(all: bool, done: bool, mine: bool, json: bool) -> Result<()> {
+    use runola_core::overview::{Overview, Show};
+    let (_, library) = open_library()?;
+    let overview = Overview::scan(library.root(), None)?;
+    let show = match (all, done) {
+        (true, _) => Show::All,
+        (_, true) => Show::Done,
+        _ => Show::Open,
+    };
+    let mut found = overview.items(show, mine);
+    if json {
+        let out: Vec<TodoJson> = found
+            .iter()
+            .map(|at| {
+                let entry = &overview.entries[at.entry];
+                let item = &entry.items[at.item];
+                TodoJson {
+                    meeting: entry.id.clone(),
+                    title: entry.title.clone(),
+                    started_at: entry.started_at.timestamp().to_string(),
+                    owner: item.owner.clone(),
+                    text: item.text.clone(),
+                    done: entry.done[at.item],
+                    mine: overview.is_yours(item),
+                }
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if found.is_empty() {
+        let what = match show {
+            Show::Open if mine => "Nothing open is yours.",
+            Show::Open => "No open action items.",
+            Show::Done => "Nothing has been ticked off yet.",
+            Show::All => "No action items in any meeting's notes yet.",
+        };
+        println!("{what}");
+        return Ok(());
+    }
+    // Done and open together are listed meeting by meeting.
+    if show == Show::All {
+        found.sort_by_key(|at| (at.entry, at.item));
+    }
+    let mut last = None;
+    for at in &found {
+        let entry = &overview.entries[at.entry];
+        if last != Some(at.entry) {
+            if last.is_some() {
+                println!();
+            }
+            println!("{} · {}", entry.title, entry.started_at.strftime("%a %-d %b %H:%M"));
+            last = Some(at.entry);
+        }
+        let tick = if entry.done[at.item] { "[x]" } else { "[ ]" };
+        println!("  {tick} {}", entry.items[at.item].line());
+    }
+    Ok(())
+}
+
 /// What `show` prints.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Part {
@@ -586,6 +743,98 @@ fn exported(meeting: &Meeting, format: Format, transcript: bool) -> Result<Strin
     Ok(if format == Format::Md { export.markdown() } else { export.text() })
 }
 
+// MARK: Importing
+
+/// Makes a meeting from a recording made elsewhere, then writes it up: in the running Runola,
+/// so the window shows it, or here. Ctrl-C while the file is read stops, leaving nothing.
+pub fn import(file: &std::path::Path, title: Option<String>, template: Option<&str>) -> Result<()> {
+    use runola_core::import::{self, Options};
+    // A template that doesn't exist is said before the file is read, not after.
+    let template = template.map(template_id).transpose()?.flatten();
+    let (_, library) = open_library()?;
+    listen_for_ctrl_c()?;
+    let cancel = runola_core::jobs::Cancel::default();
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut said = None;
+    let imported = import::import(
+        &library,
+        file,
+        &Options { title, template },
+        &mut |done| {
+            if INTERRUPTS.load(Ordering::Relaxed) > 0 {
+                cancel.cancel();
+            }
+            let percent = (done * 100.0) as u8;
+            if said != Some(percent) {
+                said = Some(percent);
+                eprint!("\rReading {name}… {percent}% ");
+                std::io::stderr().flush().ok();
+            }
+        },
+        &cancel,
+    );
+    if said.is_some() {
+        eprintln!();
+    }
+    let meeting = match imported {
+        Err(e) if e.is::<runola_core::jobs::Cancelled>() => bail!("stopped; nothing was imported"),
+        outcome => outcome?,
+    };
+    for problem in &meeting.meta.problems {
+        eprintln!("warning: {problem}");
+    }
+    let folder = meeting.id();
+    eprintln!("Imported as \"{folder}\".");
+    service::changed(&folder);
+    // Ctrl-C after the last look at it, as the file was finishing: the meeting is in, and
+    // that is where it stops.
+    if INTERRUPTS.load(Ordering::Relaxed) > 0 {
+        bail!("stopped before writing it up; `runola write-up {}` does that", shell_quote(&folder));
+    }
+    in_service_or_here(&folder, |meeting| Request::WriteUp { meeting, again: false }, write_up_until_ctrl_c)
+}
+
+/// Writes a meeting up here, stopping on Ctrl-C. Ctrl-C is counted rather than left to end
+/// the program once [`listen_for_ctrl_c`] is listening, so the write-up is told to stop; if it
+/// can't at once (a part being transcribed on this machine runs to its end), Runola goes,
+/// leaving what was done for `runola write-up` to carry on from.
+fn write_up_until_ctrl_c(config: &Config, meeting: &mut Meeting) -> Result<()> {
+    use runola_core::jobs::{Cancel, Cancelled};
+    let cancel = Cancel::default();
+    let pressed = INTERRUPTS.load(Ordering::Relaxed);
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let carry_on =
+        format!("Stopped. What was done is kept: `runola write-up {}` carries on.", shell_quote(&meeting.id()));
+    let (stop, done, said) = (cancel.clone(), finished.clone(), carry_on.clone());
+    std::thread::spawn(move || {
+        while INTERRUPTS.load(Ordering::Relaxed) == pressed {
+            if done.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stop.cancel();
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(2) {
+            if done.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("\n{said}");
+        std::process::exit(130);
+    });
+    let outcome = {
+        let mut shown = Shown::new();
+        pipeline::write_up_with(config, meeting, &mut |step| shown.step(step), &cancel)
+    };
+    finished.store(true, Ordering::Relaxed);
+    match outcome {
+        Err(e) if e.is::<Cancelled>() => Err(Coded::new(exit::FAILED, carry_on).into()),
+        outcome => outcome,
+    }
+}
+
 // MARK: Writing up
 
 /// Shows how a write-up done here is going: each kind of step on a line of its own, rewritten
@@ -654,24 +903,25 @@ fn in_service_or_here(
     show(&meeting.id(), Part::All, false)
 }
 
+/// The template `--template` names, by id: `None` for `default`, which follows the settings.
+fn template_id(wanted: &str) -> Result<Option<String>> {
+    use runola_core::notes::templates;
+    if wanted == "default" {
+        return Ok(None);
+    }
+    let found = templates::find(wanted, templates::dir().as_deref()).with_context(|| {
+        let known: Vec<String> = templates::all(templates::dir().as_deref()).into_iter().map(|t| t.id).collect();
+        format!("there is no notes template \"{wanted}\"; there are {}", known.join(", "))
+    })?;
+    Ok(Some(found.id))
+}
+
 /// Keeps `--template` with the meeting. Says whether it has notes already.
 fn choose_template(query: &str, template: Option<&str>) -> Result<bool> {
-    use runola_core::notes::templates;
     let (_, library) = open_library()?;
     let mut meeting = find(&library, query)?;
     if let Some(wanted) = template {
-        let id = match wanted {
-            "default" => None,
-            _ => Some(
-                templates::find(wanted, templates::dir().as_deref())
-                    .with_context(|| {
-                        let known: Vec<String> =
-                            templates::all(templates::dir().as_deref()).into_iter().map(|t| t.id).collect();
-                        format!("there is no notes template \"{wanted}\"; there are {}", known.join(", "))
-                    })?
-                    .id,
-            ),
-        };
+        let id = template_id(wanted)?;
         let _claim = meeting.claim()?;
         meeting.reload()?;
         meeting.set_template(id.as_deref())?;

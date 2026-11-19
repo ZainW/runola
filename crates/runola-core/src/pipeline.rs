@@ -269,6 +269,13 @@ fn transcribe_with(
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<stt::Transcript> {
+    if let Some(removed) = meeting.meta.audio_removed {
+        bail!(
+            "the recording of \"{}\" was removed after {} days, so there is nothing to transcribe",
+            meeting.meta.title,
+            removed.after_days
+        );
+    }
     let (mic, system) = (meeting.mic_track(), meeting.system_track());
     let tracks = Tracks {
         mic: meeting.meta.mic.has_audio().then_some(mic.as_path()),
@@ -542,6 +549,43 @@ mod tests {
         assert!(theirs.len() > 10 && last.start_ms > 240_000, "five minutes of speech, in order, to the end");
         assert!(transcript.segments.windows(2).all(|w| w[0].start_ms <= w[1].start_ms), "merged in time order");
         assert_eq!(meeting.meta.status, Status::Enhanced);
+    }
+
+    /// A recording made elsewhere, imported and written up on this machine: two voices in one
+    /// mixed track, told apart, and nobody taken for you. `scripts/real-test.sh` provides the
+    /// models and an M4A made from transcribe.cpp's two-speaker sample, as a phone saves one.
+    #[cfg(feature = "local")]
+    #[test]
+    #[ignore = "needs the models and sample audio; run scripts/real-test.sh"]
+    fn an_imported_recording_is_written_up_with_its_speakers_apart() {
+        let samples = std::path::PathBuf::from(
+            std::env::var("RUNOLA_SAMPLES").expect("RUNOLA_SAMPLES points at the sample audio"),
+        );
+        assert!(std::env::var_os("RUNOLA_MODELS").is_some(), "RUNOLA_MODELS points at the models");
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path().join("library")).unwrap();
+        let file = tmp.path().join("Two of us talking.m4a");
+        std::fs::copy(samples.join("multitalker-2spk-mix.m4a"), &file).unwrap();
+        let imported =
+            crate::import::import(&library, &file, &crate::import::Options::default(), &mut |_| {}, &Cancel::never());
+        let mut meeting = imported.unwrap();
+        assert_eq!(meeting.meta.title, "Two of us talking");
+
+        let mut config = config(&services());
+        config.stt.engine = SttEngine::Local;
+        config.stt.soniox.base_url = "http://127.0.0.1:9".into();
+        let started = std::time::Instant::now();
+        write_up(&config, &mut meeting, &mut |_| {}).unwrap();
+        println!("written up in {:.1}s", started.elapsed().as_secs_f32());
+
+        let transcript = meeting.transcript().unwrap().unwrap();
+        let speakers = transcript.speaker_ids();
+        println!("{} segments, speakers {speakers:?}", transcript.segments.len());
+        assert!(!speakers.iter().any(|s| s == stt::YOU), "nobody is you: {speakers:?}");
+        assert!(speakers.len() >= 2, "two voices told apart: {speakers:?}");
+        assert!(speakers.iter().all(|s| s.starts_with('s')), "{speakers:?}");
+        assert_eq!(meeting.meta.status, Status::Enhanced);
+        assert!(file.is_file(), "the original stays");
     }
 
     #[test]
