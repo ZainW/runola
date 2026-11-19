@@ -87,6 +87,30 @@ pub fn toggle_play(s: &mut App, tx: &mut Tx) {
     s.toggle_play();
 }
 
+/// How far the skip buttons and the arrow keys jump, in seconds.
+pub const SKIP: f64 = 15.0;
+
+pub fn skip_back(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.skip(-SKIP);
+}
+
+pub fn skip_forward(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.skip(SKIP);
+}
+
+pub fn cycle_speed(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.cycle_speed();
+}
+
+/// The transcript follows playback again, from where it is.
+pub fn follow_again(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.follow_again();
+}
+
 /// Copies the open meeting's notes as Markdown, under its title and date.
 pub fn copy_notes(s: &mut App, tx: &mut Tx) {
     let Some(m) = s.open().filter(|m| !m.markdown.trim().is_empty()) else { return };
@@ -580,13 +604,31 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         close_settings(s, tx);
         return true;
     }
+    // The player's keys are for the player in sight, not behind Settings.
+    let player_keys = s.settings.is_none();
     // Space plays and pauses. It only gets here when no field has the keyboard.
-    if matches!(&ev.key, Key::Text(t) if t == " ")
+    if player_keys
+        && matches!(&ev.key, Key::Text(t) if t == " ")
         && !ev.mods.ctrl
         && !ev.mods.cmd
         && s.open().is_some_and(|m| m.seconds > 0)
     {
         toggle_play(s, tx);
+        return true;
+    }
+    // The arrows skip 15 seconds, or with Shift go from turn to turn.
+    if player_keys
+        && matches!(ev.key, Key::Left | Key::Right)
+        && !(ev.mods.ctrl || ev.mods.cmd || ev.mods.alt)
+        && s.open().is_some_and(|m| m.seconds > 0)
+    {
+        let forward = ev.key == Key::Right;
+        tx.instant();
+        match (ev.mods.shift, forward) {
+            (true, _) => s.step_turn(forward),
+            (false, true) => s.skip(SKIP),
+            (false, false) => s.skip(-SKIP),
+        }
         return true;
     }
     // ⌘ with a character arrives as `Command`; Ctrl with one as `Text` carrying the modifier.
