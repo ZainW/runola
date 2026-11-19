@@ -692,8 +692,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         close_settings(s, tx);
         return true;
     }
-    // The player's keys are for the player in sight, not behind Settings.
-    // Behind the settings sheet or the palette, the player keys are theirs.
+    // The player's keys are for the player in sight, not behind the settings sheet or the
+    // palette.
     let player_keys = s.settings.is_none() && s.palette.is_none();
     // Space plays and pauses. It only gets here when no field has the keyboard.
     if player_keys

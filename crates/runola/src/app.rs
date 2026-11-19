@@ -1864,12 +1864,8 @@ impl App {
             self.selected = None;
         }
         self.filtered_for = None;
-        self.say("Moved to the trash");
-        // Long enough to read it and reach for Undo.
-        if let Some((_, until)) = &mut self.toast {
-            *until = self.now + 6.0;
-        }
-        self.undo = Some(crate::overview::Undo::Trash(Box::new(InTrash { meeting, at, open, trashed })));
+        let undo = crate::overview::Undo::Trash(Box::new(InTrash { meeting, at, open, trashed }));
+        self.say_undoably("Moved to the trash", undo);
     }
 
     /// Brings back a meeting moved to the trash, as it was, and opens it if it was open; the

@@ -12,8 +12,6 @@ use std::collections::HashSet;
 
 use crate::app::{App, Cited, Match, Page, Panel, Typing};
 
-/// How long a line jumped to stays lit, in seconds.
-const FLASH: f64 = 1.6;
 /// The most matches shown for one meeting, and in all.
 const PER_MEETING: usize = 3;
 const MOST_FOUND: usize = 30;
@@ -458,7 +456,7 @@ pub fn jump(s: &mut App, id: &str, line: Option<usize>, float: bool) {
         s.transcript_visible = true;
     }
     s.find.clear();
-    s.cited = Some(Cited { id: id.to_string(), line, until: s.now + FLASH, fading: false });
+    s.cited = Some(Cited { id: id.to_string(), line, until: s.now + crate::ui::transcript::LIT, fading: false });
     s.scroll_to_line = Some(line);
     // The list is at the line now, so playing from here follows it.
     s.following = true;
@@ -990,7 +988,7 @@ mod tests {
         assert_eq!(app.selected.as_deref(), Some("roadmap"));
         assert!(app.transcript_visible);
         let lit = app.cited.as_ref().map(|c| (c.id.as_str(), c.line, c.until, c.fading));
-        assert_eq!(lit, Some(("roadmap", 9, 10.0 + FLASH, false)));
+        assert_eq!(lit, Some(("roadmap", 9, 10.0 + crate::ui::transcript::LIT, false)));
         assert_eq!(app.scroll_to_line, Some(9));
         let playback = app.playback.as_ref().unwrap();
         assert_eq!((playback.position, playback.playing), (782.0, false));

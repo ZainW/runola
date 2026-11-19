@@ -229,8 +229,9 @@ fn follow_pill(
         )
 }
 
-/// How long a line a point of the notes led to stays lit, in seconds, and then takes to fade.
-const LIT: f64 = 2.2;
+/// How long a line jumped to (from a point of the notes, a search or an answer) stays lit, in
+/// seconds, and then takes to fade.
+pub const LIT: f64 = 2.2;
 pub const FADE: f64 = 0.3;
 
 /// Goes to a moment a point of the notes cites, `ms` into the meeting: playback moves there
