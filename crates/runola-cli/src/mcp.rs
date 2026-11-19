@@ -853,14 +853,7 @@ impl Progress<'_> {
     }
 
     fn step(&self, step: runola_core::pipeline::Step) {
-        use runola_core::pipeline::Step;
-        match step {
-            Step::Downloading(percent) => {
-                self.say(1 + u64::from(percent) / 2, &format!("Downloading the transcription models, {percent}%"))
-            }
-            Step::Transcribing => self.say(60, "Transcribing"),
-            Step::Writing => self.say(90, "Writing the notes"),
-        }
+        self.say(step.progress().into(), &step.sentence(None))
     }
 
     fn cancelled(&self) -> bool {
@@ -887,12 +880,13 @@ impl Progress<'_> {
             let Some(job) = status.working.iter().find(|job| job.meeting == folder) else { return Ok(()) };
             if job.step != said {
                 said = job.step.clone();
-                let done = match said.as_str() {
+                // A Runola that doesn't say how far it is gets a rough place by its step.
+                let done = job.progress.map(u64::from).unwrap_or(match said.as_str() {
                     s if s.starts_with("writing") => 90,
                     s if s.starts_with("transcribing") => 60,
                     _ => 30,
-                };
-                self.say(done, &said);
+                });
+                self.say(done, &runola_core::stt::capitalised(&said));
             }
             std::thread::sleep(Duration::from_millis(400));
         }

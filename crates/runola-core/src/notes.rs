@@ -183,6 +183,17 @@ struct Idle {
     between: Duration,
 }
 
+/// Which part of writing the notes is under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writing {
+    /// The notes, from the whole transcript at once.
+    Whole,
+    /// Notes on part `part` of a transcript too long to send whole, out of `parts`.
+    Part { part: usize, parts: usize },
+    /// The parts' notes being put together into the finished notes.
+    Joining,
+}
+
 pub struct Writer {
     backend: Backend,
     /// The model as notes record it.
@@ -297,6 +308,11 @@ impl Writer {
     /// Writes finished notes for a meeting. Works without a transcript's worth
     /// of notes, and without notes, but not without a transcript.
     pub fn enhance(&self, meeting: &Meeting) -> Result<String> {
+        self.enhance_reporting(meeting, &mut |_| {})
+    }
+
+    /// [`Self::enhance`], saying through `report` which part of the work it is on.
+    pub fn enhance_reporting(&self, meeting: &Meeting, report: &mut dyn FnMut(Writing)) -> Result<String> {
         let transcript = meeting.transcript()?.context("this meeting has no transcript yet")?;
         if transcript.segments.is_empty() {
             bail!("the transcript is empty, so there is nothing to write notes from");
@@ -308,17 +324,20 @@ impl Writer {
         let kept = Checkpoints::open(meeting.dir().join(crate::store::NOTES_PARTS));
         let text = match self.context {
             Some(context) if tokens(&system) + tokens(&whole()) > budget(context) => {
-                self.shrinking(context, &system, &header, &lines, &kept)?
+                self.shrinking(context, &system, &header, &lines, &kept, report)?
             }
-            known => match self.complete(&system, &whole()) {
-                Err(Failure::TooLong(why)) => {
-                    // The estimate said it fits, or there was none: the model's own count wins.
-                    let context = known.map_or(FALLBACK_CONTEXT, |c| c * 2 / 3);
-                    log::warn!("{why}; writing the notes in parts, for about {context} tokens");
-                    self.shrinking(context, &system, &header, &lines, &kept)?
+            known => {
+                report(Writing::Whole);
+                match self.complete(&system, &whole()) {
+                    Err(Failure::TooLong(why)) => {
+                        // The estimate said it fits, or there was none: the model's own count wins.
+                        let context = known.map_or(FALLBACK_CONTEXT, |c| c * 2 / 3);
+                        log::warn!("{why}; writing the notes in parts, for about {context} tokens");
+                        self.shrinking(context, &system, &header, &lines, &kept, report)?
+                    }
+                    other => other.map_err(|f| self.failed(f))?,
                 }
-                other => other.map_err(|f| self.failed(f))?,
-            },
+            }
         };
         Ok(format!("{text}\n"))
     }
@@ -334,11 +353,19 @@ impl Writer {
     }
 
     /// [`Self::in_parts`], with smaller parts each time the model says one was still too long.
-    fn shrinking(&self, context: u64, system: &str, header: &str, lines: &str, kept: &Checkpoints) -> Result<String> {
+    fn shrinking(
+        &self,
+        context: u64,
+        system: &str,
+        header: &str,
+        lines: &str,
+        kept: &Checkpoints,
+        report: &mut dyn FnMut(Writing),
+    ) -> Result<String> {
         let mut context = context;
         let mut tries = 0;
         loop {
-            match self.in_parts(context, system, header, lines, kept) {
+            match self.in_parts(context, system, header, lines, kept, report) {
                 Err(Failure::TooLong(why)) if tries < SHRINK_TRIES => {
                     tries += 1;
                     context = context * 2 / 3;
@@ -362,6 +389,7 @@ impl Writer {
         header: &str,
         lines: &str,
         kept: &Checkpoints,
+        report: &mut dyn FnMut(Writing),
     ) -> Result<String, Failure> {
         let budget = budget(context);
         let part = |i: usize, count: usize, chunk: &str| {
@@ -379,8 +407,10 @@ impl Writer {
         let count = chunks.len();
         let mut parts = Vec::with_capacity(count);
         for (i, chunk) in chunks.iter().enumerate() {
+            report(Writing::Part { part: i + 1, parts: count });
             parts.push(self.complete_kept(kept, PART_PROMPT, &part(i + 1, count, chunk))?);
         }
+        report(Writing::Joining);
         let whole = |parts: &[String]| {
             format!(
                 "{header}\n<transcript_notes>\nThe transcript was too long to send whole, so these are notes taken from it part by part, in order, with the time each thing was said. Treat them as the transcript.\n\n{}\n</transcript_notes>\n",
