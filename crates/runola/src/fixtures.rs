@@ -93,6 +93,8 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         unread: false,
         problem: None,
         downloading: None,
+        step: None,
+        time_left: Default::default(),
         dir: None,
         loaded: true,
         kept: false,

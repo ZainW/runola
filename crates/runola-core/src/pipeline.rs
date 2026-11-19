@@ -6,16 +6,72 @@ use anyhow::{Result, bail};
 use crate::capture;
 use crate::config::{Config, SttEngine};
 use crate::jobs::{self, Cancel, Cancelled, Kind};
+use crate::notes::Writing;
 use crate::store::{Claim, DEFAULT_TITLE, Failure, Meeting, Status};
-use crate::stt::{self, Partials, Tracks};
+use crate::stt::{self, Partials, Progress, Tracks};
 
 /// What the pipeline is doing, for whoever is watching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Step {
     /// Fetching the local engine's models, the first time it is used. Percent done.
     Downloading(u8),
-    Transcribing,
-    Writing,
+    /// Transcribing, and how far it has got, as far as the engine can tell.
+    Transcribing(Progress),
+    /// Writing the notes, and which part of that.
+    Writing(Writing),
+}
+
+impl Step {
+    /// The step in a few plain words, for the command line and the service's status:
+    /// "transcribing… 40%, about 4 min left", "writing the notes, part 2 of 4…". `left` is the
+    /// time left in seconds, said only while transcription on this machine is measured.
+    pub fn words(&self, left: Option<f64>) -> String {
+        match *self {
+            Step::Downloading(percent) => format!("downloading the transcription models… {percent}%"),
+            Step::Transcribing(Progress::Started) => "transcribing…".into(),
+            Step::Transcribing(Progress::Done(done)) => match left {
+                Some(left) => format!("transcribing… {}%, {}", percent(done), crate::time_left::words(left)),
+                None => format!("transcribing… {}%", percent(done)),
+            },
+            Step::Transcribing(Progress::Uploading(sent)) => {
+                format!("uploading the audio to Soniox… {}%", percent(sent))
+            }
+            Step::Transcribing(Progress::AtService) => "Soniox is transcribing…".into(),
+            Step::Transcribing(Progress::Fetching) => "fetching the transcript from Soniox…".into(),
+            Step::Writing(Writing::Whole) => "writing the notes…".into(),
+            Step::Writing(Writing::Part { part, parts }) => format!("writing the notes, part {part} of {parts}…"),
+            Step::Writing(Writing::Joining) => "putting the notes from each part together…".into(),
+        }
+    }
+
+    /// [`Self::words`] as a sentence: "Transcribing… 40%, about 4 min left".
+    pub fn sentence(&self, left: Option<f64>) -> String {
+        stt::capitalised(&self.words(left))
+    }
+
+    /// How far the whole write-up is, out of 100, for a progress that only goes up: fetching
+    /// the models is the first half of a first run, transcribing runs from 55 to 89, and
+    /// writing the notes from 90.
+    pub fn progress(&self) -> u8 {
+        let between = |from: f32, to: f32, share: f32| (from + (to - from) * share.clamp(0.0, 1.0)).floor() as u8;
+        match *self {
+            Step::Downloading(percent) => 1 + percent.min(100) / 2,
+            Step::Transcribing(Progress::Started) => 55,
+            Step::Transcribing(Progress::Done(done)) => between(55.0, 89.0, done),
+            Step::Transcribing(Progress::Uploading(sent)) => between(55.0, 65.0, sent),
+            Step::Transcribing(Progress::AtService) => 70,
+            Step::Transcribing(Progress::Fetching) => 85,
+            Step::Writing(Writing::Whole) => 90,
+            Step::Writing(Writing::Part { part, parts }) => between(90.0, 98.0, part as f32 / parts.max(1) as f32),
+            Step::Writing(Writing::Joining) => 99,
+        }
+    }
+}
+
+/// A share as a whole percent, never 100 before it is all done.
+pub fn percent(share: f32) -> u32 {
+    let percent = (share.clamp(0.0, 1.0) * 100.0).floor() as u32;
+    if share < 1.0 { percent.min(99) } else { 100 }
 }
 
 /// Takes a meeting as far as finished notes, skipping what is already done. Only one Runola
@@ -177,12 +233,12 @@ fn notes(
     // What the finished notes were before: if they change while these are written (edited by
     // hand, say), the edit wins.
     let before = meeting.enhanced_revision()?;
-    on_step(Step::Writing);
+    on_step(Step::Writing(Writing::Whole));
     let writer = config.notes_writer()?.cancel(cancel.clone());
     let kind = if writer.runs_here() { Kind::Local } else { Kind::Cloud };
     let notes = {
         let _slot = jobs::admit(kind, cancel)?;
-        writer.enhance(meeting)?
+        writer.enhance_reporting(meeting, &mut |writing| on_step(Step::Writing(writing)))?
     };
     meeting.set_enhanced_unless_changed(&notes, writer.model(), before)?;
     if meeting.meta.title == DEFAULT_TITLE {
@@ -221,11 +277,11 @@ fn transcribe_with(
     match config.stt_engine() {
         SttEngine::Soniox => {
             let soniox = config.soniox()?.cancel(cancel.clone());
-            on_step(Step::Transcribing);
+            on_step(Step::Transcribing(Progress::Started));
             let _slot = jobs::admit(Kind::Cloud, cancel)?;
             // Whatever an earlier run couldn't delete from Soniox goes first.
             soniox.clean_up_earlier();
-            stt::transcribe(&soniox, &tracks, meeting)
+            stt::transcribe(&soniox, &tracks, meeting, &mut |progress| on_step(Step::Transcribing(progress)))
         }
         SttEngine::Local => transcribe_here(&config.stt.local, &tracks, meeting, on_step, cancel),
     }
@@ -258,10 +314,11 @@ fn transcribe_here(
             on_step(Step::Downloading(percent));
         }
     })?;
-    on_step(Step::Transcribing);
+    on_step(Step::Transcribing(Progress::Started));
     // One local job at a time, across every Runola: each wants gigabytes and every core.
     let _slot = jobs::admit(Kind::Local, cancel)?;
-    stt::transcribe(&Local::new(recogniser, models, local.language_hint()), tracks, partials)
+    let engine = Local::new(recogniser, models, local.language_hint());
+    stt::transcribe(&engine, tracks, partials, &mut |progress| on_step(Step::Transcribing(progress)))
 }
 
 #[cfg(not(feature = "local"))]
@@ -364,6 +421,51 @@ mod tests {
         meeting
     }
 
+    /// Each kind of step, in the order they came, once for each run of it.
+    fn kinds(steps: &[Step]) -> Vec<&'static str> {
+        let mut kinds: Vec<&str> = steps
+            .iter()
+            .map(|step| match step {
+                Step::Downloading(_) => "downloading",
+                Step::Transcribing(_) => "transcribing",
+                Step::Writing(_) => "writing",
+            })
+            .collect();
+        kinds.dedup();
+        kinds
+    }
+
+    #[test]
+    fn the_write_up_only_moves_forward_from_one_step_to_the_next() {
+        let local = [
+            Step::Downloading(0),
+            Step::Downloading(100),
+            Step::Transcribing(Progress::Started),
+            Step::Transcribing(Progress::Done(0.5)),
+            Step::Transcribing(Progress::Done(1.0)),
+            Step::Writing(Writing::Whole),
+            Step::Writing(Writing::Part { part: 1, parts: 4 }),
+            Step::Writing(Writing::Part { part: 4, parts: 4 }),
+            Step::Writing(Writing::Joining),
+        ];
+        let soniox = [
+            Step::Transcribing(Progress::Started),
+            Step::Transcribing(Progress::Uploading(1.0)),
+            Step::Transcribing(Progress::AtService),
+            Step::Transcribing(Progress::Fetching),
+            Step::Writing(Writing::Whole),
+        ];
+        for steps in [&local[..], &soniox[..]] {
+            let progress: Vec<u8> = steps.iter().map(Step::progress).collect();
+            assert!(progress.windows(2).all(|w| w[0] < w[1]), "each step further on: {progress:?}");
+        }
+        assert_eq!(
+            Step::Transcribing(Progress::Done(0.4)).sentence(Some(230.0)),
+            "Transcribing… 40%, about 4 min left"
+        );
+        assert_eq!(Step::Transcribing(Progress::AtService).sentence(Some(230.0)), "Soniox is transcribing…");
+    }
+
     #[test]
     fn a_recorded_meeting_ends_up_with_a_transcript_and_notes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -373,7 +475,16 @@ mod tests {
 
         write_up(&config(&services()), &mut meeting, &mut |step| steps.push(step)).unwrap();
 
-        assert_eq!(steps, [Step::Transcribing, Step::Writing]);
+        assert_eq!(kinds(&steps), ["transcribing", "writing"]);
+        let soniox: Vec<Progress> =
+            steps.iter().filter_map(|step| if let Step::Transcribing(p) = step { Some(*p) } else { None }).collect();
+        assert!(soniox.iter().any(|p| matches!(p, Progress::Uploading(_))), "says it is uploading: {soniox:?}");
+        let (waiting, fetching) = (
+            soniox.iter().position(|p| *p == Progress::AtService),
+            soniox.iter().position(|p| *p == Progress::Fetching),
+        );
+        assert!(waiting.is_some() && waiting < fetching, "then that Soniox has it, then fetching: {soniox:?}");
+        assert_eq!(steps.last(), Some(&Step::Writing(Writing::Whole)));
         let reloaded = library.find("Planning").unwrap();
         assert_eq!(reloaded.meta.status, Status::Enhanced);
         assert_eq!(reloaded.transcript().unwrap().unwrap().segments[0].text, "Ship it.");
@@ -409,10 +520,17 @@ mod tests {
         println!("written up in {:.1}s", started.elapsed().as_secs_f32());
 
         assert_eq!(
-            steps,
-            [Step::Transcribing, Step::Writing],
+            kinds(&steps),
+            ["transcribing", "writing"],
             "the models were already there, so nothing was downloaded"
         );
+        let done: Vec<f32> = steps
+            .iter()
+            .filter_map(|step| if let Step::Transcribing(Progress::Done(d)) = step { Some(*d) } else { None })
+            .collect();
+        println!("progress: {done:?}");
+        assert!(done.len() > 3 && done.windows(2).all(|w| w[0] <= w[1]), "progress only goes up: {done:?}");
+        assert!(done.last() == Some(&1.0), "and ends done: {done:?}");
         let transcript = meeting.transcript().unwrap().unwrap();
         assert!(transcript.engine.starts_with("local:"), "{}", transcript.engine);
         let yours: String =
@@ -479,7 +597,7 @@ mod tests {
 
         let mut steps = Vec::new();
         write_up(&config(&base), &mut meeting, &mut |step| steps.push(step)).unwrap();
-        assert_eq!(steps, [Step::Writing], "transcription is not paid for twice");
+        assert_eq!(kinds(&steps), ["writing"], "transcription is not paid for twice");
         assert_eq!(meeting.meta.status, Status::Enhanced);
     }
 
@@ -610,7 +728,7 @@ mod tests {
         let mut editor = library.find("Planning").unwrap();
         let mut edited = false;
         let error = write_notes(&config(&base), &mut meeting, &mut |step| {
-            if step == Step::Writing && !std::mem::replace(&mut edited, true) {
+            if matches!(step, Step::Writing(_)) && !std::mem::replace(&mut edited, true) {
                 editor.edit_enhanced("## Mine\n- typed by hand", true).unwrap();
             }
         })

@@ -57,6 +57,25 @@ pub struct Utterance {
     pub text: String,
 }
 
+/// How far a transcription has got, as far as its engine can tell: for one track as the engine
+/// reports it, or for the whole meeting once the tracks are put together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Progress {
+    /// Under way, with nothing more known yet.
+    Started,
+    /// On this machine: the share of the work done, from 0 to 1.
+    Done(f32),
+    /// Sending the audio to a service: the share of it sent so far, from 0 to 1.
+    Uploading(f32),
+    /// The service has the audio and is transcribing it, which it doesn't say how far along.
+    AtService,
+    /// The transcript is on its way back.
+    Fetching,
+}
+
+/// Where an engine says how far it has got with the track it was given.
+pub type Report<'a> = &'a (dyn Fn(Progress) + Sync);
+
 pub trait Engine: Sync {
     /// The engine as a transcript records it.
     fn name(&self) -> String;
@@ -79,8 +98,15 @@ pub trait Engine: Sync {
         None
     }
 
-    /// Transcribes one mono track, separating speakers when `diarize` is set.
-    fn transcribe_track(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>>;
+    /// How much work a track of `seconds` is next to another, for weighing each track's share of
+    /// the progress. By default, its length.
+    fn effort(&self, seconds: f64, _diarize: bool) -> f64 {
+        seconds
+    }
+
+    /// Transcribes one mono track, separating speakers when `diarize` is set, and says how far
+    /// it has got through `report` as it goes.
+    fn transcribe_track(&self, audio: &Path, diarize: bool, report: Report<'_>) -> Result<Vec<Utterance>>;
 
     /// The transcript of `audio` is kept now (or couldn't be, and that was reported): let go
     /// of whatever the engine still holds for it, such as the upload at a cloud service. That
@@ -165,10 +191,18 @@ pub struct Tracks<'a> {
 /// one track it was a room (or a recording played back), so that track is
 /// diarized on its own. Each track is kept in `partials` as soon as it is done, and
 /// one found there already is not transcribed again.
-pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>, partials: &dyn Partials) -> Result<Transcript> {
+///
+/// How far the whole meeting has got is said through `report`, on the calling thread, each
+/// time it changes enough to show.
+pub fn transcribe(
+    engine: &dyn Engine,
+    tracks: &Tracks<'_>,
+    partials: &dyn Partials,
+    report: &mut dyn FnMut(Progress),
+) -> Result<Transcript> {
     let name = engine.name();
     let identity = engine.identity();
-    let one = |track: Track, audio: &Path, diarize: bool| -> Result<Vec<Utterance>> {
+    let one = |track: Track, audio: &Path, diarize: bool, report: Report<'_>| -> Result<Vec<Utterance>> {
         // A track whose audio can't be read whole can't be matched to anything kept: it is
         // transcribed afresh, if the engine can read it, and nothing is kept or reused.
         let print = match fingerprint(audio) {
@@ -176,7 +210,7 @@ pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>, partials: &dyn Parti
             Err(e) => {
                 log::warn!("{} can't be fingerprinted, so nothing is kept for a retry: {e:#}", track.named());
                 let kept = Kept { partials: &NoPartials, track, name: &identity, audio: "" };
-                let heard = in_parts(engine, audio, diarize, &kept);
+                let heard = in_parts(engine, audio, diarize, &kept, report);
                 engine.release(audio);
                 return heard;
             }
@@ -184,30 +218,61 @@ pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>, partials: &dyn Parti
         if let Some(done) = partials.load(track, &identity, diarize, &print) {
             return Ok(done);
         }
-        let heard = in_parts(engine, audio, diarize, &Kept { partials, track, name: &identity, audio: &print })?;
+        let kept = Kept { partials, track, name: &identity, audio: &print };
+        let heard = in_parts(engine, audio, diarize, &kept, report)?;
         if let Err(e) = partials.save(track, &identity, diarize, &print, &heard) {
             log::warn!("{} was transcribed but couldn't be kept for a retry: {e:#}", track.named());
         }
         engine.release(audio);
         Ok(heard)
     };
-    let failed = |track: Track| format!("{} couldn't be transcribed", capitalised(track.named()));
-    let segments = match (tracks.mic, tracks.system) {
+    // The system audio goes first when the tracks take turns: it holds most of what was said.
+    let jobs: Vec<(Track, &Path, bool)> = match (tracks.mic, tracks.system) {
         (None, None) => bail!("both tracks are silent, so there is nothing to transcribe"),
+        (Some(room), None) => vec![(Track::Mic, room, true)],
+        (None, Some(room)) => vec![(Track::System, room, true)],
+        (Some(mic), Some(system)) => vec![(Track::System, system, true), (Track::Mic, mic, false)],
+    };
+    let mut tally = Tally::new(engine, &jobs);
+    // The tracks are transcribed on threads of their own, which send word of how they are
+    // doing here, where `report` can be called.
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, News)>();
+    let run = |i: usize, tx: std::sync::mpsc::Sender<(usize, News)>| {
+        let (track, audio, diarize) = jobs[i];
+        let heard = one(track, audio, diarize, &|progress| {
+            let _ = tx.send((i, News::Progress(progress)));
+        });
+        let _ = tx.send((i, if heard.is_ok() { News::Transcribed } else { News::Failed }));
+        heard
+    };
+    let mut heard: Vec<Result<Vec<Utterance>>> = std::thread::scope(|scope| {
+        let run = &run;
+        let workers: Vec<_> = if engine.parallel() {
+            (0..jobs.len())
+                .map(|i| {
+                    let tx = tx.clone();
+                    scope.spawn(move || vec![run(i, tx)])
+                })
+                .collect()
+        } else {
+            let (tx, count) = (tx.clone(), jobs.len());
+            vec![scope.spawn(move || (0..count).map(|i| run(i, tx.clone())).collect())]
+        };
+        drop(tx);
+        for (i, news) in rx {
+            if let Some(overall) = tally.heard(i, news) {
+                report(overall);
+            }
+        }
+        workers.into_iter().flat_map(|w| w.join().expect("transcription thread panicked")).collect()
+    });
+    let failed = |track: Track| format!("{} couldn't be transcribed", capitalised(track.named()));
+    let segments = match jobs.as_slice() {
         // One track is the whole recording: an imported one is kept as the system track, and
         // calling it that would only confuse.
-        (Some(room), None) => number_speakers(one(Track::Mic, room, true).context(ALONE_FAILED)?),
-        (None, Some(room)) => number_speakers(one(Track::System, room, true).context(ALONE_FAILED)?),
-        (Some(mic), Some(system)) => {
-            let (others, you) = if engine.parallel() {
-                std::thread::scope(|scope| {
-                    let others = scope.spawn(|| one(Track::System, system, true));
-                    let you = one(Track::Mic, mic, false);
-                    (others.join().expect("transcription thread panicked"), you)
-                })
-            } else {
-                (one(Track::System, system, true), one(Track::Mic, mic, false))
-            };
+        [_] => number_speakers(heard.remove(0).context(ALONE_FAILED)?),
+        _ => {
+            let (you, others) = (heard.remove(1), heard.remove(0));
             let kept = |done: Track| format!("({} was, and is kept for the next try)", done.named());
             match (you, others) {
                 (Ok(you), Ok(others)) => merge_call(you, others),
@@ -227,7 +292,120 @@ pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>, partials: &dyn Parti
 /// Why a recording of one track has no transcript.
 const ALONE_FAILED: &str = "The recording couldn't be transcribed";
 
-fn capitalised(text: &str) -> String {
+/// What a track's thread says of it.
+enum News {
+    Progress(Progress),
+    Transcribed,
+    Failed,
+}
+
+/// One track's part in the meeting's progress.
+struct Share {
+    /// How much of the meeting's work the track is.
+    weight: f64,
+    /// What it last said of its progress, `None` until it says anything.
+    progress: Option<Progress>,
+    /// It was transcribed (or found kept from before).
+    transcribed: bool,
+    /// It failed: it stays at what it last said, and the meeting no longer waits on it.
+    failed: bool,
+}
+
+impl Share {
+    fn going(&self) -> bool {
+        !self.transcribed && !self.failed
+    }
+
+    /// How much of it is done, by `of` its progress.
+    fn done(&self, of: fn(Option<Progress>) -> f64) -> f64 {
+        if self.transcribed { 1.0 } else { of(self.progress) }
+    }
+}
+
+/// What each track has said of its progress, put together into the meeting's.
+struct Tally {
+    tracks: Vec<Share>,
+    /// What was last passed on.
+    said: Option<Progress>,
+}
+
+impl Tally {
+    fn new(engine: &dyn Engine, jobs: &[(Track, &Path, bool)]) -> Self {
+        let tracks = jobs
+            .iter()
+            .map(|(_, audio, diarize)| {
+                // A track whose length can't be read counts as a second: it still gets its share.
+                let seconds = track_samples(audio).map_or(0.0, |n| n as f64 / SAMPLE_RATE as f64).max(1.0);
+                let weight = engine.effort(seconds, *diarize).max(f64::MIN_POSITIVE);
+                Share { weight, progress: None, transcribed: false, failed: false }
+            })
+            .collect();
+        Self { tracks, said: None }
+    }
+
+    /// Takes in what track `i` said, and returns the meeting's progress when that has changed
+    /// enough to be worth saying.
+    fn heard(&mut self, i: usize, news: News) -> Option<Progress> {
+        let track = &mut self.tracks[i];
+        match news {
+            News::Progress(progress) => track.progress = Some(progress),
+            News::Transcribed => track.transcribed = true,
+            News::Failed => track.failed = true,
+        }
+        let now = self.overall()?;
+        if self.said.is_some_and(|said| same_to_the_eye(said, now)) {
+            return None;
+        }
+        self.said = Some(now);
+        Some(now)
+    }
+
+    /// An engine working here says how much it has done, and the tracks' shares add up. One at a
+    /// service says only which stage each track is at: the meeting is at the earliest of them.
+    /// Once no track is going there is nothing more to say: the transcript is put together next.
+    fn overall(&self) -> Option<Progress> {
+        let total: f64 = self.tracks.iter().map(|t| t.weight).sum();
+        let share = |of: fn(Option<Progress>) -> f64| -> f32 {
+            let done: f64 = self.tracks.iter().map(|t| t.weight * t.done(of)).sum();
+            (done / total).clamp(0.0, 1.0) as f32
+        };
+        let stage = |p: Option<Progress>| match p {
+            None | Some(Progress::Started | Progress::Done(_)) => 0,
+            Some(Progress::Uploading(_)) => 1,
+            Some(Progress::AtService) => 2,
+            Some(Progress::Fetching) => 3,
+        };
+        let earliest = self.tracks.iter().filter(|t| t.going()).map(|t| stage(t.progress)).min()?;
+        if self.tracks.iter().any(|t| matches!(t.progress, Some(Progress::Done(_)))) {
+            return Some(Progress::Done(share(|p| match p {
+                Some(Progress::Done(done)) => f64::from(done),
+                _ => 0.0,
+            })));
+        }
+        Some(match earliest {
+            0 => Progress::Started,
+            1 => Progress::Uploading(share(|p| match p {
+                Some(Progress::Uploading(sent)) => f64::from(sent),
+                Some(Progress::AtService | Progress::Fetching) => 1.0,
+                _ => 0.0,
+            })),
+            2 => Progress::AtService,
+            _ => Progress::Fetching,
+        })
+    }
+}
+
+/// Whether two reports would look the same: the same stage, and a share within half a percent.
+fn same_to_the_eye(a: Progress, b: Progress) -> bool {
+    let step = |share: f32| (share * 200.0).floor() as i32;
+    match (a, b) {
+        (Progress::Done(a), Progress::Done(b)) | (Progress::Uploading(a), Progress::Uploading(b)) => step(a) == step(b),
+        (a, b) => a == b,
+    }
+}
+
+/// `text` with its first letter made a capital.
+pub fn capitalised(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
@@ -247,12 +425,18 @@ struct Kept<'a> {
 /// Speakers can't be matched between parts, so in a diarized track each part's voices are
 /// counted as new ones: a five-hour meeting may list the same person twice, but never puts one
 /// person's words in another's mouth.
-fn in_parts(engine: &dyn Engine, audio: &Path, diarize: bool, kept: &Kept<'_>) -> Result<Vec<Utterance>> {
-    let Some(longest) = engine.longest_track() else { return engine.transcribe_track(audio, diarize) };
+fn in_parts(
+    engine: &dyn Engine,
+    audio: &Path,
+    diarize: bool,
+    kept: &Kept<'_>,
+    report: Report<'_>,
+) -> Result<Vec<Utterance>> {
+    let Some(longest) = engine.longest_track() else { return engine.transcribe_track(audio, diarize, report) };
     let longest = (longest.as_millis() as u64 * SAMPLE_RATE as u64 / 1000).max(1);
     let length = track_samples(audio)?;
     if length <= longest {
-        return engine.transcribe_track(audio, diarize);
+        return engine.transcribe_track(audio, diarize, report);
     }
     let count = length.div_ceil(longest);
     // Everything that decides what a part holds and how it was transcribed.
@@ -273,9 +457,20 @@ fn in_parts(engine: &dyn Engine, audio: &Path, diarize: bool, kept: &Kept<'_>) -
     let mut out = Vec::new();
     let mut outcome = Ok(());
     for (i, part) in parts.iter().enumerate() {
+        // A part's share of the work is a share of the track's.
+        let of_track = |progress| {
+            let whole = |share: f32| (i as f32 + share) / parts.len() as f32;
+            report(match progress {
+                Progress::Done(done) => Progress::Done(whole(done)),
+                Progress::Uploading(sent) => Progress::Uploading(whole(sent)),
+                // The track isn't all at the service until its last part is sent.
+                Progress::AtService | Progress::Fetching if i + 1 < parts.len() => Progress::Uploading(whole(1.0)),
+                other => other,
+            })
+        };
         let heard = match kept.partials.load_part(kept.track, i + 1, &key(i)) {
             Some(done) => Ok(done),
-            None => engine.transcribe_track(&part.path, diarize).inspect(|heard| {
+            None => engine.transcribe_track(&part.path, diarize, &of_track).inspect(|heard| {
                 if let Err(e) = kept.partials.save_part(kept.track, i + 1, &key(i), heard) {
                     log::warn!("part {} was transcribed but couldn't be kept for a retry: {e:#}", i + 1);
                 }
@@ -495,7 +690,7 @@ mod tests {
             "scripted".into()
         }
 
-        fn transcribe_track(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>> {
+        fn transcribe_track(&self, audio: &Path, diarize: bool, _: Report<'_>) -> Result<Vec<Utterance>> {
             let name = audio.to_string_lossy().into_owned();
             self.calls.lock().unwrap().push((name.clone(), diarize));
             Ok(if name == "mic" { self.mic.clone() } else { self.system.clone() })
@@ -504,7 +699,7 @@ mod tests {
 
     fn run(engine: &Scripted, mic: bool, system: bool) -> Vec<(String, String)> {
         let tracks = Tracks { mic: mic.then_some(Path::new("mic")), system: system.then_some(Path::new("system")) };
-        let transcript = transcribe(engine, &tracks, &NoPartials).unwrap();
+        let transcript = transcribe(engine, &tracks, &NoPartials, &mut |_| {}).unwrap();
         transcript.segments.into_iter().map(|s| (s.speaker, s.text)).collect()
     }
 
@@ -587,10 +782,89 @@ mod tests {
     }
 
     #[test]
+    fn progress_on_this_machine_adds_up_by_how_much_work_each_track_is() {
+        let mut tally = two_tracks_of(30.0, 10.0);
+        assert_eq!(tally.heard(0, News::Progress(Progress::Done(0.5))), Some(Progress::Done(0.375)));
+        assert_eq!(tally.heard(0, News::Progress(Progress::Done(0.501))), None, "too little to show");
+        assert_eq!(tally.heard(0, News::Transcribed), Some(Progress::Done(0.75)), "the first track is done");
+        assert_eq!(tally.heard(1, News::Progress(Progress::Done(0.5))), Some(Progress::Done(0.875)));
+        assert_eq!(tally.heard(1, News::Transcribed), None, "all done: the transcript comes next");
+    }
+
+    fn two_tracks_of(first: f64, second: f64) -> Tally {
+        let share = |weight| Share { weight, progress: None, transcribed: false, failed: false };
+        Tally { tracks: vec![share(first), share(second)], said: None }
+    }
+
+    #[test]
+    fn a_failed_track_stays_where_it_was_and_isnt_waited_on() {
+        let mut tally = two_tracks_of(30.0, 10.0);
+        tally.heard(0, News::Progress(Progress::Done(0.5)));
+        assert_eq!(tally.heard(0, News::Failed), None, "it doesn't count as done");
+        assert_eq!(tally.heard(1, News::Progress(Progress::Done(1.0))), Some(Progress::Done(0.625)));
+
+        let mut tally = two_tracks_of(30.0, 10.0);
+        tally.heard(0, News::Progress(Progress::AtService));
+        tally.heard(1, News::Progress(Progress::Uploading(0.2)));
+        assert_eq!(tally.heard(1, News::Failed), Some(Progress::AtService), "the other track is what's left");
+    }
+
+    #[test]
+    fn tracks_kept_from_before_say_nothing_of_soniox() {
+        let mut tally = two_tracks_of(30.0, 10.0);
+        assert_eq!(tally.heard(0, News::Transcribed), Some(Progress::Started));
+        assert_eq!(tally.heard(1, News::Transcribed), None, "not fetching: nothing was sent anywhere");
+    }
+
+    #[test]
+    fn a_meeting_at_a_service_is_at_its_slowest_tracks_stage() {
+        let mut tally = two_tracks_of(30.0, 10.0);
+        let mut said = |i, p| tally.heard(i, News::Progress(p));
+        assert_eq!(said(0, Progress::Uploading(0.5)), Some(Progress::Started), "one track hasn't begun");
+        assert_eq!(said(1, Progress::Uploading(1.0)), Some(Progress::Uploading(0.625)));
+        assert_eq!(said(1, Progress::AtService), None, "sent is sent");
+        assert_eq!(said(0, Progress::AtService), Some(Progress::AtService));
+        assert_eq!(said(0, Progress::Fetching), None, "the other is still at Soniox");
+        assert_eq!(tally.heard(1, News::Transcribed), Some(Progress::Fetching));
+    }
+
+    /// Says it is halfway, then done, for each track.
+    struct Halfway;
+
+    impl Engine for Halfway {
+        fn name(&self) -> String {
+            "halfway".into()
+        }
+
+        fn parallel(&self) -> bool {
+            false
+        }
+
+        fn transcribe_track(&self, _: &Path, _: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
+            report(Progress::Done(0.5));
+            report(Progress::Done(1.0));
+            Ok(vec![said("1", 0, 10, "Hello.")])
+        }
+    }
+
+    #[test]
+    fn a_track_kept_from_before_counts_as_done_from_the_start() {
+        let kept = Kept::default();
+        let (_dir, mic, system) = two_tracks();
+        kept.save(Track::System, "halfway", true, "", &[said("1", 0, 10, "Kept.")]).unwrap();
+        let tracks = Tracks { mic: Some(&mic), system: Some(&system) };
+        let mut heard = Vec::new();
+        transcribe(&Halfway, &tracks, &kept, &mut |p| heard.push(p)).unwrap();
+        // Neither track's length can be read here, so each counts the same: the kept one is half
+        // the meeting, there before the engine first says how far it has got.
+        assert_eq!(heard, [Progress::Started, Progress::Done(0.75), Progress::Done(1.0)]);
+    }
+
+    #[test]
     fn two_silent_tracks_are_an_error() {
         let engine = Scripted { mic: vec![], system: vec![], calls: Mutex::default() };
         let tracks = Tracks { mic: None, system: None };
-        assert!(transcribe(&engine, &tracks, &NoPartials).is_err());
+        assert!(transcribe(&engine, &tracks, &NoPartials, &mut |_| {}).is_err());
     }
 
     /// Keeps partials in memory, as the meeting folder would.
@@ -624,7 +898,7 @@ mod tests {
             self.parallel
         }
 
-        fn transcribe_track(&self, audio: &Path, _: bool) -> Result<Vec<Utterance>> {
+        fn transcribe_track(&self, audio: &Path, _: bool, _: Report<'_>) -> Result<Vec<Utterance>> {
             let name = audio.file_name().unwrap().to_string_lossy().into_owned();
             self.calls.lock().unwrap().push(name.clone());
             if self.failing.lock().unwrap().contains(&name.as_str()) {
@@ -642,7 +916,7 @@ mod tests {
             let (_dir, mic, system) = two_tracks();
             let tracks = Tracks { mic: Some(&mic), system: Some(&system) };
 
-            let error = format!("{:#}", transcribe(&engine, &tracks, &kept).unwrap_err());
+            let error = format!("{:#}", transcribe(&engine, &tracks, &kept, &mut |_| {}).unwrap_err());
             assert!(
                 error.starts_with("The system audio track couldn't be transcribed (the microphone track was"),
                 "says which track failed: {error}"
@@ -652,7 +926,7 @@ mod tests {
 
             engine.failing.lock().unwrap().clear();
             engine.calls.lock().unwrap().clear();
-            let transcript = transcribe(&engine, &tracks, &kept).unwrap();
+            let transcript = transcribe(&engine, &tracks, &kept, &mut |_| {}).unwrap();
             assert_eq!(*engine.calls.lock().unwrap(), ["system"], "only the track that failed is done again");
             let speakers: Vec<&str> = transcript.segments.iter().map(|s| s.speaker.as_str()).collect();
             assert_eq!(speakers, [YOU, "s1"]);
@@ -663,7 +937,7 @@ mod tests {
     fn when_both_tracks_fail_both_reasons_are_given() {
         let engine = Flaky { failing: Mutex::new(vec!["mic", "system"]), calls: Mutex::default(), parallel: true };
         let tracks = Tracks { mic: Some(Path::new("mic")), system: Some(Path::new("system")) };
-        let error = format!("{:#}", transcribe(&engine, &tracks, &NoPartials).unwrap_err());
+        let error = format!("{:#}", transcribe(&engine, &tracks, &NoPartials, &mut |_| {}).unwrap_err());
         assert!(error.starts_with("Neither track could be transcribed"), "{error}");
         assert!(error.contains("HTTP 500 for mic") && error.contains("HTTP 500 for system"), "{error}");
     }
@@ -684,7 +958,7 @@ mod tests {
         let engine = Flaky { failing: Mutex::default(), calls: Mutex::default(), parallel: true };
         let (_dir, mic, _) = two_tracks();
         let tracks = Tracks { mic: Some(&mic), system: None };
-        transcribe(&engine, &tracks, &kept).unwrap();
+        transcribe(&engine, &tracks, &kept, &mut |_| {}).unwrap();
         assert_eq!(*engine.calls.lock().unwrap(), ["mic"]);
     }
 
@@ -695,7 +969,7 @@ mod tests {
         let engine = Flaky { failing: Mutex::default(), calls: Mutex::default(), parallel: true };
         // The engine here reads nothing, so a track that can't be opened still transcribes.
         let gone = Path::new("/nonexistent/runola/mic");
-        let transcript = transcribe(&engine, &Tracks { mic: Some(gone), system: None }, &kept).unwrap();
+        let transcript = transcribe(&engine, &Tracks { mic: Some(gone), system: None }, &kept, &mut |_| {}).unwrap();
         assert_eq!(*engine.calls.lock().unwrap(), ["mic"], "transcribed, not taken from what was kept");
         assert_eq!(transcript.segments[0].text, "Hello from mic.");
         let left = kept.0.lock().unwrap();
@@ -731,7 +1005,7 @@ mod tests {
             format!("hinted hints={}", self.hints.lock().unwrap())
         }
 
-        fn transcribe_track(&self, _: &Path, _: bool) -> Result<Vec<Utterance>> {
+        fn transcribe_track(&self, _: &Path, _: bool, _: Report<'_>) -> Result<Vec<Utterance>> {
             *self.calls.lock().unwrap() += 1;
             Ok(vec![said("1", 0, 10, &format!("Heard with {}.", self.hints.lock().unwrap()))])
         }
@@ -746,11 +1020,11 @@ mod tests {
         let mic = meeting.mic_track();
         let tracks = Tracks { mic: Some(&mic), system: None };
         let engine = Hinted { hints: Mutex::new("en"), calls: Mutex::default() };
-        transcribe(&engine, &tracks, &meeting).unwrap();
-        transcribe(&engine, &tracks, &meeting).unwrap();
+        transcribe(&engine, &tracks, &meeting, &mut |_| {}).unwrap();
+        transcribe(&engine, &tracks, &meeting, &mut |_| {}).unwrap();
         assert_eq!(*engine.calls.lock().unwrap(), 1, "asked the same way, the kept track is reused");
         *engine.hints.lock().unwrap() = "fr";
-        let transcript = transcribe(&engine, &tracks, &meeting).unwrap();
+        let transcript = transcribe(&engine, &tracks, &meeting, &mut |_| {}).unwrap();
         assert_eq!(*engine.calls.lock().unwrap(), 2, "with other hints, it isn't");
         assert_eq!(transcript.segments[0].text, "Heard with fr.");
         assert_eq!(transcript.engine, "hinted", "the transcript still names the engine plainly");
@@ -770,7 +1044,7 @@ mod tests {
             Some(Duration::from_secs(1))
         }
 
-        fn transcribe_track(&self, audio: &Path, _: bool) -> Result<Vec<Utterance>> {
+        fn transcribe_track(&self, audio: &Path, _: bool, _: Report<'_>) -> Result<Vec<Utterance>> {
             let samples = crate::audio::read_ogg_opus(audio)?.len();
             let name = audio.file_name().unwrap().to_string_lossy().into_owned();
             self.parts.lock().unwrap().push((name, samples));
@@ -790,7 +1064,7 @@ mod tests {
 
         let engine = Short { parts: Mutex::default() };
         let tracks = Tracks { mic: Some(&path), system: None };
-        let transcript = transcribe(&engine, &tracks, &NoPartials).unwrap();
+        let transcript = transcribe(&engine, &tracks, &NoPartials, &mut |_| {}).unwrap();
 
         let parts = engine.parts.lock().unwrap().clone();
         assert_eq!(
@@ -804,6 +1078,55 @@ mod tests {
         assert_eq!(speakers, ["s1", "s2", "s3"], "voices in different parts are not taken to be the same");
         let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, [MIC_TRACK], "the parts are removed");
+    }
+
+    /// [`Short`], saying the stages a service goes through for each part.
+    struct ShortStaged;
+
+    impl Engine for ShortStaged {
+        fn name(&self) -> String {
+            "staged".into()
+        }
+
+        fn longest_track(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
+        fn transcribe_track(&self, _: &Path, _: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
+            for progress in
+                [Progress::Uploading(0.0), Progress::Uploading(1.0), Progress::AtService, Progress::Fetching]
+            {
+                report(progress);
+            }
+            Ok(vec![said("1", 100, 300, "Part.")])
+        }
+    }
+
+    #[test]
+    fn a_track_sent_in_parts_is_uploading_until_its_last_part_is_sent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(MIC_TRACK);
+        let mut writer = OggOpusWriter::new(std::fs::File::create(&path).unwrap(), RECORDED_BITRATE).unwrap();
+        writer
+            .push(&(0..SAMPLE_RATE as usize * 5 / 2).map(|i| (i as f32 * 0.05).sin() * 0.3).collect::<Vec<_>>())
+            .unwrap();
+        writer.finish().unwrap();
+        let mut heard = Vec::new();
+        transcribe(&ShortStaged, &Tracks { mic: Some(&path), system: None }, &NoPartials, &mut |p| heard.push(p))
+            .unwrap();
+        let third = 1.0 / 3.0;
+        assert_eq!(
+            heard,
+            [
+                Progress::Uploading(0.0),
+                Progress::Uploading(third),
+                Progress::Uploading(2.0 * third),
+                Progress::Uploading(1.0),
+                Progress::AtService,
+                Progress::Fetching
+            ],
+            "the share sent only goes up, and Soniox has it all only after the last part"
+        );
     }
 
     /// [`Short`], failing the parts named in `failing`.
@@ -821,7 +1144,7 @@ mod tests {
             Some(Duration::from_secs(1))
         }
 
-        fn transcribe_track(&self, audio: &Path, _: bool) -> Result<Vec<Utterance>> {
+        fn transcribe_track(&self, audio: &Path, _: bool, _: Report<'_>) -> Result<Vec<Utterance>> {
             let name = audio.file_name().unwrap().to_string_lossy().into_owned();
             if self.failing.lock().unwrap().iter().any(|f| name.contains(f)) {
                 bail!("HTTP 500 for {name}");
@@ -844,14 +1167,14 @@ mod tests {
 
         let engine = ShortFlaky { failing: Mutex::new(vec!["part3"]), done: Mutex::default() };
         let tracks = Tracks { mic: Some(&path), system: None };
-        let error = format!("{:#}", transcribe(&engine, &tracks, &meeting).unwrap_err());
+        let error = format!("{:#}", transcribe(&engine, &tracks, &meeting, &mut |_| {}).unwrap_err());
         assert!(error.contains("part 3 of 3"), "{error}");
         assert_eq!(*engine.done.lock().unwrap(), [".mic.part1.ogg", ".mic.part2.ogg"]);
         assert!(meeting.dir().join("mic.part2.partial.json").is_file());
 
         engine.failing.lock().unwrap().clear();
         engine.done.lock().unwrap().clear();
-        let transcript = transcribe(&engine, &tracks, &meeting).unwrap();
+        let transcript = transcribe(&engine, &tracks, &meeting, &mut |_| {}).unwrap();
         assert_eq!(*engine.done.lock().unwrap(), [".mic.part3.ogg"], "only the part that failed is done again");
         let texts: Vec<&str> = transcript.segments.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(texts, ["From .mic.part1.ogg.", "From .mic.part2.ogg.", "From .mic.part3.ogg."]);
@@ -867,7 +1190,7 @@ mod tests {
         writer.push(&(0..length).map(|i| (i as f32 * 0.07).sin() * 0.3).collect::<Vec<_>>()).unwrap();
         writer.finish().unwrap();
         engine.done.lock().unwrap().clear();
-        transcribe(&engine, &tracks, &meeting).unwrap();
+        transcribe(&engine, &tracks, &meeting, &mut |_| {}).unwrap();
         assert_eq!(engine.done.lock().unwrap().len(), 3, "all three parts again");
     }
 }

@@ -176,8 +176,12 @@ pub struct Recording {
 pub struct Job {
     /// The meeting's folder name.
     pub meeting: String,
-    /// "downloading 40%", "transcribing", "writing".
+    /// "transcribing… 40%, about 4 min left", "writing the notes…".
     pub step: String,
+    /// How far the whole write-up is, out of 100 ([`Step::progress`](crate::pipeline::Step::progress)).
+    /// Missing from a Runola that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
 }
 
 /// Why a request didn't reach the service.

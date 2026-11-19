@@ -6,7 +6,7 @@ use rune_kit::{Kit, Spinner};
 
 use crate::app::{App, Import};
 use crate::ui::actions;
-use crate::ui::components::{action_button, keys, progress_bar};
+use crate::ui::components::{action_button, keys, level_bar};
 use crate::ui::icons as I;
 use crate::ui::meeting::status_box;
 use crate::ui::theme::LineHeight as _;
@@ -42,18 +42,25 @@ pub fn card(p: &Pal, k: &Kit, import: &Import) -> El {
                 true => "Stopping…".to_string(),
                 false => format!("Reading the recording… {percent}%"),
             };
-            let status = col()
-                .w_full()
-                .max_w(READING_WIDTH)
-                .gap(10.0)
-                .child(status_box(
+            // As the write-up's banner: its words change with every percent, so the bar carries
+            // the value for a screen reader rather than the box being a live region.
+            let done = import.progress.clamp(0.0, 1.0);
+            let bar = level_bar(p, "import-progress", done, 160.0)
+                .role("progressbar")
+                .label("Reading the recording")
+                .range_value(f64::from(done), 0.0, 1.0)
+                .a11y_value(format!("{percent}%"));
+            let status = col().w_full().max_w(READING_WIDTH).child(
+                status_box(
                     p,
                     "importing",
                     Spinner::new().size(16.0).build(k),
                     doing,
                     format!("{} stays where it is.", import.name),
-                ))
-                .child(progress_bar(p, "import-progress", import.progress));
+                    Some(bar),
+                )
+                .live_region(rune::LiveRegion::Off),
+            );
             let stop = action_button(p, "stop-import", None, "Stop importing", false, !import.stopping).on_press_tx(
                 |s: &mut App, tx: &mut Tx| {
                     tx.instant();
@@ -69,6 +76,7 @@ pub fn card(p: &Pal, k: &Kit, import: &Import) -> El {
                 icon(&I::WARNING, 15.0).color(p.amber),
                 "This recording couldn’t be imported.".to_string(),
                 format!("{why} Nothing was added to your library."),
+                None,
             ));
             let again = action_button(p, "import-again", Some(&I::IMPORT), "Choose another file…", true, true)
                 .help(keys("Import recording  ⌘O"))

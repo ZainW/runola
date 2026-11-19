@@ -10,7 +10,8 @@ use rune::TextEdit;
 use crate::doc::Doc;
 use runola_core::pipeline::Step;
 use runola_core::speakers::{self, Guess};
-use runola_core::stt::{Segment, YOU};
+use runola_core::stt::{Progress, Segment, YOU};
+use runola_core::time_left::TimeLeft;
 
 use crate::engine::{Engine, Update};
 pub use runola_core::search::Snippet;
@@ -107,6 +108,10 @@ pub struct Meeting {
     pub recording_problems: Vec<String>,
     /// How far the local engine's models have downloaded, in percent, while they are being fetched.
     pub downloading: Option<u8>,
+    /// What writing it up is doing now, as the pipeline last said, while it is under way.
+    pub step: Option<Step>,
+    /// How long transcribing has left, from how fast it has gone.
+    pub time_left: TimeLeft,
     /// Where it lives on disk. `None` for made-up meetings.
     pub dir: Option<PathBuf>,
     /// Whether notes and transcript have been read from disk yet.
@@ -590,6 +595,8 @@ pub struct App {
     pub unavailable: Option<String>,
     /// Whether meetings are transcribed on this machine, as last read from the settings.
     pub transcribes_here: bool,
+    /// The write-up banner as last shown: the meeting, its stage, and its title.
+    pub banner: Option<(String, String, String)>,
     pub meetings: Vec<Meeting>,
     pub selected: Option<String>,
     pub live: Option<Live>,
@@ -660,6 +667,7 @@ impl Default for App {
             engine: None,
             unavailable: None,
             transcribes_here: false,
+            banner: None,
             meetings: Vec::new(),
             selected: None,
             live: None,
@@ -1094,6 +1102,7 @@ impl App {
         }
         m.problem = None;
         m.stage = Stage::Transcribing;
+        (m.step, m.time_left) = (None, TimeLeft::default());
         match &self.engine {
             Some(engine) => {
                 engine.write_up(id);
@@ -1171,12 +1180,20 @@ impl App {
         match update {
             Update::Step(id, step) => {
                 // Writing notes again leaves the meeting on screen as it is.
+                let now = self.now;
                 if let Some(m) = self.meeting_mut(&id).filter(|m| !m.rewriting) {
                     (m.stage, m.downloading) = match step {
                         Step::Downloading(percent) => (Stage::Transcribing, Some(percent)),
-                        Step::Transcribing => (Stage::Transcribing, None),
-                        Step::Writing => (Stage::Writing, None),
+                        Step::Transcribing(_) => (Stage::Transcribing, None),
+                        Step::Writing(_) => (Stage::Writing, None),
                     };
+                    m.step = Some(step);
+                    match step {
+                        Step::Transcribing(Progress::Done(done)) => m.time_left.observe(now, done.into()),
+                        // What was left of transcribing isn't left of the notes.
+                        Step::Writing(_) => m.time_left = TimeLeft::default(),
+                        _ => {}
+                    }
                 }
             }
             Update::Renamed(id, new_id, title) => self.follow_rename(&id, &new_id, &title),
@@ -1758,6 +1775,45 @@ mod tests {
         assert!(!app.import("c.mp3".into()));
         assert!(app.import.is_none());
         assert_eq!(app.toast.as_ref().unwrap().0, "Stop recording first, then import.");
+    }
+
+    #[test]
+    fn progress_from_the_engine_lands_on_the_meeting_and_a_new_write_up_starts_it_afresh() {
+        use runola_core::notes::Writing;
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.write_up("retro");
+        for (now, done) in [(0.0, 0.0), (30.0, 0.25)] {
+            app.now = now;
+            app.apply(Update::Step("retro".into(), Step::Transcribing(Progress::Done(done))));
+        }
+        let m = app.meeting("retro").unwrap();
+        assert_eq!(m.step, Some(Step::Transcribing(Progress::Done(0.25))));
+        assert_eq!(m.time_left.left(30.0).map(f64::round), Some(90.0), "a quarter in 30 s: 90 s to go");
+        assert_eq!(app.step(m), "transcribing… 25%, about 2 min left", "as the command line is told");
+
+        app.apply(Update::Step("retro".into(), Step::Writing(Writing::Part { part: 2, parts: 4 })));
+        let m = app.meeting("retro").unwrap();
+        assert_eq!(m.stage, Stage::Writing);
+        assert_eq!(app.step(m), "writing the notes, part 2 of 4…");
+        assert_eq!(m.time_left.left(app.now), None, "no time left for the notes");
+
+        // The banner's words change with each percent; the stage a screen reader is told doesn't.
+        app.select("retro");
+        app.apply(Update::Step("retro".into(), Step::Transcribing(Progress::Done(0.3))));
+        let banner = crate::ui::meeting::writing_up_state(&app, app.open().unwrap());
+        app.apply(Update::Step("retro".into(), Step::Transcribing(Progress::Done(0.5))));
+        let later = crate::ui::meeting::writing_up_state(&app, app.open().unwrap());
+        assert_ne!(banner.title, later.title);
+        assert_eq!(
+            (banner.stage.as_str(), later.stage.as_str()),
+            ("Transcribing on this machine", banner.stage.as_str())
+        );
+
+        let m = app.meeting_mut("retro").unwrap();
+        m.stage = Stage::Unfinished;
+        app.write_up("retro");
+        let m = app.meeting("retro").unwrap();
+        assert_eq!((m.step, m.time_left.left(30.0)), (None, None), "nothing carried over from the last try");
     }
 
     #[test]
