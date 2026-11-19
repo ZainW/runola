@@ -47,6 +47,7 @@ fn setup(s: &mut App, waker: Waker) {
             }
             s.engine = Some(engine);
             s.transcribes_here = Engine::transcribes_here();
+            s.models_here = Engine::local_models_present();
             // The first time, before anything else is asked of you: where meetings are kept and
             // where they are transcribed.
             match runola_core::config::Config::load_file() {
@@ -78,10 +79,19 @@ fn setup(s: &mut App, waker: Waker) {
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     s.now = clock;
     let mut changed = false;
+    // Read while the pointer is on it, or while nobody can see it, it waits.
+    let unseen = !HEADLESS.load(Ordering::Relaxed) && !desktop::window_showing();
+    if let Some((_, until)) = &mut s.toast
+        && (s.toast_held || unseen)
+    {
+        *until = until.max(clock + 2.0);
+    }
     if matches!(&s.toast, Some((_, until)) if *until <= clock) {
         // Unprompted commits cut; the toast should leave as it came.
         tx.animated();
         s.toast = None;
+        // What it offered goes with it.
+        (s.undo, s.toast_held) = (None, false);
         changed = true;
     } else if let Some((_, until)) = &s.toast {
         tx.wake_at(*until);
@@ -375,7 +385,7 @@ fn scene_failed(s: &mut App) {
 fn scene_notes_failed(s: &mut App) {
     library(s);
     let m = s.meeting_mut("retro").expect("the retro meeting is in the library");
-    m.transcribed = true;
+    fixtures::transcribe(m);
     m.problem = Some("The notes model needs an API key. Add one in Settings, or set OPENCODE_API_KEY.".into());
     s.select("retro");
 }
@@ -390,7 +400,8 @@ fn scene_trashed(s: &mut App) {
 /// The transcript called up over the card in a window too narrow for it: try `--size 760x700`.
 fn scene_transcript_floating(s: &mut App) {
     scene_after(s);
-    s.peek = Some(app::Panel::Transcript);
+    // As called up at the width the window is first laid out at.
+    s.peek = Some((app::Panel::Transcript, 1));
 }
 
 fn scene_downloading(s: &mut App) {

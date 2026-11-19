@@ -87,7 +87,7 @@ fn start(s: &App, p: &Pal) -> El {
 fn detection(s: &App, p: &Pal) -> El {
     let on = s.engine.as_ref().is_none_or(|engine| engine.detects_calls());
     let (dot, line) = if on {
-        (p.green, "Call detection is on: when a meeting app starts using the microphone, Runola offers to record.")
+        (p.green, "Call detection is on. When a meeting app starts using the microphone, Runola offers to record.")
     } else {
         (p.tertiary, "Call detection isn’t available on this computer, so start recordings yourself.")
     };
@@ -108,8 +108,12 @@ fn waiting_row(p: &Pal, k: &Kit, m: &Meeting) -> El {
         (_, Some(SILENT)) => "Nothing was recorded".to_string(),
         (_, Some(WRITTEN_ELSEWHERE)) => "Being written up elsewhere".to_string(),
         _ if m.interrupted => "Recording interrupted".to_string(),
-        // The first sentence says enough here; the meeting has the rest.
-        (_, Some(problem)) => problem.split(". ").next().unwrap_or(problem).trim_end_matches('.').to_string(),
+        // The first sentence, at its most specific ("…: Soniox rejected the API key"), says
+        // enough here; the meeting has the rest.
+        (_, Some(problem)) => {
+            let first = problem.split(". ").next().unwrap_or(problem);
+            first.rsplit(": ").next().unwrap_or(first).trim_end_matches('.').to_string()
+        }
         (_, None) => "Not written up".to_string(),
     };
     let tint = if m.working() { p.secondary } else { p.amber };
@@ -146,7 +150,11 @@ fn waiting_row(p: &Pal, k: &Kit, m: &Meeting) -> El {
             s.select(&id);
         });
     if m.stage == Stage::Unfinished && m.problem.as_deref() != Some(SILENT) {
-        let (glyph, title) = if m.problem.is_some() { (&I::RETRY, "Try again") } else { (&I::PEN, "Write up") };
+        let (glyph, title) = match m.problem.as_deref() {
+            Some(WRITTEN_ELSEWHERE) => (&I::RETRY, "Check again"),
+            Some(_) => (&I::RETRY, "Try again"),
+            None => (&I::PEN, "Write up"),
+        };
         let id = m.id.clone();
         r = r.child(action_button(p, format!("retry-{}", m.id), Some(glyph), title, false, true).on_press_tx(
             move |s: &mut App, tx: &mut Tx| {

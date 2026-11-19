@@ -119,7 +119,7 @@ fn downloads() -> Option<std::path::PathBuf> {
 /// Opens the open meeting's finished notes for editing.
 pub fn edit_notes(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    s.tab = NotesTab::Enhanced;
+    s.tab = NotesTab::Notes;
     s.edit_notes();
     if s.editing.is_some() {
         tx.focus("notes-editor", true);
@@ -532,6 +532,7 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
         }
     }
     s.transcribes_here = s.engine.is_some() && crate::engine::Engine::transcribes_here();
+    s.models_here = s.engine.is_some() && crate::engine::Engine::local_models_present();
     s.settings = None;
 }
 
@@ -590,9 +591,13 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             open_settings(s, tx);
         }
         "\\" => toggle_sidebar(s, tx),
-        "1" => set_tab(s, tx, NotesTab::Enhanced),
+        "1" => set_tab(s, tx, NotesTab::Notes),
         "2" => set_tab(s, tx, NotesTab::Mine),
         "e" if s.editing.is_none() => edit_notes(s, tx),
+        "z" if s.undo.is_some() && !ev.mods.shift => {
+            tx.instant();
+            s.undo_trash();
+        }
         _ => return false,
     }
     true

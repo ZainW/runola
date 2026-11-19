@@ -14,7 +14,6 @@ use crate::ui::components::{
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{BOLD, MEDIUM, Pal, READING_WIDTH, SEMIBOLD, mono, serif, ui};
-use runola_core::config::SONIOX_KEY_MISSING;
 
 pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let body = match m.stage {
@@ -30,12 +29,12 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             } else {
                 "No notes taken. Once it’s transcribed, the notes are written from the transcript alone."
             };
-            col().w_full().gap(22.0).child(unfinished(p, m)).child(own_notes(p, &m.notes, none))
+            col().w_full().gap(22.0).child(unfinished(s, p, m)).child(own_notes(p, &m.notes, none))
         }
         Stage::Done => match s.tab {
-            NotesTab::Enhanced if s.editing.as_ref().is_some_and(|e| e.id == m.id) => notes_editor(s, p, k),
-            NotesTab::Enhanced if !m.doc.is_empty() => enhanced(p, &m.doc),
-            NotesTab::Enhanced => el().w_full().pt(24.0).center().child(message(
+            NotesTab::Notes if s.editing.as_ref().is_some_and(|e| e.id == m.id) => notes_editor(s, p, k),
+            NotesTab::Notes if !m.doc.is_empty() => enhanced(p, &m.doc),
+            NotesTab::Notes => el().w_full().pt(24.0).center().child(message(
                 p,
                 Some(&I::PEN),
                 &["The notes came back empty. Your own notes and the transcript are still here."],
@@ -377,14 +376,20 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
             r = r.child(action_button(p, "copy", Some(&I::COPY), "Copy notes", true, false)).child(folder());
         }
         Stage::Unfinished => {
-            let (glyph, title) = match (&m.problem, m.interrupted) {
+            let (glyph, title) = match (m.problem.as_deref(), m.interrupted) {
+                (Some(WRITTEN_ELSEWHERE), _) => (&I::RETRY, "Check again"),
                 (Some(_), _) => (&I::RETRY, "Try again"),
                 (None, true) => (&I::PEN, "Write up what was recorded"),
                 (None, false) => (&I::PEN, "Write up"),
             };
-            r = r
-                .child(action_button(p, "write-up", Some(glyph), title, true, true).on_press_tx(actions::write_up))
-                .child(folder());
+            // Silent, there is nothing to write up. Where the fix is in Settings, the box
+            // under the tabs leads with that, and trying again unchanged steps back.
+            if m.problem.as_deref() != Some(SILENT) {
+                let lead = !needs_settings(m);
+                r = r
+                    .child(action_button(p, "write-up", Some(glyph), title, lead, true).on_press_tx(actions::write_up));
+            }
+            r = r.child(folder());
         }
         Stage::Done => {
             r = r
@@ -406,7 +411,7 @@ fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
     let mut r = row().key("notes-tabs").w_full().gap(2.0).pb(8.0).center_y();
     let done = m.stage == Stage::Done;
     let tabs: &[(NotesTab, &str, &str)] = if done {
-        &[(NotesTab::Enhanced, "Notes", "⌘1"), (NotesTab::Mine, "My notes", "⌘2")]
+        &[(NotesTab::Notes, "Notes", "⌘1"), (NotesTab::Mine, "My notes", "⌘2")]
     } else {
         &[(NotesTab::Mine, "My notes", "⌘2")]
     };
@@ -422,7 +427,7 @@ fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
         );
     }
     let editing = s.editing.as_ref().is_some_and(|e| e.id == m.id);
-    if done && s.tab == NotesTab::Enhanced && !editing && !m.markdown.trim().is_empty() {
+    if done && s.tab == NotesTab::Notes && !editing && !m.markdown.trim().is_empty() {
         r = r.child(el().grow(1.0)).child(
             ChromeButton::new("edit-notes", "Edit")
                 .icon(&I::PEN, 12.0)
@@ -643,21 +648,27 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
 }
 
 /// Why there are no notes yet, that nothing recorded has been lost, and what to do about it.
-fn unfinished(p: &Pal, m: &Meeting) -> El {
+fn unfinished(s: &App, p: &Pal, m: &Meeting) -> El {
+    let problem = m.problem.as_deref().map(sentence);
     let (title, detail) = match (m.problem.as_deref(), m.interrupted, m.transcribed) {
         (Some(SILENT), _, _) => {
             ("Nothing was recorded.", "The microphone and the system audio were both silent.".into())
         }
-        (Some(WRITTEN_ELSEWHERE), _, _) => ("This meeting is being written up elsewhere.", WRITTEN_ELSEWHERE.into()),
-        (Some(problem), true, _) => {
-            ("The recording stopped before the meeting ended.", format!("{problem} What was captured is safe."))
+        (Some(WRITTEN_ELSEWHERE), _, _) => (
+            "This meeting is being written up elsewhere.",
+            format!("{WRITTEN_ELSEWHERE} Once it’s done, check again to see the notes here."),
+        ),
+        (Some(_), true, _) => (
+            "The recording stopped before the meeting ended.",
+            format!("{} What was captured is safe.", problem.unwrap_or_default()),
+        ),
+        (Some(_), false, false) => {
+            ("This meeting wasn’t transcribed.", format!("{} The recording is safe.", problem.unwrap_or_default()))
         }
-        (Some(problem), false, false) => {
-            ("This meeting wasn’t transcribed.", format!("{problem} The recording is safe."))
-        }
-        (Some(problem), false, true) => {
-            ("The notes weren’t written.", format!("{problem} The recording and the transcript are safe."))
-        }
+        (Some(_), false, true) => (
+            "The notes weren’t written.",
+            format!("{} The recording and its transcript are safe.", problem.unwrap_or_default()),
+        ),
         (None, true, _) => (
             "The recording stopped before the meeting ended.",
             "What was captured is still here and can be written up.".into(),
@@ -666,24 +677,47 @@ fn unfinished(p: &Pal, m: &Meeting) -> El {
     };
     let mut fixes = row().key("fixes").gap(8.0).center_y().flex_wrap();
     let mut any = false;
-    if m.problem.as_deref().is_some_and(|problem| problem.contains("Settings")) {
-        // Straight to what needs changing: the step that failed.
+    if needs_settings(m) {
+        // Straight to what needs changing: the step that failed. The one thing to press.
         let page = if m.transcribed { Page::Notes } else { Page::Transcription };
         fixes = fixes.child(
-            action_button(p, "open-settings", Some(&I::GEAR), "Settings", false, true)
+            action_button(p, "open-settings", Some(&I::GEAR), "Settings", true, true)
                 .help(format!("Open Settings at {}", page.title()))
                 .on_press_tx(move |s: &mut App, tx: &mut Tx| actions::open_settings_at(s, tx, page)),
         );
         any = true;
     }
-    if m.problem.as_deref() == Some(SONIOX_KEY_MISSING) {
+    if can_transcribe_here(s, m) {
+        let mut why = "Transcribes just this meeting here. Nothing is uploaded, and Settings don’t change.".to_string();
+        if !s.models_here {
+            why.push_str(" The first time downloads the models (about 880 MB).");
+        }
         fixes = fixes.child(
             action_button(p, "transcribe-here", Some(&I::MIC), "Transcribe on this computer instead", false, true)
-                .help("Only this meeting, and nothing is uploaded. Settings stay as they are. The first time fetches the models, about 880 MB.")
+                .help(why)
                 .on_press_tx(actions::write_up_here),
         );
         any = true;
     }
     let lead = icon(&I::WARNING, 15.0).color(p.amber);
     status_box_with(p, "unfinished", lead, title.to_string(), detail, any.then_some(fixes))
+}
+
+/// The problem as a sentence, ending in a full stop, so another can follow it.
+fn sentence(problem: &str) -> String {
+    let problem = problem.trim();
+    if problem.ends_with(['.', '!', '?']) { problem.to_string() } else { format!("{problem}.") }
+}
+
+/// A write-up failed for want of something only Settings can change, such as a key.
+fn needs_settings(m: &Meeting) -> bool {
+    m.problem.as_deref().is_some_and(|problem| problem.contains("Settings") || problem.contains("API key"))
+}
+
+/// Transcription with Soniox failed, so this computer could do it instead, where it can.
+pub fn can_transcribe_here(s: &App, m: &Meeting) -> bool {
+    cfg!(feature = "local")
+        && !s.transcribes_here
+        && !m.transcribed
+        && m.problem.as_deref().is_some_and(|problem| problem != SILENT && problem != WRITTEN_ELSEWHERE)
 }

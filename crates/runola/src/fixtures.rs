@@ -67,8 +67,9 @@ fn transcript() -> Vec<Turn> {
     ]
 }
 
-/// The made-up meetings' "today": Tuesday 10 November 2026.
+/// The made-up meetings' "today": Tuesday 10 November 2026, where it is now 15:00.
 const TODAY: i8 = 10;
+const NOW: (i8, i8) = (15, 0);
 
 /// When a made-up meeting started, `days_ago` before [`TODAY`], as the card writes it.
 fn date(days_ago: i8, hour: i8, minute: i8) -> String {
@@ -76,15 +77,18 @@ fn date(days_ago: i8, hour: i8, minute: i8) -> String {
 }
 
 fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, stage: Stage) -> Meeting {
-    // The sidebar's "Thu" or "16:00" read back into a date and time.
+    // The sidebar's "now", "Thu" or "16:00" read back into a date and time. A meeting this
+    // week is put at the hour it is now; its day is what the sidebar shows.
     let days_ago = match day {
         "Today" => 0,
         "Yesterday" => 1,
         // Days back from a Tuesday.
         _ => ["Tue", "Mon", "Sun", "Sat", "Fri", "Thu", "Wed"].iter().position(|d| *d == when).unwrap_or(6) as i8,
     };
-    let (hour, minute) =
-        when.split_once(':').map_or((15, 0), |(h, m)| (h.parse().unwrap_or(15), m.parse().unwrap_or(0)));
+    let (hour, minute) = match when.split_once(':') {
+        Some((h, m)) => (h.parse().unwrap_or(NOW.0), m.parse().unwrap_or(NOW.1)),
+        None => NOW,
+    };
     Meeting {
         id: id.to_string(),
         title: title.to_string(),
@@ -176,16 +180,22 @@ pub fn blank(id: String) -> Meeting {
 /// written again keep the transcript and the names.
 pub fn write_up(m: &mut Meeting) {
     if m.transcript.is_empty() {
-        m.others = others();
-        m.has_you = true;
-        m.transcript = transcript();
-        m.said = said(&m.transcript);
-        m.guess_names();
+        transcribe(m);
     }
     m.markdown = ENHANCED.to_string();
     m.doc = doc::parse(ENHANCED);
-    m.heard_by = Some("Soniox".into());
     m.written_by = Some("glm-5.3".into());
+}
+
+/// Gives a made-up meeting the roadmap meeting's transcript.
+pub fn transcribe(m: &mut Meeting) {
+    m.others = others();
+    m.has_you = true;
+    m.transcript = transcript();
+    m.said = said(&m.transcript);
+    m.transcribed = true;
+    m.heard_by = Some("Soniox".into());
+    m.guess_names();
 }
 
 /// The roadmap meeting, written up.
@@ -202,7 +212,9 @@ pub fn library() -> Vec<Meeting> {
     let mut standup = brief("standup", "Standup", "This week", "Wed", 11, Stage::Unfinished);
     standup.interrupted = true;
     let mut retro = brief("retro", "Retro: checkout incident", "This week", "Fri", 38, Stage::Unfinished);
-    retro.problem = Some(runola_core::config::SONIOX_KEY_MISSING.into());
+    retro.problem = Some(
+        "The microphone track couldn't be transcribed: uploading audio to Soniox: Soniox rejected the API key".into(),
+    );
     vec![
         roadmap(),
         dana,

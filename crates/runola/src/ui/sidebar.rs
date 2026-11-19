@@ -7,7 +7,7 @@ use std::rc::Rc;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, rich, row, text};
 use rune_kit::{Kit, TextInput};
 
-use crate::app::{App, Meeting, Stage};
+use crate::app::{App, Meeting, Panel, Stage};
 use crate::ui::actions;
 use crate::ui::components::{Chrome, ChromeButton, clock, keys, length, level_bar, message};
 use crate::ui::icons as I;
@@ -112,7 +112,7 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
         .on_edit(|s: &mut App| &mut s.filter)
         .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
             // Empty, Escape goes on to put away a sidebar floating over the card.
-            rune::Key::Escape if !s.filter.text.is_empty() => {
+            rune::Key::Escape if !s.filter.text.is_empty() || s.floating() != Some(Panel::Sidebar) => {
                 tx.instant();
                 s.filter.clear();
                 tx.focus("library", false);

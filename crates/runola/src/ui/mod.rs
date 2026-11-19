@@ -53,7 +53,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let look = look(dark);
     let (p, k) = (&look.p, &*look.k);
     if let Some(width) = cx.layout_with("root", |[_, _, w, _]| w.round()) {
-        s.window_width.set(width);
+        s.laid_out_at(width);
     }
     let [sidebar_docked, transcript_docked] = s.docked();
     let mut body = row().key("body").w_full().grow(1.0).min_h(0.0);
@@ -94,7 +94,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     // Above the settings sheet, so what its buttons say isn't drawn under the scrim.
     if let Some((message, _)) = &s.toast {
-        root = root.child(toast(p, message, s.undo.is_some()));
+        root = root.child(toast(s, p, message));
     }
     root
 }
@@ -106,15 +106,26 @@ fn floating(s: &App, p: &Pal, k: &Kit, dark: bool, panel: Panel) -> El {
         (Panel::Transcript, Some(m)) => transcript::panel(s, p, k, m),
         _ => sidebar::sidebar(s, p, k, dark).radius(CARD_RADIUS).border(1.0, p.line).clip_rounded(CARD_RADIUS),
     };
-    let layer =
-        row().key("floating-layer").absolute(0.0, 0.0).w_full().h_full().pt(HEADER_HEIGHT).px(GUTTER).pb(GUTTER);
+    // A light scrim sets the card back, and in the dark, where a shadow doesn't read, a pale
+    // ring lifts the panel off it.
+    let layer = row()
+        .key("floating-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .pt(HEADER_HEIGHT)
+        .px(GUTTER)
+        .pb(GUTTER)
+        .fill(shade(if p.dark { 0.3 } else { 0.08 }));
     let layer = if panel == Panel::Transcript { layer.justify_end() } else { layer };
+    let ring = if p.dark { p.text.alpha(0.16) } else { p.line };
     layer.child(
         el().key(format!("floating-{}", if panel == Panel::Sidebar { "sidebar" } else { "transcript" }))
             .h_full()
             .radius(CARD_RADIUS)
-            .shadow(6.0, 24.0, shade(if p.dark { 0.45 } else { 0.16 }))
+            .shadow(6.0, 24.0, shade(if p.dark { 0.5 } else { 0.16 }))
             .child(inner)
+            .child(el().absolute(0.0, 0.0).w_full().h_full().radius(CARD_RADIUS).border(1.0, ring).inert())
             .modal_tx(true, |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.peek = None;
@@ -199,8 +210,10 @@ fn call_ended(p: &Pal) -> El {
         )
 }
 
-/// A passing message, with Undo when what it says can be taken back.
-fn toast(p: &Pal, message: &str, undo: bool) -> El {
+/// A passing message, with Undo when what it says can be taken back. It stays while the
+/// pointer is on it.
+fn toast(s: &App, p: &Pal, message: &str) -> El {
+    let undo = s.undo.is_some();
     let mut t = row()
         .key("toast")
         .role("status")
@@ -216,19 +229,33 @@ fn toast(p: &Pal, message: &str, undo: bool) -> El {
         .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
         .child(text(message.to_string()).font(ui(12.5, MEDIUM)).color(p.text).wrap().max_w(520.0));
     if undo {
-        t = t.child(ChromeButton::new("toast-undo", "Undo").style(Chrome::Text).on(true).build(p).h(24.0).on_press_tx(
-            |s: &mut App, tx: &mut Tx| {
-                tx.instant();
-                s.undo_trash();
-            },
-        ));
+        t = t
+            .child(
+                ChromeButton::new("toast-undo", "Undo")
+                    .style(Chrome::Text)
+                    .hint(keys("⌘Z"))
+                    .on(true)
+                    .build(p)
+                    .h(24.0)
+                    .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                        tx.instant();
+                        s.undo_trash();
+                    }),
+            )
+            .on_hover_change(|s: &mut App, over: bool, _: &mut Tx| s.toast_held = over);
     }
+    // Over the card, clear of the panels beside it or floating over it.
+    let [sidebar, transcript] = s.docked();
+    let floating = s.floating();
+    let left = if sidebar || floating == Some(Panel::Sidebar) { s.sidebar_width + GUTTER } else { 24.0 };
+    let right = if transcript || floating == Some(Panel::Transcript) { s.transcript_width + GUTTER } else { 24.0 };
     let layer = row()
         .key("toast-layer")
         .absolute(0.0, HEADER_HEIGHT + 10.0)
         .w_full()
         .justify_center()
-        .px(24.0)
+        .pl(left)
+        .pr(right)
         .transition(from_header())
         .child(t);
     // A toast with nothing to press lets the pointer through to what is under it.
@@ -250,7 +277,7 @@ fn header(s: &App, p: &Pal) -> El {
             ChromeButton::new("toggle-sidebar", "Toggle Sidebar")
                 .icon(&I::SIDEBAR, 15.0)
                 .hint(keys("⌘\\"))
-                .on(s.floating() == Some(Panel::Sidebar))
+                .on(s.showing(Panel::Sidebar))
                 .build(p)
                 .on_press_tx(actions::toggle_sidebar),
         )

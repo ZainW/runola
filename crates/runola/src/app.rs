@@ -270,7 +270,7 @@ pub struct Undo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NotesTab {
     #[default]
-    Enhanced,
+    Notes,
     Mine,
 }
 
@@ -534,6 +534,8 @@ pub struct App {
     pub unavailable: Option<String>,
     /// Whether meetings are transcribed on this machine, as last read from the settings.
     pub transcribes_here: bool,
+    /// Whether the local engine's models are on disk, so transcribing here downloads nothing.
+    pub models_here: bool,
     pub meetings: Vec<Meeting>,
     pub selected: Option<String>,
     pub live: Option<Live>,
@@ -546,11 +548,15 @@ pub struct App {
     pub transcript_visible: bool,
     pub transcript_width: f32,
     /// The window's width, as the view last read it from layout; 0 before the first layout.
-    /// The view fills it in, so the actions that show and hide panels see what it saw.
+    /// The view fills it in ([`App::laid_out_at`]), so the actions that show and hide panels
+    /// see what it saw.
     pub window_width: std::cell::Cell<f32>,
-    /// A panel called up in a window too narrow to keep it beside the card, which floats over
-    /// the card until it is dismissed.
-    pub peek: Option<Panel>,
+    /// How many times that width has changed.
+    pub resizes: std::cell::Cell<u32>,
+    /// A panel called up in a window too narrow to keep it beside the card, and
+    /// [`App::resizes`] then. It floats over the card until it is dismissed or the window is
+    /// resized.
+    pub peek: Option<(Panel, u32)>,
     /// The width when a resize drag started.
     pub drag_from: f32,
     pub filter: TextEdit,
@@ -579,6 +585,10 @@ pub struct App {
     pub toast: Option<(String, f64)>,
     /// The meeting the toast offers to bring back from the trash.
     pub undo: Option<Undo>,
+    /// The pointer is on the toast, so it stays until the pointer leaves.
+    pub toast_held: bool,
+    /// A meeting being taken back out of the trash, which comes back when the engine says so.
+    pub restoring: Option<Undo>,
     pub settings: Option<SettingsDraft>,
     /// The first-run walkthrough, while it shows.
     pub onboarding: Option<Onboarding>,
@@ -600,6 +610,7 @@ impl Default for App {
             engine: None,
             unavailable: None,
             transcribes_here: false,
+            models_here: false,
             meetings: Vec::new(),
             selected: None,
             live: None,
@@ -611,6 +622,7 @@ impl Default for App {
             transcript_visible: true,
             transcript_width: 380.0,
             window_width: Default::default(),
+            resizes: Default::default(),
             peek: None,
             drag_from: 0.0,
             filter: TextEdit::new(""),
@@ -629,6 +641,8 @@ impl Default for App {
             on_call: false,
             toast: None,
             undo: None,
+            toast_held: false,
+            restoring: None,
             settings: None,
             onboarding: None,
             dark: None,
@@ -826,7 +840,15 @@ impl App {
 
     pub fn say(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), self.now + 3.5));
-        self.undo = None;
+        (self.undo, self.toast_held) = (None, false);
+    }
+
+    /// Notes the window's width as layout found it.
+    pub fn laid_out_at(&self, width: f32) {
+        if width != self.window_width.get() {
+            self.window_width.set(width);
+            self.resizes.set(self.resizes.get() + 1);
+        }
     }
 
     /// Whether each panel sits beside the card, `[sidebar, transcript]`, as the window's width
@@ -848,10 +870,13 @@ impl App {
         [sidebar, transcript]
     }
 
-    /// The panel floating over the card, if one was called up and there is no room for it.
+    /// The panel floating over the card, if one was called up in a window this wide and there
+    /// is no room for it beside the card.
     pub fn floating(&self) -> Option<Panel> {
         let docked = self.docked();
-        self.peek.filter(|panel| !docked[*panel as usize] && (*panel == Panel::Sidebar || self.open().is_some()))
+        let (panel, resizes) = self.peek?;
+        let here = panel == Panel::Sidebar || self.open().is_some();
+        (resizes == self.resizes.get() && !docked[panel as usize] && here).then_some(panel)
     }
 
     /// Whether a panel can be seen, beside the card or over it.
@@ -866,13 +891,18 @@ impl App {
             self.peek = None;
         } else if self.docked()[panel as usize] {
             *self.wants(panel) = false;
+            self.peek = None;
         } else {
             self.show_panel(panel);
         }
     }
 
-    /// Shows a panel: beside the card where there is room, otherwise over it.
+    /// Shows a panel: beside the card where there is room, otherwise over it. The transcript
+    /// needs a meeting open.
     pub fn show_panel(&mut self, panel: Panel) {
+        if panel == Panel::Transcript && self.open().is_none() {
+            return;
+        }
         let before = self.docked();
         let wanted = std::mem::replace(self.wants(panel), true);
         let after = self.docked();
@@ -883,7 +913,7 @@ impl App {
         if before[other] && !after[other] {
             *self.wants(panel) = wanted;
         }
-        self.peek = Some(panel);
+        self.peek = Some((panel, self.resizes.get()));
     }
 
     fn wants(&mut self, panel: Panel) -> &mut bool {
@@ -1067,6 +1097,13 @@ impl App {
     /// Lands news from a write-up running in the background.
     pub fn apply(&mut self, update: Update) {
         match update {
+            Update::Restored(id, outcome) => {
+                let Some(undo) = self.restoring.take_if(|undo| undo.meeting.id == id) else { return };
+                match outcome {
+                    Ok(()) => self.put_back(undo),
+                    Err(e) => self.say(format!("Couldn’t take the meeting out of the trash: {e}.")),
+                }
+            }
             Update::Step(id, step) => {
                 // Writing notes again leaves the meeting on screen as it is.
                 if let Some(m) = self.meeting_mut(&id).filter(|m| !m.rewriting) {
@@ -1094,6 +1131,8 @@ impl App {
             }
             Update::Finished(id, outcome) => {
                 let Some(engine) = &self.engine else { return };
+                // Transcribing here once fetches the models.
+                self.models_here = Engine::local_models_present();
                 let open = self.selected.as_deref() == Some(id.as_str());
                 let fresh = engine.reload(&id);
                 let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
@@ -1133,7 +1172,7 @@ impl App {
                     );
                 } else {
                     if open {
-                        self.tab = NotesTab::Enhanced;
+                        self.tab = NotesTab::Notes;
                     }
                     if !open || !crate::desktop::window_showing() {
                         // You are elsewhere: say the notes are ready.
@@ -1224,14 +1263,22 @@ impl App {
     }
 
     /// Brings back the meeting last moved to the trash, as it was, and opens it if it was open.
+    /// The folder is moved back in the background, since finding it can mean reading the whole
+    /// trash; the meeting returns when the engine says it is back ([`Update::Restored`]).
     pub fn undo_trash(&mut self) {
-        let Some(undo) = self.undo.take() else { return };
+        let Some(mut undo) = self.undo.take() else { return };
         self.toast = None;
-        if let (Some(engine), Some(trashed)) = (&self.engine, &undo.trashed)
-            && let Err(e) = engine.restore(trashed)
-        {
-            return self.say(format!("Couldn’t take the meeting out of the trash: {e:#}"));
+        // What it was opened from has done its job.
+        self.peek = None;
+        if let (Some(engine), Some(trashed)) = (&self.engine, undo.trashed.take()) {
+            engine.restore(&undo.meeting.id, trashed);
+            self.restoring = Some(undo);
+            return;
         }
+        self.put_back(undo);
+    }
+
+    fn put_back(&mut self, undo: Undo) {
         let id = undo.meeting.id.clone();
         self.meetings.insert(undo.at.min(self.meetings.len()), undo.meeting);
         self.filtered_for = None;
@@ -1275,7 +1322,7 @@ impl App {
         }
         self.stage_ends = next;
         if next.is_none() {
-            self.tab = NotesTab::Enhanced;
+            self.tab = NotesTab::Notes;
         }
         true
     }
@@ -1572,6 +1619,13 @@ mod tests {
         assert_eq!(app.selected.as_deref(), Some("dana"), "and open again");
         assert!(app.toast.is_none() && app.undo.is_none());
 
+        // From a floating sidebar, the meeting comes back without the sidebar over it.
+        app.laid_out_at(700.0);
+        app.trash("dana");
+        app.toggle_panel(Panel::Sidebar);
+        app.undo_trash();
+        assert_eq!((app.selected.as_deref(), app.floating()), (Some("dana"), None));
+
         // Anything said after it takes the offer away.
         app.trash("crit");
         app.say("Notes copied");
@@ -1583,15 +1637,15 @@ mod tests {
     fn a_narrow_window_puts_the_panels_away_transcript_first() {
         let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
         app.select("roadmap");
-        app.window_width.set(1240.0);
+        app.laid_out_at(1240.0);
         assert_eq!(app.docked(), [true, true]);
-        app.window_width.set(1100.0);
+        app.laid_out_at(1100.0);
         assert_eq!(app.docked(), [true, false], "the transcript gives way first");
-        app.window_width.set(700.0);
+        app.laid_out_at(700.0);
         assert_eq!(app.docked(), [false, false], "then the sidebar");
 
         // Called back, a panel floats over the card, and goes again when asked.
-        app.window_width.set(900.0);
+        app.laid_out_at(900.0);
         app.toggle_panel(Panel::Transcript);
         assert_eq!(app.floating(), Some(Panel::Transcript));
         app.toggle_panel(Panel::Transcript);
@@ -1603,10 +1657,92 @@ mod tests {
         assert_eq!(app.docked(), [false, true]);
         app.toggle_panel(Panel::Sidebar);
         assert_eq!((app.floating(), app.docked()), (Some(Panel::Sidebar), [false, true]));
-        app.window_width.set(1240.0);
+        app.laid_out_at(1240.0);
         app.peek = None;
         app.toggle_panel(Panel::Sidebar);
         assert_eq!(app.docked(), [true, true], "where there is room it sits beside the card again");
+
+        // A floating panel goes with the width it was called up at: widened, it docks, and
+        // hiding it hides it, in one press.
+        app.laid_out_at(900.0);
+        app.toggle_panel(Panel::Transcript);
+        assert_eq!(app.floating(), Some(Panel::Transcript));
+        app.laid_out_at(1240.0);
+        assert_eq!((app.floating(), app.docked()), (None, [true, true]));
+        app.toggle_panel(Panel::Transcript);
+        assert_eq!((app.showing(Panel::Transcript), app.floating()), (false, None));
+        app.transcript_visible = true;
+
+        // Narrowed again after widening, a sidebar that floated once doesn't come back by itself.
+        app.laid_out_at(700.0);
+        app.toggle_panel(Panel::Sidebar);
+        assert_eq!(app.floating(), Some(Panel::Sidebar));
+        app.laid_out_at(1000.0);
+        app.laid_out_at(700.0);
+        assert_eq!(app.floating(), None);
+
+        // With no meeting open there is no transcript to call up, now or once one opens.
+        app.laid_out_at(1240.0);
+        (app.sidebar_visible, app.transcript_visible) = (true, true);
+        app.selected = None;
+        app.toggle_panel(Panel::Transcript);
+        assert!(app.peek.is_none_or(|(panel, _)| panel != Panel::Transcript));
+        app.select("roadmap");
+        assert_eq!(app.docked(), [true, true]);
+        app.toggle_panel(Panel::Transcript);
+        assert_eq!((app.showing(Panel::Transcript), app.floating()), (false, None), "hidden in one press");
+    }
+
+    /// A refused Soniox key, from a stand-in Soniox, lands on the meeting as the window shows it:
+    /// a transcription failure, with Settings and transcribing here to offer.
+    #[test]
+    fn a_failed_soniox_transcription_offers_to_transcribe_here() {
+        use runola_core::store::{Status, TrackStats};
+        static SONIOX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        SONIOX.set(format!("http://{}/v1", server.server_addr())).unwrap();
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let _ = request.respond(tiny_http::Response::from_string("{}").with_status_code(401));
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let mut on_disk = library.create("Planning", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        let track = std::fs::File::create(on_disk.mic_track()).unwrap();
+        let mut writer = runola_core::audio::OggOpusWriter::new(track, 32_000).unwrap();
+        writer.push(&tone).unwrap();
+        writer.finish().unwrap();
+        (on_disk.meta.mic, on_disk.meta.status) = (TrackStats { peak: 0.4 }, Status::Recorded);
+        on_disk.save().unwrap();
+
+        let engine = Engine::on_library(library);
+        let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        let id = app.meetings[0].id.clone();
+        app.meeting_mut(&id).unwrap().stage = Stage::Transcribing;
+        app.engine.as_ref().unwrap().write_up_with(&id, |meeting, on_step| {
+            let mut config = runola_core::config::Config::default();
+            config.stt.engine = runola_core::config::SttEngine::Soniox;
+            config.stt.soniox.api_key = "refused".into();
+            config.stt.soniox.base_url = SONIOX.get().unwrap().clone();
+            runola_core::pipeline::write_up(&config, meeting, on_step)
+        });
+        let started = Instant::now();
+        while app.meeting(&id).unwrap().working() && started.elapsed() < Duration::from_secs(20) {
+            for update in app.engine.as_ref().unwrap().updates() {
+                app.apply(update);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let m = app.meeting(&id).unwrap();
+        let problem = m.problem.clone().unwrap_or_default();
+        assert_eq!(m.stage, Stage::Unfinished);
+        assert!(problem.contains("Soniox rejected the API key"), "{problem}");
+        assert!(!m.transcribed, "it failed at the transcript");
+        assert_eq!(crate::ui::meeting::can_transcribe_here(&app, m), cfg!(feature = "local"));
+        app.transcribes_here = true;
+        assert!(!crate::ui::meeting::can_transcribe_here(&app, app.meeting(&id).unwrap()), "already here");
     }
 
     #[test]

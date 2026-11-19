@@ -30,6 +30,8 @@ pub enum Update {
     Renamed(String, String, String),
     /// Another Runola (the command line, an assistant) got to the meeting first.
     Elsewhere(String),
+    /// A meeting moved to the trash is back in the library, or couldn't be brought back.
+    Restored(String, Result<(), String>),
 }
 
 /// A recording in progress.
@@ -491,13 +493,49 @@ impl Engine {
         Ok(Trashed { dir, in_trash: moved? })
     }
 
-    /// Puts a meeting moved to the trash back where it was.
-    pub fn restore(&self, trashed: &Trashed) -> Result<()> {
-        if trashed.dir.exists() {
-            anyhow::bail!("another meeting has its folder now");
-        }
-        from_trash(trashed)
+    /// Puts a meeting moved to the trash back where it was, on another thread: finding it can
+    /// mean reading everything in the trash. How it went arrives as [`Update::Restored`].
+    pub fn restore(&self, id: &str, trashed: Trashed) {
+        let (id, tx, waker) = (id.to_string(), self.updates_tx.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let outcome = restore_now(&trashed).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Update::Restored(id, outcome));
+            waker();
+        });
     }
+
+    /// Whether the local engine's models for the chosen model are on disk already. Never,
+    /// built without the local engine.
+    pub fn local_models_present() -> bool {
+        #[cfg(feature = "local")]
+        {
+            use runola_core::stt::local::models;
+            let Ok(config) = Config::load() else { return false };
+            models::dir().is_ok_and(|dir| models::present(&dir, models::recogniser(config.stt.local.model)))
+        }
+        #[cfg(not(feature = "local"))]
+        false
+    }
+
+    /// An engine on `library` for tests, which notices no calls.
+    #[cfg(test)]
+    pub fn on_library(library: Library) -> Engine {
+        Engine::on(library, Arc::new(|| {}))
+    }
+
+    /// [`Engine::write_up`] with a job of the test's choosing, such as one with its own settings.
+    #[cfg(test)]
+    pub fn write_up_with(&self, id: &str, job: Job) -> bool {
+        self.in_background(id, job)
+    }
+}
+
+/// Puts a meeting's folder back from the trash, unless something else has taken its place.
+fn restore_now(trashed: &Trashed) -> Result<()> {
+    if trashed.dir.exists() {
+        anyhow::bail!("another meeting has its folder now");
+    }
+    from_trash(trashed)
 }
 
 /// A meeting's folder in the trash.
@@ -529,10 +567,21 @@ fn to_trash(dir: &Path) -> Result<Option<std::path::PathBuf>> {
     Ok(None)
 }
 
+/// The folder moved back from where the Trash put it. macOS guards the Trash: without Full
+/// Disk Access the move may be refused, and then the Finder's Put Back still works.
 #[cfg(target_os = "macos")]
 fn from_trash(trashed: &Trashed) -> Result<()> {
     let from = trashed.in_trash.as_deref().context("the Trash didn’t say where it put it")?;
-    std::fs::rename(from, &trashed.dir).context("it isn’t in the Trash any more")
+    // Asking whether it is there can be refused as well, so only the move itself says.
+    std::fs::rename(from, &trashed.dir).map_err(|e| {
+        log::warn!("couldn't move {} back out of the Trash: {e}", from.display());
+        match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow::anyhow!("it isn’t in the Trash any more"),
+            _ => anyhow::anyhow!(
+                "macOS didn’t let Runola into the Trash. It’s still there: choose Put Back on it in the Finder"
+            ),
+        }
+    })
 }
 
 /// The newest item in the trash that came from the folder, put back.
@@ -567,7 +616,7 @@ fn load_from(root: &std::path::Path, m: &mut Meeting) {
 
 /// Something done to a meeting on disk, reporting its steps as it goes. It reads the settings
 /// itself, afresh each time, so a key just added in Settings is used.
-type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
+pub type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
 
 /// Does `job` to a meeting the caller has taken on, here and now, and says how it went.
 fn run(
@@ -632,7 +681,13 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         Status::Recorded | Status::Transcribed => (Stage::Unfinished, false),
         Status::Enhanced => (Stage::Done, false),
     };
-    let problem = m.meta.failed.as_ref().filter(|_| stage == Stage::Unfinished).map(|f| f.reason.clone());
+    let silent = m.meta.status == Status::Recorded && !m.meta.mic.has_audio() && !m.meta.system.has_audio();
+    let problem = match &m.meta.failed {
+        Some(failed) if stage == Stage::Unfinished => Some(failed.reason.clone()),
+        // Kept for its notes, but there is nothing to write up.
+        _ if silent => Some(crate::app::SILENT.to_string()),
+        _ => None,
+    };
     Meeting {
         id: m.id(),
         title: m.meta.title.clone(),
@@ -785,6 +840,15 @@ mod tests {
         assert_eq!((m.stage, m.interrupted), (Stage::Unfinished, true));
     }
 
+    #[test]
+    fn a_silent_recording_still_reads_as_silent_after_a_restart() {
+        let (_tmp, library) = library();
+        let mut on_disk = library.create("Nobody spoke", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        on_disk.modify(|meta| meta.status = Status::Recorded).unwrap();
+        let m = summary(&on_disk, &at("2026-11-10T15:00:00[UTC]"));
+        assert_eq!((m.stage, m.problem.as_deref()), (Stage::Unfinished, Some(crate::app::SILENT)));
+    }
+
     /// Write-ups done by the tests below, in order, and a gate that holds them until opened.
     static DONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -879,9 +943,20 @@ mod tests {
         let mut engine = Engine::on(library, Arc::new(|| {}));
         let trashed = engine.trash(&m.id()).unwrap();
         assert!(!m.dir().exists(), "moved out of the library");
-        engine.restore(&trashed).unwrap();
+        let back = |engine: &Engine, trashed| {
+            engine.restore(&m.id(), trashed);
+            loop {
+                if let Some(Update::Restored(_, outcome)) = engine.updates().pop() {
+                    return outcome;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let dir = trashed.dir.clone();
+        back(&engine, trashed).unwrap();
         assert_eq!(std::fs::read_to_string(m.dir().join("notes.md")).unwrap(), "keep me", "back as it was");
-        assert!(engine.restore(&trashed).is_err(), "and only once");
+        let again = Trashed { dir, in_trash: None };
+        assert!(back(&engine, again).is_err(), "and only once");
     }
 
     #[test]
