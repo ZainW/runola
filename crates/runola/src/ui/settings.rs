@@ -1209,6 +1209,9 @@ mod tests {
         assert!(!m.playable());
         s.play(Some(10.0));
         assert!(s.playback.is_none(), "no player for audio that's gone");
+        s.skip(15.0);
+        s.seek(30.0);
+        assert!(s.playback.is_none(), "nor anything to skip through");
     }
 
     #[test]

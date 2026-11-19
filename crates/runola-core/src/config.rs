@@ -23,6 +23,20 @@ pub struct Config {
     /// The first-run walkthrough was finished or skipped, so the window doesn't open it again.
     pub onboarded: bool,
     pub updates: Updates,
+    pub playback: PlaybackConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlaybackConfig {
+    /// How fast recordings play, 1.0 being as recorded.
+    pub speed: f32,
+}
+
+impl Default for PlaybackConfig {
+    fn default() -> Self {
+        PlaybackConfig { speed: 1.0 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

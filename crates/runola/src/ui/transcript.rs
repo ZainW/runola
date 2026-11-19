@@ -8,16 +8,16 @@ use std::rc::Rc;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, row, text};
 use rune_kit::{Kit, Spinner, TextInput};
 
-use crate::app::{App, Meeting, Stage, Voice};
-use crate::ui::components::{ChromeButton, clock, level_bar, message, rule, voice_disc};
+use crate::app::{App, Meeting, Reveal, Stage, Voice, speed_label};
+use crate::ui::components::{Chrome, ChromeButton, clock, level_bar, message, rule, voice_disc};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
-use crate::ui::theme::{CARD_RADIUS, MEDIUM, Pal, SEMIBOLD, mono, ui};
+use crate::ui::theme::{CARD_RADIUS, MEDIUM, Pal, SEMIBOLD, mono, shade, ui};
 use crate::ui::{actions, meeting};
 use runola_core::search::Needle;
 
 pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
-    let needle = s.find.text.trim().to_lowercase();
+    let needle = needle(s);
     // Each by its place in the whole transcript, which a filter doesn't change.
     let shown = shown(m, &needle);
     let count = match (m.transcript.len(), needle.is_empty()) {
@@ -58,14 +58,18 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         )),
         _ => {
             // Only the turns near the screen are built: a long meeting has thousands.
-            let (id, dark, current) = (m.id.clone(), p.dark, playing_line(s, m));
+            // The line being played, when the find box leaves it showing.
+            let current = playing_line(s, m).filter(|line| shown.binary_search(line).is_ok());
+            let (id, dark) = (m.id.clone(), p.dark);
             let keys = shown.clone();
             let version = (m.id.as_str(), m.transcript.as_ptr() as usize, needle.as_str(), shown.len());
+            // Each turn pads itself, so the one being played has room for its wash.
             let rows = col()
                 .key(TURNS)
                 .w_full()
-                .px(16.0)
-                .pt(14.0)
+                .px(6.0)
+                .pt(6.0)
+                .pb(8.0)
                 .growth(GrowthSpec::default())
                 .virtual_rows_version(version)
                 .virtual_rows(
@@ -78,13 +82,25 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                         turn(s, &look.p, &look.k, m, line, Some(line) == current)
                     },
                 );
-            col()
+            let list = col()
                 .key(format!("transcript-scroll-{}", m.id))
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .child(rows)
                 .scroll(ScrollSpec { stick_bottom: false })
+                // Scrolling by hand while it plays stops the list following playback.
+                .on_wheel(|s: &mut App, wheel: rune::WheelEvent, _: &mut Tx| {
+                    if s.following && wheel.dy != 0.0 && s.playback.as_ref().is_some_and(|p| p.playing) {
+                        s.following = false;
+                    }
+                    false
+                });
+            let mut body = col().w_full().grow(1.0).min_h(0.0).child(list);
+            if !s.following && current.is_some() {
+                body = body.child(back_to_now(p));
+            }
+            body
         }
     };
     let mut card = col()
@@ -134,16 +150,62 @@ pub fn playing_line(s: &App, m: &Meeting) -> Option<usize> {
     m.transcript.partition_point(|t| t.at as f64 <= playback.position).checked_sub(1)
 }
 
-/// Keeps the line being played in sight, once each time playback reaches a new line.
+/// What is typed in the find box, as it is looked for.
+fn needle(s: &App) -> String {
+    s.find.text.trim().to_lowercase()
+}
+
+/// Keeps the line being played in the middle of the list, once each time playback reaches a
+/// new line, unless the list was scrolled away by hand; and goes to it when asked, playing or
+/// not. A line the find box hides is left alone.
 pub fn follow(s: &mut App, tx: &mut Tx) {
+    let reveal = s.reveal.take();
+    let playing = s.playback.as_ref().is_some_and(|p| p.playing);
     let line = s
         .open()
-        .filter(|_| s.transcript_visible && s.playback.as_ref().is_some_and(|p| p.playing))
-        .and_then(|m| playing_line(s, m));
-    if line.is_some() && line != s.followed {
-        tx.scroll_into_view_in(TURNS, turn_key(line.unwrap_or_default()));
+        .filter(|_| s.transcript_visible && s.following && (playing || reveal.is_some()))
+        .and_then(|m| playing_line(s, m).filter(|line| shown(m, &needle(s)).binary_search(line).is_ok()));
+    if let Some(line) = line
+        && (reveal.is_some() || Some(line) != s.followed)
+    {
+        match reveal {
+            Some(Reveal::Jump) => tx.scroll_center_in_instant(TURNS, turn_key(line)),
+            _ => tx.scroll_center_in(TURNS, turn_key(line)),
+        }
     }
-    s.followed = line;
+    // Paused, nothing is followed, so playing again goes back to the line.
+    s.followed = line.filter(|_| playing);
+}
+
+/// Over the bottom of a list scrolled away from playback: a way back to the line being played.
+fn back_to_now(p: &Pal) -> El {
+    row()
+        .key("to-now-layer")
+        .pin(Some(0.0), None, Some(0.0), Some(12.0))
+        .justify_center()
+        .transition(rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()))
+        .child(
+            row()
+                .key("to-now")
+                .role("button")
+                .label("Back to Now")
+                .help("Follow playback again")
+                .h(30.0)
+                .pl(10.0)
+                .pr(12.0)
+                .gap(6.0)
+                .radius(15.0)
+                .center_y()
+                .fill(p.elevated)
+                .border(1.0, p.line)
+                .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
+                .hover_group()
+                .hover(p.selected)
+                .press(p.selected)
+                .child(icon(&I::TO_NOW, 12.0).color(p.accent))
+                .child(text("Back to now").font(ui(12.5, MEDIUM)).color(p.text).single_line())
+                .on_press_tx(actions::follow_again),
+        )
 }
 
 /// Which lines of the transcript to show for what is typed in the find box, by position.
@@ -277,13 +339,11 @@ fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool) 
                 false => el().key("at").px(4.0).child(time),
             }
         });
-    col()
-        .key(turn_key(line))
-        .w_full()
-        .gap(4.0)
-        .pb(16.0)
-        .child(who)
-        .child(text(t.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.text).wrap().selectable(true).pl(27.0))
+    let mut turn = col().key(turn_key(line)).w_full().gap(4.0).px(10.0).py(8.0).radius(8.0).child(who);
+    if current {
+        turn = turn.fill(p.accent_wash);
+    }
+    turn.child(text(t.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.text).wrap().selectable(true).pl(27.0))
 }
 
 fn speaker_name(p: &Pal, m: &Meeting, voice: Voice, named: bool) -> El {
@@ -328,14 +388,17 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
                 rune::Phase::Up => s.play(Some(at)),
             }
         });
-    row()
-        .key("player")
-        .w_full()
-        .h(40.0)
-        .pl(8.0)
-        .pr(14.0)
-        .gap(8.0)
+    let transport = row()
+        .gap(3.0)
         .center_y()
+        .child(
+            ChromeButton::new("skip-back", "Back 15 Seconds")
+                .icon(&I::SKIP_BACK, 18.0)
+                .inset("15")
+                .hint("←")
+                .build(p)
+                .on_press_tx(actions::skip_back),
+        )
         .child(
             ChromeButton::new("play", if playing { "Pause" } else { "Play Recording" })
                 .icon(if playing { &I::PAUSE } else { &I::PLAY }, 13.0)
@@ -344,10 +407,38 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
                 .on_press_tx(actions::toggle_play),
         )
         .child(
+            ChromeButton::new("skip-forward", "Forward 15 Seconds")
+                .icon(&I::SKIP_FORWARD, 18.0)
+                .inset("15")
+                .hint("→")
+                .build(p)
+                .on_press_tx(actions::skip_forward),
+        );
+    let speed = ChromeButton::new("speed", speed_label(s.speed))
+        .style(Chrome::Text)
+        .on(s.speed != 1.0)
+        .build(p)
+        .px(0.0)
+        .w(46.0)
+        .justify_center()
+        .label(format!("Playback Speed, {}", speed_label(s.speed)))
+        .help("Playback speed")
+        .on_press_tx(actions::cycle_speed);
+    row()
+        .key("player")
+        .w_full()
+        .h(40.0)
+        .pl(6.0)
+        .pr(6.0)
+        .gap(8.0)
+        .center_y()
+        .child(transport)
+        .child(
             text(clock(position as u32)).font(mono(11.0, 400.0).features("'tnum' 1")).color(p.secondary).single_line(),
         )
         .child(scrubber)
         .child(text(clock(m.seconds)).font(mono(11.0, 400.0).features("'tnum' 1")).color(p.tertiary).single_line())
+        .child(speed)
 }
 
 /// The call is still on: the clock, and proof that both sides are being heard.

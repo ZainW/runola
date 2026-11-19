@@ -82,6 +82,11 @@ pub struct Engine {
     player: Option<(String, Player)>,
     /// The meeting in the player, shared with sweeps, which never delete its audio.
     playing: Arc<Mutex<Option<String>>>,
+    /// How fast recordings play, which a new player starts at.
+    speed: f64,
+    /// Saves the speed in the settings off the window's thread, since saving reads the
+    /// keyring. Started the first time the speed changes.
+    speed_saver: Option<Sender<f64>>,
     updates_tx: Sender<Update>,
     updates_rx: Receiver<Update>,
     /// The meetings this process is writing up, or will once those before them are done. A
@@ -106,7 +111,8 @@ impl Engine {
             wake();
         })
         .ok();
-        Ok(Engine { _watcher: watcher, mic_events, ..Engine::on(library, waker) })
+        let speed = crate::app::nearest_speed(config.playback.speed as f64);
+        Ok(Engine { _watcher: watcher, mic_events, speed, ..Engine::on(library, waker) })
     }
 
     /// An engine on `library` that notices no calls.
@@ -118,6 +124,8 @@ impl Engine {
             claim: None,
             player: None,
             playing: Arc::default(),
+            speed: 1.0,
+            speed_saver: None,
             updates_tx,
             updates_rx,
             working: Arc::default(),
@@ -396,6 +404,19 @@ impl Engine {
 
     /// Plays a meeting's recording from `at` seconds.
     pub fn play(&mut self, id: &str, at: f64) -> Result<()> {
+        let player = self.player_for(id)?;
+        player.seek(at);
+        player.play();
+        Ok(())
+    }
+
+    /// Moves to `at` seconds into a meeting's recording, playing on if it was.
+    pub fn seek(&mut self, id: &str, at: f64) -> Result<()> {
+        self.player_for(id)?.seek(at);
+        Ok(())
+    }
+
+    fn player_for(&mut self, id: &str) -> Result<&Player> {
         if self.player.as_ref().is_none_or(|(playing, _)| playing != id) {
             // Named as playing before its files are opened, under the lock a sweep holds while it
             // deletes: either the sweep leaves this meeting, or its files are gone before this
@@ -405,17 +426,48 @@ impl Engine {
             *playing = Some(id.to_string());
             let opened = self.find(id).and_then(|m| Player::open(&m.mic_track(), &m.system_track()));
             match opened {
-                Ok(player) => self.player = Some((id.to_string(), player)),
+                Ok(player) => {
+                    player.set_speed(self.speed);
+                    self.player = Some((id.to_string(), player));
+                }
                 Err(e) => {
                     *playing = self.player.as_ref().map(|(id, _)| id.clone());
                     return Err(e);
                 }
             }
         }
-        let (_, player) = self.player.as_ref().expect("a player was just ensured");
-        player.seek(at);
-        player.play();
-        Ok(())
+        Ok(&self.player.as_ref().expect("a player was just ensured").1)
+    }
+
+    /// The speed recordings play at.
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    /// Plays at `speed` from now on, this recording and the next, and remembers it.
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = speed;
+        if let Some((_, player)) = &self.player {
+            player.set_speed(speed);
+        }
+        let saver = self.speed_saver.get_or_insert_with(|| {
+            let (tx, rx) = channel::<f64>();
+            std::thread::spawn(move || {
+                while let Ok(speed) = rx.recv() {
+                    // Of several quick presses, only the last is written.
+                    let speed = rx.try_iter().last().unwrap_or(speed);
+                    let saved = Config::update(|config| {
+                        config.playback.speed = speed as f32;
+                        Ok(())
+                    });
+                    if let Err(e) = saved {
+                        log::warn!("Couldn't remember the playback speed: {e:#}");
+                    }
+                }
+            });
+            tx
+        });
+        let _ = saver.send(speed);
     }
 
     pub fn pause(&self) {
