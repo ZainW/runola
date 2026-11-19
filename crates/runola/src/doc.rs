@@ -68,7 +68,7 @@ pub fn parse(markdown: &str, length_ms: Option<u64>) -> Doc {
             continue;
         }
         if let Some(heading) = text.strip_prefix('#') {
-            let (heading, _) = cites(heading.trim_start_matches('#').trim());
+            let (heading, _) = cites(heading.trim_start_matches('#').trim(), length_ms, false);
             doc.sections.push(Section { heading: unmarked(&heading), blocks: Vec::new() });
             continue;
         }
@@ -82,8 +82,7 @@ pub fn parse(markdown: &str, length_ms: Option<u64>) -> Doc {
             None if indented && !blocks.is_empty() => (None, text),
             None => (Some(Kind::Paragraph), text),
         };
-        let (text, times) = cites(text);
-        let times = times.into_iter().filter(|ms| length_ms.is_none_or(|length| *ms <= length));
+        let (text, times) = cites(text, length_ms, kind.is_none());
         match kind {
             Some(kind) => blocks.push(Block { kind, runs: runs(&text), at: Vec::new() }),
             None => {
@@ -99,8 +98,7 @@ pub fn parse(markdown: &str, length_ms: Option<u64>) -> Doc {
             }
         }
     }
-    let marked = doc.blocks().flat_map(|b| &b.runs).any(|r| r.yours);
-    doc.marked = marked;
+    doc.marked = doc.sections.iter().flat_map(|s| &s.blocks).flat_map(|b| &b.runs).any(|r| r.yours);
     doc
 }
 
@@ -122,24 +120,32 @@ fn bullet(text: &str) -> Option<&str> {
 
 /// Takes the times a line cites out of it, wherever the model put them: `… later [12:20].`,
 /// `**Ship Friday [12:20]**`, `[12:20][14:05]`, `[12:04] Priya …`. A bracket counts only when
-/// all of it is times, so a footnote or a link stays; a line that would be left with nothing
-/// to read keeps its brackets.
-fn cites(text: &str) -> (String, Vec<u64>) {
+/// all of it is times and one of them is inside the meeting (`length_ms`), so a footnote, a
+/// link or a clock time stays. A line that would be left with nothing to read keeps its
+/// brackets, unless it is the wrapped end of a point (`wrapped`), which the point reads for it.
+fn cites(text: &str, length_ms: Option<u64>, wrapped: bool) -> (String, Vec<u64>) {
     let mut out = String::with_capacity(text.len());
     let mut times = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('[') {
         let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else { break };
-        let link = after[close + 1..].starts_with('(');
-        match clock_list(&after[..close]).filter(|_| !link) {
-            Some(group) => {
-                // The space before a tag goes with it.
-                out.push_str(rest[..open].trim_end());
+        // A tag is short; looking no further than that, or past the next `[`, keeps a line of
+        // stray brackets from being read over and over.
+        let close =
+            after.bytes().take(MAX_TAG).position(|b| b == b']' || b == b'[').filter(|&i| after.as_bytes()[i] == b']');
+        let link = close.is_some_and(|close| after[close + 1..].starts_with('('));
+        let group = close.filter(|_| !link).and_then(|close| clock_list(&after[..close])).map(|group| {
+            group.into_iter().filter(|ms| length_ms.is_none_or(|length| *ms <= length)).collect::<Vec<_>>()
+        });
+        match (close, group) {
+            (Some(close), Some(group)) if !group.is_empty() => {
                 times.extend(group);
-                rest = &after[close + 1..];
+                // The space before a tag goes with it.
+                out.push_str(&rest[..open]);
+                out.truncate(out.trim_end().len());
+                rest = join(&mut out, &after[close + 1..]);
             }
-            None => {
+            _ => {
                 out.push_str(&rest[..=open]);
                 rest = after;
             }
@@ -149,13 +155,37 @@ fn cites(text: &str) -> (String, Vec<u64>) {
     if times.is_empty() {
         return (text.to_string(), times);
     }
-    // A tag that was all a bold run held leaves the empty pair behind.
-    let out = out.replace("****", "");
     let out = out.trim();
-    if !out.chars().any(char::is_alphanumeric) {
+    if !wrapped && !out.chars().any(char::is_alphanumeric) {
         return (text.to_string(), Vec::new());
     }
     (out.to_string(), times)
+}
+
+/// The longest tag read, in bytes: three times past an hour with their separators fit.
+const MAX_TAG: usize = 48;
+
+/// Mends the text on either side of a tag just cut out, `out` before it and `rest` after, and
+/// returns what of `rest` is still to read. A bold run the tag opened (`**[12:20] Ship**`) loses
+/// the space after it; one the tag was all of (`**[12:20]**`) goes; words the tag stood between
+/// get a space.
+fn join<'a>(out: &mut String, rest: &'a str) -> &'a str {
+    let in_bold = out.matches("**").count() % 2 == 1;
+    if in_bold && out.ends_with("**") {
+        return match rest.strip_prefix("**") {
+            Some(after) => {
+                out.truncate(out.len() - 2);
+                after
+            }
+            None => rest.trim_start(),
+        };
+    }
+    let closes = in_bold && rest.starts_with("**");
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '*');
+    if !closes && word(out.chars().next_back()) && word(rest.chars().next()) {
+        out.push(' ');
+    }
+    rest
 }
 
 /// The times between a tag's brackets, in milliseconds: `12:20`, `12:20, 14:05`, `1:02:05`,
@@ -369,8 +399,48 @@ mod tests {
         assert_eq!(blocks[0].at, [42_000, 2_830_000], "up to the end and no further");
         assert_eq!(blocks[0].runs, [added("Twelve a seat")]);
         assert_eq!(blocks[1].at, [] as [u64; 0]);
-        assert_eq!(blocks[1].runs, [added("Monthly")], "the tag still goes");
-        assert!(!parse("- Monthly [99:00]\n", Some(60_000)).cited());
+        assert_eq!(blocks[1].runs, [added("Monthly [99:00]")], "with no time inside the meeting, it is text");
+        let doc = parse("- Follow-up call moved to [16:00]\n", Some(900_000));
+        assert_eq!(doc.blocks().next().unwrap().runs, [added("Follow-up call moved to [16:00]")], "a clock time");
+        assert!(!doc.cited());
         assert!(parse("- Monthly [99:00]\n", None).cited(), "a meeting of unknown length keeps them");
+    }
+
+    #[test]
+    fn a_time_alone_on_a_wrapped_line_belongs_to_its_point() {
+        assert_eq!(
+            only("- Monthly billing later\n  [12:20]"),
+            cited(point(vec![added("Monthly billing later"), added(" ")]), &[740_000])
+        );
+    }
+
+    #[test]
+    fn cutting_a_tag_out_mends_the_bold_around_it_and_nothing_else() {
+        assert_eq!(
+            only("- **Ship**[12:20]**Friday**"),
+            cited(point(vec![yours("Ship"), added(" "), yours("Friday")]), &[740_000]),
+            "words the tag stood between keep a space"
+        );
+        assert_eq!(
+            only("- Rated 4**** by the team [01:00]"),
+            cited(only("- Rated 4**** by the team"), &[60_000]),
+            "asterisks elsewhere read as they would without the tag"
+        );
+        assert_eq!(only("- **[12:20] Ship Friday**"), cited(point(vec![yours("Ship Friday")]), &[740_000]));
+        assert_eq!(
+            only("- Ship [12:20]Friday"),
+            cited(point(vec![added("Ship Friday")]), &[740_000]),
+            "a tag between words leaves one space"
+        );
+    }
+
+    #[test]
+    fn a_line_of_stray_brackets_is_read_quickly() {
+        let line = format!("- {}] Ship [12:20]", "[".repeat(40_000));
+        let started = std::time::Instant::now();
+        let block = only(&line);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        assert_eq!(block.at, [740_000]);
+        assert_eq!(only(&format!("- Ship [{}12:20]", " ".repeat(60))).at, [] as [u64; 0], "too long for a tag");
     }
 }

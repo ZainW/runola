@@ -185,7 +185,8 @@ impl Meeting {
         self.doc = crate::doc::parse(&self.markdown, (end > 0).then_some(end as u64 * 1000));
     }
 
-    /// The line of the transcript said at `ms` into the meeting: the last one started by then.
+    /// The line of the transcript said at `ms` into the meeting: the last one started by then,
+    /// or the first, before anyone has spoken. `None` only without a transcript.
     pub fn turn_at(&self, ms: u64) -> Option<usize> {
         if self.transcript.is_empty() {
             return None;
@@ -319,13 +320,15 @@ pub struct Playback {
     pub playing: bool,
 }
 
-/// A moment a point of the notes was followed to: its line of the transcript is lit until `until`.
+/// A moment a point of the notes was followed to: its line of the transcript is lit until
+/// `until`, then fades.
 pub struct Cited {
     pub id: String,
     /// The line, by its place in the transcript.
     pub line: usize,
     /// On the frame clock.
     pub until: f64,
+    pub fading: bool,
 }
 
 /// The pages of the settings sheet, down its sidebar.
@@ -1571,9 +1574,9 @@ mod tests {
         assert_eq!(app.playback.as_ref().unwrap().position, 2830.0, "no further than the end");
 
         // A line just led to is marked over the one playing.
-        app.cited = Some(Cited { id: "roadmap".into(), line: 9, until: 1e9 });
+        app.cited = Some(Cited { id: "roadmap".into(), line: 9, until: 1e9, fading: false });
         assert_eq!(app.marked_line(), Some(9));
-        app.cited = Some(Cited { id: "dana".into(), line: 9, until: 1e9 });
+        app.cited = Some(Cited { id: "dana".into(), line: 9, until: 1e9, fading: false });
         assert_eq!(app.marked_line(), Some(13), "another meeting's isn't");
     }
 

@@ -86,13 +86,21 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     } else if let Some((_, until)) = &s.toast {
         tx.wake_at(*until);
     }
-    match &s.cited {
-        Some(cited) if cited.until <= clock => {
+    // The line a point led to holds its light, fades, and then lets it go.
+    if let Some(cited) = &mut s.cited {
+        let gone = cited.until + ui::transcript::FADE;
+        if gone <= clock {
             s.cited = None;
             changed = true;
+        } else if cited.until <= clock && !cited.fading {
+            // Nothing pressed asks for this commit, so it would land at once.
+            tx.animated();
+            cited.fading = true;
+            changed = true;
+            tx.wake_at(gone);
+        } else {
+            tx.wake_at(if cited.fading { gone } else { cited.until });
         }
-        Some(cited) => tx.wake_at(cited.until),
-        None => {}
     }
     match s.search_due(clock) {
         Ok(()) => changed |= s.refilter(),
@@ -295,7 +303,7 @@ fn scene_cited_hover(s: &mut App) {
 fn scene_cited_jump(s: &mut App) {
     scene_cited_hover(s);
     s.seek(150.0);
-    s.cited = Some(app::Cited { id: "roadmap".into(), line: 3, until: 1e9 });
+    s.cited = Some(app::Cited { id: "roadmap".into(), line: 3, until: 1e9, fading: false });
 }
 
 /// A two-hour meeting of 2,000 turns, playing near the end.

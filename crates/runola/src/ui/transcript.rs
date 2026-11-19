@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, row, text};
+use rune::{El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
 use rune_kit::{Kit, Spinner, TextInput};
 
 use crate::app::{App, Cited, Meeting, Stage, Voice};
@@ -75,7 +75,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                     move |s: &App, i| {
                         let (Some(m), Some(&line)) = (s.meeting(&id), shown.get(i)) else { return el() };
                         let look = crate::ui::look(dark);
-                        let lit = s.cited.as_ref().is_some_and(|c| c.id == m.id && c.line == line);
+                        let lit = s.cited.as_ref().filter(|c| c.id == m.id && c.line == line).map(|c| c.fading);
                         turn(s, &look.p, &look.k, m, line, Some(line) == current, lit)
                     },
                 );
@@ -118,10 +118,11 @@ fn turn_key(line: usize) -> String {
     format!("turn-{line}")
 }
 
-/// The line being said right now, by its place in the transcript, while this meeting plays.
+/// The line being said right now, by its place in the transcript, while this meeting plays:
+/// [`Meeting::turn_at`] the playhead, so before anyone speaks it is the first.
 pub fn playing_line(s: &App, m: &Meeting) -> Option<usize> {
     let playback = s.playback.as_ref().filter(|playback| playback.id == m.id)?;
-    m.transcript.partition_point(|t| t.at as f64 <= playback.position).checked_sub(1)
+    m.turn_at((playback.position.max(0.0) * 1000.0) as u64)
 }
 
 /// Keeps the line being played in sight, once each time playback reaches a new line.
@@ -136,8 +137,9 @@ pub fn follow(s: &mut App, tx: &mut Tx) {
     s.followed = line;
 }
 
-/// How long a line a point of the notes led to stays lit, in seconds.
-const LIT: f64 = 2.0;
+/// How long a line a point of the notes led to stays lit, in seconds, and then takes to fade.
+const LIT: f64 = 2.2;
+pub const FADE: f64 = 0.3;
 
 /// Goes to a moment a point of the notes cites, `ms` into the meeting: playback moves there
 /// (playing on only if it was playing), the transcript opens if it was hidden, and the line said
@@ -156,7 +158,7 @@ pub fn show_moment(s: &mut App, tx: &mut Tx, ms: u64) {
         s.find.clear();
     }
     let until = tx.clock() + LIT;
-    s.cited = Some(Cited { id, line, until });
+    s.cited = Some(Cited { id, line, until, fading: false });
     // Playback has moved to this line too; following it would only scroll there again.
     s.followed = s.open().and_then(|m| playing_line(s, m));
     tx.scroll_center_in(TURNS, turn_key(line));
@@ -209,8 +211,8 @@ thread_local! {
 }
 
 /// One turn, built again only when something it shows changes. A `lit` one is where a point of
-/// the notes just led.
-fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, lit: bool) -> El {
+/// the notes just led: `Some(false)` while it holds its light, `Some(true)` as it fades.
+fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, lit: Option<bool>) -> El {
     let t = &m.transcript[line];
     let index = match t.voice {
         Voice::You => None,
@@ -225,7 +227,7 @@ fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, lit:
     memo(turn_key(line), version, || turn_row(s, p, k, m, line, current, lit))
 }
 
-fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, lit: bool) -> El {
+fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, lit: Option<bool>) -> El {
     let t = &m.transcript[line];
     let index = match t.voice {
         Voice::You => None,
@@ -285,9 +287,17 @@ fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, 
                 .on_press(move |s: &mut App| s.play(Some(at)))
         });
     let mut row = col().key(turn_key(line)).w_full().gap(4.0).pb(16.0);
-    if lit {
-        // Behind the turn and out of its layout, so lighting it moves nothing.
-        row = row.child(el().pin(Some(-8.0), Some(-6.0), Some(-8.0), Some(8.0)).radius(8.0).fill(p.accent.alpha(0.1)));
+    if let Some(fading) = lit {
+        // Behind the turn and out of its layout, so lighting it moves nothing. It lands at once
+        // and fades out in place, even in this card of instant changes.
+        row = row.child(
+            el().pin(Some(-8.0), Some(-6.0), Some(-8.0), Some(8.0))
+                .radius(8.0)
+                .fill(p.accent.alpha(0.1))
+                .opacity(if fading { 0.0 } else { 1.0 })
+                .animated_changes()
+                .transition(Transition::none()),
+        );
     }
     row.child(who)
         .child(text(t.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.text).wrap().selectable(true).pl(27.0))
@@ -484,7 +494,8 @@ mod tests {
         let at = |app: &App| playing_line(app, app.open().unwrap());
         assert_eq!(at(&app), None, "nothing is playing");
         let first = app.open().unwrap().transcript[0].at as f64;
-        for (position, line) in [(0.0, None), (first, Some(0)), (first + 0.5, Some(0)), (1e9, Some(13))] {
+        // Before the first line it is the first, as a point citing that moment leads there.
+        for (position, line) in [(0.0, Some(0)), (first, Some(0)), (first + 0.5, Some(0)), (1e9, Some(13))] {
             app.playback = Some(Playback { id: "roadmap".into(), position, playing: true });
             assert_eq!(at(&app), line, "at {position}");
         }

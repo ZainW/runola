@@ -38,6 +38,8 @@ pub struct Pal {
     pub hover: Color,
     pub selected: Color,
     pub accent: Color,
+    /// The accent as text on an accent-tinted fill, dark enough to read there.
+    pub accent_ink: Color,
     pub green: Color,
     /// Also the colour of recording.
     pub red: Color,
@@ -75,6 +77,7 @@ impl Pal {
             hover: if dark { glow(0.05) } else { ink(0.05) },
             selected: if dark { glow(0.085) } else { ink(0.085) },
             accent: pick("#B95A33", "#E08A66"),
+            accent_ink: pick("#A24C2A", "#E08A66"),
             green: pick("#3F7D4E", "#7BC48D"),
             red: pick("#B4443A", "#E5847A"),
             amber: pick("#9A6B12", "#D9AE5C"),

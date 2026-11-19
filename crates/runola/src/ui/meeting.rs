@@ -442,11 +442,10 @@ fn pad(s: &App, p: &Pal, k: &Kit) -> El {
 fn notes_editor(s: &App, p: &Pal, k: &Kit) -> El {
     let Some(editing) = &s.editing else { return el() };
     let changed = editing.edit.text != editing.before;
-    let said = match s.open().is_some_and(|m| m.doc.cited()) {
-        true => {
-            "Markdown. Words in **bold** read as your own, and times like [12:20] lead to the transcript. Changes save as you type."
-        }
-        false => "Markdown. Words in **bold** read as your own; changes save as you type.",
+    let said = if s.open().is_some_and(|m| m.doc.cited()) {
+        "Markdown. Words in **bold** read as your own, and times like [12:20] lead to the transcript. Changes save as you type."
+    } else {
+        "Markdown. Words in **bold** read as your own; changes save as you type."
     };
     let bar = row()
         .key("editing-bar")
@@ -505,11 +504,9 @@ fn notes_editor(s: &App, p: &Pal, k: &Kit) -> El {
 /// A line of the finished notes. Your own words stay in full ink; what the transcript added
 /// sits a step back. Notes with nothing marked as yours are all in full ink.
 ///
-/// The moments it was drawn from follow it as chips, each going to its moment. They take their
-/// room whether they show or not, so the text never moves. Their labels are in the element's own
-/// colour, which is clear until the point's hover group lights (the pointer on it, or the
-/// keyboard in it); `shown` adds their fill, and the one at the transcript's `marked` line is in
-/// the accent.
+/// The moments it was drawn from follow it as quiet chips, each going to its moment when
+/// clicked; the keyboard reaches them through the point (see [`enhanced`]). `shown` gives them
+/// their fill, and the one at the transcript's `marked` line is in the accent.
 fn line(p: &Pal, m: &Meeting, block: &Block, shown: bool, marked: Option<usize>) -> El {
     let ink = if m.doc.marked { p.secondary } else { p.text };
     let mut content = String::new();
@@ -519,13 +516,11 @@ fn line(p: &Pal, m: &Meeting, block: &Block, shown: bool, marked: Option<usize>)
         content.push_str(&run.text);
         if run.yours {
             spans.push(Span::new(start, content.len()).color(p.text));
-        } else if !block.at.is_empty() {
-            spans.push(Span::new(start, content.len()).color(ink));
         }
     }
-    if block.at.is_empty() {
-        return rich(content, spans).font(serif(16.0, 400.0).lines(1.6)).color(ink).wrap().selectable(true);
-    }
+    // The chips after the text, which copying leaves out: the copied point reads as prose.
+    let said = content.len();
+    let at = |ms: u64| marked.is_some() && m.turn_at(ms) == marked;
     let more = block.at.len().saturating_sub(MOST_TIMES);
     let mut chips = Vec::new();
     for (i, &ms) in block.at.iter().take(MOST_TIMES).enumerate() {
@@ -539,35 +534,36 @@ fn line(p: &Pal, m: &Meeting, block: &Block, shown: bool, marked: Option<usize>)
             content.push_str(&format!(" +{more}"));
         }
         let range = start..content.len();
-        let pill = match (marked.is_some() && m.turn_at(ms) == marked, shown) {
-            (true, _) => PillStyle::new().bg(p.accent.alpha(0.12)).fg(p.accent),
-            (false, true) => PillStyle::new().bg(p.hover).fg(p.tertiary),
-            (false, false) => PillStyle::new().bg(p.hover.alpha(0.0)),
+        // The last chip stands for the times it counts too.
+        let here = at(ms) || last && block.at[MOST_TIMES..].iter().any(|&ms| at(ms));
+        let pill = match (here, shown) {
+            (true, _) => PillStyle::new().bg(p.accent.alpha(0.1)).fg(p.accent_ink),
+            (false, true) => PillStyle::new().bg(p.hover).fg(p.secondary),
+            (false, false) => PillStyle::new().bg(p.hover.alpha(0.0)).fg(p.secondary),
         };
         spans.push(Span::new(range.start, range.end).mono().size(11.5));
-        let and = if last { format!(", one of {} it cites", block.at.len()) } else { String::new() };
         // Paints without a glyph colour: inside a pill, Rune puts a link's colour a character
         // early.
         let link = Link::new(range.clone(), ms.to_string())
             .role("button")
-            .label(format!("Go to {label} in the transcript{and}"))
+            .label(format!("Go to {label} in the transcript"))
             .hover(LinkPaint::new().bg(p.selected))
-            .focused(LinkPaint::new().bg(p.selected).ring(p.accent, 1.5))
             .help(format!("Go to {label} in the transcript"));
         chips.push((range, pill, link));
     }
-    let mut t = rich(content, spans)
-        .font(serif(16.0, 400.0).lines(1.6))
-        .color(p.tertiary.alpha(0.0))
-        .group_color(p.tertiary)
-        .wrap()
-        .selectable(true);
+    let end = content.len();
+    let mut t = rich(content, spans).font(serif(16.0, 400.0).lines(1.6)).color(ink).wrap().selectable(true);
+    if chips.is_empty() {
+        return t;
+    }
+    t = t.uncopied(said..end);
     let mut pills = Vec::new();
     for (range, pill, link) in chips {
         t = t.link(link);
         pills.push((range, pill));
     }
-    t.pills(pills).on_link(|s: &mut App, id: &str, tx: &mut Tx| {
+    // Out of the Tab order: the point is the one stop for all its times.
+    t.pills(pills).tab_index(-1).on_link(|s: &mut App, id: &str, tx: &mut Tx| {
         if let Ok(ms) = id.parse() {
             transcript::show_moment(s, tx, ms);
         }
@@ -577,6 +573,8 @@ fn line(p: &Pal, m: &Meeting, block: &Block, shown: bool, marked: Option<usize>)
 /// The most times shown after a point; the last one shown counts the rest.
 const MOST_TIMES: usize = 3;
 
+/// The finished notes. A point that cites moments is one Tab stop, which Enter or Space takes
+/// to its first moment; the pointer can pick any of its chips.
 fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
     let doc = &m.doc;
     let marked = s.marked_line();
@@ -601,7 +599,7 @@ fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
             let i = index;
             index += 1;
             let cites = marked.is_some() && block.at.iter().any(|&ms| m.turn_at(ms) == marked);
-            let text = line(p, m, block, cites || hovered == Some(i), marked);
+            let text = line(p, m, block, hovered == Some(i), marked);
             let mut b = match block.kind {
                 Kind::Bullet => row()
                     .w_full()
@@ -616,17 +614,29 @@ fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
                     .child(text.grow(1.0).shrink().min_w(0.0)),
                 Kind::Paragraph => el().w_full().pb(10.0).child(text.w_full()),
             };
-            if !block.at.is_empty() {
+            if let Some(&ms) = block.at.first() {
                 let id = m.id.clone();
-                b = b.key(format!("note-{i}")).hover_group().on_hover_change(
-                    move |s: &mut App, inside: bool, _: &mut Tx| {
+                b = b
+                    .key(format!("note-{i}"))
+                    .role("button")
+                    .label(format!("Go to {} in the transcript", clock((ms / 1000) as u32)))
+                    .radius(6.0)
+                    .focusable(true)
+                    .on_key(move |s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+                        let go =
+                            matches!(&ev.key, rune::Key::Enter) || matches!(&ev.key, rune::Key::Text(t) if t == " ");
+                        if go {
+                            transcript::show_moment(s, tx, ms);
+                        }
+                        go
+                    })
+                    .on_hover_change(move |s: &mut App, inside: bool, _: &mut Tx| {
                         if inside {
                             s.note_hover = Some((id.clone(), i));
                         } else if s.note_hover.as_ref().is_some_and(|(_, at)| *at == i) {
                             s.note_hover = None;
                         }
-                    },
-                );
+                    });
             }
             c = c.child(b);
         }
