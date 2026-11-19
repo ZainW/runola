@@ -444,7 +444,12 @@ pub fn jump(s: &mut App, id: &str, line: Option<usize>) {
     s.find.clear();
     s.flash = Some(Flash { id: id.to_string(), line, until: s.now + FLASH });
     s.scroll_to_line = Some(line);
-    s.seek(at as f64);
+    // The list is at the line now, so playing from here follows it.
+    s.following = true;
+    // The player waits there, unless there is nothing to play or it would record itself.
+    if s.live.is_none() && s.meeting(id).is_some_and(|m| m.seconds > 0) {
+        s.seek(at as f64);
+    }
 }
 
 /// [`jump`] to the moment `at_ms` of a meeting, at the line being said then.

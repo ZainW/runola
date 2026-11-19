@@ -21,6 +21,8 @@ pub struct ChromeButton {
     title: String,
     style: Chrome,
     hint: Option<String>,
+    /// A few characters drawn inside an icon-only button's icon, as the 15 in a skip arrow.
+    inset: Option<String>,
     on: bool,
     enabled: bool,
     width: Option<f32>,
@@ -35,6 +37,7 @@ impl ChromeButton {
             title: title.into(),
             style: Chrome::Icon,
             hint: None,
+            inset: None,
             on: false,
             enabled: true,
             width: None,
@@ -51,6 +54,10 @@ impl ChromeButton {
     }
     pub fn hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
+        self
+    }
+    pub fn inset(mut self, inset: impl Into<String>) -> Self {
+        self.inset = Some(inset.into());
         self
     }
     pub fn on(mut self, on: bool) -> Self {
@@ -87,8 +94,20 @@ impl ChromeButton {
             .hover_group();
         if let Some(i) = self.icon {
             let glyph = icon(i, self.icon_size).color(rest).group_color(hovered);
-            let slot =
+            let mut slot =
                 el().w(if self.style == Chrome::Icon { 28.0 } else { self.icon_size }).h(28.0).center().child(glyph);
+            if let Some(inset) = &self.inset {
+                // Inside the icon's ring, which sits a little below its middle.
+                slot = slot.child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pt(1.6).center().inert().child(
+                        text(inset.clone())
+                            .font(ui(7.0, SEMIBOLD).features("'tnum' 1"))
+                            .color(rest)
+                            .group_color(hovered)
+                            .single_line(),
+                    ),
+                );
+            }
             b = b.child(slot);
         }
         match self.style {
