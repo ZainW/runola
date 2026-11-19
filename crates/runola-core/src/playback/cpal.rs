@@ -1,17 +1,18 @@
 //! Playback through cpal (Core Audio on macOS). The device asks for audio at its own rate
 //! and channel count; the mix is mono 48 kHz, so it is resampled and copied to every channel.
+//! The speed is changed before resampling, so the device always gets its own rate.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, SupportedStreamConfig};
 
-use super::{Command, Mixer, Shared};
+use super::{Command, Shared, Stretched};
 use crate::audio::{Resampler, SAMPLE_RATE};
 
 pub(super) struct Handle {
@@ -37,21 +38,24 @@ impl Drop for Handle {
 
 /// The mix on its way to the device: what has been resampled but not yet played.
 struct Feeder {
-    mixer: Mixer,
+    mixer: Stretched,
     resampler: Resampler,
     ready: VecDeque<f32>,
     scratch: Vec<f32>,
     /// The mixer has nothing more to give.
     drained: bool,
+    /// Samples of the mix to one of the device's.
+    ratio: f64,
+    /// The seek the mix last made, which what it plays follows.
+    made: u32,
 }
 
 impl Feeder {
     /// The next sample at the device's rate, or `None` once the recording is over.
-    fn next(&mut self, shared: &Shared) -> Option<f32> {
+    fn next(&mut self, speed: f64) -> Option<f32> {
         while self.ready.is_empty() && !self.drained {
-            self.scratch.resize(2048, 0.0);
-            let heard = self.mixer.read(&mut self.scratch);
-            shared.position.fetch_add(heard as u64, Ordering::Relaxed);
+            self.scratch.resize(1024, 0.0);
+            let heard = self.mixer.read(&mut self.scratch, speed);
             self.drained = heard < self.scratch.len();
             let mut resampled = Vec::with_capacity(heard * 2);
             for sample in &self.scratch[..heard] {
@@ -61,9 +65,15 @@ impl Feeder {
         }
         self.ready.pop_front()
     }
+
+    /// Where in the recording the device has got to: where the mix is, less what is resampled
+    /// and waiting.
+    fn position(&self, speed: f64) -> f64 {
+        self.mixer.position() - self.ready.len() as f64 * self.ratio * speed
+    }
 }
 
-pub(super) fn start(mixer: Mixer, shared: Arc<Shared>) -> Result<Handle> {
+pub(super) fn start(mixer: Stretched, shared: Arc<Shared>) -> Result<Handle> {
     let (commands, inbox) = mpsc::channel::<Command>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
     // The stream lives and dies on one thread: not every platform lets it cross threads.
@@ -92,14 +102,17 @@ pub(super) fn start(mixer: Mixer, shared: Arc<Shared>) -> Result<Handle> {
                         let _ = stream.pause();
                         report(&loudest);
                     }
-                    Command::Seek(sample) => {
+                    // A seek with a newer one behind it is skipped: held arrow keys ask for many.
+                    // Meanwhile the device plays silence rather than wait for the lock.
+                    Command::Seek(sample, seek) if shared.is_latest(seek) => {
                         let mut feeder = feeder.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         // A track that cannot seek falls silent rather than playing the wrong moment.
                         let _ = feeder.mixer.seek(sample);
                         feeder.ready.clear();
                         feeder.drained = false;
-                        shared.position.store(sample, Ordering::Relaxed);
+                        feeder.made = seek;
                     }
+                    Command::Seek(..) => {}
                     Command::Quit => break,
                 }
             }
@@ -119,7 +132,7 @@ fn report(loudest: &AtomicU32) {
 
 type Opened = (cpal::Stream, Arc<Mutex<Feeder>>, Arc<AtomicU32>);
 
-fn open(mixer: Mixer, shared: Arc<Shared>) -> Result<Opened> {
+fn open(mixer: Stretched, shared: Arc<Shared>) -> Result<Opened> {
     let device = cpal::default_host().default_output_device().context("no audio output was found")?;
     let config = device.default_output_config().context("asking the output for its format")?;
     let name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| "an unnamed device".into());
@@ -136,6 +149,8 @@ fn open(mixer: Mixer, shared: Arc<Shared>) -> Result<Opened> {
         ready: VecDeque::new(),
         scratch: Vec::new(),
         drained: false,
+        ratio: SAMPLE_RATE as f64 / config.sample_rate() as f64,
+        made: 0,
     }));
     let l = loudest.clone();
     let stream = match config.sample_format() {
@@ -163,10 +178,16 @@ where
     let channels = config.channels().max(1) as usize;
     let on_audio = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
         let playing = shared.playing.load(Ordering::Relaxed);
-        let mut feeder = feeder.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let speed = shared.speed();
+        // The audio thread never waits: while a seek holds the mix, this buffer is silent.
+        let mut feeder = match feeder.try_lock() {
+            Ok(feeder) => feeder,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return out.fill(T::from_sample(0.0f32)),
+        };
         let mut peak = 0f32;
         for frame in out.chunks_mut(channels) {
-            let sample = if playing { feeder.next(&shared) } else { None };
+            let sample = if playing { feeder.next(speed) } else { None };
             if playing && sample.is_none() {
                 // The recording is over.
                 shared.playing.store(false, Ordering::Relaxed);
@@ -175,6 +196,9 @@ where
             let sample = sample.unwrap_or(0.0);
             peak = peak.max(sample.abs());
             frame.fill(T::from_sample(sample));
+        }
+        if playing {
+            shared.played_to(feeder.position(speed), feeder.made);
         }
         // Positive floats order as their bits do, so the loudest is kept without a lock.
         loudest.fetch_max(peak.to_bits(), Ordering::Relaxed);
