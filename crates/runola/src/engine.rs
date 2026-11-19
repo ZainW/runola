@@ -2,7 +2,7 @@
 //! the background, and noticing when a call starts. Everything here goes through `runola-core`.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -13,6 +13,8 @@ use rune::Waker;
 use runola_core::capture::Capture;
 use runola_core::config::Config;
 use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
+use runola_core::import;
+use runola_core::jobs::{Cancel, Cancelled};
 use runola_core::pipeline::{self, Step};
 use runola_core::playback::Player;
 use runola_core::store::{self, DEFAULT_TITLE, Library, Status};
@@ -30,6 +32,12 @@ pub enum Update {
     Renamed(String, String, String),
     /// Another Runola (the command line, an assistant) got to the meeting first.
     Elsewhere(String),
+    /// How much of the file being imported has been read, 0 to 1.
+    Importing(f32),
+    /// The import is done: the new meeting's id, or why there is none.
+    Imported(Result<String, String>),
+    /// The import was stopped, and left nothing.
+    ImportStopped,
 }
 
 /// A recording in progress.
@@ -77,6 +85,8 @@ pub struct Engine {
     /// The meetings this process is writing up, or will once those before them are done. A
     /// second start of one of them is let go: it would only find the meeting claimed.
     working: Arc<Mutex<HashSet<String>>>,
+    /// Stops the import under way, while there is one.
+    importing: Arc<Mutex<Option<Cancel>>>,
     waker: Waker,
     mic_events: Receiver<MicEvent>,
     /// Kept alive so detection keeps running. `None` where it isn't available.
@@ -110,6 +120,7 @@ impl Engine {
             updates_tx,
             updates_rx,
             working: Arc::default(),
+            importing: Arc::default(),
             waker,
             mic_events: channel().1,
             _watcher: None,
@@ -131,6 +142,9 @@ impl Engine {
         }
         if !self.working.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             anyhow::bail!("wait until the meetings being written up are done, then choose again");
+        }
+        if self.importing.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            anyhow::bail!("wait until the recording being imported is in, then choose again");
         }
         let library = Library::open(dir)?;
         writable(dir)?;
@@ -286,6 +300,61 @@ impl Engine {
             self.write_up(id);
         }
         Ok(Stopped { problems: recording.problems, silent, discarded: false })
+    }
+
+    /// Makes a meeting from a recording made elsewhere, on another thread. How much has been
+    /// read, and then the new meeting (or why there is none), arrive as [`Update`]s; writing
+    /// it up is the window's to start. One at a time.
+    pub fn import(&self, file: PathBuf) -> Result<()> {
+        let cancel = Cancel::default();
+        {
+            let mut importing = self.importing.lock().unwrap_or_else(|e| e.into_inner());
+            if importing.is_some() {
+                anyhow::bail!("another recording is being imported");
+            }
+            *importing = Some(cancel.clone());
+        }
+        let (library, tx, waker, importing) =
+            (self.library.clone(), self.updates_tx.clone(), self.waker.clone(), self.importing.clone());
+        std::thread::spawn(move || {
+            let mut said = 0.0;
+            let outcome = import::import(
+                &library,
+                &file,
+                &import::Options::default(),
+                &mut |done| {
+                    // A percent at a time is all the window shows.
+                    if done - said >= 0.01 || done >= 1.0 {
+                        said = done;
+                        let _ = tx.send(Update::Importing(done));
+                        waker();
+                    }
+                },
+                &cancel,
+            );
+            *importing.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let update = match outcome {
+                Ok(meeting) => Update::Imported(Ok(meeting.id())),
+                Err(e) if e.is::<Cancelled>() => Update::ImportStopped,
+                Err(e) => {
+                    log::warn!("couldn't import {}: {e:#}", file.display());
+                    Update::Imported(Err(match e.downcast_ref::<import::Unreadable>() {
+                        Some(said) => said.0.clone(),
+                        None => format!("{e:#}"),
+                    }))
+                }
+            };
+            let _ = tx.send(update);
+            waker();
+        });
+        Ok(())
+    }
+
+    /// Stops the import under way. What it had made goes; [`Update::ImportStopped`] follows.
+    pub fn stop_import(&self) {
+        if let Some(cancel) = self.importing.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            cancel.cancel();
+        }
     }
 
     /// Writes a meeting up on another thread. Progress and the outcome arrive as [`Update`]s.
@@ -593,6 +662,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         kept: m.meta.keep_from_assistants,
         template: m.meta.template.clone(),
         edited: m.meta.notes_edited,
+        imported: m.meta.imported.as_ref().map(|from| from.file.clone()),
     }
 }
 

@@ -32,6 +32,34 @@ pub fn new_meeting(s: &mut App, tx: &mut Tx) {
     }
 }
 
+/// Asks for a recording made elsewhere and makes a meeting of it.
+pub fn import_recording(_: &mut App, tx: &mut Tx) {
+    tx.instant();
+    // The desktop portal matches its patterns by case, and cameras save `.MOV`.
+    let upper: Vec<String> = runola_core::import::EXTENSIONS.iter().map(|e| e.to_uppercase()).collect();
+    let extensions: Vec<&str> =
+        runola_core::import::EXTENSIONS.iter().copied().chain(upper.iter().map(String::as_str)).collect();
+    let options =
+        rune::FileDialogOptions { title: "Import a recording".into(), directory: downloads(), ..Default::default() }
+            .filter("Recordings and videos", &extensions);
+    tx.open_file(options, |s: &mut App, picked, _| match picked {
+        Ok(Some(file)) => s.import(file),
+        Ok(None) => {}
+        Err(e) => s.say(format!("Couldn’t show the file chooser: {e}")),
+    });
+}
+
+/// Files dropped on the window: the first recording among them is imported.
+pub fn import_dropped(s: &mut App, files: &[std::path::PathBuf], tx: &mut Tx) {
+    tx.instant();
+    s.dropping = false;
+    let Some(first) = files.first() else { return };
+    s.import(first.clone());
+    if files.len() > 1 && s.import.is_some() {
+        s.say("One recording at a time: the first is being imported.");
+    }
+}
+
 pub fn stop(s: &mut App, tx: &mut Tx) {
     tx.instant();
     s.stop();
@@ -567,6 +595,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "k" => focus_filter(s, tx),
         "l" => toggle_transcript(s, tx),
         "n" => new_meeting(s, tx),
+        "o" => import_recording(s, tx),
         "r" if ev.mods.shift => stop(s, tx),
         "c" if ev.mods.shift => copy_notes(s, tx),
         "," => {

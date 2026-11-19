@@ -21,7 +21,7 @@ use crate::store::{MIC_TRACK, SYSTEM_TRACK, TrackStats};
 mod awake;
 
 /// Plenty for speech, about 14 MB an hour per track.
-const BITRATE: i32 = 32_000;
+pub(crate) const BITRATE: i32 = 32_000;
 /// A track that falls this far behind the clock has a hole in it.
 const GAP_SAMPLES: u64 = SAMPLE_RATE as u64 / 10;
 /// A recording won't start with less free space than this: two tracks take about 28 MB an

@@ -579,6 +579,51 @@ fn exported(meeting: &Meeting, format: Format, transcript: bool) -> Result<Strin
     Ok(if format == Format::Md { export.markdown() } else { export.text() })
 }
 
+// MARK: Importing
+
+/// Makes a meeting from a recording made elsewhere, then writes it up: in the running Runola,
+/// so the window shows it, or here. Ctrl-C while the file is read stops, leaving nothing.
+pub fn import(file: &std::path::Path, title: Option<String>, template: Option<&str>) -> Result<()> {
+    use runola_core::import::{self, Options};
+    // A template that doesn't exist is said before the file is read, not after.
+    let template = template.map(template_id).transpose()?.flatten();
+    let (_, library) = open_library()?;
+    listen_for_ctrl_c()?;
+    let cancel = runola_core::jobs::Cancel::default();
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut said = None;
+    let imported = import::import(
+        &library,
+        file,
+        &Options { title, template },
+        &mut |done| {
+            if INTERRUPTS.load(Ordering::Relaxed) > 0 {
+                cancel.cancel();
+            }
+            let percent = (done * 100.0) as u8;
+            if said != Some(percent) {
+                said = Some(percent);
+                eprint!("\rReading {name}… {percent}% ");
+                std::io::stderr().flush().ok();
+            }
+        },
+        &cancel,
+    );
+    if said.is_some() {
+        eprintln!();
+    }
+    let meeting = match imported {
+        Err(e) if e.is::<runola_core::jobs::Cancelled>() => bail!("stopped; nothing was imported"),
+        outcome => outcome?,
+    };
+    for problem in &meeting.meta.problems {
+        eprintln!("warning: {problem}");
+    }
+    eprintln!("Imported as \"{}\".", meeting.id());
+    service::changed(&meeting.id());
+    write_up(&meeting.id(), false, None)
+}
+
 // MARK: Writing up
 
 fn progress(step: Step) {
@@ -611,24 +656,25 @@ fn in_service_or_here(
     show(&meeting.id(), Part::All, false)
 }
 
+/// The template `--template` names, by id: `None` for `default`, which follows the settings.
+fn template_id(wanted: &str) -> Result<Option<String>> {
+    use runola_core::notes::templates;
+    if wanted == "default" {
+        return Ok(None);
+    }
+    let found = templates::find(wanted, templates::dir().as_deref()).with_context(|| {
+        let known: Vec<String> = templates::all(templates::dir().as_deref()).into_iter().map(|t| t.id).collect();
+        format!("there is no notes template \"{wanted}\"; there are {}", known.join(", "))
+    })?;
+    Ok(Some(found.id))
+}
+
 /// Keeps `--template` with the meeting. Says whether it has notes already.
 fn choose_template(query: &str, template: Option<&str>) -> Result<bool> {
-    use runola_core::notes::templates;
     let (_, library) = open_library()?;
     let mut meeting = find(&library, query)?;
     if let Some(wanted) = template {
-        let id = match wanted {
-            "default" => None,
-            _ => Some(
-                templates::find(wanted, templates::dir().as_deref())
-                    .with_context(|| {
-                        let known: Vec<String> =
-                            templates::all(templates::dir().as_deref()).into_iter().map(|t| t.id).collect();
-                        format!("there is no notes template \"{wanted}\"; there are {}", known.join(", "))
-                    })?
-                    .id,
-            ),
-        };
+        let id = template_id(wanted)?;
         let _claim = meeting.claim()?;
         meeting.reload()?;
         meeting.set_template(id.as_deref())?;

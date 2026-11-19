@@ -251,6 +251,21 @@ pub fn level_bar(p: &Pal, key: &str, level: f32, width: f32) -> El {
         .child(el().key(key.to_string()).w((width * f).max(0.0)).h(4.0).radius(2.0).fill(p.secondary))
 }
 
+/// How far something has got, 0 to 1, as a thin bar across its container.
+pub fn progress_bar(p: &Pal, key: &str, done: f32) -> El {
+    let f = done.clamp(0.0, 1.0);
+    row()
+        .key(key.to_string())
+        .role("progressbar")
+        .label(format!("{}%", (f * 100.0).floor()))
+        .w_full()
+        .h(4.0)
+        .radius(2.0)
+        .fill(p.line)
+        .child(el().key("done").grow(f).h(4.0).radius(2.0).fill(p.accent))
+        .child(el().grow(1.0 - f))
+}
+
 /// "47 min", "1 h 4 min".
 pub fn length(minutes: u32) -> String {
     if minutes >= 60 { format!("{} h {} min", minutes / 60, minutes % 60) } else { format!("{minutes} min") }

@@ -115,6 +115,18 @@ Two tracks, kept apart so Runola knows you from everyone else:
 
 `runola microphones` lists the microphones and their ids.
 
+### Importing a recording
+
+A recording made elsewhere (a Zoom or Meet download, a voice memo, the sound of a video) can
+become a meeting too: **Import recording…** under New meeting (Ctrl+O, ⌘O on a Mac), a file
+dropped on the window, or `runola import <file> [--title …] [--template …]`. It reads M4A, MP3,
+WAV, FLAC, Ogg, Opus, WebM, MP4 and MOV, in Rust, with no ffmpeg. The sound is copied into the
+meeting's folder as one track; the file itself is never changed or moved. The meeting is named
+from the file name, starts when the file says it was made (or else when it was last changed),
+and is then written up like any other. With no microphone of yours in it, the speakers are told
+apart but nobody is "Me". A file that can't be read leaves nothing in the library. Dropping a
+file doesn't work under Wayland yet: the windowing library doesn't report file drags there.
+
 ## Where your audio goes
 
 Transcription has two engines. A walkthrough on first launch asks which (Settings →
@@ -211,6 +223,7 @@ The app is also the command line: `runola <command>`. `runola help` lists the co
 
 ```sh
 runola record "Weekly sync"    # Ctrl-C stops; the notes follow
+runola import ~/Downloads/zoom_0.mp4  # a recording made elsewhere, written up the same way
 runola show                    # the latest meeting's notes and transcript
 runola search pricing          # titles, notes and what was said
 runola export last -o notes.md # notes as Markdown (--format txt|json, --transcript)

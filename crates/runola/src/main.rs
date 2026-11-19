@@ -361,6 +361,40 @@ fn scene_working(s: &mut App) {
     m.notes = m.notes.lines().take(4).collect::<Vec<_>>().join("\n");
 }
 
+/// A Meet recording a third read, its card open.
+fn scene_import_progress(s: &mut App) {
+    library(s);
+    s.import = Some(app::Import {
+        name: "Q1 roadmap review (2026-11-10 14:00 GMT-5).mp4".into(),
+        progress: 0.34,
+        failed: None,
+    });
+}
+
+/// A file that wasn’t a recording Runola reads: the card says why, and that nothing was added.
+fn scene_import_failed(s: &mut App) {
+    library(s);
+    s.import = Some(app::Import {
+        name: "Board call.wma".into(),
+        progress: 0.0,
+        failed: Some(runola_core::import::detect(&[0x30, 0x26, 0xB2, 0x75]).unwrap_err().0),
+    });
+}
+
+/// An imported recording being transcribed: one track, nobody is "Me".
+fn scene_imported(s: &mut App) {
+    scene_working(s);
+    let m = s.meeting_mut("roadmap").expect("the roadmap meeting is in the library");
+    m.imported = Some("Q1 roadmap review (2026-11-10 14:00 GMT-5).mp4".into());
+    m.notes.clear();
+}
+
+/// A recording dragged over the window.
+fn scene_import_drop(s: &mut App) {
+    scene_after(s);
+    s.dropping = true;
+}
+
 fn scene_interrupted(s: &mut App) {
     library(s);
     s.select("standup");
@@ -550,6 +584,10 @@ const SCENES: &[Scene] = &[
     ("names-changed", scene_names_changed),
     ("rewrite-failed", scene_rewrite_failed),
     ("no-transcript", scene_no_transcript),
+    ("import-progress", scene_import_progress),
+    ("import-failed", scene_import_failed),
+    ("imported", scene_imported),
+    ("import-drop", scene_import_drop),
     ("interrupted", scene_interrupted),
     ("failed", scene_failed),
     ("offer", scene_offer),
@@ -595,7 +633,9 @@ fn log_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
 
 impl log::Log for StderrLog {
     fn enabled(&self, meta: &log::Metadata) -> bool {
-        meta.level() <= log::Level::Warn || meta.target().starts_with("runola_core::playback")
+        // The audio decoders' notes on a file's layout are for their developers.
+        (meta.level() <= log::Level::Warn && !meta.target().starts_with("symphonia"))
+            || meta.target().starts_with("runola_core::playback")
     }
 
     fn log(&self, record: &log::Record) {

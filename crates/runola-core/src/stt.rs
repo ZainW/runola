@@ -194,8 +194,10 @@ pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>, partials: &dyn Parti
     let failed = |track: Track| format!("{} couldn't be transcribed", capitalised(track.named()));
     let segments = match (tracks.mic, tracks.system) {
         (None, None) => bail!("both tracks are silent, so there is nothing to transcribe"),
-        (Some(room), None) => number_speakers(one(Track::Mic, room, true).with_context(|| failed(Track::Mic))?),
-        (None, Some(room)) => number_speakers(one(Track::System, room, true).with_context(|| failed(Track::System))?),
+        // One track is the whole recording: an imported one is kept as the system track, and
+        // calling it that would only confuse.
+        (Some(room), None) => number_speakers(one(Track::Mic, room, true).context(ALONE_FAILED)?),
+        (None, Some(room)) => number_speakers(one(Track::System, room, true).context(ALONE_FAILED)?),
         (Some(mic), Some(system)) => {
             let (others, you) = if engine.parallel() {
                 std::thread::scope(|scope| {
@@ -221,6 +223,9 @@ pub fn transcribe(engine: &dyn Engine, tracks: &Tracks<'_>, partials: &dyn Parti
     };
     Ok(Transcript { engine: name, segments })
 }
+
+/// Why a recording of one track has no transcript.
+const ALONE_FAILED: &str = "The recording couldn't be transcribed";
 
 fn capitalised(text: &str) -> String {
     let mut chars = text.chars();

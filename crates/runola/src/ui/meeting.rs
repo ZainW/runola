@@ -314,6 +314,11 @@ fn facts(s: &App, p: &Pal, m: &Meeting) -> El {
             .help("Only your notes and the transcript were sent."),
         );
     }
+    if let Some(file) = &m.imported {
+        r = r.child(chip(p, Some(&I::IMPORT), &format!("From {file}"), p.secondary, None, false).help(
+            "Imported from this file, which was left as it was. It has no microphone track, so nobody in it is “Me”.",
+        ));
+    }
     for problem in &m.recording_problems {
         // What went wrong while it recorded stays said, since it explains a gap in the transcript.
         let short = problem.split(':').next().unwrap_or(problem);
@@ -582,7 +587,7 @@ fn own_notes(p: &Pal, notes: &str, alone: bool) -> El {
 }
 
 /// A boxed status line with an explanation under it.
-fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String) -> El {
+pub(crate) fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String) -> El {
     row()
         .key(key.to_string())
         .role("status")
