@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ureq::Agent;
 
-use super::{Engine, Piece, Utterance, group};
+use super::{Engine, Piece, Progress, Report, Utterance, group};
 use crate::jobs::Cancel;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.soniox.com/v1";
@@ -287,8 +287,9 @@ impl Soniox {
     }
 
     /// Sends the track as it is read from disk, never whole in memory: the multipart head,
-    /// the file, the tail, with their length said up front. Each try opens the file afresh.
-    fn upload(&self, audio: &Path) -> Result<String> {
+    /// the file, the tail, with their length said up front. Each try opens the file afresh,
+    /// and says through `report` how much of it has gone.
+    fn upload(&self, audio: &Path, report: Report<'_>) -> Result<String> {
         let name = audio.file_name().unwrap_or_default().to_string_lossy().replace(['"', '\r', '\n'], "");
         let size = std::fs::metadata(audio).with_context(|| format!("reading {}", audio.display()))?.len();
         // Long and time-seeded, so it cannot turn up inside the audio.
@@ -302,12 +303,15 @@ impl Soniox {
         let length = head.len() as u64 + size + tail.len() as u64;
 
         let doing = "uploading audio to Soniox";
+        // The most any try has sent: a try made again says nothing until it gets further.
+        let furthest = std::cell::Cell::new(None);
         let response = self.send(doing, Repeat::IfNotTaken, || {
             let file = std::fs::File::open(audio).map_err(ureq::Error::Io)?;
             // A track that changed size since is sent as it was measured, never past it.
             let body = std::io::Cursor::new(head.clone().into_bytes())
                 .chain(file.take(size))
                 .chain(std::io::Cursor::new(tail.clone().into_bytes()));
+            let mut body = Sending { body, sent: 0, length, said: &furthest, report };
             self.agent
                 .post(self.url("files"))
                 .config()
@@ -318,7 +322,7 @@ impl Soniox {
                 .header("Authorization", self.auth())
                 .header("Content-Length", length.to_string())
                 .content_type(format!("multipart/form-data; boundary={boundary}"))
-                .send(ureq::SendBody::from_owned_reader(body))
+                .send(ureq::SendBody::from_reader(&mut body))
         })?;
         let file: Created = read_json(response, doing)?;
         self.note(&format!("files/{}", file.id));
@@ -559,12 +563,17 @@ impl Engine for Soniox {
     /// that hangs or a crash during one can't lose a transcript already paid for. Until then
     /// it stays noted in the journal. On failure there is nothing to keep, and it is deleted
     /// at once.
-    fn transcribe_track(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>> {
-        let file_id = self.upload(audio)?;
+    fn transcribe_track(&self, audio: &Path, diarize: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
+        report(Progress::Uploading(0.0));
+        let file_id = self.upload(audio, report)?;
         let mut made = vec![format!("files/{file_id}")];
         let tokens = self.start(&file_id, diarize).and_then(|id| {
             made.insert(0, format!("transcriptions/{id}"));
-            self.wait(&id).and_then(|()| self.fetch(&id))
+            report(Progress::AtService);
+            self.wait(&id).and_then(|()| {
+                report(Progress::Fetching);
+                self.fetch(&id)
+            })
         });
         match tokens {
             Ok(tokens) => {
@@ -607,6 +616,30 @@ impl Drop for Soniox {
                 self.delete(&path);
             }
         }
+    }
+}
+
+/// An upload's body, saying how much of it has been read for sending each time that passes
+/// another percent further than any try of it got before.
+struct Sending<'a, R> {
+    body: R,
+    sent: u64,
+    length: u64,
+    /// The furthest percent said, by this try or one before it.
+    said: &'a std::cell::Cell<Option<u64>>,
+    report: Report<'a>,
+}
+
+impl<R: Read> Read for Sending<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.body.read(buf)?;
+        self.sent += n as u64;
+        let percent = self.sent * 100 / self.length.max(1);
+        if self.said.get().is_none_or(|said| percent > said) {
+            self.said.set(Some(percent));
+            (self.report)(Progress::Uploading((self.sent as f64 / self.length.max(1) as f64).min(1.0) as f32));
+        }
+        Ok(n)
     }
 }
 
@@ -884,7 +917,7 @@ mod tests {
             .first_wait(Duration::ZERO);
         let audio = audio_file();
 
-        let got = engine.transcribe_track(audio.path(), true).unwrap();
+        let got = engine.transcribe_track(audio.path(), true, &|_| {}).unwrap();
         assert_eq!(got, [Utterance { speaker: "1".into(), start_ms: 10, end_ms: 310, text: "Hi there.".into() }]);
         assert!(!seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE")), "nothing is deleted until it is kept");
         engine.release(audio.path());
@@ -917,7 +950,7 @@ mod tests {
     fn a_check_that_goes_unanswered_is_made_again() {
         let (base, _) = fake_soniox(vec!["processing", "busy", "busy", "completed"]);
         let engine = Soniox::new("secret").base_url(base).poll_every(Duration::ZERO).first_wait(Duration::ZERO);
-        let got = engine.transcribe_track(audio_file().path(), false).unwrap();
+        let got = engine.transcribe_track(audio_file().path(), false, &|_| {}).unwrap();
         assert_eq!(got[0].text, "Hi there.");
     }
 
@@ -925,7 +958,7 @@ mod tests {
     fn soniox_staying_unreachable_is_an_error_in_the_end() {
         let (base, seen) = fake_soniox(vec!["busy"; 6]);
         let engine = Soniox::new("secret").base_url(base).poll_every(Duration::ZERO).first_wait(Duration::ZERO);
-        let error = engine.transcribe_track(audio_file().path(), false).unwrap_err();
+        let error = engine.transcribe_track(audio_file().path(), false, &|_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("503"), "{error:#}");
         assert!(seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE /v1/files/file-1")), "still cleaned up");
     }
@@ -936,7 +969,7 @@ mod tests {
         let engine = Soniox::new("secret").base_url(base).poll_every(Duration::ZERO).first_wait(Duration::ZERO);
         let audio = audio_file();
 
-        let error = engine.transcribe_track(audio.path(), false).unwrap_err();
+        let error = engine.transcribe_track(audio.path(), false, &|_| {}).unwrap_err();
         assert!(error.to_string().contains("Audio is corrupt."), "{error}");
         let seen = seen.lock().unwrap();
         assert!(seen.iter().any(|l| l.starts_with("DELETE /v1/transcriptions/tr-1")));
@@ -1003,7 +1036,7 @@ mod tests {
             ("GET /v1/transcriptions/tr-1/transcript", 500, None),
         ]);
         let started = Instant::now();
-        let got = patient(base).transcribe_track(audio_file().path(), false).unwrap();
+        let got = patient(base).transcribe_track(audio_file().path(), false, &|_| {}).unwrap();
         assert_eq!(got[0].text, "Hi.");
         assert!(started.elapsed() >= Duration::from_secs(1), "Soniox asked for a second's wait, and got it");
         assert_eq!(count(&seen, "POST /v1/files"), 3);
@@ -1015,7 +1048,7 @@ mod tests {
     #[test]
     fn a_refused_request_is_not_made_again_and_what_was_uploaded_is_deleted() {
         let (base, seen) = flaky_soniox(vec![("POST /v1/transcriptions", 400, None)]);
-        let error = patient(base).transcribe_track(audio_file().path(), false).unwrap_err();
+        let error = patient(base).transcribe_track(audio_file().path(), false, &|_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("HTTP 400"), "{error:#}");
         assert!(crate::pipeline::lasting(&error), "trying again unchanged won't help");
         assert_eq!(count(&seen, "POST /v1/transcriptions"), 1);
@@ -1025,7 +1058,7 @@ mod tests {
     #[test]
     fn soniox_staying_busy_is_given_up_on_as_something_that_may_pass() {
         let (base, seen) = flaky_soniox(vec![("POST /v1/files", 503, None); 8]);
-        let error = patient(base).transcribe_track(audio_file().path(), false).unwrap_err();
+        let error = patient(base).transcribe_track(audio_file().path(), false, &|_| {}).unwrap_err();
         assert_eq!(count(&seen, "POST /v1/files"), 1 + REQUESTS_TO_REPEAT as usize);
         assert!(error.downcast_ref::<Unreachable>().is_some(), "{error:#}");
         assert!(!crate::pipeline::lasting(&error), "a later try may get through");
@@ -1034,7 +1067,7 @@ mod tests {
     #[test]
     fn no_soniox_at_all_may_pass_too() {
         let engine = Soniox::new("secret").base_url("http://127.0.0.1:9/v1").first_wait(Duration::ZERO);
-        let error = engine.transcribe_track(audio_file().path(), false).unwrap_err();
+        let error = engine.transcribe_track(audio_file().path(), false, &|_| {}).unwrap_err();
         assert!(!crate::pipeline::lasting(&error), "{error:#}");
     }
 
@@ -1045,7 +1078,7 @@ mod tests {
         let journal = dir.path().join("pending.json");
         let engine = patient(base.clone()).journal(&journal);
         let audio = audio_file();
-        let got = engine.transcribe_track(audio.path(), false).unwrap();
+        let got = engine.transcribe_track(audio.path(), false, &|_| {}).unwrap();
         assert_eq!(got[0].text, "Hi.", "the transcript doesn't wait for the clean-up");
         engine.release(audio.path());
         assert_eq!(count(&seen, "DELETE /v1/files/file-1"), 1, "one quick try, then on with the transcript");
@@ -1155,7 +1188,7 @@ mod tests {
         let mut engine = patient(base);
         engine.timeouts.answer_body = Duration::from_millis(300);
         let started = Instant::now();
-        let error = engine.upload(audio_file().path()).unwrap_err();
+        let error = engine.upload(audio_file().path(), &|_| {}).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}: {error:#}", started.elapsed());
         assert!(format!("{error:#}").contains("unexpected response"), "{error:#}");
     }
@@ -1171,7 +1204,7 @@ mod tests {
         });
         let engine = patient(base).give_up_after(Duration::from_millis(400));
         let started = Instant::now();
-        let error = engine.transcribe_track(audio_file().path(), false).unwrap_err();
+        let error = engine.transcribe_track(audio_file().path(), false, &|_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("did not finish"), "a late answer isn't taken: {error:#}");
         assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
     }
@@ -1199,8 +1232,13 @@ mod tests {
         let mut engine = patient(base).journal(&journal);
         engine.timeouts.quick = Duration::from_millis(200);
         let mic = meeting.mic_track();
-        let transcript =
-            crate::stt::transcribe(&engine, &crate::stt::Tracks { mic: Some(&mic), system: None }, &meeting).unwrap();
+        let transcript = crate::stt::transcribe(
+            &engine,
+            &crate::stt::Tracks { mic: Some(&mic), system: None },
+            &meeting,
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!(transcript.segments[0].text, "Hi.");
         assert_eq!(*kept_when_deleted.lock().unwrap(), [true, true], "kept before either deletion was tried");
         assert_eq!(seen.lock().unwrap().iter().filter(|l| l.starts_with("DELETE")).count(), 2);
@@ -1214,7 +1252,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = dir.path().join("pending.json");
         let engine = patient(base).journal(&journal);
-        engine.transcribe_track(audio_file().path(), false).unwrap();
+        engine.transcribe_track(audio_file().path(), false, &|_| {}).unwrap();
         drop(engine);
         assert!(!seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE")));
         let noted = std::fs::read_to_string(&journal).unwrap();
@@ -1271,14 +1309,14 @@ mod tests {
     fn a_create_that_may_have_arrived_is_not_sent_twice() {
         for code in [500, 502, 504] {
             let (base, seen) = flaky_soniox(vec![("POST /v1/files", code, None)]);
-            let error = patient(base).transcribe_track(audio_file().path(), false).unwrap_err();
+            let error = patient(base).transcribe_track(audio_file().path(), false, &|_| {}).unwrap_err();
             assert_eq!(count(&seen, "POST /v1/files"), 1, "HTTP {code}: no second upload");
             assert!(format!("{error:#}").contains("may or may not have taken it"), "{error:#}");
             assert!(!crate::pipeline::lasting(&error), "a later write-up may get through");
         }
         // A read is safe to repeat whatever happened.
         let (base, seen) = flaky_soniox(vec![("GET /v1/transcriptions/tr-1/transcript", 502, None)]);
-        patient(base).transcribe_track(audio_file().path(), false).unwrap();
+        patient(base).transcribe_track(audio_file().path(), false, &|_| {}).unwrap();
         assert_eq!(count(&seen, "GET /v1/transcriptions/tr-1/transcript"), 2);
     }
 
@@ -1291,7 +1329,7 @@ mod tests {
             .poll_every(Duration::from_millis(20))
             .first_wait(Duration::from_millis(20))
             .give_up_after(Duration::from_millis(400));
-        let error = engine.transcribe_track(audio_file().path(), false).unwrap_err();
+        let error = engine.transcribe_track(audio_file().path(), false, &|_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("did not finish"), "{error:#}");
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         assert!(seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE /v1/files/file-1")), "still cleaned up");
@@ -1306,7 +1344,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             cancel.cancel();
         });
-        let error = engine.transcribe_track(audio_file().path(), false).unwrap_err();
+        let error = engine.transcribe_track(audio_file().path(), false, &|_| {}).unwrap_err();
         stop.join().unwrap();
         assert!(error.is::<crate::jobs::Cancelled>(), "{error:#}");
         let seen = seen.lock().unwrap();
@@ -1331,7 +1369,7 @@ mod tests {
         let audio = tempfile::Builder::new().suffix(".ogg").tempfile().unwrap();
         let bytes: Vec<u8> = (0..300_000u32).map(|i| (i * 7) as u8).collect();
         std::fs::write(audio.path(), &bytes).unwrap();
-        let _ = patient(base).upload(audio.path());
+        let _ = patient(base).upload(audio.path(), &|_| {});
         let (length, chunked, body) = rx.recv().unwrap();
         assert_eq!(length, Some(body.len()), "the length is said up front");
         assert!(!chunked);

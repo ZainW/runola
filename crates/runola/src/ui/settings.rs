@@ -1198,6 +1198,19 @@ mod tests {
     }
 
     #[test]
+    fn writing_notes_without_the_recording_starts_at_writing() {
+        let mut s = App { meetings: crate::fixtures::library(), ..App::default() };
+        let m = s.meeting_mut("retro").unwrap();
+        (m.audio_removed, m.heard_by) = (Some(30), Some("Soniox".into()));
+        s.write_up("retro");
+        let m = s.meeting("retro").unwrap();
+        assert_eq!(m.stage, crate::app::Stage::Writing, "nothing is transcribed again");
+        assert!(m.step.is_none(), "until the write-up says how far it has got");
+        let words = crate::ui::meeting::writing_up_state(&s, m);
+        assert!(words.title.starts_with("Writing"), "{}", words.title);
+    }
+
+    #[test]
     fn a_meeting_without_its_recording_has_nothing_to_play() {
         let mut s = App { meetings: crate::fixtures::library(), ..App::default() };
         s.select("roadmap");
