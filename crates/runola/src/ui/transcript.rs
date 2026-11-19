@@ -224,10 +224,11 @@ pub const FADE: f64 = 0.3;
 pub fn show_moment(s: &mut App, tx: &mut Tx, ms: u64) {
     let Some((id, line)) = s.open().and_then(|m| Some((m.id.clone(), m.turn_at(ms)?))) else { return };
     s.seek(ms as f64 / 1000.0);
-    let opened = !s.transcript_visible;
+    // In a window too narrow for it, the transcript floats over the card.
+    let opened = !s.showing(Panel::Transcript);
     if opened {
         tx.instant();
-        s.transcript_visible = true;
+        s.show_panel(Panel::Transcript);
     }
     // A find that hides the line would make it impossible to show.
     if let Some(m) = s.open()

@@ -10,7 +10,7 @@ use runola_core::search::Needle;
 
 use std::collections::HashSet;
 
-use crate::app::{App, Cited, Match, Page, Typing};
+use crate::app::{App, Cited, Match, Page, Panel, Typing};
 
 /// How long a line jumped to stays lit, in seconds.
 const FLASH: f64 = 1.6;
@@ -85,6 +85,7 @@ pub enum Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     NewMeeting,
+    Import,
     Stop,
     Transcript,
     CopyNotes,
@@ -97,8 +98,9 @@ pub enum Command {
 }
 
 impl Command {
-    const ALL: [Command; 15] = [
+    const ALL: [Command; 16] = [
         Command::NewMeeting,
+        Command::Import,
         Command::Stop,
         Command::Transcript,
         Command::CopyNotes,
@@ -118,14 +120,15 @@ impl Command {
     pub fn title(self, s: &App) -> String {
         match self {
             Command::NewMeeting => "New meeting".into(),
+            Command::Import => "Import recording…".into(),
             Command::Stop => "Stop recording".into(),
-            Command::Transcript if s.transcript_visible => "Hide transcript".into(),
+            Command::Transcript if s.showing(Panel::Transcript) => "Hide transcript".into(),
             Command::Transcript => "Show transcript".into(),
             Command::CopyNotes => "Copy notes".into(),
             Command::CopyAll => "Copy notes and transcript".into(),
             Command::EditNotes => "Edit notes".into(),
             Command::Rename => "Rename meeting".into(),
-            Command::Sidebar if s.sidebar_visible => "Hide sidebar".into(),
+            Command::Sidebar if s.showing(Panel::Sidebar) => "Hide sidebar".into(),
             Command::Sidebar => "Show sidebar".into(),
             Command::Appearance => "Switch appearance".into(),
             Command::Settings(Page::Recording) => "Settings".into(),
@@ -137,6 +140,7 @@ impl Command {
     fn also(self) -> &'static str {
         match self {
             Command::NewMeeting => "record start call",
+            Command::Import => "open file audio video zoom meet memo",
             Command::Stop => "end finish",
             Command::Transcript => "toggle",
             Command::CopyNotes | Command::CopyAll => "clipboard export markdown",
@@ -151,6 +155,7 @@ impl Command {
     pub fn keys(self) -> Option<&'static str> {
         match self {
             Command::NewMeeting => Some("⌘N"),
+            Command::Import => Some("⌘O"),
             Command::Stop => Some("⇧⌘R"),
             Command::Transcript => Some("⌘L"),
             Command::CopyNotes => Some("⇧⌘C"),
@@ -165,6 +170,7 @@ impl Command {
         use crate::ui::icons as I;
         match self {
             Command::NewMeeting => &I::PLUS,
+            Command::Import => &I::IMPORT,
             Command::Stop => &I::STOP,
             Command::Transcript => &I::TRANSCRIPT,
             Command::CopyNotes | Command::CopyAll => &I::COPY,
@@ -181,6 +187,8 @@ impl Command {
         let notes = open.is_some_and(|m| !m.markdown.trim().is_empty());
         match self {
             Command::NewMeeting => s.live.is_none(),
+            // One import at a time, and not while recording.
+            Command::Import => s.live.is_none() && s.import.as_ref().is_none_or(|i| i.failed.is_some()),
             Command::Stop => s.live.is_some(),
             Command::Transcript => open.is_some(),
             Command::CopyNotes | Command::EditNotes => notes && s.editing.is_none(),
@@ -202,6 +210,7 @@ impl Command {
         use crate::ui::actions;
         match self {
             Command::NewMeeting => actions::new_meeting(s, tx),
+            Command::Import => actions::import_recording(s, tx),
             Command::Stop => actions::stop(s, tx),
             Command::Transcript => actions::toggle_transcript(s, tx),
             Command::CopyNotes => actions::copy_notes(s, tx),
@@ -440,7 +449,10 @@ pub fn jump(s: &mut App, id: &str, line: Option<usize>) {
     }
     let Some(line) = line else { return };
     let Some(at) = s.meeting(id).and_then(|m| m.transcript.get(line)).map(|t| t.at) else { return };
-    s.transcript_visible = true;
+    // In a window too narrow for it, the transcript floats over the card.
+    if !s.showing(Panel::Transcript) {
+        s.show_panel(Panel::Transcript);
+    }
     s.find.clear();
     s.cited = Some(Cited { id: id.to_string(), line, until: s.now + FLASH, fading: false });
     s.scroll_to_line = Some(line);
@@ -893,6 +905,25 @@ mod tests {
         let mut app = app();
         typed(&mut app, "what did we agree on pricing?");
         assert_eq!(items(&app)[0], Item::Ask);
+    }
+
+    #[test]
+    fn a_line_jumped_to_in_a_narrow_window_floats_the_transcript_over_the_card() {
+        let mut app = app();
+        app.laid_out_at(760.0);
+        jump(&mut app, "roadmap", Some(9));
+        assert_eq!(app.floating(), Some(Panel::Transcript));
+        assert_eq!(Command::Transcript.title(&app), "Hide transcript");
+    }
+
+    #[test]
+    fn importing_is_offered_unless_recording_or_importing() {
+        let mut app = app();
+        assert!(Command::Import.available(&app));
+        app.import("a.m4a".into());
+        assert!(!Command::Import.available(&app), "one at a time");
+        app.import.as_mut().unwrap().failed = Some("damaged".into());
+        assert!(Command::Import.available(&app));
     }
 
     #[test]
