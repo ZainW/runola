@@ -371,6 +371,28 @@ fn scene_failed(s: &mut App) {
     s.select("retro");
 }
 
+/// Writing the notes failed after the transcript came back.
+fn scene_notes_failed(s: &mut App) {
+    library(s);
+    let m = s.meeting_mut("retro").expect("the retro meeting is in the library");
+    m.transcribed = true;
+    m.problem = Some("The notes model needs an API key. Add one in Settings, or set OPENCODE_API_KEY.".into());
+    s.select("retro");
+}
+
+/// A meeting just moved to the trash, with the toast offering it back.
+fn scene_trashed(s: &mut App) {
+    library(s);
+    s.select("dana");
+    s.trash("dana");
+}
+
+/// The transcript called up over the card in a window too narrow for it: try `--size 760x700`.
+fn scene_transcript_floating(s: &mut App) {
+    scene_after(s);
+    s.peek = Some(app::Panel::Transcript);
+}
+
 fn scene_downloading(s: &mut App) {
     scene_working(s);
     s.transcribes_here = true;
@@ -552,6 +574,9 @@ const SCENES: &[Scene] = &[
     ("no-transcript", scene_no_transcript),
     ("interrupted", scene_interrupted),
     ("failed", scene_failed),
+    ("notes-failed", scene_notes_failed),
+    ("trashed", scene_trashed),
+    ("transcript-floating", scene_transcript_floating),
     ("offer", scene_offer),
     ("settings", scene_settings),
     ("settings-local", scene_settings_local),

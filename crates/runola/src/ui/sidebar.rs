@@ -111,7 +111,8 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
         .placeholder("Search meetings")
         .on_edit(|s: &mut App| &mut s.filter)
         .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
-            rune::Key::Escape => {
+            // Empty, Escape goes on to put away a sidebar floating over the card.
+            rune::Key::Escape if !s.filter.text.is_empty() => {
                 tx.instant();
                 s.filter.clear();
                 tx.focus("library", false);
@@ -338,6 +339,8 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.select(&id);
+            // A sidebar floating over the card goes once it has done its job.
+            s.peek = None;
             tx.focus("library", false);
         })
         .on_secondary_press(move |s: &mut App, at, tx: &mut Tx| {

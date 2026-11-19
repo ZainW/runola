@@ -13,6 +13,7 @@ use runola_core::speakers::{self, Guess};
 use runola_core::stt::{Segment, YOU};
 
 use crate::engine::{Engine, Update};
+use crate::ui::theme::{CARD_MIN_WIDTH, GUTTER};
 pub use runola_core::search::Snippet;
 use runola_core::search::{Index, Needle};
 
@@ -71,7 +72,7 @@ pub struct Meeting {
     pub day: &'static str,
     /// When it started, as the sidebar shows it: "14:00", "Thu".
     pub when: String,
-    /// The full date for the card: "Tue 10 Nov · 14:00".
+    /// The full date for the card, in [`DATE_FORMAT`]: "Tue 10 Nov · 14:00".
     pub date: String,
     pub minutes: u32,
     /// How long the recording runs, for the player.
@@ -103,6 +104,10 @@ pub struct Meeting {
     pub unread: bool,
     /// Why writing it up last failed.
     pub problem: Option<String>,
+    /// It has a transcript on disk, so a failed write-up failed at the notes.
+    pub transcribed: bool,
+    /// This write-up transcribes on this computer, whatever Settings choose.
+    pub here_once: bool,
     /// What went wrong while it was recorded, such as a track that couldn't be read back.
     pub recording_problems: Vec<String>,
     /// How far the local engine's models have downloaded, in percent, while they are being fetched.
@@ -236,6 +241,31 @@ impl Meeting {
 }
 
 pub type Stamp = ((usize, usize), (usize, usize), usize, (usize, usize));
+
+/// Why a meeting has no notes when another Runola got to it first.
+pub const WRITTEN_ELSEWHERE: &str = "Another Runola (the command line, or an assistant) is writing it up.";
+/// Why a meeting has no notes when neither track heard anything.
+pub const SILENT: &str = "Nothing was recorded: the microphone and the system audio were both silent.";
+
+/// How the meeting page writes a meeting's date, wherever it comes from.
+pub const DATE_FORMAT: &str = "%a %-d %b · %H:%M";
+
+/// A panel beside the card, which a narrow window can squeeze out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    Sidebar,
+    Transcript,
+}
+
+/// A meeting just moved to the trash, kept until the toast offering to undo that goes.
+pub struct Undo {
+    pub meeting: Meeting,
+    /// Where it was in the list, and whether it was open.
+    pub at: usize,
+    pub open: bool,
+    /// Where the engine put it. `None` for made-up meetings.
+    pub trashed: Option<crate::engine::Trashed>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NotesTab {
@@ -515,6 +545,12 @@ pub struct App {
     pub sidebar_width: f32,
     pub transcript_visible: bool,
     pub transcript_width: f32,
+    /// The window's width, as the view last read it from layout; 0 before the first layout.
+    /// The view fills it in, so the actions that show and hide panels see what it saw.
+    pub window_width: std::cell::Cell<f32>,
+    /// A panel called up in a window too narrow to keep it beside the card, which floats over
+    /// the card until it is dismissed.
+    pub peek: Option<Panel>,
     /// The width when a resize drag started.
     pub drag_from: f32,
     pub filter: TextEdit,
@@ -541,6 +577,8 @@ pub struct App {
     pub on_call: bool,
     /// A passing message, and when it goes away on the frame clock.
     pub toast: Option<(String, f64)>,
+    /// The meeting the toast offers to bring back from the trash.
+    pub undo: Option<Undo>,
     pub settings: Option<SettingsDraft>,
     /// The first-run walkthrough, while it shows.
     pub onboarding: Option<Onboarding>,
@@ -572,6 +610,8 @@ impl Default for App {
             sidebar_width: 300.0,
             transcript_visible: true,
             transcript_width: 380.0,
+            window_width: Default::default(),
+            peek: None,
             drag_from: 0.0,
             filter: TextEdit::new(""),
             hits: Default::default(),
@@ -588,6 +628,7 @@ impl Default for App {
             offer: None,
             on_call: false,
             toast: None,
+            undo: None,
             settings: None,
             onboarding: None,
             dark: None,
@@ -785,6 +826,71 @@ impl App {
 
     pub fn say(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), self.now + 3.5));
+        self.undo = None;
+    }
+
+    /// Whether each panel sits beside the card, `[sidebar, transcript]`, as the window's width
+    /// allows: the card keeps [`CARD_MIN_WIDTH`] to read in, so the transcript gives way
+    /// first, then the sidebar.
+    pub fn docked(&self) -> [bool; 2] {
+        let transcript = self.transcript_visible && self.open().is_some();
+        let width = self.window_width.get();
+        if width <= 0.0 {
+            return [self.sidebar_visible, transcript];
+        }
+        let room = |sidebar: bool, transcript: bool| {
+            let left = if sidebar { self.sidebar_width } else { GUTTER };
+            let right = if transcript { self.transcript_width + GUTTER } else { 0.0 };
+            width - left - GUTTER - right
+        };
+        let transcript = transcript && room(self.sidebar_visible, true) >= CARD_MIN_WIDTH;
+        let sidebar = self.sidebar_visible && room(true, transcript) >= CARD_MIN_WIDTH;
+        [sidebar, transcript]
+    }
+
+    /// The panel floating over the card, if one was called up and there is no room for it.
+    pub fn floating(&self) -> Option<Panel> {
+        let docked = self.docked();
+        self.peek.filter(|panel| !docked[*panel as usize] && (*panel == Panel::Sidebar || self.open().is_some()))
+    }
+
+    /// Whether a panel can be seen, beside the card or over it.
+    pub fn showing(&self, panel: Panel) -> bool {
+        self.docked()[panel as usize] || self.floating() == Some(panel)
+    }
+
+    /// Hides a panel that shows, or shows one that doesn't. One that won't fit beside the card,
+    /// or would push the other panel out, floats over it instead.
+    pub fn toggle_panel(&mut self, panel: Panel) {
+        if self.floating() == Some(panel) {
+            self.peek = None;
+        } else if self.docked()[panel as usize] {
+            *self.wants(panel) = false;
+        } else {
+            self.show_panel(panel);
+        }
+    }
+
+    /// Shows a panel: beside the card where there is room, otherwise over it.
+    pub fn show_panel(&mut self, panel: Panel) {
+        let before = self.docked();
+        let wanted = std::mem::replace(self.wants(panel), true);
+        let after = self.docked();
+        let other = 1 - panel as usize;
+        if after[panel as usize] && !(before[other] && !after[other]) {
+            return;
+        }
+        if before[other] && !after[other] {
+            *self.wants(panel) = wanted;
+        }
+        self.peek = Some(panel);
+    }
+
+    fn wants(&mut self, panel: Panel) -> &mut bool {
+        match panel {
+            Panel::Sidebar => &mut self.sidebar_visible,
+            Panel::Transcript => &mut self.transcript_visible,
+        }
     }
 
     /// Plays the open meeting's recording from `at` seconds, or from where it was left.
@@ -900,8 +1006,7 @@ impl App {
                 warnings = stopped.problems;
                 if stopped.silent {
                     m.stage = Stage::Unfinished;
-                    m.problem =
-                        Some("Nothing was recorded: the microphone and the system audio were both silent.".into());
+                    m.problem = Some(SILENT.into());
                 } else {
                     m.stage = Stage::Transcribing;
                 }
@@ -920,13 +1025,26 @@ impl App {
     /// Starts (or retries) writing up a meeting that has audio but no notes. Asking again while
     /// it is under way does nothing.
     pub fn write_up(&mut self, id: &str) {
+        self.write_up_with(id, false);
+    }
+
+    /// [`App::write_up`], transcribing on this computer this once. Settings stay as they are.
+    pub fn write_up_here(&mut self, id: &str) {
+        self.write_up_with(id, true);
+    }
+
+    fn write_up_with(&mut self, id: &str, here: bool) {
         let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
         if m.working() {
             return;
         }
         m.problem = None;
         m.stage = Stage::Transcribing;
+        m.here_once = here;
         match &self.engine {
+            Some(engine) if here => {
+                engine.write_up_here(id);
+            }
             Some(engine) => {
                 engine.write_up(id);
             }
@@ -970,7 +1088,7 @@ impl App {
                 }
                 if m.stage != Stage::Done {
                     m.stage = Stage::Unfinished;
-                    m.problem = Some("Another Runola (the command line, or an assistant) is writing it up.".into());
+                    m.problem = Some(WRITTEN_ELSEWHERE.into());
                 }
                 self.filtered_for = None;
             }
@@ -1085,15 +1203,41 @@ impl App {
         if self.playback.as_ref().is_some_and(|p| p.id == id) {
             self.close_player();
         }
-        if let Some(Err(e)) = self.engine.as_mut().map(|engine| engine.trash(id)) {
-            return self.say(format!("Couldn’t delete the meeting: {e:#}"));
-        }
-        self.meetings.retain(|m| m.id != id);
-        if self.selected.as_deref() == Some(id) {
+        let trashed = match self.engine.as_mut().map(|engine| engine.trash(id)) {
+            Some(Err(e)) => return self.say(format!("Couldn’t delete the meeting: {e:#}")),
+            Some(Ok(trashed)) => Some(trashed),
+            None => None,
+        };
+        let Some(at) = self.meetings.iter().position(|m| m.id == id) else { return };
+        let meeting = self.meetings.remove(at);
+        let open = self.selected.as_deref() == Some(id);
+        if open {
             self.selected = None;
         }
         self.filtered_for = None;
         self.say("Moved to the trash");
+        // Long enough to read it and reach for Undo.
+        if let Some((_, until)) = &mut self.toast {
+            *until = self.now + 6.0;
+        }
+        self.undo = Some(Undo { meeting, at, open, trashed });
+    }
+
+    /// Brings back the meeting last moved to the trash, as it was, and opens it if it was open.
+    pub fn undo_trash(&mut self) {
+        let Some(undo) = self.undo.take() else { return };
+        self.toast = None;
+        if let (Some(engine), Some(trashed)) = (&self.engine, &undo.trashed)
+            && let Err(e) = engine.restore(trashed)
+        {
+            return self.say(format!("Couldn’t take the meeting out of the trash: {e:#}"));
+        }
+        let id = undo.meeting.id.clone();
+        self.meetings.insert(undo.at.min(self.meetings.len()), undo.meeting);
+        self.filtered_for = None;
+        if undo.open {
+            self.select(&id);
+        }
     }
 
     /// The open meeting's transcript as text: `[12:34] Priya: We ship on Friday.`
@@ -1413,6 +1557,65 @@ mod tests {
         app.trash("dana");
         assert_eq!(app.meetings.len(), before - 1);
         assert!(app.meeting("dana").is_none() && app.selected.is_none());
+    }
+
+    #[test]
+    fn a_meeting_moved_to_the_trash_can_be_brought_back() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        let order: Vec<String> = app.meetings.iter().map(|m| m.id.clone()).collect();
+        app.select("dana");
+        app.trash("dana");
+        assert!(app.meeting("dana").is_none() && app.undo.is_some());
+        assert_eq!(app.toast.as_ref().unwrap().0, "Moved to the trash");
+        app.undo_trash();
+        assert_eq!(app.meetings.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), order, "back in its place");
+        assert_eq!(app.selected.as_deref(), Some("dana"), "and open again");
+        assert!(app.toast.is_none() && app.undo.is_none());
+
+        // Anything said after it takes the offer away.
+        app.trash("crit");
+        app.say("Notes copied");
+        app.undo_trash();
+        assert!(app.meeting("crit").is_none());
+    }
+
+    #[test]
+    fn a_narrow_window_puts_the_panels_away_transcript_first() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        app.window_width.set(1240.0);
+        assert_eq!(app.docked(), [true, true]);
+        app.window_width.set(1100.0);
+        assert_eq!(app.docked(), [true, false], "the transcript gives way first");
+        app.window_width.set(700.0);
+        assert_eq!(app.docked(), [false, false], "then the sidebar");
+
+        // Called back, a panel floats over the card, and goes again when asked.
+        app.window_width.set(900.0);
+        app.toggle_panel(Panel::Transcript);
+        assert_eq!(app.floating(), Some(Panel::Transcript));
+        app.toggle_panel(Panel::Transcript);
+        assert_eq!((app.floating(), app.docked()), (None, [true, false]));
+
+        // With the sidebar put away, the transcript has the room; bringing the sidebar back
+        // floats it rather than pushing the transcript out.
+        app.toggle_panel(Panel::Sidebar);
+        assert_eq!(app.docked(), [false, true]);
+        app.toggle_panel(Panel::Sidebar);
+        assert_eq!((app.floating(), app.docked()), (Some(Panel::Sidebar), [false, true]));
+        app.window_width.set(1240.0);
+        app.peek = None;
+        app.toggle_panel(Panel::Sidebar);
+        assert_eq!(app.docked(), [true, true], "where there is room it sits beside the card again");
+    }
+
+    #[test]
+    fn transcribing_here_once_leaves_the_settings_alone() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.write_up_here("retro");
+        let m = app.meeting("retro").unwrap();
+        assert!(m.here_once && m.stage == Stage::Transcribing && m.problem.is_none());
+        assert!(!app.transcribes_here);
     }
 
     #[test]

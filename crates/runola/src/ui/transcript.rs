@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, row, text};
-use rune_kit::{Kit, Spinner, TextInput};
+use rune_kit::{Kit, TextInput};
 
 use crate::app::{App, Meeting, Stage, Voice};
 use crate::ui::components::{ChromeButton, clock, level_bar, message, rule, voice_disc};
@@ -45,11 +45,15 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         );
     let body = match m.stage {
         Stage::Recording => listening(s, p),
-        Stage::Transcribing | Stage::Writing => waiting(s, p, k, m),
+        Stage::Transcribing | Stage::Writing => waiting(p),
         _ if m.transcript.is_empty() => el().w_full().grow(1.0).center().child(message(
             p,
             Some(&I::TRANSCRIPT),
-            &["There is no transcript for this meeting."],
+            &[if m.stage == Stage::Unfinished {
+                "There is no transcript yet."
+            } else {
+                "There is no transcript for this meeting."
+            }],
         )),
         _ if shown.is_empty() => el().w_full().grow(1.0).center().child(message(
             p,
@@ -390,24 +394,15 @@ fn listening(s: &App, p: &Pal) -> El {
     c
 }
 
-fn waiting(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
-    let (line, detail) = match (m.stage, m.downloading) {
-        (Stage::Transcribing, Some(_)) => ("Getting the models…", "Once, then it all happens here."),
-        (Stage::Transcribing, None) if s.transcribes_here => {
-            ("Transcribing on this machine…", "A few minutes for a long meeting.")
-        }
-        (Stage::Transcribing, None) => ("Transcribing…", "Usually under a minute."),
-        _ => ("The transcript is back.", "Writing your notes…"),
-    };
-    col()
-        .key("waiting")
+/// While the meeting is written up. The notes card says how it is going; this only says
+/// where the transcript will be.
+fn waiting(p: &Pal) -> El {
+    el().key("waiting")
         .w_full()
         .grow(1.0)
         .center()
-        .gap(6.0)
-        .child(el().pb(6.0).child(Spinner::new().size(16.0).build(k)))
-        .child(text(line).font(ui(12.5, MEDIUM)).color(p.text).single_line())
-        .child(text(detail).font(ui(12.5, 400.0)).color(p.secondary).single_line())
+        .padding(24.0)
+        .child(text("The transcript shows here once it’s done.").font(ui(12.5, 400.0)).color(p.tertiary).wrap())
 }
 
 fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
@@ -419,7 +414,8 @@ fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
         .placeholder("Find in transcript")
         .on_edit(|s: &mut App| &mut s.find)
         .on_key(|s: &mut App, ev: &rune::KeyEvent, _: &mut Tx| match ev.key {
-            rune::Key::Escape => {
+            // Empty, Escape goes on to put away a transcript floating over the card.
+            rune::Key::Escape if !s.find.text.is_empty() => {
                 s.find.clear();
                 true
             }

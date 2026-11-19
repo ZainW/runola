@@ -257,6 +257,9 @@ fn key_field_mut(config: &mut Config, secret: Secret) -> &mut String {
     }
 }
 
+/// Why a write-up with Soniox failed when there is no key, as the meeting saves it.
+pub const SONIOX_KEY_MISSING: &str = "Soniox needs an API key. Add one in Settings, or set SONIOX_API_KEY.";
+
 impl Config {
     pub fn path() -> Result<PathBuf> {
         Ok(dirs::config_dir().context("this system has no config directory")?.join("runola/config.toml"))
@@ -496,7 +499,7 @@ impl Config {
     pub fn soniox(&self) -> Result<Soniox> {
         let config = &self.stt.soniox;
         if config.api_key.is_empty() {
-            bail!("Soniox needs an API key. Add one in Settings, or set SONIOX_API_KEY.");
+            bail!(SONIOX_KEY_MISSING);
         }
         let soniox = Soniox::new(&config.api_key)
             .base_url(&config.base_url)

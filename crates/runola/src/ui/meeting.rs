@@ -5,7 +5,7 @@ use rune::text::Span;
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
 use rune_kit::{Kit, Spinner, TextInput};
 
-use crate::app::{App, Meeting, NotesTab, Renaming, Stage, Voice};
+use crate::app::{App, Meeting, NotesTab, Page, Panel, Renaming, SILENT, Stage, Voice, WRITTEN_ELSEWHERE};
 use crate::doc::{Block, Doc};
 use crate::ui::actions;
 use crate::ui::components::{
@@ -14,14 +14,24 @@ use crate::ui::components::{
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{BOLD, MEDIUM, Pal, READING_WIDTH, SEMIBOLD, mono, serif, ui};
+use runola_core::config::SONIOX_KEY_MISSING;
 
 pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let body = match m.stage {
         Stage::Recording => pad(s, p, k),
-        Stage::Transcribing | Stage::Writing => {
-            col().w_full().gap(22.0).child(writing_up(s, p, k, m)).child(own_notes(p, &m.notes, false))
+        Stage::Transcribing | Stage::Writing => col()
+            .w_full()
+            .gap(22.0)
+            .child(writing_up(s, p, k, m))
+            .child(own_notes(p, &m.notes, "No notes taken. The notes will be written from the transcript alone.")),
+        Stage::Unfinished => {
+            let none = if m.transcribed {
+                "No notes taken. The notes will be written from the transcript alone."
+            } else {
+                "No notes taken. Once it’s transcribed, the notes are written from the transcript alone."
+            };
+            col().w_full().gap(22.0).child(unfinished(p, m)).child(own_notes(p, &m.notes, none))
         }
-        Stage::Unfinished => col().w_full().gap(22.0).child(unfinished(p, m)).child(own_notes(p, &m.notes, false)),
         Stage::Done => match s.tab {
             NotesTab::Enhanced if s.editing.as_ref().is_some_and(|e| e.id == m.id) => notes_editor(s, p, k),
             NotesTab::Enhanced if !m.doc.is_empty() => enhanced(p, &m.doc),
@@ -30,7 +40,11 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                 Some(&I::PEN),
                 &["The notes came back empty. Your own notes and the transcript are still here."],
             )),
-            NotesTab::Mine => own_notes(p, &m.notes, true),
+            NotesTab::Mine => own_notes(
+                p,
+                &m.notes,
+                "You didn’t take notes in this meeting. The notes were written from the transcript alone.",
+            ),
         },
     };
     let page = col()
@@ -243,7 +257,7 @@ fn outdated_names(p: &Pal, k: &Kit, m: &Meeting) -> El {
             .fill(p.hover)
             .hover(p.selected)
             .help("Only the notes are written again. The transcript stays as it is.")
-            .child(icon(&I::PEN, 11.0).color(p.text))
+            .child(icon(if m.problem.is_some() { &I::RETRY } else { &I::PEN }, 11.0).color(p.text))
             .child(
                 text(if m.problem.is_some() { "Try again" } else { "Rewrite notes" })
                     .font(ui(12.0, MEDIUM))
@@ -334,7 +348,7 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                     .help(keys("Stop and write notes  ⇧⌘R"))
                     .on_press_tx(actions::stop),
             );
-            if s.transcript_visible {
+            if s.docked()[Panel::Transcript as usize] {
                 r = r.child(text(keys("⇧⌘R")).font(mono(11.0, 400.0)).color(p.tertiary).single_line().pl(4.0));
             } else {
                 // With the panel hidden, the clock and levels move here so they are never out of sight.
@@ -363,13 +377,13 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
             r = r.child(action_button(p, "copy", Some(&I::COPY), "Copy notes", true, false)).child(folder());
         }
         Stage::Unfinished => {
-            let title = match (&m.problem, m.interrupted) {
-                (Some(_), _) => "Try again",
-                (None, true) => "Write up what was recorded",
-                (None, false) => "Write up",
+            let (glyph, title) = match (&m.problem, m.interrupted) {
+                (Some(_), _) => (&I::RETRY, "Try again"),
+                (None, true) => (&I::PEN, "Write up what was recorded"),
+                (None, false) => (&I::PEN, "Write up"),
             };
             r = r
-                .child(action_button(p, "write-up", Some(&I::PEN), title, true, true).on_press_tx(actions::write_up))
+                .child(action_button(p, "write-up", Some(glyph), title, true, true).on_press_tx(actions::write_up))
                 .child(folder());
         }
         Stage::Done => {
@@ -392,7 +406,7 @@ fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
     let mut r = row().key("notes-tabs").w_full().gap(2.0).pb(8.0).center_y();
     let done = m.stage == Stage::Done;
     let tabs: &[(NotesTab, &str, &str)] = if done {
-        &[(NotesTab::Enhanced, "Enhanced", "⌘1"), (NotesTab::Mine, "My notes", "⌘2")]
+        &[(NotesTab::Enhanced, "Notes", "⌘1"), (NotesTab::Mine, "My notes", "⌘2")]
     } else {
         &[(NotesTab::Mine, "My notes", "⌘2")]
     };
@@ -564,15 +578,11 @@ fn enhanced(p: &Pal, doc: &Doc) -> El {
     c
 }
 
-fn own_notes(p: &Pal, notes: &str, alone: bool) -> El {
+/// Your own notes, or `none` when you took none.
+fn own_notes(p: &Pal, notes: &str, none: &str) -> El {
     let lines: Vec<&str> = notes.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() {
-        let line = if alone {
-            "You didn’t take notes in this meeting. The enhanced notes were written from the transcript alone."
-        } else {
-            "No notes taken. The notes will be written from the transcript alone."
-        };
-        return text(line).font(ui(13.0, 400.0)).color(p.secondary).wrap().max_w(420.0);
+        return text(none.to_string()).font(ui(13.0, 400.0)).color(p.secondary).wrap().max_w(420.0);
     }
     let mut c = col().key("own-notes").w_full().max_w(READING_WIDTH).gap(2.0);
     for line in lines {
@@ -583,6 +593,21 @@ fn own_notes(p: &Pal, notes: &str, alone: bool) -> El {
 
 /// A boxed status line with an explanation under it.
 fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String) -> El {
+    status_box_with(p, key, lead, title, detail, None)
+}
+
+/// [`status_box`] with something to do about it, such as buttons, under the explanation.
+fn status_box_with(p: &Pal, key: &str, lead: El, title: String, detail: String, below: Option<El>) -> El {
+    let mut words = col()
+        .gap(3.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(text(title).font(ui(13.0, MEDIUM)).color(p.text).wrap())
+        .child(text(detail).font(ui(12.0, 400.0)).color(p.secondary).wrap());
+    if let Some(below) = below {
+        words = words.child(below.pt(9.0));
+    }
     row()
         .key(key.to_string())
         .role("status")
@@ -595,15 +620,7 @@ fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String) -> El
         .fill(p.well)
         .border(1.0, p.line)
         .child(el().pt(1.0).child(lead))
-        .child(
-            col()
-                .gap(3.0)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .child(text(title).font(ui(13.0, MEDIUM)).color(p.text).wrap())
-                .child(text(detail).font(ui(12.0, 400.0)).color(p.secondary).wrap()),
-        )
+        .child(words)
 }
 
 fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
@@ -612,7 +629,7 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             format!("Getting the transcription models… {percent}%"),
             "About 880 MB, once. After this, transcription happens on this machine and nothing is uploaded.",
         ),
-        (Stage::Transcribing, None) if s.transcribes_here => (
+        (Stage::Transcribing, None) if s.transcribes_here || m.here_once => (
             format!("Transcribing {} of audio on this machine…", length(m.minutes.max(1))),
             "Nothing is uploaded. On a slow computer a long meeting takes a few minutes.",
         ),
@@ -625,26 +642,48 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     status_box(p, "writing-up", Spinner::new().size(16.0).build(k), doing, where_to.to_string())
 }
 
-/// Why there are no notes yet, and that nothing recorded has been lost.
+/// Why there are no notes yet, that nothing recorded has been lost, and what to do about it.
 fn unfinished(p: &Pal, m: &Meeting) -> El {
-    let (title, detail) = match (&m.problem, m.interrupted) {
-        (Some(problem), _) => {
-            ("This meeting wasn’t written up.".to_string(), format!("{problem} The recording is safe."))
+    let (title, detail) = match (m.problem.as_deref(), m.interrupted, m.transcribed) {
+        (Some(SILENT), _, _) => {
+            ("Nothing was recorded.", "The microphone and the system audio were both silent.".into())
         }
-        (None, true) => (
-            "The recording stopped before the meeting ended.".to_string(),
-            "What was captured is still here and can be written up.".to_string(),
+        (Some(WRITTEN_ELSEWHERE), _, _) => ("This meeting is being written up elsewhere.", WRITTEN_ELSEWHERE.into()),
+        (Some(problem), true, _) => {
+            ("The recording stopped before the meeting ended.", format!("{problem} What was captured is safe."))
+        }
+        (Some(problem), false, false) => {
+            ("This meeting wasn’t transcribed.", format!("{problem} The recording is safe."))
+        }
+        (Some(problem), false, true) => {
+            ("The notes weren’t written.", format!("{problem} The recording and the transcript are safe."))
+        }
+        (None, true, _) => (
+            "The recording stopped before the meeting ended.",
+            "What was captured is still here and can be written up.".into(),
         ),
-        (None, false) => {
-            ("This meeting hasn’t been written up yet.".to_string(), "The recording is on disk, waiting.".to_string())
-        }
+        (None, false, _) => ("This meeting hasn’t been written up yet.", "The recording is on disk, waiting.".into()),
     };
-    let mut b = status_box(p, "unfinished", icon(&I::WARNING, 15.0).color(p.amber), title, detail);
+    let mut fixes = row().key("fixes").gap(8.0).center_y().flex_wrap();
+    let mut any = false;
     if m.problem.as_deref().is_some_and(|problem| problem.contains("Settings")) {
-        b = b.child(
+        // Straight to what needs changing: the step that failed.
+        let page = if m.transcribed { Page::Notes } else { Page::Transcription };
+        fixes = fixes.child(
             action_button(p, "open-settings", Some(&I::GEAR), "Settings", false, true)
-                .on_press_tx(actions::open_settings),
+                .help(format!("Open Settings at {}", page.title()))
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| actions::open_settings_at(s, tx, page)),
         );
+        any = true;
     }
-    b
+    if m.problem.as_deref() == Some(SONIOX_KEY_MISSING) {
+        fixes = fixes.child(
+            action_button(p, "transcribe-here", Some(&I::MIC), "Transcribe on this computer instead", false, true)
+                .help("Only this meeting, and nothing is uploaded. Settings stay as they are. The first time fetches the models, about 880 MB.")
+                .on_press_tx(actions::write_up_here),
+        );
+        any = true;
+    }
+    let lead = icon(&I::WARNING, 15.0).color(p.amber);
+    status_box_with(p, "unfinished", lead, title.to_string(), detail, any.then_some(fixes))
 }

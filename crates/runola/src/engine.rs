@@ -80,7 +80,7 @@ pub struct Engine {
     waker: Waker,
     mic_events: Receiver<MicEvent>,
     /// Kept alive so detection keeps running. `None` where it isn't available.
-    _watcher: Option<Watcher>,
+    watcher: Option<Watcher>,
     detector: MeetingDetector,
 }
 
@@ -96,7 +96,7 @@ impl Engine {
             wake();
         })
         .ok();
-        Ok(Engine { _watcher: watcher, mic_events, ..Engine::on(library, waker) })
+        Ok(Engine { watcher, mic_events, ..Engine::on(library, waker) })
     }
 
     /// An engine on `library` that notices no calls.
@@ -112,7 +112,7 @@ impl Engine {
             working: Arc::default(),
             waker,
             mic_events: channel().1,
-            _watcher: None,
+            watcher: None,
             detector: MeetingDetector::default(),
         }
     }
@@ -294,6 +294,20 @@ impl Engine {
         self.in_background(id, |meeting, on_step| pipeline::write_up(&Config::load()?, meeting, on_step))
     }
 
+    /// [`Engine::write_up`], transcribing on this computer this once, whatever Settings choose.
+    pub fn write_up_here(&self, id: &str) -> bool {
+        self.in_background(id, |meeting, on_step| {
+            let mut config = Config::load()?;
+            config.stt.engine = runola_core::config::SttEngine::Local;
+            pipeline::write_up(&config, meeting, on_step)
+        })
+    }
+
+    /// Whether Runola notices calls starting here, to offer to record them.
+    pub fn detects_calls(&self) -> bool {
+        self.watcher.is_some()
+    }
+
     /// Writes a meeting's notes again, with its speakers' names as they are now, on another thread.
     pub fn rewrite_notes(&self, id: &str) {
         self.in_background(id, |meeting, on_step| pipeline::write_notes(&Config::load()?, meeting, on_step));
@@ -458,8 +472,9 @@ impl Engine {
         self.find(id).is_ok_and(|m| m.claimed_elsewhere())
     }
 
-    /// Moves a meeting's folder to the trash, where it can still be recovered.
-    pub fn trash(&mut self, id: &str) -> Result<()> {
+    /// Moves a meeting's folder to the trash, where it can still be recovered, and says where
+    /// it went for [`Engine::restore`].
+    pub fn trash(&mut self, id: &str) -> Result<Trashed> {
         if self.busy_elsewhere(id) {
             anyhow::bail!("it is being recorded or written up elsewhere");
         }
@@ -469,10 +484,66 @@ impl Engine {
         if self.player.as_ref().is_some_and(|(playing, _)| playing == id) {
             self.player = None;
         }
-        let moved = trash::delete(self.library.root().join(id)).context("moving the meeting to the trash");
+        // As the trash will record it, so it can be found there again.
+        let dir = std::fs::canonicalize(self.library.root().join(id)).context("finding the meeting's folder")?;
+        let moved = to_trash(&dir).context("moving the meeting to the trash");
         drop(claim);
-        moved
+        Ok(Trashed { dir, in_trash: moved? })
     }
+
+    /// Puts a meeting moved to the trash back where it was.
+    pub fn restore(&self, trashed: &Trashed) -> Result<()> {
+        if trashed.dir.exists() {
+            anyhow::bail!("another meeting has its folder now");
+        }
+        from_trash(trashed)
+    }
+}
+
+/// A meeting's folder in the trash.
+pub struct Trashed {
+    /// Where it was, and goes back to.
+    dir: std::path::PathBuf,
+    /// Where it is now, where the trash says.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    in_trash: Option<std::path::PathBuf>,
+}
+
+/// Moves `dir` to the trash, returning where it went when the trash says.
+#[cfg(target_os = "macos")]
+fn to_trash(dir: &Path) -> Result<Option<std::path::PathBuf>> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let path = dir.to_str().context("the folder's name isn't UTF-8")?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    let mut put = None;
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut put))
+        .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
+    Ok(put.and_then(|url| url.path()).map(|path| std::path::PathBuf::from(path.to_string())))
+}
+
+/// Moves `dir` to the trash, which keeps where it came from.
+#[cfg(not(target_os = "macos"))]
+fn to_trash(dir: &Path) -> Result<Option<std::path::PathBuf>> {
+    trash::delete(dir)?;
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn from_trash(trashed: &Trashed) -> Result<()> {
+    let from = trashed.in_trash.as_deref().context("the Trash didn’t say where it put it")?;
+    std::fs::rename(from, &trashed.dir).context("it isn’t in the Trash any more")
+}
+
+/// The newest item in the trash that came from the folder, put back.
+#[cfg(not(target_os = "macos"))]
+fn from_trash(trashed: &Trashed) -> Result<()> {
+    let item = trash::os_limited::list()?
+        .into_iter()
+        .filter(|item| item.original_path() == trashed.dir)
+        .max_by_key(|item| item.time_deleted)
+        .context("it isn’t in the trash any more")?;
+    Ok(trash::os_limited::restore_all([item])?)
 }
 
 /// Reads a meeting's notes and transcript from the library at `root`.
@@ -567,7 +638,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         title: m.meta.title.clone(),
         day,
         when,
-        date: started.strftime("%a %-d %b · %H:%M").to_string(),
+        date: started.strftime(crate::app::DATE_FORMAT).to_string(),
         minutes: m.meta.duration_ms.div_ceil(60_000) as u32,
         seconds: (m.meta.duration_ms / 1000) as u32,
         stage,
@@ -586,6 +657,8 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         written_by: m.meta.enhanced_with.clone(),
         unread: false,
         problem,
+        transcribed: matches!(m.meta.status, Status::Transcribed | Status::Enhanced),
+        here_once: false,
         recording_problems: m.meta.problems.clone(),
         downloading: None,
         dir: Some(m.dir().to_path_buf()),
@@ -789,6 +862,26 @@ mod tests {
         assert_eq!(app_name("Google Chrome input"), "Google Chrome");
         assert_eq!(app_name("ZOOM VoiceEngine"), "Zoom");
         assert_eq!(app_name("Firefox"), "Firefox");
+    }
+
+    /// Moves a meeting to the real trash, so only with a throwaway one: `scripts/real-test.sh`.
+    #[test]
+    #[ignore = "uses the desktop's trash; run scripts/real-test.sh"]
+    fn a_real_meeting_comes_back_from_the_trash() {
+        let data = std::env::var("XDG_DATA_HOME").unwrap_or_default();
+        assert!(data.contains("runola-real-test"), "the trash must be the throwaway one");
+        std::fs::create_dir_all(&data).unwrap();
+        // Beside the trash, on the same disk, as a library in your home folder is.
+        let tmp = tempfile::tempdir_in(&data).unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let m = library.create("Thrown away", at("2026-11-10T09:00:00.41[UTC]")).unwrap();
+        std::fs::write(m.dir().join("notes.md"), "keep me").unwrap();
+        let mut engine = Engine::on(library, Arc::new(|| {}));
+        let trashed = engine.trash(&m.id()).unwrap();
+        assert!(!m.dir().exists(), "moved out of the library");
+        engine.restore(&trashed).unwrap();
+        assert_eq!(std::fs::read_to_string(m.dir().join("notes.md")).unwrap(), "keep me", "back as it was");
+        assert!(engine.restore(&trashed).is_err(), "and only once");
     }
 
     #[test]
