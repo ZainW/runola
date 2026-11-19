@@ -45,6 +45,7 @@ fn setup(s: &mut App, waker: Waker) {
                     (m.stage, m.problem) = (Stage::Transcribing, None);
                 }
             }
+            s.speed = engine.speed();
             s.engine = Some(engine);
             s.transcribes_here = Engine::transcribes_here();
             // The first time, before anything else is asked of you: where meetings are kept and
@@ -241,7 +242,7 @@ fn poll_made_up(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // Pretend playback: the position moves with the clock and stops at the end.
     let length = s.playback.as_ref().and_then(|p| s.meeting(&p.id)).map_or(0.0, |m| m.seconds as f64);
     if let Some(playback) = s.playback.as_mut().filter(|p| p.playing) {
-        playback.position = (playback.position + (clock - s.played_at).clamp(0.0, 0.5)).min(length);
+        playback.position = (playback.position + (clock - s.played_at).clamp(0.0, 0.5) * s.speed).min(length);
         playback.playing = playback.position < length;
         tx.wake_after(Duration::from_millis(100));
         changed = true;
@@ -304,6 +305,19 @@ fn scene_cited_jump(s: &mut App) {
     scene_cited_hover(s);
     s.seek(150.0);
     s.cited = Some(app::Cited { id: "roadmap".into(), line: 3, until: 1e9, fading: false });
+}
+
+/// Playing, with the transcript scrolled away by hand, so it no longer follows.
+fn scene_playing_scrolled(s: &mut App) {
+    scene_playing(s);
+    s.playback = Some(app::Playback { id: "roadmap".into(), position: 1_910.0, playing: true });
+    s.following = false;
+}
+
+/// Playing at one and a half times the speed.
+fn scene_playing_fast(s: &mut App) {
+    scene_playing(s);
+    s.speed = 1.5;
 }
 
 /// A two-hour meeting of 2,000 turns, playing near the end.
@@ -582,6 +596,8 @@ const SCENES: &[Scene] = &[
     ("cited", scene_cited),
     ("cited-hover", scene_cited_hover),
     ("cited-jump", scene_cited_jump),
+    ("playing-scrolled", scene_playing_scrolled),
+    ("playing-fast", scene_playing_fast),
     ("long", scene_long),
     ("editing", scene_editing),
     ("renaming", scene_renaming),

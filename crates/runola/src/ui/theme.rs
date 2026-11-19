@@ -40,6 +40,8 @@ pub struct Pal {
     pub accent: Color,
     /// The accent as text on an accent-tinted fill, dark enough to read there.
     pub accent_ink: Color,
+    /// The accent, faintly, behind the line being played.
+    pub accent_wash: Color,
     pub green: Color,
     /// Also the colour of recording.
     pub red: Color,
@@ -78,6 +80,7 @@ impl Pal {
             selected: if dark { glow(0.085) } else { ink(0.085) },
             accent: pick("#B95A33", "#E08A66"),
             accent_ink: pick("#A24C2A", "#E08A66"),
+            accent_wash: if dark { c("#E08A66").alpha(0.09) } else { c("#B95A33").alpha(0.065) },
             green: pick("#3F7D4E", "#7BC48D"),
             red: pick("#B4443A", "#E5847A"),
             amber: pick("#9A6B12", "#D9AE5C"),
