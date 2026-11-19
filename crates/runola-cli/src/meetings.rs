@@ -15,7 +15,7 @@ use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
 use runola_core::pipeline::{self, Step};
 use runola_core::store::{DEFAULT_TITLE, Library, Meeting, Status};
 use runola_core::stt::Progress;
-use runola_core::time_left::{self, TimeLeft};
+use runola_core::time_left::TimeLeft;
 use serde::Serialize;
 
 use crate::term::{self, shell_quote, tilde};
@@ -267,7 +267,12 @@ fn wait_for(folder: &str, interrupts: usize) -> Result<()> {
         match status.working.iter().find(|job| job.meeting == folder) {
             Some(job) => {
                 if job.step != said {
-                    eprint!("\r{:width$}\r{}…", "", job.step, width = said.chars().count() + 1);
+                    // A Runola from before steps said where they stand ended them without "…".
+                    let line = match job.step.contains('…') {
+                        true => runola_core::stt::capitalised(&job.step),
+                        false => format!("{}…", runola_core::stt::capitalised(&job.step)),
+                    };
+                    eprint!("\r{:width$}\r{line}", "", width = said.chars().count() + 1);
                     std::io::stderr().flush().ok();
                     said = job.step.clone();
                 }
@@ -600,14 +605,10 @@ impl Shown {
 
     fn step(&mut self, step: Step) {
         let now = self.started.elapsed().as_secs_f64();
-        let mut line = step.words();
         if let Step::Transcribing(Progress::Done(done)) = step {
             self.left.observe(now, done.into());
-            if let Some(left) = self.left.left(now) {
-                line = format!("{line}, {}", time_left::words(left));
-            }
         }
-        let line = format!("{}{}…", line[..1].to_uppercase(), &line[1..]);
+        let line = step.sentence(self.left.left(now));
         if line == self.said {
             return;
         }

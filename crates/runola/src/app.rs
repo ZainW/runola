@@ -509,6 +509,8 @@ pub struct App {
     pub unavailable: Option<String>,
     /// Whether meetings are transcribed on this machine, as last read from the settings.
     pub transcribes_here: bool,
+    /// The write-up banner as last shown: the meeting, its stage, and its title.
+    pub banner: Option<(String, String, String)>,
     pub meetings: Vec<Meeting>,
     pub selected: Option<String>,
     pub live: Option<Live>,
@@ -567,6 +569,7 @@ impl Default for App {
             engine: None,
             unavailable: None,
             transcribes_here: false,
+            banner: None,
             meetings: Vec::new(),
             selected: None,
             live: None,
@@ -965,8 +968,11 @@ impl App {
                         Step::Writing(_) => (Stage::Writing, None),
                     };
                     m.step = Some(step);
-                    if let Step::Transcribing(Progress::Done(done)) = step {
-                        m.time_left.observe(now, done.into());
+                    match step {
+                        Step::Transcribing(Progress::Done(done)) => m.time_left.observe(now, done.into()),
+                        // What was left of transcribing isn't left of the notes.
+                        Step::Writing(_) => m.time_left = TimeLeft::default(),
+                        _ => {}
                     }
                 }
             }
@@ -1438,12 +1444,25 @@ mod tests {
         let m = app.meeting("retro").unwrap();
         assert_eq!(m.step, Some(Step::Transcribing(Progress::Done(0.25))));
         assert_eq!(m.time_left.left(30.0).map(f64::round), Some(90.0), "a quarter in 30 s: 90 s to go");
-        assert_eq!(app.step(m), "transcribing, 25%, about 2 min left", "as the command line is told");
+        assert_eq!(app.step(m), "transcribing… 25%, about 2 min left", "as the command line is told");
 
         app.apply(Update::Step("retro".into(), Step::Writing(Writing::Part { part: 2, parts: 4 })));
         let m = app.meeting("retro").unwrap();
         assert_eq!(m.stage, Stage::Writing);
-        assert_eq!(app.step(m), "writing the notes, part 2 of 4", "no time left for the notes");
+        assert_eq!(app.step(m), "writing the notes, part 2 of 4…");
+        assert_eq!(m.time_left.left(app.now), None, "no time left for the notes");
+
+        // The banner's words change with each percent; the stage a screen reader is told doesn't.
+        app.select("retro");
+        app.apply(Update::Step("retro".into(), Step::Transcribing(Progress::Done(0.3))));
+        let banner = crate::ui::meeting::writing_up_state(&app, app.open().unwrap());
+        app.apply(Update::Step("retro".into(), Step::Transcribing(Progress::Done(0.5))));
+        let later = crate::ui::meeting::writing_up_state(&app, app.open().unwrap());
+        assert_ne!(banner.title, later.title);
+        assert_eq!(
+            (banner.stage.as_str(), later.stage.as_str()),
+            ("Transcribing on this machine", banner.stage.as_str())
+        );
 
         let m = app.meeting_mut("retro").unwrap();
         m.stage = Stage::Unfinished;

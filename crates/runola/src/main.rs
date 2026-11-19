@@ -205,12 +205,33 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
         s.apply(update);
     }
-    // The time left counts down between the engine's reports, which can be a minute apart.
-    if showing && s.meetings.iter().any(|m| m.working() && m.time_left.left(clock).is_some()) {
-        tx.wake_after(Duration::from_secs(5));
-        changed = true;
-    }
+    changed |= watch_the_banner(s, clock, tx);
     changed
+}
+
+/// Keeps the open meeting's write-up banner current: its time left counts down between the
+/// engine's reports, which can be a minute apart, so it is looked at every few seconds and drawn
+/// again when its words change. A screen reader is told of each new stage, not each percent.
+fn watch_the_banner(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    let Some(m) = s.open().filter(|m| m.working() && !m.rewriting) else {
+        s.banner = None;
+        return false;
+    };
+    let now = ui::meeting::writing_up_state(s, m);
+    let counting = m.time_left.left(clock).is_some();
+    let was = s.banner.replace((m.id.clone(), now.stage.clone(), now.title.clone()));
+    if counting && desktop::window_showing() {
+        tx.wake_after(Duration::from_secs(5));
+    }
+    match was {
+        Some((id, stage, title)) if Some(&id) == s.selected.as_ref() => {
+            if stage != now.stage {
+                tx.announce(now.stage, rune::LiveRegion::Polite);
+            }
+            title != now.title
+        }
+        _ => false,
+    }
 }
 
 /// Made-up meetings: stand-in levels, and a write-up that takes a few seconds.

@@ -853,34 +853,7 @@ impl Progress<'_> {
     }
 
     fn step(&self, step: runola_core::pipeline::Step) {
-        use runola_core::notes::Writing;
-        use runola_core::pipeline::Step;
-        use runola_core::stt::Progress;
-        let sentence = |words: &str| format!("{}{}", words[..1].to_uppercase(), &words[1..]);
-        match step {
-            Step::Downloading(percent) => {
-                self.say(1 + u64::from(percent) / 2, &format!("Downloading the transcription models, {percent}%"))
-            }
-            // Transcribing runs from 55 to 90, as far as the engine says how far it has got.
-            Step::Transcribing(progress) => {
-                let done = match progress {
-                    Progress::Started => 55.0,
-                    Progress::Done(done) => 55.0 + 35.0 * done,
-                    Progress::Uploading(sent) => 55.0 + 10.0 * sent,
-                    Progress::AtService => 70.0,
-                    Progress::Fetching => 85.0,
-                };
-                self.say(done as u64, &sentence(&step.words()))
-            }
-            Step::Writing(writing) => {
-                let done = match writing {
-                    Writing::Whole => 90,
-                    Writing::Part { part, parts } => 90 + (8 * part / parts.max(1)) as u64,
-                    Writing::Joining => 99,
-                };
-                self.say(done, &sentence(&step.words()))
-            }
-        }
+        self.say(step.progress().into(), &step.sentence(None))
     }
 
     fn cancelled(&self) -> bool {
@@ -907,12 +880,13 @@ impl Progress<'_> {
             let Some(job) = status.working.iter().find(|job| job.meeting == folder) else { return Ok(()) };
             if job.step != said {
                 said = job.step.clone();
-                let done = match said.as_str() {
+                // A Runola that doesn't say how far it is gets a rough place by its step.
+                let done = job.progress.map(u64::from).unwrap_or(match said.as_str() {
                     s if s.starts_with("writing") => 90,
                     s if s.starts_with("transcribing") => 60,
                     _ => 30,
-                };
-                self.say(done, &said);
+                });
+                self.say(done, &runola_core::stt::capitalised(&said));
             }
             std::thread::sleep(Duration::from_millis(400));
         }

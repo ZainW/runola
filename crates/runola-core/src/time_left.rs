@@ -42,8 +42,13 @@ impl TimeLeft {
         }
         let (since, done_then) = *self.from.get_or_insert((now, done));
         let previous = self.last.replace((now, done));
+        if done >= 1.0 {
+            // Nothing is left, so nothing is shown as left.
+            (self.finish, self.shown) = (None, None);
+            return;
+        }
         let (watched, gained) = (now - since, done - done_then);
-        if watched < WATCH_AT_LEAST || gained < DONE_AT_LEAST || done >= 1.0 {
+        if watched < WATCH_AT_LEAST || gained < DONE_AT_LEAST {
             return;
         }
         let guess = now + (1.0 - done) * watched / gained;
@@ -229,6 +234,16 @@ mod tests {
         estimate.observe(30.0, 0.5);
         assert!(estimate.left(59.0).is_some());
         assert_eq!(estimate.left(61.0), None);
+    }
+
+    #[test]
+    fn nothing_is_left_once_it_is_all_done() {
+        let mut estimate = TimeLeft::default();
+        estimate.observe(0.0, 0.0);
+        estimate.observe(30.0, 0.5);
+        assert!(estimate.left(30.0).is_some());
+        estimate.observe(35.0, 1.0);
+        assert_eq!(estimate.left(35.0), None);
     }
 
     #[test]

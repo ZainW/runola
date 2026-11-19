@@ -303,13 +303,15 @@ impl Soniox {
         let length = head.len() as u64 + size + tail.len() as u64;
 
         let doing = "uploading audio to Soniox";
+        // The most any try has sent: a try made again says nothing until it gets further.
+        let furthest = std::cell::Cell::new(None);
         let response = self.send(doing, Repeat::IfNotTaken, || {
             let file = std::fs::File::open(audio).map_err(ureq::Error::Io)?;
             // A track that changed size since is sent as it was measured, never past it.
             let body = std::io::Cursor::new(head.clone().into_bytes())
                 .chain(file.take(size))
                 .chain(std::io::Cursor::new(tail.clone().into_bytes()));
-            let mut body = Sending { body, sent: 0, length, said: None, report };
+            let mut body = Sending { body, sent: 0, length, said: &furthest, report };
             self.agent
                 .post(self.url("files"))
                 .config()
@@ -618,12 +620,13 @@ impl Drop for Soniox {
 }
 
 /// An upload's body, saying how much of it has been read for sending each time that passes
-/// another percent.
+/// another percent further than any try of it got before.
 struct Sending<'a, R> {
     body: R,
     sent: u64,
     length: u64,
-    said: Option<u64>,
+    /// The furthest percent said, by this try or one before it.
+    said: &'a std::cell::Cell<Option<u64>>,
     report: Report<'a>,
 }
 
@@ -632,8 +635,8 @@ impl<R: Read> Read for Sending<'_, R> {
         let n = self.body.read(buf)?;
         self.sent += n as u64;
         let percent = self.sent * 100 / self.length.max(1);
-        if self.said != Some(percent) {
-            self.said = Some(percent);
+        if self.said.get().is_none_or(|said| percent > said) {
+            self.said.set(Some(percent));
             (self.report)(Progress::Uploading((self.sent as f64 / self.length.max(1) as f64).min(1.0) as f32));
         }
         Ok(n)

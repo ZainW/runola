@@ -612,52 +612,94 @@ fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String, under
         )
 }
 
+/// What the banner says while a meeting is written up.
+pub struct WritingUp {
+    pub title: String,
+    pub detail: &'static str,
+    /// How much of this stage is done, where that is known.
+    pub done: Option<f32>,
+    /// The stage alone, without its numbers: what a screen reader is told when it changes.
+    pub stage: String,
+}
+
 /// What writing the meeting up is doing, as far as it can say: how much is done and roughly
-/// how long is left on this machine, which stage Soniox is at, which part of the notes.
-fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
+/// how long is left on this machine, which stage Soniox is at, which part of the notes. Each
+/// detail fits on one line, so the banner keeps its height from one stage to the next.
+pub fn writing_up_state(s: &App, m: &Meeting) -> WritingUp {
     let audio = length(m.minutes.max(1));
     let at_soniox = "The audio is deleted at Soniox when the transcript is back.";
     let sent = "Only your notes and the transcript are sent to the notes model.";
-    let (doing, where_to, done): (String, String, Option<f32>) = match (m.stage, m.downloading, m.step) {
-        (Stage::Transcribing, Some(percent), _) => (
+    let state = |title: String, detail, done, stage: &str| WritingUp { title, detail, done, stage: stage.into() };
+    match (m.stage, m.downloading, m.step) {
+        (Stage::Transcribing, Some(percent), _) => state(
             format!("Getting the transcription models… {percent}%"),
-            "About 880 MB, once. After this, transcription happens on this machine and nothing is uploaded.".into(),
+            "About 880 MB, once. Then nothing is uploaded.",
             Some(f32::from(percent) / 100.0),
+            "Getting the transcription models",
         ),
         (Stage::Transcribing, None, Some(Step::Transcribing(Progress::Done(done)))) => {
-            let mut doing = format!("Transcribing on this machine… {}%", percent(done));
-            if let Some(left) = m.time_left.left(s.now) {
-                doing = format!("{doing}, {}", time_left::words(left));
-            }
-            (doing, format!("{audio} of audio. Nothing is uploaded."), Some(done))
+            let title = match m.time_left.left(s.now) {
+                Some(left) => format!("Transcribing on this machine… {}%, {}", percent(done), time_left::words(left)),
+                None => format!("Transcribing on this machine… {}%", percent(done)),
+            };
+            state(title, "Nothing is uploaded.", Some(done), "Transcribing on this machine")
         }
-        (Stage::Transcribing, None, Some(Step::Transcribing(Progress::Uploading(sent)))) => {
-            (format!("Uploading {audio} of audio to Soniox… {}%", percent(sent)), at_soniox.into(), Some(sent))
-        }
-        (Stage::Transcribing, None, Some(Step::Transcribing(Progress::AtService))) => (
-            format!("Soniox is transcribing {audio} of audio…"),
-            "Soniox doesn’t say how far along it is. The audio is deleted there when the transcript is back.".into(),
-            None,
+        (Stage::Transcribing, None, Some(Step::Transcribing(Progress::Uploading(sent)))) => state(
+            format!("Uploading {audio} of audio to Soniox… {}%", percent(sent)),
+            at_soniox,
+            Some(sent),
+            "Uploading the audio to Soniox",
         ),
+        (Stage::Transcribing, None, Some(Step::Transcribing(Progress::AtService))) => {
+            state(format!("Soniox is transcribing {audio} of audio…"), at_soniox, None, "Soniox is transcribing")
+        }
         (Stage::Transcribing, None, Some(Step::Transcribing(Progress::Fetching))) => {
-            ("Fetching the transcript from Soniox…".into(), at_soniox.into(), None)
+            state("Fetching the transcript from Soniox…".into(), at_soniox, None, "Fetching the transcript from Soniox")
         }
-        (Stage::Transcribing, None, _) if s.transcribes_here => {
-            (format!("Transcribing {audio} of audio on this machine…"), "Nothing is uploaded.".into(), None)
-        }
-        (Stage::Transcribing, None, _) => (format!("Transcribing {audio} of audio…"), at_soniox.into(), None),
-        (_, _, Some(Step::Writing(Writing::Part { part, parts }))) => (
-            format!("Writing your notes, part {part} of {parts}…"),
-            format!("The transcript is too long to send in one go, so it goes a part at a time. {sent}"),
-            Some((part - 1) as f32 / parts.max(1) as f32),
+        (Stage::Transcribing, None, _) if s.transcribes_here => state(
+            format!("Transcribing {audio} of audio on this machine…"),
+            "Nothing is uploaded.",
+            None,
+            "Transcribing",
         ),
-        (_, _, Some(Step::Writing(Writing::Joining))) => {
-            ("Putting the notes from each part together…".into(), sent.into(), None)
+        (Stage::Transcribing, None, _) => {
+            state(format!("Transcribing {audio} of audio…"), at_soniox, None, "Transcribing")
         }
-        _ => ("Writing your notes…".into(), sent.into(), None),
+        (_, _, Some(Step::Writing(Writing::Part { part, parts }))) => {
+            let title = format!("Writing your notes, part {part} of {parts}…");
+            let stage = title.trim_end_matches('…').to_owned();
+            WritingUp {
+                title,
+                detail: "The transcript is long, so it’s sent in parts.",
+                done: Some((part - 1) as f32 / parts.max(1) as f32),
+                stage,
+            }
+        }
+        (_, _, Some(Step::Writing(Writing::Joining))) => state(
+            "Putting the notes from each part together…".into(),
+            sent,
+            None,
+            "Putting the notes from each part together",
+        ),
+        _ => state("Writing your notes…".into(), sent, None, "Writing your notes"),
+    }
+}
+
+/// The banner while a meeting is written up. Its words change with every percent, so it isn't a
+/// live region: the window tells a screen reader of each new stage instead (`main.rs`), and
+/// the bar carries the value. The bar's place is kept when a stage has no measure.
+fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
+    let WritingUp { title, detail, done, stage } = writing_up_state(s, m);
+    let under = match done {
+        Some(done) => level_bar(p, "writing-up-done", done, 160.0)
+            .role("progressbar")
+            .label(stage)
+            .range_value(f64::from(done.clamp(0.0, 1.0)), 0.0, 1.0)
+            .a11y_value(format!("{}%", percent(done))),
+        None => el().h(4.0),
     };
-    let bar = done.map(|done| level_bar(p, "writing-up-done", done, 160.0));
-    status_box(p, "writing-up", Spinner::new().size(16.0).build(k), doing, where_to, bar)
+    status_box(p, "writing-up", Spinner::new().size(16.0).build(k), title, detail.into(), Some(under))
+        .live_region(rune::LiveRegion::Off)
 }
 
 /// Why there are no notes yet, and that nothing recorded has been lost.

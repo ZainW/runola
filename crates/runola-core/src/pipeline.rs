@@ -23,20 +23,47 @@ pub enum Step {
 
 impl Step {
     /// The step in a few plain words, for the command line and the service's status:
-    /// "transcribing, 40%", "writing the notes, part 2 of 4".
-    pub fn words(&self) -> String {
+    /// "transcribing… 40%, about 4 min left", "writing the notes, part 2 of 4…". `left` is the
+    /// time left in seconds, said only while transcription on this machine is measured.
+    pub fn words(&self, left: Option<f64>) -> String {
         match *self {
-            Step::Downloading(percent) => format!("downloading the transcription models, {percent}%"),
-            Step::Transcribing(Progress::Started) => "transcribing".into(),
-            Step::Transcribing(Progress::Done(done)) => format!("transcribing, {}%", percent(done)),
+            Step::Downloading(percent) => format!("downloading the transcription models… {percent}%"),
+            Step::Transcribing(Progress::Started) => "transcribing…".into(),
+            Step::Transcribing(Progress::Done(done)) => match left {
+                Some(left) => format!("transcribing… {}%, {}", percent(done), crate::time_left::words(left)),
+                None => format!("transcribing… {}%", percent(done)),
+            },
             Step::Transcribing(Progress::Uploading(sent)) => {
-                format!("uploading the audio to Soniox, {}%", percent(sent))
+                format!("uploading the audio to Soniox… {}%", percent(sent))
             }
-            Step::Transcribing(Progress::AtService) => "Soniox is transcribing".into(),
-            Step::Transcribing(Progress::Fetching) => "fetching the transcript from Soniox".into(),
-            Step::Writing(Writing::Whole) => "writing the notes".into(),
-            Step::Writing(Writing::Part { part, parts }) => format!("writing the notes, part {part} of {parts}"),
-            Step::Writing(Writing::Joining) => "putting the notes from each part together".into(),
+            Step::Transcribing(Progress::AtService) => "Soniox is transcribing…".into(),
+            Step::Transcribing(Progress::Fetching) => "fetching the transcript from Soniox…".into(),
+            Step::Writing(Writing::Whole) => "writing the notes…".into(),
+            Step::Writing(Writing::Part { part, parts }) => format!("writing the notes, part {part} of {parts}…"),
+            Step::Writing(Writing::Joining) => "putting the notes from each part together…".into(),
+        }
+    }
+
+    /// [`Self::words`] as a sentence: "Transcribing… 40%, about 4 min left".
+    pub fn sentence(&self, left: Option<f64>) -> String {
+        stt::capitalised(&self.words(left))
+    }
+
+    /// How far the whole write-up is, out of 100, for a progress that only goes up: fetching
+    /// the models is the first half of a first run, transcribing runs from 55 to 89, and
+    /// writing the notes from 90.
+    pub fn progress(&self) -> u8 {
+        let between = |from: f32, to: f32, share: f32| (from + (to - from) * share.clamp(0.0, 1.0)).floor() as u8;
+        match *self {
+            Step::Downloading(percent) => 1 + percent.min(100) / 2,
+            Step::Transcribing(Progress::Started) => 55,
+            Step::Transcribing(Progress::Done(done)) => between(55.0, 89.0, done),
+            Step::Transcribing(Progress::Uploading(sent)) => between(55.0, 65.0, sent),
+            Step::Transcribing(Progress::AtService) => 70,
+            Step::Transcribing(Progress::Fetching) => 85,
+            Step::Writing(Writing::Whole) => 90,
+            Step::Writing(Writing::Part { part, parts }) => between(90.0, 98.0, part as f32 / parts.max(1) as f32),
+            Step::Writing(Writing::Joining) => 99,
         }
     }
 }
@@ -406,6 +433,37 @@ mod tests {
             .collect();
         kinds.dedup();
         kinds
+    }
+
+    #[test]
+    fn the_write_up_only_moves_forward_from_one_step_to_the_next() {
+        let local = [
+            Step::Downloading(0),
+            Step::Downloading(100),
+            Step::Transcribing(Progress::Started),
+            Step::Transcribing(Progress::Done(0.5)),
+            Step::Transcribing(Progress::Done(1.0)),
+            Step::Writing(Writing::Whole),
+            Step::Writing(Writing::Part { part: 1, parts: 4 }),
+            Step::Writing(Writing::Part { part: 4, parts: 4 }),
+            Step::Writing(Writing::Joining),
+        ];
+        let soniox = [
+            Step::Transcribing(Progress::Started),
+            Step::Transcribing(Progress::Uploading(1.0)),
+            Step::Transcribing(Progress::AtService),
+            Step::Transcribing(Progress::Fetching),
+            Step::Writing(Writing::Whole),
+        ];
+        for steps in [&local[..], &soniox[..]] {
+            let progress: Vec<u8> = steps.iter().map(Step::progress).collect();
+            assert!(progress.windows(2).all(|w| w[0] < w[1]), "each step further on: {progress:?}");
+        }
+        assert_eq!(
+            Step::Transcribing(Progress::Done(0.4)).sentence(Some(230.0)),
+            "Transcribing… 40%, about 4 min left"
+        );
+        assert_eq!(Step::Transcribing(Progress::AtService).sentence(Some(230.0)), "Soniox is transcribing…");
     }
 
     #[test]

@@ -236,13 +236,13 @@ pub fn transcribe(
     let mut tally = Tally::new(engine, &jobs);
     // The tracks are transcribed on threads of their own, which send word of how they are
     // doing here, where `report` can be called.
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<Progress>)>();
-    let run = |i: usize, tx: std::sync::mpsc::Sender<(usize, Option<Progress>)>| {
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, News)>();
+    let run = |i: usize, tx: std::sync::mpsc::Sender<(usize, News)>| {
         let (track, audio, diarize) = jobs[i];
         let heard = one(track, audio, diarize, &|progress| {
-            let _ = tx.send((i, Some(progress)));
+            let _ = tx.send((i, News::Progress(progress)));
         });
-        let _ = tx.send((i, None));
+        let _ = tx.send((i, if heard.is_ok() { News::Transcribed } else { News::Failed }));
         heard
     };
     let mut heard: Vec<Result<Vec<Utterance>>> = std::thread::scope(|scope| {
@@ -259,8 +259,8 @@ pub fn transcribe(
             vec![scope.spawn(move || (0..count).map(|i| run(i, tx.clone())).collect())]
         };
         drop(tx);
-        for (i, progress) in rx {
-            if let Some(overall) = tally.heard(i, progress) {
+        for (i, news) in rx {
+            if let Some(overall) = tally.heard(i, news) {
                 report(overall);
             }
         }
@@ -287,10 +287,39 @@ pub fn transcribe(
     Ok(Transcript { engine: name, segments })
 }
 
+/// What a track's thread says of it.
+enum News {
+    Progress(Progress),
+    Transcribed,
+    Failed,
+}
+
+/// One track's part in the meeting's progress.
+struct Share {
+    /// How much of the meeting's work the track is.
+    weight: f64,
+    /// What it last said of its progress, `None` until it says anything.
+    progress: Option<Progress>,
+    /// It was transcribed (or found kept from before).
+    transcribed: bool,
+    /// It failed: it stays at what it last said, and the meeting no longer waits on it.
+    failed: bool,
+}
+
+impl Share {
+    fn going(&self) -> bool {
+        !self.transcribed && !self.failed
+    }
+
+    /// How much of it is done, by `of` its progress.
+    fn done(&self, of: fn(Option<Progress>) -> f64) -> f64 {
+        if self.transcribed { 1.0 } else { of(self.progress) }
+    }
+}
+
 /// What each track has said of its progress, put together into the meeting's.
 struct Tally {
-    /// Each track's weight, how far it has got (`None` until it says), and whether it is done.
-    tracks: Vec<(f64, Option<Progress>, bool)>,
+    tracks: Vec<Share>,
     /// What was last passed on.
     said: Option<Progress>,
 }
@@ -302,20 +331,23 @@ impl Tally {
             .map(|(_, audio, diarize)| {
                 // A track whose length can't be read counts as a second: it still gets its share.
                 let seconds = track_samples(audio).map_or(0.0, |n| n as f64 / SAMPLE_RATE as f64).max(1.0);
-                (engine.effort(seconds, *diarize).max(f64::MIN_POSITIVE), None, false)
+                let weight = engine.effort(seconds, *diarize).max(f64::MIN_POSITIVE);
+                Share { weight, progress: None, transcribed: false, failed: false }
             })
             .collect();
         Self { tracks, said: None }
     }
 
-    /// Takes in what track `i` said (`None`: it is done), and returns the meeting's progress
-    /// when that has changed enough to be worth saying.
-    fn heard(&mut self, i: usize, progress: Option<Progress>) -> Option<Progress> {
-        match progress {
-            Some(progress) => self.tracks[i].1 = Some(progress),
-            None => self.tracks[i].2 = true,
+    /// Takes in what track `i` said, and returns the meeting's progress when that has changed
+    /// enough to be worth saying.
+    fn heard(&mut self, i: usize, news: News) -> Option<Progress> {
+        let track = &mut self.tracks[i];
+        match news {
+            News::Progress(progress) => track.progress = Some(progress),
+            News::Transcribed => track.transcribed = true,
+            News::Failed => track.failed = true,
         }
-        let now = self.overall();
+        let now = self.overall()?;
         if self.said.is_some_and(|said| same_to_the_eye(said, now)) {
             return None;
         }
@@ -325,38 +357,36 @@ impl Tally {
 
     /// An engine working here says how much it has done, and the tracks' shares add up. One at a
     /// service says only which stage each track is at: the meeting is at the earliest of them.
-    fn overall(&self) -> Progress {
-        let total: f64 = self.tracks.iter().map(|t| t.0).sum();
+    /// Once no track is going there is nothing more to say: the transcript is put together next.
+    fn overall(&self) -> Option<Progress> {
+        let total: f64 = self.tracks.iter().map(|t| t.weight).sum();
         let share = |of: fn(Option<Progress>) -> f64| -> f32 {
-            let done: f64 = self.tracks.iter().map(|&(weight, p, done)| weight * if done { 1.0 } else { of(p) }).sum();
+            let done: f64 = self.tracks.iter().map(|t| t.weight * t.done(of)).sum();
             (done / total).clamp(0.0, 1.0) as f32
         };
-        let measured = self.tracks.iter().any(|t| matches!(t.1, Some(Progress::Done(_))));
-        if measured {
-            return Progress::Done(share(|p| match p {
-                Some(Progress::Done(done)) => f64::from(done),
-                _ => 0.0,
-            }));
-        }
         let stage = |p: Option<Progress>| match p {
             None | Some(Progress::Started | Progress::Done(_)) => 0,
             Some(Progress::Uploading(_)) => 1,
             Some(Progress::AtService) => 2,
             Some(Progress::Fetching) => 3,
         };
-        let earliest = self.tracks.iter().filter(|t| !t.2).map(|t| stage(t.1)).min();
-        match earliest {
-            // Every track is in; the transcript is about to be put together.
-            None => Progress::Fetching,
-            Some(0) => Progress::Started,
-            Some(1) => Progress::Uploading(share(|p| match p {
+        let earliest = self.tracks.iter().filter(|t| t.going()).map(|t| stage(t.progress)).min()?;
+        if self.tracks.iter().any(|t| matches!(t.progress, Some(Progress::Done(_)))) {
+            return Some(Progress::Done(share(|p| match p {
+                Some(Progress::Done(done)) => f64::from(done),
+                _ => 0.0,
+            })));
+        }
+        Some(match earliest {
+            0 => Progress::Started,
+            1 => Progress::Uploading(share(|p| match p {
                 Some(Progress::Uploading(sent)) => f64::from(sent),
                 Some(Progress::AtService | Progress::Fetching) => 1.0,
                 _ => 0.0,
             })),
-            Some(2) => Progress::AtService,
-            Some(_) => Progress::Fetching,
-        }
+            2 => Progress::AtService,
+            _ => Progress::Fetching,
+        })
     }
 }
 
@@ -369,7 +399,8 @@ fn same_to_the_eye(a: Progress, b: Progress) -> bool {
     }
 }
 
-fn capitalised(text: &str) -> String {
+/// `text` with its first letter made a capital.
+pub fn capitalised(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
@@ -423,8 +454,12 @@ fn in_parts(
     for (i, part) in parts.iter().enumerate() {
         // A part's share of the work is a share of the track's.
         let of_track = |progress| {
+            let whole = |share: f32| (i as f32 + share) / parts.len() as f32;
             report(match progress {
-                Progress::Done(done) => Progress::Done((i as f32 + done) / parts.len() as f32),
+                Progress::Done(done) => Progress::Done(whole(done)),
+                Progress::Uploading(sent) => Progress::Uploading(whole(sent)),
+                // The track isn't all at the service until its last part is sent.
+                Progress::AtService | Progress::Fetching if i + 1 < parts.len() => Progress::Uploading(whole(1.0)),
                 other => other,
             })
         };
@@ -743,22 +778,49 @@ mod tests {
 
     #[test]
     fn progress_on_this_machine_adds_up_by_how_much_work_each_track_is() {
-        let mut tally = Tally { tracks: vec![(30.0, None, false), (10.0, None, false)], said: None };
-        assert_eq!(tally.heard(0, Some(Progress::Done(0.5))), Some(Progress::Done(0.375)));
-        assert_eq!(tally.heard(0, Some(Progress::Done(0.501))), None, "too little to show");
-        assert_eq!(tally.heard(0, None), Some(Progress::Done(0.75)), "the first track is done");
-        assert_eq!(tally.heard(1, Some(Progress::Done(0.5))), Some(Progress::Done(0.875)));
+        let mut tally = two_tracks_of(30.0, 10.0);
+        assert_eq!(tally.heard(0, News::Progress(Progress::Done(0.5))), Some(Progress::Done(0.375)));
+        assert_eq!(tally.heard(0, News::Progress(Progress::Done(0.501))), None, "too little to show");
+        assert_eq!(tally.heard(0, News::Transcribed), Some(Progress::Done(0.75)), "the first track is done");
+        assert_eq!(tally.heard(1, News::Progress(Progress::Done(0.5))), Some(Progress::Done(0.875)));
+        assert_eq!(tally.heard(1, News::Transcribed), None, "all done: the transcript comes next");
+    }
+
+    fn two_tracks_of(first: f64, second: f64) -> Tally {
+        let share = |weight| Share { weight, progress: None, transcribed: false, failed: false };
+        Tally { tracks: vec![share(first), share(second)], said: None }
+    }
+
+    #[test]
+    fn a_failed_track_stays_where_it_was_and_isnt_waited_on() {
+        let mut tally = two_tracks_of(30.0, 10.0);
+        tally.heard(0, News::Progress(Progress::Done(0.5)));
+        assert_eq!(tally.heard(0, News::Failed), None, "it doesn't count as done");
+        assert_eq!(tally.heard(1, News::Progress(Progress::Done(1.0))), Some(Progress::Done(0.625)));
+
+        let mut tally = two_tracks_of(30.0, 10.0);
+        tally.heard(0, News::Progress(Progress::AtService));
+        tally.heard(1, News::Progress(Progress::Uploading(0.2)));
+        assert_eq!(tally.heard(1, News::Failed), Some(Progress::AtService), "the other track is what's left");
+    }
+
+    #[test]
+    fn tracks_kept_from_before_say_nothing_of_soniox() {
+        let mut tally = two_tracks_of(30.0, 10.0);
+        assert_eq!(tally.heard(0, News::Transcribed), Some(Progress::Started));
+        assert_eq!(tally.heard(1, News::Transcribed), None, "not fetching: nothing was sent anywhere");
     }
 
     #[test]
     fn a_meeting_at_a_service_is_at_its_slowest_tracks_stage() {
-        let mut tally = Tally { tracks: vec![(30.0, None, false), (10.0, None, false)], said: None };
-        assert_eq!(tally.heard(0, Some(Progress::Uploading(0.5))), Some(Progress::Started), "one track hasn't begun");
-        assert_eq!(tally.heard(1, Some(Progress::Uploading(1.0))), Some(Progress::Uploading(0.625)));
-        assert_eq!(tally.heard(1, Some(Progress::AtService)), None, "sent is sent");
-        assert_eq!(tally.heard(0, Some(Progress::AtService)), Some(Progress::AtService));
-        assert_eq!(tally.heard(0, Some(Progress::Fetching)), None, "the other is still at Soniox");
-        assert_eq!(tally.heard(1, None), Some(Progress::Fetching));
+        let mut tally = two_tracks_of(30.0, 10.0);
+        let mut said = |i, p| tally.heard(i, News::Progress(p));
+        assert_eq!(said(0, Progress::Uploading(0.5)), Some(Progress::Started), "one track hasn't begun");
+        assert_eq!(said(1, Progress::Uploading(1.0)), Some(Progress::Uploading(0.625)));
+        assert_eq!(said(1, Progress::AtService), None, "sent is sent");
+        assert_eq!(said(0, Progress::AtService), Some(Progress::AtService));
+        assert_eq!(said(0, Progress::Fetching), None, "the other is still at Soniox");
+        assert_eq!(tally.heard(1, News::Transcribed), Some(Progress::Fetching));
     }
 
     /// Says it is halfway, then done, for each track.
@@ -1011,6 +1073,55 @@ mod tests {
         assert_eq!(speakers, ["s1", "s2", "s3"], "voices in different parts are not taken to be the same");
         let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, [MIC_TRACK], "the parts are removed");
+    }
+
+    /// [`Short`], saying the stages a service goes through for each part.
+    struct ShortStaged;
+
+    impl Engine for ShortStaged {
+        fn name(&self) -> String {
+            "staged".into()
+        }
+
+        fn longest_track(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
+        fn transcribe_track(&self, _: &Path, _: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
+            for progress in
+                [Progress::Uploading(0.0), Progress::Uploading(1.0), Progress::AtService, Progress::Fetching]
+            {
+                report(progress);
+            }
+            Ok(vec![said("1", 100, 300, "Part.")])
+        }
+    }
+
+    #[test]
+    fn a_track_sent_in_parts_is_uploading_until_its_last_part_is_sent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(MIC_TRACK);
+        let mut writer = OggOpusWriter::new(std::fs::File::create(&path).unwrap(), RECORDED_BITRATE).unwrap();
+        writer
+            .push(&(0..SAMPLE_RATE as usize * 5 / 2).map(|i| (i as f32 * 0.05).sin() * 0.3).collect::<Vec<_>>())
+            .unwrap();
+        writer.finish().unwrap();
+        let mut heard = Vec::new();
+        transcribe(&ShortStaged, &Tracks { mic: Some(&path), system: None }, &NoPartials, &mut |p| heard.push(p))
+            .unwrap();
+        let third = 1.0 / 3.0;
+        assert_eq!(
+            heard,
+            [
+                Progress::Uploading(0.0),
+                Progress::Uploading(third),
+                Progress::Uploading(2.0 * third),
+                Progress::Uploading(1.0),
+                Progress::AtService,
+                Progress::Fetching
+            ],
+            "the share sent only goes up, and Soniox has it all only after the last part"
+        );
     }
 
     /// [`Short`], failing the parts named in `failing`.

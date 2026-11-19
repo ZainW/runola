@@ -396,7 +396,7 @@ fn waiting(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         (Stage::Transcribing, None) if s.transcribes_here => {
             ("Transcribing on this machine…", "A few minutes for a long meeting.")
         }
-        (Stage::Transcribing, None) => ("Transcribing…", "At Soniox, then back here."),
+        (Stage::Transcribing, None) => ("Transcribing…", "Soniox is transcribing it."),
         _ => ("The transcript is back.", "Writing your notes…"),
     };
     col()
