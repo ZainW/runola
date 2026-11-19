@@ -770,26 +770,63 @@ fn action_items(s: &App, p: &Pal, m: &Meeting, items: &[runola_core::action_item
     for (index, item) in items.iter().enumerate() {
         let look =
             crate::ui::action_items::Look { done: done[index], yours: s.overview.is_yours(item), marked: m.doc.marked };
-        let times = (!item.at.is_empty()).then(|| item_times(p, index, &item.at));
+        let moments = item_moments(m, &item.at, s.marked_line());
+        let times = (!moments.is_empty()).then(|| item_times(p, index, &moments));
         c = c.child(crate::ui::action_items::action_row(p, &m.id, index, item, look, times));
     }
     c
 }
 
+/// One of the times shown under an action item: where it goes, what it says, and whether the
+/// transcript is at that moment (or, for the last one shown, any it counts).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Moment {
+    pub ms: u64,
+    pub label: String,
+    pub here: bool,
+}
+
+/// The times an action item cites, as a point's are shown: none past the meeting's end, at
+/// most [`MOST_TIMES`], the last counting the rest ("12:20 +2").
+pub(crate) fn item_moments(m: &Meeting, at: &[u64], marked: Option<usize>) -> Vec<Moment> {
+    let length = m.length_ms();
+    let at: Vec<u64> = at.iter().copied().filter(|&ms| length.is_none_or(|end| ms <= end)).collect();
+    let is_here = |ms: u64| marked.is_some() && m.turn_at(ms) == marked;
+    let more = at.len().saturating_sub(MOST_TIMES);
+    at.iter()
+        .take(MOST_TIMES)
+        .enumerate()
+        .map(|(i, &ms)| {
+            let last = i + 1 == MOST_TIMES && more > 0;
+            let mut label = clock((ms / 1000) as u32);
+            if last {
+                label.push_str(&format!(" +{more}"));
+            }
+            let here = is_here(ms) || last && at[MOST_TIMES..].iter().any(|&ms| is_here(ms));
+            Moment { ms, label, here }
+        })
+        .collect()
+}
+
 /// The moments an action item was drawn from, under it, each going there as a point's do.
-fn item_times(p: &Pal, index: usize, at: &[u64]) -> El {
+fn item_times(p: &Pal, index: usize, moments: &[Moment]) -> El {
     let mut r = row().gap(2.0).ml(-4.0);
-    for (n, &ms) in at.iter().take(MOST_TIMES).enumerate() {
-        let label = clock((ms / 1000) as u32);
+    for (n, moment) in moments.iter().enumerate() {
+        let ms = moment.ms;
+        let (fill, ink) =
+            if moment.here { (p.accent.alpha(0.1), p.accent_ink) } else { (p.hover.alpha(0.0), p.secondary) };
+        let go = format!("Go to {} in the transcript", clock((ms / 1000) as u32));
         r = r.child(
             el().key(format!("item-{index}-at-{n}"))
                 .role("button")
-                .label(format!("Go to {label} in the transcript"))
-                .help(format!("Go to {label} in the transcript"))
-                .px(4.0)
-                .radius(4.0)
-                .hover(p.hover)
-                .child(text(label).font(mono(11.5, 400.0)).color(p.secondary).single_line())
+                .label(go.clone())
+                .help(go)
+                .px(5.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(fill)
+                .hover(if moment.here { fill } else { p.hover })
+                .child(text(moment.label.clone()).font(mono(11.5, 400.0)).color(ink).single_line())
                 .on_press_tx(move |s: &mut App, tx: &mut Tx| transcript::show_moment(s, tx, ms)),
         );
     }
@@ -998,4 +1035,26 @@ pub fn can_transcribe_here(s: &App, m: &Meeting) -> bool {
         && !s.transcribes_here
         && !m.transcribed
         && m.problem.as_deref().is_some_and(|problem| problem != SILENT && problem != WRITTEN_ELSEWHERE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_action_items_times_are_shown_as_a_points_are() {
+        let m = crate::fixtures::roadmap();
+        let labels = |moments: &[Moment]| moments.iter().map(|m| m.label.clone()).collect::<Vec<_>>();
+        // Past the end of the 47-minute meeting is dropped, and past three are counted.
+        let at = [42_000, 740_000, 845_000, 1_200_000, 1_500_000, 9_000_000];
+        let moments = item_moments(&m, &at, None);
+        assert_eq!(labels(&moments), ["00:42", "12:20", "14:05 +2"]);
+        assert!(moments.iter().all(|m| !m.here));
+        // The transcript at a moment it cites lights that time; at one it counts, the last.
+        let at_line = |ms| m.turn_at(ms);
+        let lit = |marked| item_moments(&m, &at, marked).iter().map(|m| m.here).collect::<Vec<_>>();
+        assert_eq!(lit(at_line(740_000)), [false, true, false]);
+        assert_eq!(lit(at_line(1_500_000)), [false, false, true]);
+        assert!(item_moments(&m, &[9_000_000], None).is_empty(), "nothing to show past the end");
+    }
 }
