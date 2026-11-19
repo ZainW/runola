@@ -131,6 +131,10 @@ Transcription runs it again):
 
 Either way your microphone is "Me" and everyone else comes from the system audio.
 
+With the engine on this computer, Settings → Transcription can also show a rough transcript
+during the call, heard by Parakeet in short pieces. It is only shown, never saved or sent: the
+transcript made after the call replaces it, and the notes are written from that one.
+
 ## Who writes the notes
 
 Notes are written from text only, your notes and the transcript, by one of these, chosen in

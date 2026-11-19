@@ -122,6 +122,19 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
                 )),
             ));
         }
+        fields.push(crate::ui::assistants::rows(
+            p,
+            "live-transcript",
+            vec![crate::ui::assistants::switch_row(
+                p,
+                k,
+                "live-transcript-switch",
+                "Show a rough transcript during the call (on this computer)",
+                &live_about(draft),
+                draft.live,
+                toggle_live,
+            )],
+        ));
         fields.push(again);
         section(
             p,
@@ -348,6 +361,40 @@ fn updates_page(s: &App, p: &Pal, k: &Kit) -> Vec<El> {
         ));
     }
     out
+}
+
+/// What the rough transcript switch says: what it is, that it is never kept, and what it still
+/// has to download.
+fn live_about(draft: &SettingsDraft) -> String {
+    let mut about = String::from(
+        "Parakeet hears the call in short pieces as you record, without telling voices apart. It’s only shown, never kept: the notes come from the full transcript, with speakers, after the call.",
+    );
+    if draft.local_model != LocalModel::Parakeet {
+        about.push_str(" It uses Parakeet, whichever model writes the full transcript.");
+    }
+    if draft.live_download > 0 {
+        let size = format!("about {} MB", (draft.live_download + 5_000_000) / 10_000_000 * 10);
+        about.push_str(&if draft.live_fetching {
+            format!(" Downloading the models now ({size}). Until they’re here, the transcript panel says so.")
+        } else {
+            format!(" The models aren’t downloaded yet: turning this on downloads them ({size}).")
+        });
+    }
+    about
+}
+
+/// Turning the rough transcript on downloads its models straight away, so the first call
+/// doesn't wait for them.
+fn toggle_live(s: &mut App) {
+    let engine = s.engine.is_some();
+    let Some(draft) = &mut s.settings else { return };
+    draft.live = !draft.live;
+    if draft.live && draft.live_download > 0 && !draft.live_fetching {
+        draft.live_fetching = true;
+        if engine {
+            crate::engine::Engine::fetch_rough_models();
+        }
+    }
 }
 
 fn toggle_automatic_updates(s: &mut App) {
@@ -785,7 +832,26 @@ fn capitalised(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::library_in;
+    use super::{library_in, live_about, toggle_live};
+
+    #[test]
+    fn the_rough_transcript_switch_says_what_it_downloads_and_starts_it() {
+        let mut app = crate::app::App::default();
+        crate::scene_settings_live(&mut app);
+        let draft = app.settings.as_ref().unwrap();
+        assert!(!draft.live);
+        assert!(live_about(draft).contains("turning this on downloads them (about 880 MB)"), "{}", live_about(draft));
+        toggle_live(&mut app);
+        let draft = app.settings.as_ref().unwrap();
+        assert!(draft.live && draft.live_fetching);
+        assert!(live_about(draft).contains("Downloading the models now"));
+        toggle_live(&mut app);
+        assert!(!app.settings.as_ref().unwrap().live, "and off again");
+        let draft = app.settings.as_mut().unwrap();
+        (draft.live_download, draft.local_model) = (0, runola_core::config::LocalModel::Cohere);
+        let about = live_about(draft);
+        assert!(about.contains("never kept") && about.contains("uses Parakeet") && !about.contains("MB"), "{about}");
+    }
 
     #[test]
     fn a_folder_of_other_things_gets_a_runola_folder_inside() {

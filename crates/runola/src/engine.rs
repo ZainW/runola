@@ -18,8 +18,90 @@ use runola_core::playback::Player;
 use runola_core::store::{self, DEFAULT_TITLE, Library, Status};
 use runola_core::stt::{Transcript, YOU};
 
-use crate::app::{Meeting, Stage, Turn, Voice};
+use crate::app::{Meeting, Rough, Stage, Turn, Voice};
 use crate::doc;
+
+/// The rough transcript during a call, where this build transcribes on this computer.
+#[cfg(feature = "local")]
+mod live {
+    use runola_core::stt::local::live::State;
+    use runola_core::stt::local::models;
+
+    use crate::app::{Rough, RoughLine, RoughState};
+
+    pub use runola_core::stt::local::live::LiveTranscript as Transcript;
+
+    pub fn start() -> Option<Transcript> {
+        match models::dir().and_then(Transcript::start) {
+            Ok(transcript) => Some(transcript),
+            Err(e) => {
+                log::warn!("couldn't start the rough transcript: {e:#}");
+                None
+            }
+        }
+    }
+
+    pub fn rough(transcript: &Transcript, revision: Option<u64>) -> Option<Rough> {
+        let now = transcript.snapshot(revision)?;
+        Some(Rough {
+            state: match now.state {
+                State::GettingModels(percent) => RoughState::GettingModels(percent),
+                State::Starting => RoughState::Starting,
+                State::Listening => RoughState::Listening,
+                State::Failed(why) => RoughState::Failed(why),
+            },
+            lines: now
+                .lines
+                .into_iter()
+                .map(|line| RoughLine { you: line.you, at: (line.start_ms / 1000) as u32, text: line.text })
+                .collect(),
+            skipped: now.skipped,
+            revision: now.revision,
+        })
+    }
+
+    pub fn missing() -> u64 {
+        models::dir().map_or(0, |dir| models::missing(&dir, &models::PARAKEET))
+    }
+
+    pub fn fetch() {
+        std::thread::spawn(|| {
+            if let Err(e) = models::dir().and_then(|dir| models::ensure(&dir, &models::PARAKEET, &mut |_, _| {})) {
+                log::warn!("couldn't download the models for the rough transcript: {e:#}");
+            }
+        });
+    }
+}
+
+/// This build has no engine of its own, so there is never a rough transcript.
+#[cfg(not(feature = "local"))]
+mod live {
+    use runola_core::capture::Listener;
+
+    use crate::app::Rough;
+
+    pub enum Transcript {}
+
+    impl Transcript {
+        pub fn listener(&self) -> Listener {
+            match *self {}
+        }
+    }
+
+    pub fn start() -> Option<Transcript> {
+        None
+    }
+
+    pub fn rough(transcript: &Transcript, _: Option<u64>) -> Option<Rough> {
+        match *transcript {}
+    }
+
+    pub fn missing() -> u64 {
+        0
+    }
+
+    pub fn fetch() {}
+}
 
 /// News from a write-up running in the background.
 pub enum Update {
@@ -70,6 +152,8 @@ pub struct Engine {
     capture: Option<(String, Capture)>,
     /// Held while recording, so no other Runola writes the meeting up underneath it.
     claim: Option<store::Claim>,
+    /// The rough transcript of the recording in progress, when it is turned on.
+    live: Option<live::Transcript>,
     /// The meeting being played back.
     player: Option<(String, Player)>,
     updates_tx: Sender<Update>,
@@ -106,6 +190,7 @@ impl Engine {
             library,
             capture: None,
             claim: None,
+            live: None,
             player: None,
             updates_tx,
             updates_rx,
@@ -223,9 +308,15 @@ impl Engine {
         };
         let claim = on_disk.claim().map_err(discard)?;
         // Read afresh each time, so a microphone just chosen in Settings is the one used.
-        let microphone = Config::load().ok().and_then(|config| config.capture.microphone);
-        let capture = Capture::start(on_disk.dir(), microphone.as_deref()).map_err(discard)?;
+        let config = Config::load().ok();
+        let microphone = config.as_ref().and_then(|config| config.capture.microphone.clone());
+        // The rough transcript never holds the recording up: it gets its models and starts on
+        // a thread of its own, and hears only what the recording offers it.
+        let live = config.filter(Config::live_transcript).and_then(|_| live::start());
+        let listener = live.as_ref().map(live::Transcript::listener);
+        let capture = Capture::start_heard_by(on_disk.dir(), microphone.as_deref(), listener).map_err(discard)?;
         self.claim = Some(claim);
+        self.live = live;
         let mut m = summary(&on_disk, &now);
         m.stage = Stage::Recording;
         m.interrupted = false;
@@ -248,9 +339,28 @@ impl Engine {
         })
     }
 
+    /// The rough transcript of the recording in progress, if it is on and has changed since
+    /// `revision`.
+    pub fn rough(&self, revision: Option<u64>) -> Option<Rough> {
+        live::rough(self.live.as_ref()?, revision)
+    }
+
+    /// How much the rough transcript has to download before it can start, in bytes.
+    pub fn rough_download() -> u64 {
+        live::missing()
+    }
+
+    /// Downloads what the rough transcript needs, in the background.
+    pub fn fetch_rough_models() {
+        live::fetch();
+    }
+
     /// Stops recording, saves what is known about it, and starts writing it up.
     pub fn stop(&mut self, id: &str, notes: &str) -> Result<Stopped> {
         let (_, capture) = self.capture.take().context("nothing is being recorded")?;
+        // The rough transcript goes with the call. Nothing it heard is kept: the write-up below
+        // transcribes the recording in full, as it would without it.
+        self.live = None;
         // Stopped before anything else can fail: a capture that is only dropped keeps recording.
         let recording = capture.stop();
         // Held until what is known about the recording is saved, so nobody else (the command

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, row, text};
 use rune_kit::{Kit, Spinner, TextInput};
 
-use crate::app::{App, Meeting, Stage, Voice};
+use crate::app::{App, Meeting, Rough, RoughLine, RoughState, Stage, Voice};
 use crate::ui::components::{ChromeButton, clock, level_bar, message, rule, voice_disc};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
@@ -44,7 +44,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                 .on_press_tx(actions::toggle_transcript),
         );
     let body = match m.stage {
-        Stage::Recording => listening(s, p),
+        Stage::Recording => listening(s, p, k),
         Stage::Transcribing | Stage::Writing => waiting(s, p, k, m),
         _ if m.transcript.is_empty() => el().w_full().grow(1.0).center().child(message(
             p,
@@ -328,9 +328,11 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
         .child(text(clock(m.seconds)).font(mono(11.0, 400.0).features("'tnum' 1")).color(p.tertiary).single_line())
 }
 
-/// The call is still on: the clock, and proof that both sides are being heard.
-fn listening(s: &App, p: &Pal) -> El {
+/// The call is still on: the clock, and proof that both sides are being heard. With the rough
+/// transcript on, what is being said, below them.
+fn listening(s: &App, p: &Pal, k: &Kit) -> El {
     let live = s.live.as_ref();
+    let rough = live.and_then(|l| l.rough.as_ref());
     let (mic, system) = live.map_or((0.0, 0.0), |l| (l.mic, l.system));
     let bars_width = s.transcript_width - 2.0 * 24.0 - 56.0;
     let meter = |label: &str, key: &str, level: f32| {
@@ -344,7 +346,6 @@ fn listening(s: &App, p: &Pal) -> El {
     let mut c = col()
         .key("listening")
         .w_full()
-        .grow(1.0)
         .padding(24.0)
         .gap(18.0)
         .child(
@@ -364,13 +365,15 @@ fn listening(s: &App, p: &Pal) -> El {
                         .single_line(),
                 ),
         )
-        .child(col().gap(10.0).child(meter("Me", "mic", mic)).child(meter("Others", "system", system)))
-        .child(
+        .child(col().gap(10.0).child(meter("Me", "mic", mic)).child(meter("Others", "system", system)));
+    if rough.is_none() {
+        c = c.child(
             text("The transcript appears here when the call ends. Until then, nothing leaves this machine.")
                 .font(ui(12.5, 400.0).lines(1.5))
                 .color(p.secondary)
                 .wrap(),
         );
+    }
     if let Some(by) = live.and_then(|l| l.started_by.clone()) {
         c = c.child(
             text(format!("{by} started this recording. Stop it whenever you like."))
@@ -387,7 +390,142 @@ fn listening(s: &App, p: &Pal) -> El {
                 .wrap(),
         );
     }
-    c
+    match rough {
+        None => c.grow(1.0),
+        Some(rough) => col()
+            .key("listening-rough")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(c.pb(20.0))
+            .child(rule(p))
+            .child(rough_transcript(p, k, rough)),
+    }
+}
+
+/// The rough transcript, newest at the bottom. It follows what is said while scrolled to the
+/// bottom, and stays put once you scroll up to read.
+fn rough_transcript(p: &Pal, k: &Kit, rough: &Rough) -> El {
+    let mut note = col().key("rough-note").w_full().px(16.0).py(12.0).gap(4.0).child(
+        text("Rough transcript — the full one, with speakers, comes after the call")
+            .font(ui(12.0, MEDIUM))
+            .color(p.secondary)
+            .wrap(),
+    );
+    if let RoughState::Failed(why) = &rough.state {
+        note = note.child(
+            text(format!("It stopped: {why}. The recording carries on."))
+                .font(ui(11.5, 400.0).lines(1.4))
+                .color(p.amber)
+                .wrap(),
+        );
+    } else if rough.skipped {
+        note = note.child(text("Some of the call was skipped to keep up.").font(ui(11.5, 400.0)).color(p.amber).wrap());
+    }
+    let centred = |content: El| el().key("rough-waiting").w_full().grow(1.0).min_h(0.0).center().child(content);
+    let body = match &rough.state {
+        _ if !rough.lines.is_empty() => {
+            let (count, dark) = (rough.lines.len(), p.dark);
+            let rows = col()
+                .key(ROUGH_LINES)
+                .w_full()
+                .px(16.0)
+                .pt(14.0)
+                .pb(4.0)
+                .growth(GrowthSpec::default())
+                .virtual_rows_version((rough.revision, count))
+                .virtual_rows(
+                    count,
+                    ROUGH_ESTIMATE,
+                    |_: &App, i| Cow::Owned(rough_key(i)),
+                    move |s: &App, i| {
+                        let Some(line) = s.live.as_ref().and_then(|l| l.rough.as_ref()).and_then(|r| r.lines.get(i))
+                        else {
+                            return el();
+                        };
+                        let look = crate::ui::look(dark);
+                        memo(rough_key(i), (&line.text, line.at, dark), || rough_line(&look.p, line, i))
+                    },
+                );
+            col()
+                .key("rough-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(rows)
+                .scroll(ScrollSpec { stick_bottom: true })
+        }
+        RoughState::GettingModels(percent) => centred(
+            col()
+                .items_center()
+                .gap(6.0)
+                .padding(24.0)
+                .child(el().pb(6.0).child(Spinner::new().size(16.0).build(k)))
+                .child(
+                    text(match percent {
+                        Some(percent) => format!("Getting the models… {percent}%"),
+                        None => "Getting the models…".to_string(),
+                    })
+                    .font(ui(12.5, MEDIUM).features("'tnum' 1"))
+                    .color(p.text)
+                    .single_line(),
+                )
+                .child(
+                    text("The rough transcript starts once they’re here. They download once, and the recording isn’t affected.")
+                        .font(ui(12.5, 400.0).lines(1.5))
+                        .color(p.secondary)
+                        .wrap()
+                        .max_w(280.0)
+                        .align(rune::Align::Center),
+                ),
+        ),
+        RoughState::Starting => centred(
+            col()
+                .items_center()
+                .gap(6.0)
+                .child(el().pb(6.0).child(Spinner::new().size(16.0).build(k)))
+                .child(text("Starting the rough transcript…").font(ui(12.5, MEDIUM)).color(p.text).single_line()),
+        ),
+        RoughState::Listening => centred(message(p, None, &["Listening. What’s said shows here a few seconds later."])),
+        RoughState::Failed(_) => {
+            centred(message(p, None, &["The full transcript still comes after the call, as it always does."]))
+        }
+    };
+    let mut c = col().key("rough").w_full().grow(1.0).min_h(0.0).child(note);
+    if !rough.lines.is_empty() {
+        // The lines scroll under it.
+        c = c.child(rule(p));
+    }
+    c.child(body)
+}
+
+/// The rough transcript's list, and how much room a line is reckoned to take.
+const ROUGH_LINES: &str = "rough-lines";
+const ROUGH_ESTIMATE: f32 = 64.0;
+
+fn rough_key(line: usize) -> String {
+    format!("rough-{line}")
+}
+
+/// One line of the rough transcript: which side said it, when, and what it sounded like.
+fn rough_line(p: &Pal, line: &RoughLine, i: usize) -> El {
+    let who = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(if line.you { "You" } else { "Others" })
+                .font(ui(12.0, MEDIUM))
+                .color(if line.you { p.accent } else { p.secondary })
+                .single_line(),
+        )
+        .child(text(clock(line.at)).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+    col()
+        .key(rough_key(i))
+        .w_full()
+        .gap(3.0)
+        .pb(14.0)
+        .child(who)
+        .child(text(line.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.secondary).wrap().selectable(true))
 }
 
 fn waiting(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {

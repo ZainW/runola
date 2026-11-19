@@ -191,10 +191,41 @@ struct Meters {
     system: AtomicU32,
 }
 
+/// A copy of the audio as it is saved, for something that listens to the call while it is on
+/// (the rough transcript some turn on). It is offered and never waited for: a listener that
+/// falls behind misses audio, and the recording misses nothing.
+#[derive(Clone)]
+pub struct Listener(mpsc::SyncSender<Heard>);
+
+/// Some of one track, as it was saved.
+pub struct Heard {
+    pub track: Track,
+    /// Where in the track the samples end, at 48 kHz. The track has no holes: where audio
+    /// stopped arriving the encoder saved silence, so a jump since the last `Heard` is silence.
+    pub end: u64,
+    pub samples: Vec<f32>,
+}
+
+impl Listener {
+    /// A listener, and where what it hears arrives. Up to `capacity` pieces wait; past that
+    /// they are dropped.
+    pub fn new(capacity: usize) -> (Listener, Receiver<Heard>) {
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        (Listener(tx), rx)
+    }
+
+    pub(crate) fn offer(&self, track: Track, end: u64, samples: &[f32]) {
+        // Full, or no longer listening: either way the recording goes on without it.
+        let _ = self.0.try_send(Heard { track, end, samples: samples.to_vec() });
+    }
+}
+
 /// What the encoder thread tells the rest of the app while it runs.
 #[derive(Default)]
 struct Status {
     meters: Meters,
+    /// Who else hears the audio as it is saved, if anyone.
+    listener: Option<Listener>,
     /// What has gone wrong so far without ending the recording.
     problems: Mutex<Vec<String>>,
     /// How far in the audio stopped being saved, if it did.
@@ -237,6 +268,11 @@ impl Capture {
     /// `microphone`, or from the system's default one. A chosen microphone that is not
     /// connected falls back to the default, and says so in the recording's problems.
     pub fn start(dir: &Path, microphone: Option<&str>) -> Result<Self> {
+        Self::start_heard_by(dir, microphone, None)
+    }
+
+    /// The same, also offering the audio to `listener` as it is saved.
+    pub fn start_heard_by(dir: &Path, microphone: Option<&str>, listener: Option<Listener>) -> Result<Self> {
         ensure_room(dir, free_space)?;
         let open = |name: &str| -> Result<TrackWriter<BufWriter<File>>> {
             let path = dir.join(name);
@@ -247,7 +283,7 @@ impl Capture {
         let (events, inbox) = handoff(AUDIO_QUEUE);
         let started = Instant::now();
         let backend = platform::start(events, microphone)?;
-        let status = Arc::new(Status::default());
+        let status = Arc::new(Status { listener, ..Status::default() });
         let writer = {
             let status = status.clone();
             let dir = dir.to_path_buf();
@@ -446,7 +482,12 @@ fn write_tracks<W: Sink>(
                     Track::System => (&mut system, &status.meters.system),
                 };
                 match writer.write(at, &samples) {
-                    Ok(level) => meter.store(level.to_bits(), Ordering::Relaxed),
+                    Ok(level) => {
+                        meter.store(level.to_bits(), Ordering::Relaxed);
+                        if let Some(listener) = &status.listener {
+                            listener.offer(track, writer.ogg.samples(), &samples);
+                        }
+                    }
                     Err(e) => failed = Some((at, e)),
                 }
                 if track == Track::Mic && samples.iter().any(|&s| s != 0.0) {
@@ -693,6 +734,36 @@ mod tests {
         assert!(!recording.system.has_audio());
         assert_eq!(recording.problems, ["system audio is unavailable"]);
         assert!(f32::from_bits(status.meters.mic.load(Ordering::Relaxed)) > 0.4);
+    }
+
+    #[test]
+    fn a_listener_hears_what_is_saved_and_one_that_is_full_misses_it() {
+        let (tx, rx) = handoff(AUDIO_QUEUE);
+        let started = Instant::now() - secs(10.0);
+        tx.audio(Track::Mic, started + secs(1.0), loud(SECOND));
+        // Two seconds later than the first chunk accounts for: the hole is saved as silence.
+        tx.audio(Track::Mic, started + secs(4.0), loud(SECOND));
+        tx.audio(Track::System, started + secs(1.0), loud(SECOND));
+        for _ in 0..3 {
+            tx.audio(Track::System, started + secs(1.0), loud(SECOND / 10));
+        }
+        drop(tx);
+        let (listener, heard) = Listener::new(3);
+        let status = Status { listener: Some(listener), ..Status::default() };
+        let (mic, system) =
+            (TrackWriter::new(Shared::default()).unwrap(), TrackWriter::new(Shared::default()).unwrap());
+        let recording = write_tracks(rx, mic, system, started, &status, &|| None).unwrap();
+        assert!(recording.problems.is_empty(), "missing what it can't take is no problem: {:?}", recording.problems);
+        let heard: Vec<(Track, u64, usize)> = heard.try_iter().map(|h| (h.track, h.end, h.samples.len())).collect();
+        assert_eq!(
+            heard,
+            [
+                (Track::Mic, SECOND as u64, SECOND),
+                (Track::Mic, 4 * SECOND as u64, SECOND),
+                (Track::System, SECOND as u64, SECOND)
+            ],
+            "where each piece ends in its track, silence included; the rest didn't fit"
+        );
     }
 
     /// A disk that fills up after `room` bytes.

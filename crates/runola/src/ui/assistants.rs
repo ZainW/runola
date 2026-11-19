@@ -582,6 +582,9 @@ mod tests {
             library_was: "~/Documents/Runola".into(),
             microphone: None,
             microphones: vec![],
+            live: false,
+            live_download: 0,
+            live_fetching: false,
             problem: None,
         };
         App { settings: Some(draft), ..App::default() }

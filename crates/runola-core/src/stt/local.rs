@@ -2,6 +2,7 @@
 //! the words, Sortformer for who said them. Nothing leaves the computer; the cost is a model download the first
 //! time and minutes of processor time per meeting.
 
+pub mod live;
 pub mod models;
 
 use std::ops::Range;

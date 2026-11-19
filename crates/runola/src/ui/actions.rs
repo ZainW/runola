@@ -279,6 +279,9 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         library_was: library,
         microphone: config.capture.microphone,
         microphones,
+        live: config.stt.local.live,
+        live_download: if s.engine.is_some() { crate::engine::Engine::rough_download() } else { 0 },
+        live_fetching: false,
         problem,
     });
 }
@@ -496,6 +499,7 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
         config.stt.engine = if draft.local { SttEngine::Local } else { SttEngine::Soniox };
         config.stt.local.model = draft.local_model;
         config.stt.local.language = draft.language.clone();
+        config.stt.local.live = draft.live;
         config.stt.soniox.api_key = draft.soniox_key.text.trim().to_string();
         config.notes.base_url = draft.notes_url.text.trim().to_string();
         config.notes.model = draft.notes_model.text.trim().to_string();

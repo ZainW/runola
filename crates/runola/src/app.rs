@@ -294,6 +294,43 @@ pub struct Live {
     pub call_ended: bool,
     /// An assistant that started it, which the window says.
     pub started_by: Option<String>,
+    /// The rough transcript, when it is turned on in Settings.
+    pub rough: Option<Rough>,
+}
+
+/// A rough transcript heard while the call is on. It lives only here, in memory, and goes when
+/// the recording stops: the full transcript made after the call replaces it, and the notes are
+/// written from that one, never from this.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rough {
+    pub state: RoughState,
+    /// In the order they were said.
+    pub lines: Vec<RoughLine>,
+    /// Some of the call was skipped to keep up.
+    pub skipped: bool,
+    /// Changes whenever the rest does, so it is only copied again when it has.
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+// A build without the on-device engine only shows these in scenes.
+#[cfg_attr(not(feature = "local"), allow(dead_code))]
+pub enum RoughState {
+    /// The models are being downloaded: how far, in percent, once known.
+    GettingModels(Option<u8>),
+    Starting,
+    Listening,
+    /// It stopped; the recording goes on.
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoughLine {
+    /// Said into your microphone; otherwise heard from the computer.
+    pub you: bool,
+    /// Seconds into the recording.
+    pub at: u32,
+    pub text: String,
 }
 
 /// A recording being played back.
@@ -394,6 +431,12 @@ pub struct SettingsDraft {
     pub microphone: Option<String>,
     /// The microphones connected when the sheet opened, as (id, name).
     pub microphones: Vec<(String, String)>,
+    /// Show a rough transcript during the call.
+    pub live: bool,
+    /// How much the rough transcript still has to download before it can start, in bytes, as
+    /// of when the sheet opened; and whether that download has been started since.
+    pub live_download: u64,
+    pub live_fetching: bool,
     /// Why saving failed, if it did.
     pub problem: Option<String>,
 }
@@ -864,6 +907,7 @@ impl App {
             problems: Vec::new(),
             call_ended: false,
             started_by: None,
+            rough: self.engine.as_ref().and_then(|engine| engine.rough(None)),
         });
         self.select(&id);
     }
