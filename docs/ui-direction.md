@@ -10,6 +10,10 @@ Decided 10 November 2026, from three interactive prototypes (Page, Split, Timeli
 - **Finished notes** keep your own words in full ink and what the transcript added a step
   lighter. The notes model marks your words in `**bold**`; the window reads that.
 - **Provenance is on the page:** chips say what transcribed the audio and what wrote the notes.
+- **Each point leads to its moment** (added 19 November 2026), keeping what was good about
+  Timeline without hiding the notes. Hovering a point shows the times it came from as quiet
+  chips at its end; one goes there in the recording, opens the transcript and lights that turn.
+  While the transcript is at a cited turn, the points citing it are marked.
 
 Rejected:
 

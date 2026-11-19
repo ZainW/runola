@@ -315,6 +315,58 @@ fn a_model_that_says_the_transcript_is_too_long_gets_it_in_parts() {
 }
 
 #[test]
+fn the_transcript_carries_the_times_the_notes_cite() {
+    let (_tmp, mut meeting) = meeting_with(
+        "",
+        vec![
+            segment("you", 0, "Shall we start?"),
+            segment("s1", 754_999, "Twelve dollars a seat."),
+            segment("s2", 3_725_000, " Agreed. "),
+        ],
+    );
+    meeting.rename_speaker("s1", "Priya").unwrap();
+    let transcript = meeting.transcript().unwrap().unwrap();
+    // Whole seconds, hours only past the first, one line a turn: what the prompt tells the
+    // model to cite, and what the window reads back.
+    assert_eq!(
+        render_transcript(&meeting, &transcript),
+        "[00:00] Me: Shall we start?\n[12:34] Priya: Twelve dollars a seat.\n[1:02:05] Speaker 2:  Agreed. \n"
+    );
+    for (prompt, rule) in [
+        (SYSTEM_PROMPT, "End each bullet with the transcript times it comes from, in square brackets"),
+        (SYSTEM_PROMPT, "`[12:04, 31:40]`"),
+        (PART_PROMPT, "each starting with the time it was said, as in `- [12:04] …`"),
+        (CONDENSE_PROMPT, "each starting with its time"),
+    ] {
+        assert!(prompt.contains(rule), "{rule}");
+    }
+}
+
+#[test]
+fn notes_from_parts_are_written_from_notes_that_keep_their_times() {
+    let (_tmp, meeting) = long_meeting(120);
+    let (base, sent) = answering(move |sent| {
+        let user = user_prompt(sent);
+        Some(completion(if user.contains("<transcript_notes>") {
+            "## Rollout\n- **rollout** in parts [00:00, 19:50]"
+        } else if user.contains("Part 1 of") {
+            "- [00:00] the plan"
+        } else {
+            "- [19:50] who owns it"
+        }))
+    });
+    let notes = quick(Writer::new(base, "k", "m")).context(Some(2400)).enhance(&meeting).unwrap();
+    assert_eq!(notes, "## Rollout\n- **rollout** in parts [00:00, 19:50]\n", "saved as the model wrote it");
+    let requests: Vec<Sent> = sent.try_iter().collect();
+    let parts: Vec<&str> = requests.iter().map(user_prompt).filter(|u| u.contains("<transcript_part>")).collect();
+    assert!(parts[0].contains("[00:00] Speaker 1: We talked"), "parts are sent with their times");
+    assert!(parts.last().unwrap().contains("[19:50] Speaker 1:"));
+    let last = requests.iter().map(user_prompt).find(|u| u.contains("<transcript_notes>")).unwrap();
+    assert!(last.contains("- [00:00] the plan") && last.contains("- [19:50] who owns it"));
+    assert!(last.contains("with the time each thing was said"));
+}
+
+#[test]
 fn split_keeps_lines_whole_and_cuts_only_overlong_ones() {
     let pieces = split("aaaa\nbbbb\ncccc\n", 4);
     assert_eq!(pieces, ["aaaa\nbbbb\n", "cccc\n"]);

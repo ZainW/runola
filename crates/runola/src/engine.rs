@@ -367,6 +367,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Moves a meeting's playback to `at` seconds without starting it. With no player open
+    /// yet, the next [`Self::play`] starts from wherever the window says.
+    pub fn seek(&self, id: &str, at: f64) {
+        if let Some((playing, player)) = &self.player
+            && playing == id
+        {
+            player.seek(at);
+        }
+    }
+
     pub fn pause(&self) {
         if let Some((_, player)) = &self.player {
             player.pause();
@@ -482,11 +492,11 @@ fn load_from(root: &std::path::Path, m: &mut Meeting) {
         let on_disk = store::Meeting::load(root.join(&m.id))?;
         m.notes = on_disk.notes()?;
         m.markdown = on_disk.enhanced()?.unwrap_or_default();
-        m.doc = doc::parse(&m.markdown);
         match on_disk.transcript()? {
             Some(transcript) => place_voices(m, &on_disk, &transcript),
             None => m.transcript.clear(),
         }
+        m.read_doc();
         Ok(())
     };
     if let Err(e) = read() {

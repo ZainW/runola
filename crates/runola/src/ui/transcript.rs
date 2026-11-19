@@ -8,7 +8,7 @@ use std::rc::Rc;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, row, text};
 use rune_kit::{Kit, Spinner, TextInput};
 
-use crate::app::{App, Meeting, Stage, Voice};
+use crate::app::{App, Cited, Meeting, Stage, Voice};
 use crate::ui::components::{ChromeButton, clock, level_bar, message, rule, voice_disc};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
@@ -75,7 +75,8 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                     move |s: &App, i| {
                         let (Some(m), Some(&line)) = (s.meeting(&id), shown.get(i)) else { return el() };
                         let look = crate::ui::look(dark);
-                        turn(s, &look.p, &look.k, m, line, Some(line) == current)
+                        let lit = s.cited.as_ref().is_some_and(|c| c.id == m.id && c.line == line);
+                        turn(s, &look.p, &look.k, m, line, Some(line) == current, lit)
                     },
                 );
             col()
@@ -135,6 +136,33 @@ pub fn follow(s: &mut App, tx: &mut Tx) {
     s.followed = line;
 }
 
+/// How long a line a point of the notes led to stays lit, in seconds.
+const LIT: f64 = 2.0;
+
+/// Goes to a moment a point of the notes cites, `ms` into the meeting: playback moves there
+/// (playing on only if it was playing), the transcript opens if it was hidden, and the line said
+/// then is scrolled to and lit for a moment.
+pub fn show_moment(s: &mut App, tx: &mut Tx, ms: u64) {
+    let Some((id, line)) = s.open().and_then(|m| Some((m.id.clone(), m.turn_at(ms)?))) else { return };
+    s.seek(ms as f64 / 1000.0);
+    if !s.transcript_visible {
+        tx.instant();
+        s.transcript_visible = true;
+    }
+    // A find that hides the line would make it impossible to show.
+    if let Some(m) = s.open()
+        && !shown(m, &s.find.text.trim().to_lowercase()).contains(&line)
+    {
+        s.find.clear();
+    }
+    let until = tx.clock() + LIT;
+    s.cited = Some(Cited { id, line, until });
+    // Playback has moved to this line too; following it would only scroll there again.
+    s.followed = s.open().and_then(|m| playing_line(s, m));
+    tx.scroll_center_in(TURNS, turn_key(line));
+    tx.wake_at(until);
+}
+
 /// Which lines of the transcript to show for what is typed in the find box, by position.
 /// The transcript's lines are lowercased once and kept while it stays the same.
 fn shown(m: &Meeting, needle: &str) -> Rc<Vec<usize>> {
@@ -180,8 +208,9 @@ thread_local! {
     static FOUND: RefCell<Option<Found>> = const { RefCell::new(None) };
 }
 
-/// One turn, built again only when something it shows changes.
-fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool) -> El {
+/// One turn, built again only when something it shows changes. A `lit` one is where a point of
+/// the notes just led.
+fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, lit: bool) -> El {
     let t = &m.transcript[line];
     let index = match t.voice {
         Voice::You => None,
@@ -189,14 +218,14 @@ fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool) -> E
     };
     let editing = s.renaming.as_ref().filter(|r| Some(r.voice) == index && r.line == Some(line));
     if editing.is_some() {
-        return turn_row(s, p, k, m, line, current);
+        return turn_row(s, p, k, m, line, current, lit);
     }
     let version =
-        (&t.text, t.at, current, m.voice_name(t.voice), m.guess(t.voice).map(|g| &g.name), m.working(), p.dark);
-    memo(turn_key(line), version, || turn_row(s, p, k, m, line, current))
+        (&t.text, t.at, current, lit, m.voice_name(t.voice), m.guess(t.voice).map(|g| &g.name), m.working(), p.dark);
+    memo(turn_key(line), version, || turn_row(s, p, k, m, line, current, lit))
 }
 
-fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool) -> El {
+fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, lit: bool) -> El {
     let t = &m.transcript[line];
     let index = match t.voice {
         Voice::You => None,
@@ -255,12 +284,12 @@ fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool) 
                 )
                 .on_press(move |s: &mut App| s.play(Some(at)))
         });
-    col()
-        .key(turn_key(line))
-        .w_full()
-        .gap(4.0)
-        .pb(16.0)
-        .child(who)
+    let mut row = col().key(turn_key(line)).w_full().gap(4.0).pb(16.0);
+    if lit {
+        // Behind the turn and out of its layout, so lighting it moves nothing.
+        row = row.child(el().pin(Some(-8.0), Some(-6.0), Some(-8.0), Some(8.0)).radius(8.0).fill(p.accent.alpha(0.1)));
+    }
+    row.child(who)
         .child(text(t.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.text).wrap().selectable(true).pl(27.0))
 }
 
