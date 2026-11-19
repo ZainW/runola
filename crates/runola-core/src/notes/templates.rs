@@ -1,7 +1,7 @@
 //! The kinds of meeting notes are written for. Each adds instructions to the base prompt, whose
-//! rules (bold for your own words, an Action items section) hold for every one. Your own are
-//! Markdown files in `~/.config/runola/templates/`: `board-meeting.md` is the template
-//! "board-meeting", and its text is the instructions.
+//! rules (bold for your own words, each point's transcript times, an Action items section) hold
+//! for every one. Your own are Markdown files in `~/.config/runola/templates/`:
+//! `board-meeting.md` is the template "board-meeting", and its text is the instructions.
 
 use std::path::{Path, PathBuf};
 
@@ -109,7 +109,7 @@ pub fn system_prompt(base: &str, template: &Template) -> String {
         format!("The kind of meeting: {}.", template.name)
     };
     format!(
-        "{base}\n\n{lead}\n{}\n\nThe rules above still hold: bold only the person's own words, and end with `## Action items` when anything was agreed or assigned.",
+        "{base}\n\n{lead}\n{}\n\nThe rules above still hold: bold only the person's own words, end each bullet with its transcript times in square brackets, and end with `## Action items` when anything was agreed or assigned.",
         template.instructions
     )
 }
@@ -145,6 +145,7 @@ mod tests {
             assert!(prompt.starts_with(base), "{}", template.id);
             assert!(prompt.contains(&template.instructions));
             assert!(prompt.contains("bold only the person's own words") && prompt.contains("## Action items"));
+            assert!(prompt.contains("transcript times in square brackets"), "{}", template.id);
         }
     }
 }

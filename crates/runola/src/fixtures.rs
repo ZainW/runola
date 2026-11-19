@@ -8,23 +8,23 @@ const TITLE: &str = "Q1 roadmap review and pricing follow-up with Priya, Marcus 
 
 const NOTES: &str = "pricing — $12/seat? annual only\npriya → finance, thursday\nhamburg: SSO before pilot!! (SAML)\ndiscount for pilot — NO for now\nlaunch → dec 9";
 
-/// What the notes model would write: your own words in bold.
+/// What the notes model would write: your own words in bold, and the moments each point came from.
 const ENHANCED: &str = "\
 ## Pricing
-- **$12 per seat, annual only** at launch. Monthly billing comes later if churn looks fine.
-- **Priya checks with finance by Thursday** that the margin holds once SSO support costs are added.
+- **$12 per seat, annual only** at launch. Monthly billing comes later if churn looks fine. [01:12]
+- **Priya checks with finance by Thursday** that the margin holds once SSO support costs are added. [02:30, 02:51]
 
 ## Hamburg pilot
-- **SSO before the pilot (SAML)** is a hard requirement. Hamburg’s security team will block the pilot without it.
-- **No pilot discount for now.** A discounted 20-seat start was asked for; revisit after the pilot numbers.
+- **SSO before the pilot (SAML)** is a hard requirement. Hamburg’s security team will block the pilot without it. [11:48]
+- **No pilot discount for now.** A discounted 20-seat start was asked for; revisit after the pilot numbers. [13:02, 13:15]
 
 ## Launch date
-- **Launch moves to 9 December** from the 2nd, to fit SAML and a staging dry run of the migration script.
+- **Launch moves to 9 December** from the 2nd, to fit SAML and a staging dry run of the migration script. [12:34, 31:40]
 
 ## Action items
-- Priya: confirm the $12 margin with finance by Thursday
-- Marcus: dry-run the migration script on staging
-- You: send Hamburg the SSO timeline tomorrow
+- Priya: confirm the $12 margin with finance by Thursday [02:51]
+- Marcus: dry-run the migration script on staging [12:34]
+- You: send Hamburg the SSO timeline tomorrow [32:05]
 ";
 
 fn turn(at: u32, voice: Voice, text: &str) -> Turn {
@@ -166,7 +166,7 @@ pub fn write_up(m: &mut Meeting) {
         m.guess_names();
     }
     m.markdown = ENHANCED.to_string();
-    m.doc = doc::parse(ENHANCED);
+    m.read_doc();
     m.heard_by = Some("Soniox".into());
     m.written_by = Some("glm-5.3".into());
 }

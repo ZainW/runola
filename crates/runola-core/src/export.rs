@@ -1,5 +1,9 @@
 //! A meeting as a document to copy or save: its title and date, the notes, and if asked for,
 //! the transcript. The window and `runola export` both write it here, so they read the same.
+//!
+//! The notes keep the moments each point cites, `[12:20]`, as the transcript writes them: they
+//! read as times anywhere the Markdown is pasted, and lead back to the transcript when it is
+//! included.
 
 use crate::store::Meeting;
 
@@ -126,7 +130,7 @@ mod tests {
             title: "Pricing call".into(),
             date: "Tue 10 Nov 2026 · 14:00".into(),
             minutes: 47,
-            notes: "## Pricing\n- **$12 per seat**, annual only\n".into(),
+            notes: "## Pricing\n- **$12 per seat**, annual only [00:42]\n".into(),
             mine: "12/seat?".into(),
             transcript: transcript.then(|| {
                 vec![
@@ -141,7 +145,7 @@ mod tests {
     fn markdown_has_a_header_the_notes_and_the_transcript_if_asked() {
         assert_eq!(
             export(false).markdown(),
-            "# Pricing call\n\nTue 10 Nov 2026 · 14:00 · 47 min\n\n## Pricing\n- **$12 per seat**, annual only\n"
+            "# Pricing call\n\nTue 10 Nov 2026 · 14:00 · 47 min\n\n## Pricing\n- **$12 per seat**, annual only [00:42]\n"
         );
         let both = export(true).markdown();
         assert!(
@@ -157,7 +161,7 @@ mod tests {
     fn text_has_no_markup() {
         assert_eq!(
             export(true).text(),
-            "Pricing call\nTue 10 Nov 2026 · 14:00 · 47 min\n\nPricing\n- $12 per seat, annual only\n\nTranscript\n[00:42] Priya: Twelve a seat.\n[1:02:05] You: Agreed.\n"
+            "Pricing call\nTue 10 Nov 2026 · 14:00 · 47 min\n\nPricing\n- $12 per seat, annual only [00:42]\n\nTranscript\n[00:42] Priya: Twelve a seat.\n[1:02:05] You: Agreed.\n"
         );
     }
 

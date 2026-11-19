@@ -184,6 +184,21 @@ impl Meeting {
         self.has_you.then_some(Voice::You).into_iter().chain((0..self.others.len()).map(Voice::Other)).collect()
     }
 
+    /// Reads the finished notes from their Markdown, keeping only the times inside the meeting.
+    pub fn read_doc(&mut self) {
+        let end = self.transcript.last().map_or(0, |t| t.at).max(self.seconds);
+        self.doc = crate::doc::parse(&self.markdown, (end > 0).then_some(end as u64 * 1000));
+    }
+
+    /// The line of the transcript said at `ms` into the meeting: the last one started by then,
+    /// or the first, before anyone has spoken. `None` only without a transcript.
+    pub fn turn_at(&self, ms: u64) -> Option<usize> {
+        if self.transcript.is_empty() {
+            return None;
+        }
+        Some(self.transcript.partition_point(|t| t.at as u64 * 1000 <= ms).saturating_sub(1))
+    }
+
     pub fn working(&self) -> bool {
         self.rewriting || matches!(self.stage, Stage::Transcribing | Stage::Writing)
     }
@@ -359,6 +374,17 @@ pub struct Playback {
     /// Seconds in.
     pub position: f64,
     pub playing: bool,
+}
+
+/// A moment a point of the notes was followed to: its line of the transcript is lit until
+/// `until`, then fades.
+pub struct Cited {
+    pub id: String,
+    /// The line, by its place in the transcript.
+    pub line: usize,
+    /// On the frame clock.
+    pub until: f64,
+    pub fading: bool,
 }
 
 /// The pages of the settings sheet, down its sidebar.
@@ -586,6 +612,11 @@ pub struct App {
     pub find: TextEdit,
     /// The transcript line last scrolled to while the recording played.
     pub followed: Option<usize>,
+    /// The point of the open meeting's notes the pointer is over, by its place in the notes:
+    /// its times show.
+    pub note_hover: Option<(String, usize)>,
+    /// The line of the transcript a point's time was last followed to, lit for a moment.
+    pub cited: Option<Cited>,
     /// The transcript keeps the line being played in view. Scrolling it by hand stops that
     /// until you ask for it back, or play from a line.
     pub following: bool,
@@ -646,6 +677,8 @@ impl Default for App {
             indexes: Default::default(),
             find: TextEdit::new(""),
             followed: None,
+            note_hover: None,
+            cited: None,
             following: true,
             reveal: None,
             speed: 1.0,
@@ -934,6 +967,16 @@ impl App {
         self.speed = nearest_speed(speed);
         if let Some(engine) = &mut self.engine {
             engine.set_speed(self.speed);
+        }
+    }
+
+    /// The line of the open meeting's transcript to mark in its notes: the one a time was just
+    /// followed to, else the one being played.
+    pub fn marked_line(&self) -> Option<usize> {
+        let m = self.open()?;
+        match &self.cited {
+            Some(cited) if cited.id == m.id => Some(cited.line),
+            _ => crate::ui::transcript::playing_line(self, m),
         }
     }
 
@@ -1459,7 +1502,7 @@ impl App {
         }
         if let Some(m) = self.meeting_mut(id) {
             m.markdown = markdown.to_string();
-            m.doc = crate::doc::parse(markdown);
+            m.read_doc();
             m.edited = edited;
         }
         self.filtered_for = None;
@@ -1745,6 +1788,50 @@ mod tests {
         app.filter = TextEdit::new("");
         app.refilter();
         assert_eq!(app.visible().len(), app.meetings.len());
+    }
+
+    #[test]
+    fn a_point_leads_to_its_line_and_waits_there_unless_playing() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        let m = app.open().unwrap();
+        let at = &m.doc.sections[0].blocks[1].at;
+        assert_eq!(*at, [150_000, 171_000], "the made-up notes cite their lines");
+        assert_eq!(at.iter().map(|&ms| m.turn_at(ms)).collect::<Vec<_>>(), [Some(3), Some(4)]);
+        assert_eq!((m.turn_at(0), m.turn_at(160_000), m.turn_at(u64::MAX)), (Some(0), Some(3), Some(13)));
+
+        // Paused, it waits at the moment; playing, it plays on from there.
+        app.seek(150.0);
+        let playback = app.playback.as_ref().unwrap();
+        assert_eq!((playback.position, playback.playing), (150.0, false));
+        assert_eq!(app.marked_line(), Some(3), "the line being played is marked in the notes");
+        app.play(None);
+        app.seek(754.0);
+        let playback = app.playback.as_ref().unwrap();
+        assert_eq!((playback.position, playback.playing), (754.0, true));
+        app.seek(1e9);
+        assert_eq!(app.playback.as_ref().unwrap().position, 2830.0, "no further than the end");
+
+        // A line just led to is marked over the one playing.
+        app.cited = Some(Cited { id: "roadmap".into(), line: 9, until: 1e9, fading: false });
+        assert_eq!(app.marked_line(), Some(9));
+        app.cited = Some(Cited { id: "dana".into(), line: 9, until: 1e9, fading: false });
+        assert_eq!(app.marked_line(), Some(13), "another meeting's isn't");
+    }
+
+    #[test]
+    fn edited_notes_keep_their_times_and_lose_those_past_the_end() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        app.edit_notes();
+        app.editing.as_mut().unwrap().edit = TextEdit::new("- **Ship** on Friday [12:34, 59:00]\n- Added by hand");
+        app.finish_editing_notes();
+        let m = app.open().unwrap();
+        assert!(m.markdown.contains("[12:34, 59:00]"), "the Markdown is kept as typed");
+        let blocks: Vec<_> = m.doc.blocks().collect();
+        assert_eq!(blocks[0].at, [754_000], "a 47-minute meeting has no 59:00");
+        assert!(blocks[1].at.is_empty());
+        assert!(m.export(false).markdown().contains("- **Ship** on Friday [12:34, 59:00]"));
     }
 
     #[test]

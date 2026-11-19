@@ -533,12 +533,16 @@ fn load_from(root: &std::path::Path, m: &mut Meeting) {
         let on_disk = store::Meeting::load(root.join(&m.id))?;
         m.notes = on_disk.notes()?;
         m.markdown = on_disk.enhanced()?.unwrap_or_default();
-        m.doc = doc::parse(&m.markdown);
-        match on_disk.transcript()? {
-            Some(transcript) => place_voices(m, &on_disk, &transcript),
-            None => m.transcript.clear(),
+        let transcript = on_disk.transcript();
+        match &transcript {
+            Ok(Some(transcript)) => place_voices(m, &on_disk, transcript),
+            Ok(None) => m.transcript.clear(),
+            Err(_) => {}
         }
-        Ok(())
+        // The notes show though the transcript can't be read; their times are then checked
+        // against the recording's length alone.
+        m.read_doc();
+        transcript.map(|_| ())
     };
     if let Err(e) = read() {
         m.problem = Some(format!("This meeting couldn’t be read: {e:#}"));
@@ -722,6 +726,22 @@ mod tests {
         assert_eq!(group("2026-11-05T09:00:00[UTC]"), ("This week", "Thu".into()));
         assert_eq!(group("2026-10-20T09:00:00[UTC]"), ("This month", "20 Oct".into()));
         assert_eq!(group("2026-03-02T09:00:00[UTC]"), ("Older", "2 Mar".into()));
+    }
+
+    #[test]
+    fn notes_show_though_the_transcript_cannot_be_read() {
+        let (tmp, library) = library();
+        let mut on_disk = library.create("Pricing call", at("2026-11-10T14:00:00[UTC]")).unwrap();
+        on_disk.set_enhanced("## Pricing\n- **$12** agreed [00:42, 5:00]\n", "glm-5.3").unwrap();
+        on_disk.meta.duration_ms = 61_000;
+        on_disk.save().unwrap();
+        std::fs::write(on_disk.dir().join("transcript.json"), "{ not json").unwrap();
+
+        let mut m = summary(&store::Meeting::load(on_disk.dir()).unwrap(), &at("2026-11-10T15:00:00[UTC]"));
+        load_from(tmp.path(), &mut m);
+        assert!(m.problem.as_deref().is_some_and(|p| p.contains("couldn’t be read")), "{:?}", m.problem);
+        assert!(!m.doc.is_empty(), "the notes are still there");
+        assert_eq!(m.doc.blocks().next().unwrap().at, [42_000], "checked against the recording's length");
     }
 
     #[test]

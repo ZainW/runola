@@ -28,8 +28,16 @@ the transcript doesn't fit, each part is noted with times kept, the part notes a
 until they fit, and the finished notes are written from them with the usual rules. A provider
 that says the prompt is too long without saying its context gets the same, assuming 16k tokens.
 
+Each point ends with the transcript times it was drawn from, `[12:20]` or `[12:20, 31:40]`,
+copied from the `[12:20] Priya: …` lines the model is sent (and the part notes keep them for a
+long transcript). The window (`crates/runola/src/doc.rs`) takes them off the text and shows
+them as chips that go to that moment; it reads them leniently, anywhere in the point and
+inside bold, keeps brackets that aren't all times, and drops times past the meeting's end.
+Notes without them read as before. Copied and exported Markdown keep them as written, as does
+editing the notes by hand.
+
 Templates (`notes/templates.rs`) add instructions to the base prompt, whose rules (bold for
-your own words, an Action items section) hold for each. A meeting's choice is `template` in its
+your own words, each point's times, an Action items section) hold for each. A meeting's choice is `template` in its
 `meeting.json`; the default is `template` under `[notes]`.
 
 ## Apple Intelligence

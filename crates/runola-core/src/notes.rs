@@ -56,6 +56,7 @@ Rules:
 - Attribute by name only when the transcript names the speaker. \"Speaker 2\" is not a name; write around it. \"Me\" is the person whose notes these are.
 - Write plain Markdown: a few `##` sections with short bullet points under each. No title heading, no preamble, no closing remarks.
 - Put the words that come from the person's own notes in **bold**, tidied up but still theirs, and leave everything you added from the transcript plain. Bold nothing else. If they took no notes, use no bold at all.
+- End each bullet with the transcript times it comes from, in square brackets, exactly as the transcript writes them: `[12:04]`, or `[12:04, 31:40]` for more than one. Use only times that appear in the transcript, at most three, after any bold. A point the transcript never mentions gets no time.
 - If anything was agreed or assigned, end with a `## Action items` section, one bullet each, owner first when there is one.
 - Match the language of the notes and transcript. Be brief: a reader should finish in under two minutes.";
 
@@ -87,7 +88,7 @@ const CONDENSE_PROMPT: &str = "\
 You merge notes taken on consecutive parts of one meeting into a single, shorter set of notes.
 
 Rules:
-- Keep plain bullet points in time order, each starting with its time, as in `- [12:04] …`.
+- Keep plain bullet points in time order, each starting with its time, as in `- [12:04] …`. A bullet made from several keeps their times: `- [12:04, 15:30] …`.
 - Keep every decision, number, name, date, commitment and open question; drop repetition and small talk.
 - No headings, no bold, no preamble.";
 

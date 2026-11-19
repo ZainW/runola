@@ -90,6 +90,22 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     } else if let Some((_, until)) = &s.toast {
         tx.wake_at(*until);
     }
+    // The line a point led to holds its light, fades, and then lets it go.
+    if let Some(cited) = &mut s.cited {
+        let gone = cited.until + ui::transcript::FADE;
+        if gone <= clock {
+            s.cited = None;
+            changed = true;
+        } else if cited.until <= clock && !cited.fading {
+            // Nothing pressed asks for this commit, so it would land at once.
+            tx.animated();
+            cited.fading = true;
+            changed = true;
+            tx.wake_at(gone);
+        } else {
+            tx.wake_at(if cited.fading { gone } else { cited.until });
+        }
+    }
     match s.search_due(clock) {
         Ok(()) => changed |= s.refilter(),
         Err(at) => tx.wake_at(at),
@@ -298,6 +314,26 @@ fn scene_search(s: &mut App) {
 fn scene_playing(s: &mut App) {
     scene_after(s);
     s.playback = Some(app::Playback { id: "roadmap".into(), position: 760.0, playing: true });
+}
+
+/// Paused at 02:51: the points of the notes that cite that line are marked.
+fn scene_cited(s: &mut App) {
+    scene_after(s);
+    s.seek(171.0);
+}
+
+/// The pointer on a point of the notes, which shows the moments it came from.
+fn scene_cited_hover(s: &mut App) {
+    scene_after(s);
+    s.note_hover = Some(("roadmap".into(), 1));
+}
+
+/// Just after following a point's 02:30: playback waits there, and its line of the transcript
+/// is lit.
+fn scene_cited_jump(s: &mut App) {
+    scene_cited_hover(s);
+    s.seek(150.0);
+    s.cited = Some(app::Cited { id: "roadmap".into(), line: 3, until: 1e9, fading: false });
 }
 
 /// Playing, with the transcript scrolled away by hand, so it no longer follows.
@@ -623,6 +659,9 @@ const SCENES: &[Scene] = &[
     ("find", scene_find),
     ("search", scene_search),
     ("playing", scene_playing),
+    ("cited", scene_cited),
+    ("cited-hover", scene_cited_hover),
+    ("cited-jump", scene_cited_jump),
     ("playing-scrolled", scene_playing_scrolled),
     ("playing-fast", scene_playing_fast),
     ("long", scene_long),
