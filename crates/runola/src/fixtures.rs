@@ -99,6 +99,7 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         recording_problems: Vec::new(),
         template: None,
         edited: false,
+        speakers: Default::default(),
     }
 }
 
@@ -158,6 +159,13 @@ pub fn blank(id: String) -> Meeting {
 pub fn write_up(m: &mut Meeting) {
     if m.transcript.is_empty() {
         m.others = others();
+        m.speakers = m
+            .others
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !n.is_empty())
+            .map(|(i, n)| (Voice::Other(i).id(), n.clone()))
+            .collect();
         m.has_you = true;
         m.transcript = transcript();
         m.said = said(&m.transcript);
@@ -181,6 +189,7 @@ pub fn roadmap() -> Meeting {
 /// Gives a made-up meeting finished notes and named voices.
 fn written(mut m: Meeting, others: &[&str], markdown: &str) -> Meeting {
     m.others = others.iter().map(|name| name.to_string()).collect();
+    m.speakers = m.others.iter().enumerate().map(|(i, name)| (Voice::Other(i).id(), name.clone())).collect();
     m.has_you = true;
     m.markdown = markdown.to_string();
     m.doc = doc::parse(markdown);
@@ -202,8 +211,13 @@ const CRIT: &str = "\
 - **Too much copy** on the first-run screen. One line, one button.
 
 ## Action items
-- Corin: cut the first-run copy to one line
-- Priya Raman: check the empty states with the Hamburg team
+### Corin
+- cut the first-run copy to one line
+### Priya Raman
+- check the empty states with the Hamburg team
+
+**Risks:**
+- The Hamburg pilot may slip a week if the copy changes again
 ";
 
 const KICKOFF: &str = "\
@@ -263,13 +277,7 @@ pub fn overview(meetings: &[Meeting]) -> runola_core::overview::Overview {
         .map(|m| {
             let at: jiff::civil::DateTime = started(&m.id).parse().expect("a made-up date");
             let at = at.to_zoned(jiff::tz::TimeZone::UTC).expect("a made-up date in UTC");
-            let speakers = m
-                .others
-                .iter()
-                .enumerate()
-                .filter(|(_, name)| !name.is_empty())
-                .map(|(i, name)| (Voice::Other(i).id(), name.clone()))
-                .collect();
+            let speakers = m.speakers.clone();
             runola_core::overview::Entry::new(&m.id, &m.title, at, m.minutes as u64 * 60_000, speakers, &m.markdown)
         })
         .collect();

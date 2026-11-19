@@ -117,6 +117,12 @@ impl Engine {
         }
     }
 
+    /// An engine on `library` alone, for tests elsewhere in the window.
+    #[cfg(test)]
+    pub fn on_library(library: Library, waker: Waker) -> Engine {
+        Engine::on(library, waker)
+    }
+
     /// The folder meetings are kept in.
     pub fn library_root(&self) -> &Path {
         self.library.root()
@@ -434,8 +440,8 @@ impl Engine {
     }
 
     /// Ticks an action item off, or back on, beside the meeting's notes.
-    pub fn mark_action_item(&self, id: &str, index: usize, text: &str, done: bool) -> Result<()> {
-        self.find(id)?.mark_action_item(index, text, done)
+    pub fn mark_action_item(&self, id: &str, index: usize, owner: Option<&str>, text: &str, done: bool) -> Result<()> {
+        self.find(id)?.mark_action_item(index, owner, text, done)
     }
 
     pub fn keep_from_assistants(&self, id: &str, keep: bool) -> Result<()> {
@@ -598,6 +604,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         kept: m.meta.keep_from_assistants,
         template: m.meta.template.clone(),
         edited: m.meta.notes_edited,
+        speakers: m.meta.speakers.clone(),
     }
 }
 

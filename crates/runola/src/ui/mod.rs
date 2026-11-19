@@ -88,7 +88,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     // Above the settings sheet, so what its buttons say isn't drawn under the scrim.
     if let Some((message, _)) = &s.toast {
-        root = root.child(toast(p, message));
+        root = root.child(toast(p, message, s.undo.is_some()));
     }
     root
 }
@@ -170,29 +170,50 @@ fn call_ended(p: &Pal) -> El {
         )
 }
 
-fn toast(p: &Pal, message: &str) -> El {
-    row()
+/// A passing message. With `undo` it has a button that undoes what it says was done, and takes
+/// presses; otherwise they pass through it.
+fn toast(p: &Pal, message: &str, undo: bool) -> El {
+    let mut pill = row()
+        .key("toast")
+        .role("status")
+        .min_h(30.0)
+        .px(14.0)
+        .py(6.0)
+        .gap(10.0)
+        .radius(15.0)
+        .center_y()
+        .fill(p.elevated)
+        .border(1.0, p.line)
+        .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
+        .child(text(message.to_string()).font(ui(12.5, MEDIUM)).color(p.text).wrap().max_w(520.0));
+    if undo {
+        pill = pill.pr(4.0).child(
+            row()
+                .key("undo")
+                .role("button")
+                .label("Undo")
+                .h(22.0)
+                .px(9.0)
+                .center_y()
+                .radius(11.0)
+                .hover(p.accent.alpha(0.12))
+                .press(p.accent.alpha(0.18))
+                .child(text("Undo").font(ui(12.5, SEMIBOLD)).color(p.accent).single_line())
+                .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                    tx.instant();
+                    s.undo();
+                }),
+        );
+    }
+    let layer = row()
         .key("toast-layer")
         .absolute(0.0, HEADER_HEIGHT + 10.0)
         .w_full()
         .justify_center()
         .px(24.0)
-        .inert()
         .transition(from_header())
-        .child(
-            row()
-                .key("toast")
-                .role("status")
-                .min_h(30.0)
-                .px(14.0)
-                .py(6.0)
-                .radius(15.0)
-                .center_y()
-                .fill(p.elevated)
-                .border(1.0, p.line)
-                .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
-                .child(text(message.to_string()).font(ui(12.5, MEDIUM)).color(p.text).wrap().max_w(520.0)),
-        )
+        .child(pill);
+    if undo { layer } else { layer.inert() }
 }
 
 fn header(s: &App, p: &Pal) -> El {

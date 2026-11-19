@@ -8,7 +8,7 @@ use rune_kit::{Kit, TextInput};
 use runola_core::action_items::key;
 use runola_core::people::{self, Person};
 
-use crate::app::{App, View};
+use crate::app::{App, View, initials};
 use crate::overview::PersonRename;
 use crate::ui::action_items::{date, item_row, plural};
 use crate::ui::components::{Chrome, ChromeButton, action_button, chip, length, message, rule, voice_disc};
@@ -18,14 +18,6 @@ use crate::ui::theme::{BOLD, MEDIUM, Pal, READING_WIDTH, mono, serif, ui};
 
 fn scroll(key: &str, page: El) -> El {
     col().key(key.to_string()).w_full().h_full().min_h(0.0).child(page).scroll(ScrollSpec { stick_bottom: false })
-}
-
-/// "PR" for Priya Raman.
-fn initials(name: &str) -> String {
-    let mut words = name.split_whitespace();
-    let first = words.next().and_then(|w| w.chars().next());
-    let last = words.last().and_then(|w| w.chars().find(|c| c.is_alphabetic()));
-    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
 }
 
 /// A colour for a person that stays theirs: from their name, not where they sit in a list.
@@ -141,8 +133,12 @@ pub fn page(s: &App, p: &Pal, k: &Kit, key: &str) -> El {
         return scroll("person-scroll", page);
     };
     page = page.child(heading(s, p, k, person));
-    if let Some(rename) = s.person_rename.as_ref().filter(|r| r.key == person.key && r.confirming) {
-        page = page.child(confirmation(s, p, person, rename).mt(18.0));
+    // A merge offered here may rename the other person into this one.
+    let renaming = s.person_rename.as_ref().filter(|r| {
+        r.confirming && (r.key == person.key || runola_core::action_items::key(&r.edit.text) == person.key)
+    });
+    if let Some((rename, renamed)) = renaming.and_then(|r| Some((r, s.person(&r.key)?))) {
+        page = page.child(confirmation(s, p, renamed, rename).mt(18.0));
     } else {
         let alike = people::alike(&s.people, index);
         if !alike.is_empty() {
@@ -150,7 +146,13 @@ pub fn page(s: &App, p: &Pal, k: &Kit, key: &str) -> El {
         }
     }
     page = page.child(section(p, "Open action items"));
-    let items = s.overview.open_items_of(person);
+    // Ticked here since the page opened, an item stays until the page changes.
+    let items: Vec<_> = s
+        .overview
+        .items_of(person)
+        .into_iter()
+        .filter(|at| !s.overview.entries[at.entry].is_done(at.item) || s.lingers(*at))
+        .collect();
     if items.is_empty() {
         let first = person.name.split_whitespace().next().unwrap_or(&person.name);
         page = page.child(text(format!("Nothing open for {first}.")).font(ui(13.0, 400.0)).color(p.secondary).pt(2.0));
@@ -218,7 +220,13 @@ fn name_field(k: &Kit, edit: &TextEdit) -> El {
         .text_style(serif(22.0, BOLD))
         .placeholder("Their name")
         .on_edit(|s: &mut App| &mut s.person_rename.as_mut().expect("someone is being renamed").edit)
-        .on_submit(|s: &mut App, _: &mut Tx| ask_to_rename(s))
+        .on_submit(|s: &mut App, tx: &mut Tx| {
+            ask_to_rename(s);
+            if s.person_rename.as_ref().is_some_and(|r| r.confirming) {
+                // The keyboard goes on to the question: Enter renames, Escape doesn't.
+                tx.focus("confirm-rename", true);
+            }
+        })
         .on_key(|s: &mut App, ev: &rune::KeyEvent, _: &mut Tx| {
             let cancel = ev.key == rune::Key::Escape;
             if cancel {
@@ -253,28 +261,32 @@ fn same_as(s: &App, p: &Pal, person: &Person, alike: &[usize]) -> El {
         .child(text("Same person as").font(ui(12.5, 400.0)).color(p.secondary).single_line());
     for &i in alike {
         let other = &s.people[i];
-        let (key, name) = (person.key.clone(), other.name.clone());
+        // The two become the one with the fuller name.
+        let (renamed, into) = match other.name.chars().count() >= person.name.chars().count() {
+            true => (person.key.clone(), other.name.clone()),
+            false => (other.key.clone(), person.name.clone()),
+        };
         r = r.child(
             row()
                 .key(format!("same-{}", other.key))
                 .role("button")
                 .label(format!("{} is {}", person.name, other.name))
                 .h(24.0)
-                .pl(7.0)
-                .pr(9.0)
-                .gap(4.0)
+                .px(9.0)
                 .center_y()
                 .radius(12.0)
                 .border(1.0, p.accent.alpha(0.35))
                 .hover(p.accent.alpha(0.1))
                 .press(p.accent.alpha(0.16))
-                .help(format!("Call {} {} everywhere, so the two are one person", person.name, other.name))
-                .child(icon(&I::CHECK, 11.0).color(p.accent))
+                .help(format!("Put {} and {} together, as {into}", person.name, other.name))
                 .child(text(format!("{}?", other.name)).font(ui(12.0, MEDIUM)).color(p.accent).single_line())
                 .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                     tx.instant();
-                    s.person_rename =
-                        Some(PersonRename { key: key.clone(), edit: TextEdit::new(name.clone()), confirming: true });
+                    s.person_rename = Some(PersonRename {
+                        key: renamed.clone(),
+                        edit: TextEdit::new(into.clone()),
+                        confirming: true,
+                    });
                 }),
         );
     }
@@ -300,12 +312,10 @@ fn confirmation(s: &App, p: &Pal, person: &Person, rename: &PersonRename) -> El 
         ));
     }
     if busy > 0 {
-        lines.push(format!(
-            "{} being written up {} as {} is.",
-            plural(busy, "meeting"),
-            if busy == 1 { "stays" } else { "stay" },
-            if busy == 1 { "it" } else { "they" }
-        ));
+        lines.push(match busy {
+            1 => "1 meeting is being written up and keeps the old name.".to_string(),
+            n => format!("{n} meetings are being written up and keep the old name."),
+        });
     }
     lines.push("Notes already written keep the old name until they’re written again.".into());
     for line in lines {
@@ -348,6 +358,7 @@ fn confirmation(s: &App, p: &Pal, person: &Person, rename: &PersonRename) -> El 
                 true,
                 !ids.is_empty(),
             )
+            .focusable(true)
             .on_press_tx(|s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.confirm_person_rename();
@@ -409,6 +420,7 @@ fn meeting_row(s: &App, p: &Pal, e: usize) -> El {
         )
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
-            s.select(&id);
+            let back = format!("met-{id}");
+            s.open_from_page(&id, back);
         })
 }

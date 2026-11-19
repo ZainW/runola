@@ -543,6 +543,15 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.onboarding.is_some() {
         return false;
     }
+    // Renaming someone everywhere asks first, as a dialog does: Enter renames, Escape doesn't.
+    if matches!(ev.key, Key::Escape | Key::Enter) && s.person_rename.as_ref().is_some_and(|r| r.confirming) {
+        tx.instant();
+        match ev.key {
+            Key::Enter => s.confirm_person_rename(),
+            _ => s.person_rename = None,
+        }
+        return true;
+    }
     if ev.key == Key::Escape && s.settings.is_some() {
         tx.instant();
         close_settings(s, tx);

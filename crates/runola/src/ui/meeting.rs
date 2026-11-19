@@ -9,7 +9,7 @@ use crate::app::{App, Meeting, NotesTab, Renaming, Stage, Voice};
 use crate::doc::{Block, Doc};
 use crate::ui::actions;
 use crate::ui::components::{
-    Chrome, ChromeButton, action_button, checkbox, chip, clock, keys, length, level_bar, message, rule, voice_disc,
+    Chrome, ChromeButton, action_button, chip, clock, keys, length, level_bar, message, rule, voice_disc,
 };
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
@@ -39,6 +39,7 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .px(36.0)
         .pt(30.0)
         .pb(48.0)
+        .child(back(s, p))
         .child(header(s, p, k, m))
         .child(tab_bar(s, p, m))
         .child(el().w_full().pt(22.0).child(body));
@@ -49,6 +50,24 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .min_h(0.0)
         .child(page)
         .scroll(ScrollSpec { stick_bottom: false })
+}
+
+/// Back to the page the meeting was opened from, if it was.
+fn back(s: &App, p: &Pal) -> El {
+    let Some((view, _)) = &s.came_from else { return el() };
+    let title = match view {
+        crate::app::View::ActionItems => "Action items".to_string(),
+        crate::app::View::Person(key) => s.person(key).map_or("People".to_string(), |p| p.name.clone()),
+        _ => "People".to_string(),
+    };
+    el().ml(-10.0).mt(-12.0).pb(10.0).child(
+        ChromeButton::new("back-to-page", title).icon(&I::CHEVRON_LEFT, 12.0).style(Chrome::Text).build(p).on_press_tx(
+            |s: &mut App, tx: &mut Tx| {
+                tx.instant();
+                s.back_to_page(tx);
+            },
+        ),
+    )
 }
 
 fn header(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
@@ -524,43 +543,43 @@ fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
     let doc = &m.doc;
     let mut c = col().key("enhanced").w_full().max_w(READING_WIDTH);
     let mut first = true;
-    // The action items are drawn with a box to tick each off, once, wherever their section is.
-    let items = crate::overview::items_of(m);
-    let mut items_drawn = items.is_empty();
-    for section in &doc.sections {
-        let ticks = !items.is_empty() && runola_core::action_items::is_heading(&section.heading);
-        if ticks && items_drawn {
-            continue;
+    // The action items are drawn with a box to tick each off, in place of the lines their
+    // sections take, once, where the first of them is.
+    let found = crate::overview::items_of(m);
+    if found.items.is_empty() {
+        c = sections(c, p, doc, doc, &mut first);
+    } else {
+        let lines: Vec<&str> = m.markdown.lines().collect();
+        let mut from = 0;
+        for (n, section) in found.sections.iter().enumerate() {
+            c = sections(c, p, doc, &crate::doc::parse(&lines[from..section.start].join("\n")), &mut first);
+            if n == 0 {
+                let title = crate::doc::parse(lines[section.start])
+                    .sections
+                    .into_iter()
+                    .next()
+                    .map(|s| {
+                        if s.heading.is_empty() {
+                            s.blocks
+                                .first()
+                                .map(|b| b.runs().iter().map(|r| r.text.as_str()).collect::<String>())
+                                .unwrap_or_default()
+                        } else {
+                            s.heading
+                        }
+                    })
+                    .unwrap_or_default();
+                c = c.child(heading(p, title.trim().trim_end_matches(':'), first)).child(action_items(
+                    s,
+                    p,
+                    m,
+                    &found.items,
+                ));
+                first = false;
+            }
+            from = section.end;
         }
-        if !section.heading.is_empty() {
-            c = c.child(
-                text(section.heading.clone())
-                    .font(serif(19.0, BOLD).lines(1.3))
-                    .color(p.text)
-                    .wrap()
-                    .selectable(true)
-                    .pt(if first { 0.0 } else { 24.0 })
-                    .pb(8.0),
-            );
-        }
-        first = false;
-        if ticks {
-            items_drawn = true;
-            c = c.child(action_items(s, p, m, &items));
-            continue;
-        }
-        for block in &section.blocks {
-            c = c.child(match block {
-                Block::Bullet(_) => row()
-                    .w_full()
-                    .gap(10.0)
-                    .items_start()
-                    .pb(7.0)
-                    .child(el().size(5.0, 5.0).radius(2.5).mt(10.5).ml(2.0).fill(p.tertiary))
-                    .child(line(p, doc, block).grow(1.0).shrink().min_w(0.0)),
-                Block::Paragraph(_) => line(p, doc, block).w_full().pb(10.0),
-            });
-        }
+        c = sections(c, p, doc, &crate::doc::parse(&lines[from.min(lines.len())..].join("\n")), &mut first);
     }
     if doc.marked {
         c = c.child(
@@ -577,46 +596,48 @@ fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
     c
 }
 
+fn heading(p: &Pal, title: &str, first: bool) -> El {
+    text(title.to_string())
+        .font(serif(19.0, BOLD).lines(1.3))
+        .color(p.text)
+        .wrap()
+        .selectable(true)
+        .pt(if first { 0.0 } else { 24.0 })
+        .pb(8.0)
+}
+
+/// The sections of `part` of the notes, inked as the whole notes (`doc`) mark your words.
+fn sections(mut c: El, p: &Pal, doc: &Doc, part: &Doc, first: &mut bool) -> El {
+    for section in &part.sections {
+        if !section.heading.is_empty() {
+            c = c.child(heading(p, &section.heading, *first));
+        }
+        *first &= section.heading.is_empty() && section.blocks.is_empty();
+        for block in &section.blocks {
+            *first = false;
+            c = c.child(match block {
+                Block::Bullet(_) => row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_start()
+                    .pb(7.0)
+                    .child(el().size(5.0, 5.0).radius(2.5).mt(10.5).ml(2.0).fill(p.tertiary))
+                    .child(line(p, doc, block).grow(1.0).shrink().min_w(0.0)),
+                Block::Paragraph(_) => line(p, doc, block).w_full().pb(10.0),
+            });
+        }
+    }
+    c
+}
+
 /// The action items in the notes, each with a box shared with the Action items page.
 fn action_items(s: &App, p: &Pal, m: &Meeting, items: &[runola_core::action_items::Item]) -> El {
     let done = crate::overview::done_in(s, m, items);
     let mut c = col().key("action-items").w_full();
     for (index, item) in items.iter().enumerate() {
-        let ticked = done.get(index).copied().unwrap_or(false);
-        let markdown = match &item.owner {
-            Some(owner) => format!("{owner}: {}", item.markdown),
-            None => item.markdown.clone(),
-        };
-        let block = Block::Bullet(crate::doc::runs(&markdown));
-        let mut words = line(p, &m.doc, &block);
-        if ticked {
-            words = rich(markdown.replace("**", ""), Vec::new())
-                .font(serif(16.0, 400.0).lines(1.6))
-                .color(p.tertiary)
-                .wrap()
-                .selectable(true);
-        }
-        let mut body = col().grow(1.0).shrink().min_w(0.0).child(words);
-        for detail in &item.detail {
-            body =
-                body.child(text(detail.clone()).font(serif(15.0, 400.0).lines(1.5)).color(p.secondary).wrap().pl(2.0));
-        }
-        let (id, text_of) = (m.id.clone(), item.text.clone());
-        c = c.child(
-            row()
-                .key(format!("action-{index}"))
-                .w_full()
-                .gap(7.0)
-                .items_start()
-                .pb(5.0)
-                .child(checkbox(p, format!("tick-{index}"), &item.line(), ticked).mt(1.0).ml(-5.0).on_press_tx(
-                    move |s: &mut App, tx: &mut Tx| {
-                        tx.instant();
-                        s.mark_item(&id, index, &text_of, !ticked);
-                    },
-                ))
-                .child(body),
-        );
+        let look =
+            crate::ui::action_items::Look { done: done[index], yours: s.overview.is_yours(item), marked: m.doc.marked };
+        c = c.child(crate::ui::action_items::action_row(p, &m.id, index, item, look, None));
     }
     c
 }

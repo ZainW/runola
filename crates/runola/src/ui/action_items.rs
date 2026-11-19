@@ -1,11 +1,13 @@
 //! The Action items page: what every meeting's notes say is to be done, open first, by meeting,
-//! newest first, with a box to tick each off.
+//! newest first, with a box to tick each off. The row an item is drawn with is the same here,
+//! on a person's page and in the meeting's own notes.
 
 use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::text::Span;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, rich, row, text};
+use runola_core::action_items::Item;
 use runola_core::overview::{At, Show};
 
 use crate::app::App;
@@ -15,7 +17,7 @@ use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{MEDIUM, Pal, READING_WIDTH, SEMIBOLD, mono, serif, ui};
 
 pub fn page(s: &App, p: &Pal) -> El {
-    let found = s.overview.items(s.show, s.mine);
+    let found = s.shown_items(s.show, s.overview.items(Show::All, s.mine));
     let (open, yours) = s.overview.open_count();
     let mut page = col().key("items-page").w_full().px(36.0).pt(30.0).pb(48.0).child(header(s, p, open, yours));
     page = page.child(el().w_full().pt(8.0).child(list(s, p, found)));
@@ -50,21 +52,12 @@ fn controls(s: &App, p: &Pal) -> El {
         r = r.child(ChromeButton::new(key, title).style(Chrome::Text).on(s.show == show).build(p).on_press_tx(
             move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
+                s.lingering.clear();
                 s.show = show;
             },
         ));
     }
-    r = r.child(el().w(1.0).h(16.0).mx(6.0).fill(p.line)).child(
-        ChromeButton::new("mine", "Mine")
-            .style(Chrome::Text)
-            .on(s.mine)
-            .build(p)
-            .help("Only the ones for you: “Me”, “You”, or your name")
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
-                tx.instant();
-                s.mine = !s.mine;
-            }),
-    );
+    r = r.child(el().w(10.0)).child(mine_toggle(s, p));
     let open = !s.overview.items(Show::Open, s.mine).is_empty();
     r = r.child(el().grow(1.0)).child(
         ChromeButton::new("copy-items", "Copy open items")
@@ -76,10 +69,43 @@ fn controls(s: &App, p: &Pal) -> El {
             .on_press_tx(|s: &mut App, tx: &mut Tx| {
                 let count = s.overview.items(Show::Open, s.mine).len();
                 tx.copy(s.open_items_markdown());
-                s.say(if count == 1 { "1 open item copied".to_string() } else { format!("{count} open items copied") });
+                s.say(format!("{} copied", plural(count, "open item")));
             }),
     );
     col().w_full().child(r).child(rule(p))
+}
+
+/// Mine narrows whichever of Open, Done and All is chosen, so it is a switch of its own: a
+/// pill that fills with the accent and shows a tick while on.
+fn mine_toggle(s: &App, p: &Pal) -> El {
+    let on = s.mine;
+    let mut pill = row()
+        .key("mine")
+        .role("checkbox")
+        .label("Only mine")
+        .checked(on)
+        .h(26.0)
+        .px(10.0)
+        .gap(5.0)
+        .center_y()
+        .radius(13.0)
+        .help("Only the ones for you: “Me”, “You”, or your name");
+    pill = if on {
+        pill.fill(p.accent.alpha(0.12))
+            .border(1.0, p.accent.alpha(0.4))
+            .hover(p.accent.alpha(0.18))
+            .child(icon(&I::CHECK, 11.0).color(p.accent))
+            .child(text("Mine").font(ui(12.5, MEDIUM)).color(p.accent).single_line())
+    } else {
+        pill.border(1.0, p.line)
+            .hover(p.hover)
+            .child(text("Mine").font(ui(12.5, MEDIUM)).color(p.secondary).single_line())
+    };
+    pill.press(p.selected).on_press_tx(|s: &mut App, tx: &mut Tx| {
+        tx.instant();
+        s.lingering.clear();
+        s.mine = !s.mine;
+    })
 }
 
 /// A heading for done items under open ones, a meeting, or one of its items.
@@ -92,23 +118,26 @@ enum Line {
 
 fn list(s: &App, p: &Pal, found: Vec<At>) -> El {
     if found.is_empty() {
-        let line = match (s.indexed || s.engine.is_none(), s.show, s.mine) {
-            (false, _, _) => "Reading your meetings…",
+        let line = match (s.indexed || s.engine.is_none(), &s.overview_problem, s.show, s.mine) {
+            (false, _, _, _) => "Reading your meetings…".to_string(),
+            (_, Some(why), _, _) => format!("Your meetings couldn’t be read: {why}"),
             _ if s.overview.entries.iter().all(|e| e.items.is_empty()) => {
-                "No action items yet. When a meeting’s notes say who is doing what, it shows up here."
+                "No action items yet. When a meeting’s notes say who is doing what, it shows up here.".into()
             }
-            (_, Show::Open, true) => "Nothing open is yours.",
-            (_, Show::Open, false) => "Nothing open. Everything from your meetings is done.",
-            (_, Show::Done, _) => "Nothing ticked off yet.",
-            (_, Show::All, _) => "None of the action items are yours.",
+            (_, _, Show::Open, true) => "Nothing open is yours.".into(),
+            (_, _, Show::Open, false) => "Nothing open. Everything from your meetings is done.".into(),
+            (_, _, Show::Done, true) => "Nothing of yours is ticked off yet.".into(),
+            (_, _, Show::Done, false) => "Nothing ticked off yet.".into(),
+            (_, _, Show::All, _) => "None of the action items are yours.".into(),
         };
-        return el().key("items-empty").w_full().pt(40.0).center().child(message(p, Some(&I::CHECKLIST), &[line]));
+        return el().key("items-empty").w_full().pt(40.0).center().child(message(p, Some(&I::CHECKLIST), &[&line]));
     }
     let mut lines = Vec::new();
     let mut last: Option<(usize, bool)> = None;
     for at in found {
-        let done = s.overview.entries[at.entry].done.get(at.item).copied().unwrap_or(false);
-        if done && last.is_some_and(|(_, d)| !d) {
+        // Where an item shows: as it was when the page opened, if it was ticked since.
+        let done = s.overview.entries[at.entry].is_done(at.item) != s.lingers(at);
+        if done && last.is_none_or(|(_, d)| !d) && s.show == Show::All {
             lines.push(Line::Done);
         }
         if last != Some((at.entry, done)) {
@@ -131,24 +160,29 @@ fn list(s: &App, p: &Pal, found: Vec<At>) -> El {
             34.0,
             move |s: &App, i| match &keys[i] {
                 Line::Done => Cow::Borrowed("h-done"),
-                Line::Meeting { entry, done } => Cow::Owned(format!("m-{}-{done}", s.overview.entries[*entry].id)),
+                Line::Meeting { entry, done } => Cow::Owned(group_key(&s.overview.entries[*entry].id, *done)),
                 Line::Item(entry, item) => Cow::Owned(format!("i-{}-{item}", s.overview.entries[*entry].id)),
             },
             move |s: &App, i| {
                 let p = &crate::ui::look(dark).p;
                 match &lines[i] {
                     Line::Done => text("Done").font(ui(11.5, MEDIUM)).color(p.tertiary).single_line().pt(26.0).pb(2.0),
-                    Line::Meeting { entry, .. } => meeting_heading(s, p, *entry),
+                    Line::Meeting { entry, done } => meeting_heading(s, p, *entry, *done),
                     Line::Item(entry, item) => item_row(s, p, At { entry: *entry, item: *item }, false),
                 }
             },
         )
 }
 
+/// The key of a meeting's group of items on the page, which coming back to the page scrolls to.
+fn group_key(id: &str, done: bool) -> String {
+    format!("m-{id}-{done}")
+}
+
 /// The meeting a group of items came from. It opens the meeting.
-fn meeting_heading(s: &App, p: &Pal, entry: usize) -> El {
+fn meeting_heading(s: &App, p: &Pal, entry: usize, done: bool) -> El {
     let e = &s.overview.entries[entry];
-    let id = e.id.clone();
+    let (id, back) = (e.id.clone(), group_key(&e.id, done));
     row()
         .key(format!("from-{}", e.id))
         .role("button")
@@ -174,78 +208,111 @@ fn meeting_heading(s: &App, p: &Pal, entry: usize) -> El {
         .child(icon(&I::CHEVRON_RIGHT, 11.0).color(p.tertiary).group_color(p.accent))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
-            s.select(&id);
+            s.open_from_page(&id, back.clone());
         })
 }
 
-/// One action item with its box. `from` adds the meeting it came from, for pages that don't
-/// group by meeting.
+/// An item from the library, with its box. `from` adds the meeting it came from, for pages
+/// that don't group by meeting.
 pub fn item_row(s: &App, p: &Pal, at: At, from: bool) -> El {
     let e = &s.overview.entries[at.entry];
     let item = &e.items[at.item];
-    let done = e.done.get(at.item).copied().unwrap_or(false);
+    let done = e.is_done(at.item);
+    let below = from.then(|| {
+        let (id, back) = (e.id.clone(), format!("item-{}-{}", e.id, at.item));
+        row()
+            .key("from")
+            .role("button")
+            .label(format!("Open {}", e.title))
+            .gap(6.0)
+            .center_y()
+            .hover_group()
+            .child(
+                text(e.title.clone())
+                    .font(ui(12.0, 400.0))
+                    .color(p.tertiary)
+                    .group_color(p.accent)
+                    .single_line()
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(text("·").font(ui(12.0, 400.0)).color(p.tertiary))
+            .child(text(date(&e.started_at)).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                tx.instant();
+                s.open_from_page(&id, back.clone());
+            })
+    });
+    action_row(p, &e.id, at.item, item, Look { done, yours: s.overview.is_yours(item), marked: false }, below)
+}
+
+/// How an action item is drawn: ticked or not, whether it is yours, and whether the notes it
+/// is in mark your own words.
+pub struct Look {
+    pub done: bool,
+    pub yours: bool,
+    pub marked: bool,
+}
+
+/// One action item with its box, as every page and the notes draw it: the owner in semibold
+/// (in the accent when it is you), then what is to be done, in the notes' reading face. In
+/// notes that mark your own words, those keep full ink and the rest sits back. Ticking it
+/// marks the item at `index` of meeting `id`.
+pub fn action_row(p: &Pal, id: &str, index: usize, item: &Item, look: Look, below: Option<El>) -> El {
+    let Look { done, yours, marked } = look;
     let mut content = String::new();
     let mut spans = Vec::new();
     if let Some(owner) = &item.owner {
         content.push_str(owner);
-        let ink = if s.overview.is_yours(item) { p.accent } else { p.text };
-        spans.push(Span::new(0, content.len()).weight(SEMIBOLD).color(if done { p.tertiary } else { ink }));
+        let ink = if done {
+            p.tertiary
+        } else if yours {
+            p.accent
+        } else {
+            p.text
+        };
+        spans.push(Span::new(0, content.len()).weight(SEMIBOLD).color(ink));
         content.push_str("  ");
     }
-    content.push_str(&item.text);
-    let mut body = col().gap(3.0).grow(1.0).shrink().min_w(0.0).child(
-        rich(content, spans)
-            .font(serif(15.5, 400.0).lines(1.5))
-            .color(if done { p.tertiary } else { p.text })
-            .wrap()
-            .selectable(true),
-    );
+    for run in crate::doc::runs(&item.markdown) {
+        let start = content.len();
+        content.push_str(&run.text);
+        if marked && run.yours && !done {
+            spans.push(Span::new(start, content.len()).color(p.text));
+        }
+    }
+    let ink = match (done, marked) {
+        (true, _) => p.tertiary,
+        (false, true) => p.secondary,
+        (false, false) => p.text,
+    };
+    let mut body = col()
+        .gap(2.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(rich(content, spans).font(serif(16.0, 400.0).lines(1.6)).color(ink).wrap().selectable(true));
     for detail in &item.detail {
         body = body.child(text(detail.clone()).font(ui(12.5, 400.0).lines(1.45)).color(p.secondary).wrap());
     }
-    if from {
-        let id = e.id.clone();
-        body = body.child(
-            row()
-                .key("from")
-                .role("button")
-                .label(format!("Open {}", e.title))
-                .gap(6.0)
-                .center_y()
-                .hover_group()
-                .child(
-                    text(e.title.clone())
-                        .font(ui(12.0, 400.0))
-                        .color(p.tertiary)
-                        .group_color(p.accent)
-                        .single_line()
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(text("·").font(ui(12.0, 400.0)).color(p.tertiary))
-                .child(text(date(&e.started_at)).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                    tx.instant();
-                    s.select(&id);
-                }),
-        );
+    if let Some(below) = below {
+        body = body.child(below);
     }
-    let (id, index, words) = (e.id.clone(), at.item, item.text.clone());
-    let label = item.line();
+    let (meeting, owner, words) = (id.to_string(), item.owner.clone(), item.text.clone());
     row()
-        .key(format!("item-{}-{}", e.id, at.item))
+        .key(format!("item-{id}-{index}"))
         .w_full()
-        .gap(8.0)
+        .gap(6.0)
         .items_start()
-        .py(4.0)
-        .child(checkbox(p, format!("tick-{}-{}", e.id, at.item), &label, done).on_press_tx(
+        .pb(6.0)
+        .child(checkbox(p, format!("tick-{id}-{index}"), &item.line(), done).ml(-4.0).mt(1.0).on_press_tx(
             move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
-                s.mark_item(&id, index, &words, !done);
+                s.mark_item(&meeting, index, owner.as_deref(), &words, !done);
             },
         ))
-        .child(body.pt(1.0))
+        .child(body)
 }
 
 /// "Tue 10 Nov", with the year when it isn't this one.
@@ -257,6 +324,11 @@ pub fn date(at: &jiff::Zoned) -> String {
     }
 }
 
+/// "1 meeting", "3 meetings", "2 people".
 pub fn plural(n: usize, what: &str) -> String {
-    if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") }
+    match (n, what) {
+        (1, _) => format!("1 {what}"),
+        (_, "person") => format!("{n} people"),
+        _ => format!("{n} {what}s"),
+    }
 }

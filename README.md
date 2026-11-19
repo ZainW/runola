@@ -170,7 +170,7 @@ follow their item by its words when the notes are written again. **Mine** keeps 
 **People** lists everyone you named in a meeting, each with their meetings and open action
 items. Renaming someone there renames them in every meeting they were in, after saying how many;
 renaming "Dana" to "Dana K." puts the two together. Only names count: voices aren't matched
-across meetings.
+across meetings. A tick or a rename can be undone from the message that says it was done.
 
 ### Without the window
 

@@ -60,6 +60,11 @@ impl Entry {
         }
     }
 
+    /// Whether item `index` is done.
+    pub fn is_done(&self, index: usize) -> bool {
+        self.done.get(index).copied().unwrap_or(false)
+    }
+
     /// Marks item `index` done or not, as [`Meeting::mark_action_item`] does on disk.
     pub fn mark(&mut self, index: usize, done: bool) {
         self.marks = action_items::marked(&self.items, &self.marks, index, done);
@@ -69,7 +74,11 @@ impl Entry {
     fn read(dir: &Path, stamp: Stamp) -> Result<Entry> {
         let meeting = Meeting::load(dir)?;
         let items = meeting.action_items()?;
-        let marks = meeting.action_marks()?;
+        // A damaged file of ticks costs the ticks, not the meeting; ticking one sets it aside.
+        let marks = meeting.action_marks().unwrap_or_else(|e| {
+            log::warn!("{e:#}");
+            Vec::new()
+        });
         Ok(Entry {
             id: meeting.id(),
             title: meeting.meta.title.clone(),
@@ -113,6 +122,7 @@ pub struct Overview {
     pub entries: Vec<Entry>,
     /// The names you go by besides "Me": what you named your own voice, and your account's name.
     pub yours: BTreeSet<String>,
+    account: BTreeSet<String>,
 }
 
 impl Overview {
@@ -148,24 +158,38 @@ impl Overview {
             std::thread::scope(|scope| {
                 let read = &read;
                 let workers: Vec<_> = dirs.chunks(chunk).map(|part| scope.spawn(move || read(part))).collect();
-                workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
-            })
+                let mut entries = Vec::new();
+                for worker in workers {
+                    match worker.join() {
+                        Ok(part) => entries.extend(part),
+                        Err(_) => anyhow::bail!("a thread reading meetings for their action items panicked"),
+                    }
+                }
+                Ok(entries)
+            })?
         };
         entries.sort_by_key(|e| std::cmp::Reverse(e.started_at.timestamp()));
-        let yours = before.map(|b| b.yours.clone()).unwrap_or_else(account_names);
-        Ok(Overview::new(entries, yours))
+        let account = before.map(|b| b.account.clone()).unwrap_or_else(account_names);
+        Ok(Overview::new(entries, account))
     }
 
-    /// An overview of meetings already read, with `yours` as your names (lowercase words).
-    pub fn new(entries: Vec<Entry>, mut yours: BTreeSet<String>) -> Overview {
-        // What you named your own voice anywhere is a name of yours.
+    /// An overview of meetings already read. `account` holds your account's names (lowercase
+    /// words), which with the names you gave your own voice are [`Overview::yours`].
+    pub fn new(entries: Vec<Entry>, account: BTreeSet<String>) -> Overview {
+        let mut yours = account.clone();
         for entry in &entries {
             if let Some(name) = entry.speakers.get(crate::stt::YOU) {
                 yours.insert(action_items::key(name));
             }
         }
         yours.retain(|name| !name.is_empty());
-        Overview { entries, yours }
+        Overview { entries, yours, account }
+    }
+
+    /// Whether `other` was read from the same files, unchanged: then it shows nothing new.
+    pub fn same_files(&self, other: &Overview) -> bool {
+        self.entries.len() == other.entries.len()
+            && self.entries.iter().zip(&other.entries).all(|(a, b)| a.id == b.id && a.stamp == b.stamp)
     }
 
     pub fn entry(&self, id: &str) -> Option<&Entry> {
@@ -192,7 +216,7 @@ impl Overview {
                     continue;
                 }
                 let at = At { entry: e, item: i };
-                match (entry.done.get(i).copied().unwrap_or(false), show) {
+                match (entry.is_done(i), show) {
                     (false, Show::Open | Show::All) => open.push(at),
                     (true, Show::Done | Show::All) => done.push(at),
                     _ => {}
@@ -223,7 +247,7 @@ impl Overview {
         let mut last = None;
         for at in found {
             let entry = &self.entries[at.entry];
-            if entry.done.get(at.item).copied().unwrap_or(false) {
+            if entry.is_done(at.item) {
                 continue;
             }
             if last != Some(at.entry) {
@@ -293,7 +317,7 @@ mod tests {
         let mut new = library.create("New", at("2026-11-08T10:00:00+00:00[UTC]")).unwrap();
         new.set_enhanced("## Notes\n- nothing\n\n## Action items\n- Marcus: new one\n", "test").unwrap();
         library.create("No notes", at("2026-11-09T10:00:00+00:00[UTC]")).unwrap();
-        old.mark_action_item(0, "old one", true).unwrap();
+        old.mark_action_item(0, Some("Me"), "old one", true).unwrap();
 
         let overview = Overview::scan(dir.path(), None).unwrap();
         let lines = |found: Vec<At>| -> Vec<String> {
@@ -308,7 +332,7 @@ mod tests {
         assert_eq!(list, "## New · 8 Nov\n- [ ] Marcus: new one\n\n## Old · 1 Nov\n- [ ] Priya: old two\n");
 
         // Scanning again reads only what changed.
-        new.mark_action_item(0, "new one", true).unwrap();
+        new.mark_action_item(0, Some("Marcus"), "new one", true).unwrap();
         let again = Overview::scan(dir.path(), Some(&overview)).unwrap();
         assert_eq!(again.open_count(), (1, 0));
     }
@@ -327,5 +351,10 @@ mod tests {
         );
         let overview = Overview::new(vec![entry], BTreeSet::new());
         assert_eq!(overview.open_count(), (2, 1));
+        // Renaming your voice back drops the old name from yours on the next read.
+        let mut renamed = overview.entries[0].clone();
+        renamed.speakers.insert("you".into(), "Z".into());
+        let overview = Overview::new(vec![renamed], overview.account.clone());
+        assert!(!overview.yours.contains("zain"));
     }
 }

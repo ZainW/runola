@@ -74,18 +74,23 @@ impl Overview {
         people
     }
 
-    /// A person's open action items, newest meeting first.
-    pub fn open_items_of(&self, person: &Person) -> Vec<At> {
+    /// A person's action items, newest meeting first.
+    pub fn items_of(&self, person: &Person) -> Vec<At> {
         let mut found = Vec::new();
         for (e, entry) in self.entries.iter().enumerate() {
             let in_meeting = person.meetings.contains(&e);
             for (i, item) in entry.items.iter().enumerate() {
-                if !entry.done.get(i).copied().unwrap_or(false) && person.owns(item, in_meeting) {
+                if person.owns(item, in_meeting) {
                     found.push(At { entry: e, item: i });
                 }
             }
         }
         found
+    }
+
+    /// A person's open action items, newest meeting first.
+    pub fn open_items_of(&self, person: &Person) -> Vec<At> {
+        self.items_of(person).into_iter().filter(|at| !self.entries[at.entry].is_done(at.item)).collect()
     }
 }
 
@@ -107,11 +112,20 @@ pub fn alike(people: &[Person], index: usize) -> Vec<usize> {
         .collect()
 }
 
+/// One meeting a rename changed: which voices, and what they were called before.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    pub id: String,
+    /// (speaker id, the name it had).
+    pub voices: Vec<(String, String)>,
+    /// Its notes now predate the names.
+    pub predates: bool,
+}
+
 /// What renaming someone across meetings did.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Renamed {
-    /// The meetings changed, and whether their notes now predate the names.
-    pub changed: Vec<(String, bool)>,
+    pub changed: Vec<Changed>,
     /// The meetings that couldn't be changed, and why.
     pub failed: Vec<(String, String)>,
 }
@@ -123,26 +137,51 @@ pub fn rename(root: &Path, ids: &[String], from: &str, to: &str) -> Renamed {
     let (from, to) = (action_items::key(from), to.trim().to_string());
     let mut renamed = Renamed::default();
     for id in ids {
-        let once = || -> Result<Option<bool>> {
-            let mut meeting = Meeting::load(root.join(id))?;
-            let mut hit = false;
-            meeting.modify(|meta| {
-                for (speaker, name) in meta.speakers.iter_mut() {
-                    if speaker != YOU && action_items::key(name) == from {
-                        *name = to.clone();
-                        hit = true;
-                    }
-                }
-            })?;
-            Ok(hit.then(|| meeting.notes_predate_names()))
-        };
-        match once() {
-            Ok(Some(predates)) => renamed.changed.push((id.clone(), predates)),
-            Ok(None) => {}
-            Err(e) => renamed.failed.push((id.clone(), format!("{e:#}"))),
-        }
+        renamed.add(
+            id,
+            change(root, id, |speaker, name| (speaker != YOU && action_items::key(name) == from).then(|| to.clone())),
+        );
     }
     renamed
+}
+
+/// Puts back the names a rename to `to` changed, where a voice is still called `to`: undoing
+/// it never undoes a name given since.
+pub fn restore(root: &Path, to: &str, done: &[Changed]) -> Renamed {
+    let mut restored = Renamed::default();
+    for meeting in done {
+        let back = |speaker: &str, name: &str| {
+            let (_, old) = meeting.voices.iter().find(|(id, _)| id == speaker)?;
+            (name == to).then(|| old.clone())
+        };
+        restored.add(&meeting.id, change(root, &meeting.id, back));
+    }
+    restored
+}
+
+impl Renamed {
+    fn add(&mut self, id: &str, outcome: Result<Option<Changed>>) {
+        match outcome {
+            Ok(Some(changed)) => self.changed.push(changed),
+            Ok(None) => {}
+            Err(e) => self.failed.push((id.to_string(), format!("{e:#}"))),
+        }
+    }
+}
+
+/// Gives each voice of meeting `id` the name `new(speaker, name)` says, if it says one.
+fn change(root: &Path, id: &str, new: impl Fn(&str, &str) -> Option<String>) -> Result<Option<Changed>> {
+    let mut meeting = Meeting::load(root.join(id))?;
+    let mut voices = Vec::new();
+    meeting.modify(|meta| {
+        voices.clear();
+        for (speaker, name) in meta.speakers.iter_mut() {
+            if let Some(renamed) = new(speaker, name) {
+                voices.push((speaker.clone(), std::mem::replace(name, renamed)));
+            }
+        }
+    })?;
+    Ok((!voices.is_empty()).then(|| Changed { id: id.to_string(), voices, predates: meeting.notes_predate_names() }))
 }
 
 #[cfg(test)]
@@ -213,8 +252,18 @@ mod tests {
         let names: Vec<(String, usize)> = overview.people().into_iter().map(|p| (p.name, p.meetings.len())).collect();
         assert_eq!(names, [("Dana K.".to_string(), 1), ("Dana Kim".to_string(), 2), ("Priya".to_string(), 3)]);
         // Naming Dana K. as Dana Kim puts the two together.
-        rename(dir.path(), &ids, "Dana K.", "Dana Kim");
+        let merged = rename(dir.path(), &ids, "Dana K.", "Dana Kim");
         let overview = Overview::scan(dir.path(), Some(&overview)).unwrap();
         assert_eq!(overview.people()[0].meetings.len(), 3);
+        // Undoing the merge puts back only the voice it renamed.
+        let undone = restore(dir.path(), "Dana Kim", &merged.changed);
+        assert_eq!(undone.changed.len(), 1);
+        let overview = Overview::scan(dir.path(), Some(&overview)).unwrap();
+        let names: Vec<(String, usize)> = overview.people().into_iter().map(|p| (p.name, p.meetings.len())).collect();
+        assert_eq!(names[..2], [("Dana K.".to_string(), 1), ("Dana Kim".to_string(), 2)]);
+        // A name given since is left alone.
+        let first = &renamed.changed[0];
+        crate::store::Meeting::load(dir.path().join(&first.id)).unwrap().rename_speaker("s1", "Dana Rae").unwrap();
+        assert_eq!(restore(dir.path(), "Dana Kim", &renamed.changed).changed.len(), 1);
     }
 }

@@ -117,6 +117,17 @@ pub struct Meeting {
     pub template: Option<String>,
     /// The finished notes were changed by hand since they were written.
     pub edited: bool,
+    /// The names given to its voices, by speaker id, as `meeting.json` has them: your own voice
+    /// too, which the notes may name as an owner.
+    pub speakers: std::collections::BTreeMap<String, String>,
+}
+
+/// "PR" for Priya Raman: the first letters of the first and last words.
+pub fn initials(name: &str) -> String {
+    let mut words = name.split_whitespace();
+    let first = words.next().and_then(|w| w.chars().next());
+    let last = words.last().and_then(|w| w.chars().next());
+    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
 }
 
 impl Meeting {
@@ -135,12 +146,7 @@ impl Meeting {
         match voice {
             Voice::You => "M".to_string(),
             Voice::Other(i) => match self.others.get(i) {
-                Some(name) if !name.is_empty() => {
-                    let mut words = name.split_whitespace();
-                    let first = words.next().and_then(|w| w.chars().next());
-                    let last = words.last().and_then(|w| w.chars().next());
-                    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
-                }
+                Some(name) if !name.is_empty() => initials(name),
                 _ => format!("S{}", i + 1),
             },
         }
@@ -531,6 +537,18 @@ pub struct App {
     pub show: runola_core::overview::Show,
     pub mine: bool,
     pub person_rename: Option<crate::overview::PersonRename>,
+    /// Asked of the indexer so far, and the first answer that knows of the last change made here.
+    pub scan_seq: u64,
+    pub fresh_from: u64,
+    /// Why the library couldn't be read for the pages, if it couldn't.
+    pub overview_problem: Option<String>,
+    /// Items ticked or unticked on a page since it opened, by meeting and words, which stay
+    /// where they were until the page changes, so the next click lands where it was aimed.
+    pub lingering: Vec<(String, String)>,
+    /// What the toast's Undo button undoes, while the toast shows.
+    pub undo: Option<crate::overview::Undo>,
+    /// The page a meeting was opened from, and the row to come back to.
+    pub came_from: Option<(View, String)>,
     pub live: Option<Live>,
     pub playback: Option<Playback>,
     /// Without an engine: when the current stage of writing up ends, on the frame clock.
@@ -598,6 +616,12 @@ impl Default for App {
             show: Default::default(),
             mine: false,
             person_rename: None,
+            scan_seq: 0,
+            fresh_from: 0,
+            overview_problem: None,
+            lingering: Vec::new(),
+            undo: None,
+            came_from: None,
             live: None,
             playback: None,
             stage_ends: None,
@@ -658,6 +682,7 @@ impl App {
         }
         self.selected = Some(id.to_string());
         self.view = View::Meetings;
+        self.came_from = None;
         self.find.clear();
         self.renaming = None;
         let engine = self.engine.as_ref();
@@ -820,6 +845,7 @@ impl App {
 
     pub fn say(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), self.now + 3.5));
+        self.undo = None;
     }
 
     /// Plays the open meeting's recording from `at` seconds, or from where it was left.
@@ -1266,6 +1292,10 @@ impl App {
             None => true,
         };
         if let Some(m) = self.meeting_mut(&id) {
+            match name.is_empty() {
+                true => m.speakers.remove(&Voice::Other(index).id()),
+                false => m.speakers.insert(Voice::Other(index).id(), name.clone()),
+            };
             if let Some(slot) = m.others.get_mut(index) {
                 *slot = name;
             }

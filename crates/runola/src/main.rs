@@ -84,6 +84,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         // Unprompted commits cut; the toast should leave as it came.
         tx.animated();
         s.toast = None;
+        s.undo = None;
         changed = true;
     } else if let Some((_, until)) = &s.toast {
         tx.wake_at(*until);
@@ -251,9 +252,28 @@ fn library(s: &mut App) {
 /// Some action items already ticked off, here and in a meeting's notes.
 fn ticked(s: &mut App) {
     library(s);
-    s.mark_item("roadmap", 1, "dry-run the migration script on staging", true);
-    s.mark_item("dana", 2, "book a follow-up for December", true);
-    s.mark_item("kickoff", 0, "send the pilot agreement to legal", true);
+    s.mark_item("roadmap", 1, Some("Marcus"), "dry-run the migration script on staging", true);
+    s.mark_item("dana", 2, Some("Me"), "book a follow-up for December", true);
+    s.mark_item("kickoff", 0, Some("Dana K."), "send the pilot agreement to legal", true);
+    (s.toast, s.undo) = (None, None);
+}
+
+/// Notes that group their action items under a heading per person, then go on to risks.
+fn scene_notes_grouped(s: &mut App) {
+    ticked(s);
+    s.select("crit");
+}
+
+/// A meeting opened from the Action items page, which it offers to go back to.
+fn scene_from_action_items(s: &mut App) {
+    scene_action_items(s);
+    s.open_from_page("kickoff", "m-kickoff-false".into());
+}
+
+/// An item just ticked on the page: it stays where it was, and the toast offers to undo.
+fn scene_action_items_ticked(s: &mut App) {
+    scene_action_items(s);
+    s.mark_item("dana", 0, Some("Dana"), "draft the rollout plan by Friday", true);
 }
 
 fn scene_action_items(s: &mut App) {
@@ -647,6 +667,9 @@ const SCENES: &[Scene] = &[
     ("action-items", scene_action_items),
     ("action-items-mine", scene_action_items_mine),
     ("action-items-done", scene_action_items_done),
+    ("action-items-ticked", scene_action_items_ticked),
+    ("from-action-items", scene_from_action_items),
+    ("notes-grouped", scene_notes_grouped),
     ("after-ticked", scene_after_ticked),
     ("people", scene_people),
     ("person", scene_person),

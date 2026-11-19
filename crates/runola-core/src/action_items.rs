@@ -21,6 +21,9 @@ use crate::store::Meeting;
 /// The file in a meeting's folder that says which action items are done.
 pub const FILE: &str = "action-items.json";
 
+/// Where a [`FILE`] that couldn't be read is kept.
+const DAMAGED: &str = "action-items.damaged.json";
+
 /// How alike two items' words must be, from 0 to 1, for a tick to follow one to the other when
 /// the notes are written again.
 const ALIKE: f32 = 0.72;
@@ -64,21 +67,50 @@ pub fn is_heading(heading: &str) -> bool {
 /// The action items in finished notes, in order. `names` are the people the meeting knows by
 /// name, which lets "Priya to confirm the margin" be read as Priya's.
 pub fn parse(markdown: &str, names: &[&str]) -> Vec<Item> {
-    let lines: Vec<&str> = markdown.lines().filter(|line| !line.trim().is_empty()).collect();
-    let mut items: Vec<Item> = Vec::new();
-    // The heading level of the action items section, while in it.
-    let mut section: Option<usize> = None;
+    read(markdown, names).items
+}
+
+/// The action items in finished notes, and where their sections are.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    pub items: Vec<Item>,
+    /// Each action items section, as the lines of the notes (`str::lines`) it takes, from its
+    /// heading up to where the next section starts.
+    pub sections: Vec<std::ops::Range<usize>>,
+}
+
+/// The level given to a section a bold label starts (`**Action items:**`), below any heading.
+const LABEL: usize = 7;
+
+/// Reads the action items out of finished notes: see [`parse`].
+pub fn read(markdown: &str, names: &[&str]) -> Found {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut found = Found::default();
+    let items = &mut found.items;
+    // The heading level of the action items section, while in it, and the line it starts on.
+    let mut section: Option<(usize, usize)> = None;
     // An owner a heading or a line of its own gives the items under it: `### Priya`, `Priya:`.
     let mut group: Option<String> = None;
     // Open bullets, by indent: an owner with items under it, or an item with detail under it.
     let mut open: Vec<(usize, Open)> = Vec::new();
+    fn end(section: &mut Option<(usize, usize)>, at: usize, found: &mut Vec<std::ops::Range<usize>>) {
+        if let Some((_, from)) = section.take() {
+            found.push(from..at);
+        }
+    }
+    let mut sections = Vec::new();
     for (n, raw) in lines.iter().enumerate() {
         let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
         if let Some((level, heading)) = heading(line) {
+            if section.is_some_and(|(at, _)| level <= at) || (section.is_some() && is_heading(&heading)) {
+                end(&mut section, n, &mut sections);
+                group = None;
+            }
             if is_heading(&heading) {
-                (section, group) = (Some(level), None);
-            } else if section.is_some_and(|at| level <= at) {
-                (section, group) = (None, None);
+                (section, group) = (Some((level, n)), None);
             } else if section.is_some() {
                 group = is_owner(&heading).then_some(heading);
             }
@@ -87,18 +119,35 @@ pub fn parse(markdown: &str, names: &[&str]) -> Vec<Item> {
         }
         let indent = indent_of(raw);
         let Some((ticked, body)) = bullet(line) else {
-            // "**Action items:**" on a line of its own stands for a heading below any other.
             let plain = unbold(line);
-            if (line.starts_with("**") || line.ends_with(':')) && is_heading(plain.trim_end_matches(':')) {
-                (section, group) = (Some(7), None);
-                open.clear();
+            if is_label(line) {
+                let name = plain.trim().trim_end_matches(':').trim();
+                if is_heading(name) {
+                    // "**Action items:**" on a line of its own stands for a heading below any other.
+                    end(&mut section, n, &mut sections);
+                    (section, group) = (Some((LABEL, n)), None);
+                    open.clear();
+                    continue;
+                }
+                // Any other label ends a section a label started, unless it names someone the
+                // meeting knows: "**Risks:**", "**Open questions:**".
+                let owner =
+                    owner_alone(line).filter(|_| section.is_some_and(|(at, _)| at < LABEL) || known(name, names));
+                match owner {
+                    Some(owner) if section.is_some() => (group, open) = (Some(owner), Vec::new()),
+                    Some(_) => {}
+                    None => {
+                        end(&mut section, n, &mut sections);
+                        group = None;
+                        open.clear();
+                    }
+                }
                 continue;
             }
             if section.is_none() || is_rule(line) {
                 continue;
             }
-            // A wrapped line belongs to the point above it; a name on a line of its own heads
-            // the items under it.
+            // A wrapped line belongs to the point above it.
             match open.last() {
                 Some((_, Open::Item(at))) if indent > 0 => {
                     push_words(&mut items[*at].markdown, line);
@@ -109,11 +158,7 @@ pub fn parse(markdown: &str, names: &[&str]) -> Vec<Item> {
                         push_words(detail, &plain);
                     }
                 }
-                _ => {
-                    if let Some(owner) = owner_alone(line) {
-                        (group, open) = (Some(owner), Vec::new());
-                    }
-                }
+                _ => {}
             }
             continue;
         };
@@ -135,8 +180,8 @@ pub fn parse(markdown: &str, names: &[&str]) -> Vec<Item> {
                     _ => group.clone(),
                 };
                 // A name with items under it: `- **Priya**` and, indented below, her items.
-                let leads =
-                    lines.get(n + 1).is_some_and(|next| bullet(next.trim()).is_some() && indent_of(next) > indent);
+                let next = lines[n + 1..].iter().find(|l| !l.trim().is_empty());
+                let leads = next.is_some_and(|next| bullet(next.trim()).is_some() && indent_of(next) > indent);
                 if parent.is_none()
                     && leads
                     && let Some(owner) = owner_alone(body)
@@ -157,7 +202,17 @@ pub fn parse(markdown: &str, names: &[&str]) -> Vec<Item> {
             }
         }
     }
-    items
+    end(&mut section, lines.len(), &mut sections);
+    found.sections = sections;
+    found
+}
+
+/// A line that only labels what follows: `**Risks:**`, `**Priya**`, `Open questions:`.
+fn is_label(line: &str) -> bool {
+    let line = line.trim();
+    let bold = line.starts_with("**") && line.trim_end_matches(':').ends_with("**") && line.len() > 4;
+    let plain = unbold(line);
+    bold || (plain.trim_end().ends_with(':') && plain.chars().count() <= 60)
 }
 
 enum Open {
@@ -240,7 +295,12 @@ fn leading_owner(plain: &str, names: &[&str]) -> Option<(String, usize)> {
         _ => None,
     } {
         let inside: String = chars[1..close].iter().collect();
-        let inside = inside.trim().trim_start_matches('@').trim_start_matches("owner:").trim().to_string();
+        let inside = inside.trim().trim_start_matches('@');
+        let inside = match inside.get(..6) {
+            Some(word) if word.eq_ignore_ascii_case("owner:") => &inside[6..],
+            _ => inside,
+        };
+        let inside = inside.trim().to_string();
         return is_owner(&inside).then(|| (inside, after(close + 1)));
     }
     // The first separator: a colon, or a dash with spaces around it.
@@ -278,9 +338,10 @@ fn trailing_owner(plain: &str, names: &[&str]) -> Option<(String, usize)> {
     let trimmed = plain.trim_end().trim_end_matches('.');
     if let Some(inside) = trimmed.strip_suffix(')').and_then(|t| t.rfind('(').map(|at| (at, &t[at + 1..]))) {
         let (at, inside) = inside;
-        let lower = inside.to_lowercase();
-        let who = if let Some(rest) = lower.strip_prefix("owner") {
-            Some(inside[inside.len() - rest.len()..].trim_start_matches(':').trim())
+        // "owner" is ASCII, so the original can be cut after it whatever follows.
+        let owner = inside.get(..5).is_some_and(|word| word.eq_ignore_ascii_case("owner"));
+        let who = if owner {
+            Some(inside[5..].trim_start_matches(':').trim())
         } else {
             inside.strip_prefix('@').or_else(|| known(inside, names).then_some(inside))
         };
@@ -347,8 +408,25 @@ const NOT_OWNERS: &[&str] = &[
     "urgent",
     "agreed",
     "risk",
+    "risks",
     "idea",
+    "ideas",
     "goal",
+    "goals",
+    "questions",
+    "open questions",
+    "decisions",
+    "deadlines",
+    "updates",
+    "reminders",
+    "blockers",
+    "blocker",
+    "issues",
+    "issue",
+    "summary",
+    "outcomes",
+    "takeaways",
+    "parking lot",
     "why",
     "when",
     "where",
@@ -382,6 +460,7 @@ fn is_owner(words: &str) -> bool {
         && parts.iter().all(|w| {
             let first = w.chars().next().unwrap_or(' ');
             first.is_uppercase()
+                || w.chars().all(|c| c.is_ascii_digit())
                 || GROUP_WORDS.contains(&w.to_lowercase().as_str())
                 || YOU.contains(&w.to_lowercase().as_str())
         })
@@ -494,26 +573,32 @@ struct Marks {
     items: Vec<Mark>,
 }
 
-/// Which mark, by position, each item has: the one with the same words, else the one most
-/// like it, each mark going to one item at most.
+/// Which mark, by position, each item has, each mark going to one item at most: first the one
+/// with the same owner and words, then the same words (the owner was renamed), then, for the
+/// same owner, the one most like it (the notes reworded it). Repeats pair in order, the second
+/// "review the doc" with the second mark that says it.
 pub fn matches(items: &[Item], marks: &[Mark]) -> Vec<Option<usize>> {
     let mut found: Vec<Option<usize>> = vec![None; items.len()];
     let mut used = vec![false; marks.len()];
-    let item_keys: Vec<String> = items.iter().map(|i| key(&i.text)).collect();
-    let mark_keys: Vec<String> = marks.iter().map(|m| key(&m.text)).collect();
-    for (i, wanted) in item_keys.iter().enumerate() {
-        if let Some(m) = (0..marks.len()).find(|m| !used[*m] && mark_keys[*m] == *wanted) {
-            (found[i], used[m]) = (Some(m), true);
+    let owner = |o: &Option<String>| o.as_deref().map(key).unwrap_or_default();
+    let item_keys: Vec<(String, String)> = items.iter().map(|i| (owner(&i.owner), key(&i.text))).collect();
+    let mark_keys: Vec<(String, String)> = marks.iter().map(|m| (owner(&m.owner), key(&m.text))).collect();
+    for same in
+        [|a: &(String, String), b: &(String, String)| a == b, |a: &(String, String), b: &(String, String)| a.1 == b.1]
+    {
+        for i in 0..items.len() {
+            if found[i].is_some() {
+                continue;
+            }
+            if let Some(m) = (0..marks.len()).find(|m| !used[*m] && same(&item_keys[i], &mark_keys[*m])) {
+                (found[i], used[m]) = (Some(m), true);
+            }
         }
     }
-    // What is left is paired best first: notes written again often reword a little.
     let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
-    for (i, item) in items.iter().enumerate().filter(|(i, _)| found[*i].is_none()) {
-        for (m, mark) in marks.iter().enumerate().filter(|(m, _)| !used[*m]) {
-            let mut score = alike(&item_keys[i], &mark_keys[m]);
-            if score >= ALIKE && item.owner.as_deref().map(key) == mark.owner.as_deref().map(key) {
-                score += 0.05;
-            }
+    for i in (0..items.len()).filter(|i| found[*i].is_none()) {
+        for m in (0..marks.len()).filter(|m| !used[*m] && mark_keys[*m].0 == item_keys[i].0) {
+            let score = alike(&item_keys[i].1, &mark_keys[m].1);
             if score >= ALIKE {
                 pairs.push((score, i, m));
             }
@@ -526,6 +611,17 @@ pub fn matches(items: &[Item], marks: &[Mark]) -> Vec<Option<usize>> {
         }
     }
     found
+}
+
+/// Which of `items` someone means by the one at `index` with this owner and text: that one if
+/// it still says so, else the first that does, else the first with the same words.
+pub fn find(items: &[Item], index: usize, owner: Option<&str>, text: &str) -> Option<usize> {
+    let (owner, text) = (owner.map(key), key(text));
+    let same = |item: &Item| item.owner.as_deref().map(key) == owner && key(&item.text) == text;
+    Some(index)
+        .filter(|i| items.get(*i).is_some_and(same))
+        .or_else(|| items.iter().position(same))
+        .or_else(|| items.iter().position(|item| key(&item.text) == text))
 }
 
 /// How alike two lines of words are: the share of words they have in common (Dice).
@@ -543,9 +639,10 @@ pub fn done(items: &[Item], marks: &[Mark]) -> Vec<bool> {
     matches(items, marks).iter().zip(items).map(|(m, item)| m.map_or(item.ticked, |m| marks[m].done)).collect()
 }
 
-/// The marks after item `index` is marked `done`. Every mark that still finds its item takes
-/// that item's words, so it keeps finding it as the notes change; marks that find none are
-/// kept, in case notes written again bring their item back.
+/// The marks after item `index` is marked `done`. Every item gets a mark with its words, so
+/// that when the notes are written again each finds its own and a tick never moves to a
+/// look-alike beside it. Marks whose item has gone are kept if they were ever ticked or
+/// unticked, in case notes written again bring their item back.
 pub fn marked(items: &[Item], marks: &[Mark], index: usize, done: bool) -> Vec<Mark> {
     let found = matches(items, marks);
     let mut out = Vec::new();
@@ -553,12 +650,18 @@ pub fn marked(items: &[Item], marks: &[Mark], index: usize, done: bool) -> Vec<M
         let (done, at) = match (i == index, found[i]) {
             (true, _) => (done, Some(jiff::Timestamp::now())),
             (false, Some(m)) => (marks[m].done, marks[m].at),
-            (false, None) => continue,
+            (false, None) => (item.ticked, None),
         };
         out.push(Mark { owner: item.owner.clone(), text: item.text.clone(), done, at });
     }
     let used: BTreeSet<usize> = found.into_iter().flatten().collect();
-    out.extend(marks.iter().enumerate().filter(|(m, _)| !used.contains(m)).map(|(_, mark)| mark.clone()));
+    out.extend(
+        marks
+            .iter()
+            .enumerate()
+            .filter(|(m, mark)| !used.contains(m) && mark.at.is_some())
+            .map(|(_, mark)| mark.clone()),
+    );
     out
 }
 
@@ -585,21 +688,27 @@ impl Meeting {
         }
     }
 
-    /// Marks the action item at `index`, which says `text`, done or not. If the notes changed
-    /// and it moved, it is found by its words; if it is gone, that is an error.
-    pub fn mark_action_item(&self, index: usize, text: &str, done: bool) -> Result<()> {
+    /// Marks the action item at `index`, for `owner`, which says `text`, done or not. If the
+    /// notes changed and it moved, it is found by its words; if it is gone, that is an error.
+    /// A [`FILE`] that can't be read as one is set aside, as `action-items.damaged.json`, and
+    /// started afresh, rather than leave every tick failing.
+    pub fn mark_action_item(&self, index: usize, owner: Option<&str>, text: &str, done: bool) -> Result<()> {
         let _held = self.hold("action-items")?;
         let items = self.action_items()?;
-        let wanted = key(text);
-        let Some(at) = items
-            .get(index)
-            .filter(|item| key(&item.text) == wanted)
-            .map(|_| index)
-            .or_else(|| items.iter().position(|item| key(&item.text) == wanted))
-        else {
+        let Some(at) = find(&items, index, owner, text) else {
             bail!("“{text}” is no longer in the notes of “{}”", self.meta.title);
         };
-        let marks = marked(&items, &self.action_marks()?, at, done);
+        let marks = match self.action_marks() {
+            Ok(marks) => marks,
+            Err(e) if e.chain().any(|cause| cause.is::<serde_json::Error>()) => {
+                let aside = self.dir().join(DAMAGED);
+                log::warn!("{e:#}; keeping it as {} and starting afresh", aside.display());
+                fs::rename(self.dir().join(FILE), &aside).with_context(|| format!("setting aside {FILE}"))?;
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
+        let marks = marked(&items, &marks, at, done);
         let json = serde_json::to_string_pretty(&Marks { items: marks })?;
         crate::fsx::write_atomic(&self.dir().join(FILE), json.as_bytes(), false)
     }
@@ -790,15 +899,101 @@ Some closing words.
         let library = crate::store::Library::open(dir.path()).unwrap();
         let mut m = library.create("Sync", "2026-11-10T14:00:00+01:00[Europe/Berlin]".parse().unwrap()).unwrap();
         m.set_enhanced("## Action items\n- Priya: confirm the margin\n- Marcus: dry-run\n", "test").unwrap();
-        m.mark_action_item(1, "dry-run", true).unwrap();
+        m.mark_action_item(1, Some("Marcus"), "dry-run", true).unwrap();
         assert_eq!(done(&m.action_items().unwrap(), &m.action_marks().unwrap()), [false, true]);
         let json = std::fs::read_to_string(m.dir().join(FILE)).unwrap();
         assert!(json.contains("\"text\": \"dry-run\"") && json.contains("\"done\": true"), "{json}");
         m.set_enhanced("## Action items\n- Marcus: dry-run\n- Priya: confirm the margin\n", "test").unwrap();
         assert_eq!(done(&m.action_items().unwrap(), &m.action_marks().unwrap()), [true, false]);
         // Asked by an index that has moved, the item is found by its words.
-        m.mark_action_item(0, "confirm the margin", true).unwrap();
+        m.mark_action_item(0, Some("Priya"), "confirm the margin", true).unwrap();
         assert_eq!(done(&m.action_items().unwrap(), &m.action_marks().unwrap()), [true, true]);
-        assert!(m.mark_action_item(0, "not in the notes", true).is_err());
+        assert!(m.mark_action_item(0, None, "not in the notes", true).is_err());
+    }
+
+    #[test]
+    fn twins_with_the_same_words_each_keep_their_own_tick() {
+        let items = parse("## Action items\n- Priya: review the doc\n- Marcus: review the doc\n", &[]);
+        let marks = marked(&items, &[], 1, true);
+        assert_eq!(done(&items, &marks), [false, true]);
+        // The same words for the same person twice pair in order.
+        let twice = parse("## Action items\n- Book the room\n- Book the room\n- Book the room\n", &[]);
+        let marks = marked(&twice, &[], 1, true);
+        assert_eq!(done(&twice, &marks), [false, true, false]);
+        assert_eq!(find(&items, 0, Some("Marcus"), "review the doc"), Some(1));
+        assert_eq!(find(&items, 5, Some("Dana"), "review the doc"), Some(0));
+    }
+
+    #[test]
+    fn a_tick_never_moves_to_a_look_alike_beside_it() {
+        let both = parse("## Action items\n- Send the deck to Hamburg\n- Send the deck to Berlin\n", &[]);
+        let marks = marked(&both, &[], 0, true);
+        let without = parse("## Action items\n- Send the deck to Berlin\n", &[]);
+        assert_eq!(done(&without, &marks), [false]);
+        let reworded = parse("## Action items\n- Send the deck to Berlin\n- Send the new deck to Hamburg\n", &[]);
+        assert_eq!(done(&reworded, &marks), [false, true]);
+        // Rewording only follows a tick for the same owner.
+        let ticked = parse("## Action items\n- Priya: send the deck to Hamburg today\n", &[]);
+        let marks = marked(&ticked, &[], 0, true);
+        let other = parse("## Action items\n- Marcus: send the deck to Hamburg\n", &[]);
+        assert_eq!(done(&other, &marks), [false]);
+    }
+
+    #[test]
+    fn letters_that_grow_when_lowercased_do_not_break_owners() {
+        let items =
+            parse("## Action items\n- Write the FAQ (owner: İİİİİİ)\n- Ship it (İİİ)\n- (OWNER: Dana) book it\n", &[]);
+        assert_eq!(items[0].owner.as_deref(), Some("İİİİİİ"));
+        assert_eq!(items[0].text, "Write the FAQ");
+        assert_eq!(items[1].text, "Ship it (İİİ)");
+        assert_eq!(items[2].owner.as_deref(), Some("Dana"));
+    }
+
+    #[test]
+    fn a_bold_label_ends_a_section_a_bold_label_started() {
+        let notes = "\
+**Action items:**
+- Priya: confirm the margin
+**Marcus:**
+- dry-run the migration
+
+**Risks:**
+- Vendor delay
+**Open questions:**
+- Pricing for schools
+";
+        assert_eq!(
+            super::read(notes, &["Marcus Feld"]).items.iter().map(|i| i.line()).collect::<Vec<_>>(),
+            ["Priya: confirm the margin", "Marcus: dry-run the migration"]
+        );
+        assert_eq!(super::read(notes, &["Marcus Feld"]).sections, vec![0..5]);
+        // Under a heading a name with a colon still heads its items, known or not.
+        let heading = "## Action items\nDana:\n- book the room\nRisks:\n- not an item\n";
+        assert_eq!(
+            super::read(heading, &[]).items.iter().map(|i| i.line()).collect::<Vec<_>>(),
+            ["Dana: book the room"]
+        );
+    }
+
+    #[test]
+    fn sections_say_which_lines_they_take() {
+        let notes = "## Pricing\n- x\n\n## Action items\n- Me: y\n### Priya\n- z\n\n## After\n- w\n";
+        let found = super::read(notes, &[]);
+        assert_eq!(found.sections, vec![3..8]);
+        assert_eq!(found.items.len(), 2);
+        assert_eq!(super::read("## Action items\n- a\n", &[]).sections, vec![0..2]);
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_and_ticks_work_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = crate::store::Library::open(dir.path()).unwrap();
+        let mut m = library.create("Sync", "2026-11-10T14:00:00+01:00[Europe/Berlin]".parse().unwrap()).unwrap();
+        m.set_enhanced("## Action items\n- Priya: confirm the margin\n", "test").unwrap();
+        std::fs::write(m.dir().join(FILE), "{ not json").unwrap();
+        assert!(m.action_marks().is_err());
+        m.mark_action_item(0, Some("Priya"), "confirm the margin", true).unwrap();
+        assert_eq!(done(&m.action_items().unwrap(), &m.action_marks().unwrap()), [true]);
+        assert_eq!(std::fs::read_to_string(m.dir().join(DAMAGED)).unwrap(), "{ not json");
     }
 }
