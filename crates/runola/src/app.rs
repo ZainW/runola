@@ -1604,7 +1604,7 @@ impl App {
         true
     }
 
-    /// Opens the import's card, in place of the open meeting.
+    /// Opens the import's card, in place of the open meeting or the page across the library.
     pub fn show_import(&mut self) {
         self.commit_title();
         if self.editing.is_some() {
@@ -1613,6 +1613,14 @@ impl App {
         self.close_player();
         self.selected = None;
         self.renaming = None;
+        self.view = View::Meetings;
+        (self.came_from, self.person_rename) = (None, None);
+    }
+
+    /// Whether the card shows the import (or home): no meeting open, and no page across the
+    /// library picked.
+    pub fn import_in_sight(&self) -> bool {
+        self.selected.is_none() && self.view == View::Meetings
     }
 
     /// Stops the import under way, or puts away the one that failed.
@@ -1678,7 +1686,7 @@ impl App {
             }
             Update::ImportStopped => self.import = None,
             Update::Imported(Ok(id)) => {
-                let watching = self.selected.is_none();
+                let watching = self.import_in_sight();
                 self.import = None;
                 self.refresh();
                 if watching {
@@ -1687,9 +1695,10 @@ impl App {
                 self.write_up(&id);
             }
             Update::Imported(Err(why)) => {
+                let in_sight = self.import_in_sight();
                 let Some(import) = &mut self.import else { return };
                 import.failed = Some(why.clone());
-                if self.selected.is_some() || !crate::desktop::window_showing() {
+                if !in_sight || !crate::desktop::window_showing() {
                     crate::desktop::notify(
                         &format!("{} wasn’t imported", import.name),
                         &why,
@@ -2279,6 +2288,28 @@ mod tests {
         app.trash("dana");
         assert_eq!(app.meetings.len(), before - 1);
         assert!(app.meeting("dana").is_none() && app.selected.is_none());
+    }
+
+    #[test]
+    fn an_import_started_from_a_page_shows_its_card_and_one_finished_there_leaves_you_there() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.show_view(View::People);
+        app.person_rename =
+            Some(crate::overview::PersonRename { key: "dana".into(), edit: TextEdit::new("D"), confirming: false });
+        assert!(app.import("Weekly sync.m4a".into()));
+        assert_eq!((app.view.clone(), app.person_rename.is_none()), (View::Meetings, true));
+        assert!(app.import_in_sight(), "its card shows, and its row is the one selected");
+
+        // Gone back to a page while it runs, finishing doesn't take you away from it.
+        app.show_view(View::ActionItems);
+        assert!(!app.import_in_sight());
+        app.apply(Update::Imported(Ok("dana".into())));
+        assert_eq!((app.view.clone(), app.selected.as_deref()), (View::ActionItems, None));
+
+        // Watching its card, the new meeting opens.
+        assert!(app.import("Standup.m4a".into()));
+        app.apply(Update::Imported(Ok("crit".into())));
+        assert_eq!(app.selected.as_deref(), Some("crit"));
     }
 
     #[test]

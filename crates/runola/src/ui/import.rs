@@ -96,7 +96,7 @@ pub fn card(p: &Pal, k: &Kit, import: &Import) -> El {
 
 /// The import in the sidebar, under New meeting, so it can be found again from a meeting.
 pub fn sidebar_row(s: &App, p: &Pal, import: &Import) -> El {
-    let shown = s.selected.is_none();
+    let shown = s.import_in_sight();
     let (line, tint, label) = match (&import.failed, import.stopping) {
         (Some(_), _) => ("Couldn’t import it".to_string(), p.amber, format!("Couldn’t import {}", import.name)),
         (None, true) => ("Stopping…".to_string(), p.secondary, format!("Stopping the import of {}", import.name)),
