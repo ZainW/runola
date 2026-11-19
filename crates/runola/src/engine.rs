@@ -149,6 +149,12 @@ impl Engine {
         }
     }
 
+    /// An engine on `library` alone, for tests elsewhere in the window.
+    #[cfg(test)]
+    pub fn on_library(library: Library, waker: Waker) -> Engine {
+        Engine::on(library, waker)
+    }
+
     /// The folder meetings are kept in.
     pub fn library_root(&self) -> &Path {
         self.library.root()
@@ -625,6 +631,11 @@ impl Engine {
         Ok(on_disk.notes_predate_names())
     }
 
+    /// Ticks an action item off, or back on, beside the meeting's notes.
+    pub fn mark_action_item(&self, id: &str, index: usize, owner: Option<&str>, text: &str, done: bool) -> Result<()> {
+        self.find(id)?.mark_action_item(index, owner, text, done)
+    }
+
     pub fn keep_from_assistants(&self, id: &str, keep: bool) -> Result<()> {
         self.find(id)?.set_keep_from_assistants(keep)
     }
@@ -693,12 +704,6 @@ impl Engine {
         }
         #[cfg(not(feature = "local"))]
         false
-    }
-
-    /// An engine on `library` for tests, which notices no calls.
-    #[cfg(test)]
-    pub fn on_library(library: Library) -> Engine {
-        Engine::on(library, Arc::new(|| {}))
     }
 
     /// [`Engine::write_up`] with a job of the test's choosing, such as one with its own settings.
@@ -929,6 +934,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         edited: m.meta.notes_edited,
         imported: m.meta.imported.as_ref().map(|from| from.file.clone()),
         audio_removed: m.meta.audio_removed.map(|r| r.after_days),
+        speakers: m.meta.speakers.clone(),
     }
 }
 

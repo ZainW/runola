@@ -11,7 +11,7 @@ use runola_core::stt::Progress;
 use runola_core::time_left;
 
 use crate::app::{App, Meeting, NotesTab, Page, Panel, Renaming, SILENT, Stage, Voice, WRITTEN_ELSEWHERE};
-use crate::doc::{Block, Kind};
+use crate::doc::{Block, Doc, Kind};
 use crate::ui::components::{
     Chrome, ChromeButton, action_button, chip, clock, keys, length, level_bar, message, rule, voice_disc,
 };
@@ -57,6 +57,7 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .px(36.0)
         .pt(30.0)
         .pb(48.0)
+        .child(back(s, p))
         .child(header(s, p, k, m))
         .child(tab_bar(s, p, m))
         .child(el().w_full().pt(22.0).child(body));
@@ -67,6 +68,24 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .min_h(0.0)
         .child(page)
         .scroll(ScrollSpec { stick_bottom: false })
+}
+
+/// Back to the page the meeting was opened from, if it was.
+fn back(s: &App, p: &Pal) -> El {
+    let Some((view, _)) = &s.came_from else { return el() };
+    let title = match view {
+        crate::app::View::ActionItems => "Action items".to_string(),
+        crate::app::View::Person(key) => s.person(key).map_or("People".to_string(), |p| p.name.clone()),
+        _ => "People".to_string(),
+    };
+    el().ml(-10.0).mt(-12.0).pb(10.0).child(
+        ChromeButton::new("back-to-page", title).icon(&I::CHEVRON_LEFT, 12.0).style(Chrome::Text).build(p).on_press_tx(
+            |s: &mut App, tx: &mut Tx| {
+                tx.instant();
+                s.back_to_page(tx);
+            },
+        ),
+    )
 }
 
 fn header(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
@@ -606,72 +625,49 @@ fn line(p: &Pal, m: &Meeting, block: &Block, shown: bool, marked: Option<usize>)
 const MOST_TIMES: usize = 3;
 
 /// The finished notes. A point that cites moments is one Tab stop, which Enter or Space takes
-/// to its first moment; the pointer can pick any of its chips.
+/// to its first moment; the pointer can pick any of its chips. The action items are drawn with
+/// a box to tick each off, in place of the lines their sections take, once, where the first of
+/// them is.
 fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
     let doc = &m.doc;
-    let marked = s.marked_line();
-    let hovered = s.note_hover.as_ref().filter(|(id, _)| *id == m.id).map(|(_, i)| *i);
     let mut c = col().key("enhanced").w_full().max_w(READING_WIDTH);
-    let mut first = true;
-    let mut index = 0;
-    for section in &doc.sections {
-        if !section.heading.is_empty() {
-            c = c.child(
-                text(section.heading.clone())
-                    .font(serif(19.0, BOLD).lines(1.3))
-                    .color(p.text)
-                    .wrap()
-                    .selectable(true)
-                    .pt(if first { 0.0 } else { 24.0 })
-                    .pb(8.0),
-            );
-        }
-        first = false;
-        for block in &section.blocks {
-            let i = index;
-            index += 1;
-            let cites = marked.is_some() && block.at.iter().any(|&ms| m.turn_at(ms) == marked);
-            let text = line(p, m, block, hovered == Some(i), marked);
-            let mut b = match block.kind {
-                Kind::Bullet => row()
-                    .w_full()
-                    .gap(10.0)
-                    .items_start()
-                    .pb(7.0)
-                    .child(el().size(5.0, 5.0).radius(2.5).mt(10.5).ml(2.0).fill(if cites {
-                        p.accent
-                    } else {
-                        p.tertiary
-                    }))
-                    .child(text.grow(1.0).shrink().min_w(0.0)),
-                Kind::Paragraph => el().w_full().pb(10.0).child(text.w_full()),
-            };
-            if let Some(&ms) = block.at.first() {
-                let id = m.id.clone();
-                b = b
-                    .key(format!("note-{i}"))
-                    .role("button")
-                    .label(format!("Go to {} in the transcript", clock((ms / 1000) as u32)))
-                    .radius(6.0)
-                    .focusable(true)
-                    .on_key(move |s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
-                        let go =
-                            matches!(&ev.key, rune::Key::Enter) || matches!(&ev.key, rune::Key::Text(t) if t == " ");
-                        if go {
-                            transcript::show_moment(s, tx, ms);
+    let mut notes = Notes { first: true, index: 0 };
+    let found = crate::overview::items_of(m);
+    if found.items.is_empty() {
+        c = notes.sections(c, s, p, m, doc);
+    } else {
+        let lines: Vec<&str> = m.markdown.lines().collect();
+        let part = |lines: &[&str]| crate::doc::parse(&lines.join("\n"), m.length_ms());
+        let mut from = 0;
+        for (n, section) in found.sections.iter().enumerate() {
+            c = notes.sections(c, s, p, m, &part(&lines[from..section.start]));
+            if n == 0 {
+                let title = part(&lines[section.start..=section.start])
+                    .sections
+                    .into_iter()
+                    .next()
+                    .map(|s| {
+                        if s.heading.is_empty() {
+                            s.blocks
+                                .first()
+                                .map(|b| b.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                                .unwrap_or_default()
+                        } else {
+                            s.heading
                         }
-                        go
                     })
-                    .on_hover_change(move |s: &mut App, inside: bool, _: &mut Tx| {
-                        if inside {
-                            s.note_hover = Some((id.clone(), i));
-                        } else if s.note_hover.as_ref().is_some_and(|(_, at)| *at == i) {
-                            s.note_hover = None;
-                        }
-                    });
+                    .unwrap_or_default();
+                c = c.child(heading(p, title.trim().trim_end_matches(':'), notes.first)).child(action_items(
+                    s,
+                    p,
+                    m,
+                    &found.items,
+                ));
+                notes.first = false;
             }
-            c = c.child(b);
+            from = section.end;
         }
+        c = notes.sections(c, s, p, m, &part(&lines[from.min(lines.len())..]));
     }
     if doc.marked {
         c = c.child(
@@ -684,6 +680,97 @@ fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
             .wrap()
             .pt(18.0),
         );
+    }
+    c
+}
+
+fn heading(p: &Pal, title: &str, first: bool) -> El {
+    text(title.to_string())
+        .font(serif(19.0, BOLD).lines(1.3))
+        .color(p.text)
+        .wrap()
+        .selectable(true)
+        .pt(if first { 0.0 } else { 24.0 })
+        .pb(8.0)
+}
+
+/// Where drawing the notes has got to, across the parts the action items split them into.
+struct Notes {
+    /// Nothing drawn yet, so the next heading needs no room above it.
+    first: bool,
+    /// The next point's place in the notes, which its key and hover go by.
+    index: usize,
+}
+
+impl Notes {
+    /// The sections of `part` of the notes, inked as the whole notes mark your words.
+    fn sections(&mut self, mut c: El, s: &App, p: &Pal, m: &Meeting, part: &Doc) -> El {
+        let marked = s.marked_line();
+        let hovered = s.note_hover.as_ref().filter(|(id, _)| *id == m.id).map(|(_, i)| *i);
+        for section in &part.sections {
+            if !section.heading.is_empty() {
+                c = c.child(heading(p, &section.heading, self.first));
+            }
+            self.first &= section.heading.is_empty() && section.blocks.is_empty();
+            for block in &section.blocks {
+                self.first = false;
+                let i = self.index;
+                self.index += 1;
+                c = c.child(point(p, m, block, i, hovered == Some(i), marked));
+            }
+        }
+        c
+    }
+}
+
+/// One point or paragraph of the notes, `i` in order, leading to the moments it cites.
+fn point(p: &Pal, m: &Meeting, block: &Block, i: usize, hovered: bool, marked: Option<usize>) -> El {
+    let cites = marked.is_some() && block.at.iter().any(|&ms| m.turn_at(ms) == marked);
+    let text = line(p, m, block, hovered, marked);
+    let mut b = match block.kind {
+        Kind::Bullet => row()
+            .w_full()
+            .gap(10.0)
+            .items_start()
+            .pb(7.0)
+            .child(el().size(5.0, 5.0).radius(2.5).mt(10.5).ml(2.0).fill(if cites { p.accent } else { p.tertiary }))
+            .child(text.grow(1.0).shrink().min_w(0.0)),
+        Kind::Paragraph => el().w_full().pb(10.0).child(text.w_full()),
+    };
+    if let Some(&ms) = block.at.first() {
+        let id = m.id.clone();
+        b = b
+            .key(format!("note-{i}"))
+            .role("button")
+            .label(format!("Go to {} in the transcript", clock((ms / 1000) as u32)))
+            .radius(6.0)
+            .focusable(true)
+            .on_key(move |s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+                let go = matches!(&ev.key, rune::Key::Enter) || matches!(&ev.key, rune::Key::Text(t) if t == " ");
+                if go {
+                    transcript::show_moment(s, tx, ms);
+                }
+                go
+            })
+            .on_hover_change(move |s: &mut App, inside: bool, _: &mut Tx| {
+                if inside {
+                    s.note_hover = Some((id.clone(), i));
+                } else if s.note_hover.as_ref().is_some_and(|(_, at)| *at == i) {
+                    s.note_hover = None;
+                }
+            });
+    }
+    b
+}
+
+/// The action items in the notes, each with a box shared with the Action items page.
+fn action_items(s: &App, p: &Pal, m: &Meeting, items: &[runola_core::action_items::Item]) -> El {
+    let done = crate::overview::done_in(s, m, items);
+    let mut c = col().key("action-items").w_full();
+    for (index, item) in items.iter().enumerate() {
+        let look =
+            crate::ui::action_items::Look { done: done[index], yours: s.overview.is_yours(item), marked: m.doc.marked };
+        c = c.child(crate::ui::action_items::action_row(p, &m.id, index, item, look, None));
     }
     c
 }

@@ -179,6 +179,19 @@ worked on, or one kept from assistants. Settings asks before a shorter time dele
 and shows how much room the meetings folder takes. The same page turns off the offer to
 record when a call starts (`runola setup --offer-to-record off`).
 
+### Action items and people
+
+Above the meetings in the sidebar, **Action items** collects the `## Action items` section of
+every meeting's notes, open ones first, newest meeting first, with a box to tick each off (the
+same box is in the meeting's notes). Ticks are kept beside the notes in `action-items.json`, and
+follow their item by its words when the notes are written again. **Mine** keeps the ones for
+"Me", "You" or your name; **Copy open items** copies them as a Markdown checklist.
+
+**People** lists everyone you named in a meeting, each with their meetings and open action
+items. Renaming someone there renames them in every meeting they were in, after saying how many;
+renaming "Dana" to "Dana K." puts the two together. Only names count: voices aren't matched
+across meetings. A tick or a rename can be undone from the message that says it was done.
+
 ### Without the window
 
 A running Runola takes commands, so recording can be bound to a key in your compositor:
@@ -234,6 +247,7 @@ runola record "Weekly sync"    # Ctrl-C stops; the notes follow
 runola import ~/Downloads/zoom_0.mp4  # a recording made elsewhere, written up the same way
 runola show                    # the latest meeting's notes and transcript
 runola search pricing          # titles, notes and what was said
+runola todo                    # open action items from every meeting (--all, --done, --mine)
 runola export last -o notes.md # notes as Markdown (--format txt|json, --transcript)
 runola speaker last s1 Priya   # name a voice
 runola doctor                  # check everything, and say how to fix what won't work

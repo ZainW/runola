@@ -132,6 +132,17 @@ pub struct Meeting {
     pub imported: Option<String>,
     /// The recording was deleted, after this many days, keeping the transcript and notes.
     pub audio_removed: Option<u32>,
+    /// The names given to its voices, by speaker id, as `meeting.json` has them: your own voice
+    /// too, which the notes may name as an owner.
+    pub speakers: std::collections::BTreeMap<String, String>,
+}
+
+/// "PR" for Priya Raman: the first letters of the first and last words.
+pub fn initials(name: &str) -> String {
+    let mut words = name.split_whitespace();
+    let first = words.next().and_then(|w| w.chars().next());
+    let last = words.last().and_then(|w| w.chars().next());
+    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
 }
 
 impl Meeting {
@@ -155,12 +166,7 @@ impl Meeting {
         match voice {
             Voice::You => "M".to_string(),
             Voice::Other(i) => match self.others.get(i) {
-                Some(name) if !name.is_empty() => {
-                    let mut words = name.split_whitespace();
-                    let first = words.next().and_then(|w| w.chars().next());
-                    let last = words.last().and_then(|w| w.chars().next());
-                    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
-                }
+                Some(name) if !name.is_empty() => initials(name),
                 _ => format!("S{}", i + 1),
             },
         }
@@ -201,8 +207,14 @@ impl Meeting {
 
     /// Reads the finished notes from their Markdown, keeping only the times inside the meeting.
     pub fn read_doc(&mut self) {
+        self.doc = crate::doc::parse(&self.markdown, self.length_ms());
+    }
+
+    /// How long the meeting is, in milliseconds, as far as the times its notes cite can go;
+    /// `None` when that isn't known.
+    pub fn length_ms(&self) -> Option<u64> {
         let end = self.transcript.last().map_or(0, |t| t.at).max(self.seconds);
-        self.doc = crate::doc::parse(&self.markdown, (end > 0).then_some(end as u64 * 1000));
+        (end > 0).then_some(end as u64 * 1000)
     }
 
     /// The line of the transcript said at `ms` into the meeting: the last one started by then,
@@ -315,7 +327,7 @@ pub enum Panel {
 }
 
 /// A meeting just moved to the trash, kept until the toast offering to undo that goes.
-pub struct Undo {
+pub struct InTrash {
     pub meeting: Meeting,
     /// Where it was in the list, and whether it was open.
     pub at: usize,
@@ -490,6 +502,17 @@ pub struct Cited {
     /// On the frame clock.
     pub until: f64,
     pub fading: bool,
+}
+
+/// What the card shows: a meeting (or nothing), or one of the pages across the library.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Meetings,
+    ActionItems,
+    People,
+    /// One person's page, by [`runola_core::people::Person::key`].
+    Person(String),
 }
 
 /// The pages of the settings sheet, down its sidebar.
@@ -773,6 +796,32 @@ pub struct App {
     pub banner: Option<(String, String, String)>,
     pub meetings: Vec<Meeting>,
     pub selected: Option<String>,
+    /// What the card shows when no meeting is open.
+    pub view: View,
+    /// Every meeting's action items and people, as last read on the indexer's thread.
+    pub overview: runola_core::overview::Overview,
+    pub people: Vec<runola_core::people::Person>,
+    pub indexer: Option<crate::overview::Indexer>,
+    /// The library has been read at least once.
+    pub indexed: bool,
+    /// On the frame clock, when the library was last asked to be read.
+    pub scanned_at: f64,
+    /// Which action items the page shows, and whether only yours.
+    pub show: runola_core::overview::Show,
+    pub mine: bool,
+    pub person_rename: Option<crate::overview::PersonRename>,
+    /// Asked of the indexer so far, and the first answer that knows of the last change made here.
+    pub scan_seq: u64,
+    pub fresh_from: u64,
+    /// Why the library couldn't be read for the pages, if it couldn't.
+    pub overview_problem: Option<String>,
+    /// Items ticked or unticked on a page since it opened, by meeting and words, which stay
+    /// where they were until the page changes, so the next click lands where it was aimed.
+    pub lingering: Vec<(String, String)>,
+    /// What the toast's Undo button undoes, while the toast shows.
+    pub undo: Option<crate::overview::Undo>,
+    /// The page a meeting was opened from, and the row to come back to.
+    pub came_from: Option<(View, String)>,
     pub live: Option<Live>,
     pub playback: Option<Playback>,
     /// The recording being imported, or the one that just failed to, until dismissed. Its card
@@ -842,12 +891,10 @@ pub struct App {
     pub on_call: bool,
     /// A passing message, and when it goes away on the frame clock.
     pub toast: Option<(String, f64)>,
-    /// The meeting the toast offers to bring back from the trash.
-    pub undo: Option<Undo>,
     /// The pointer is on the toast, so it stays until the pointer leaves.
     pub toast_held: bool,
     /// A meeting being taken back out of the trash, which comes back when the engine says so.
-    pub restoring: Option<Undo>,
+    pub restoring: Option<InTrash>,
     pub settings: Option<SettingsDraft>,
     /// The first-run walkthrough, while it shows.
     pub onboarding: Option<Onboarding>,
@@ -880,6 +927,21 @@ impl Default for App {
             banner: None,
             meetings: Vec::new(),
             selected: None,
+            view: View::Meetings,
+            overview: Default::default(),
+            people: Vec::new(),
+            indexer: None,
+            indexed: false,
+            scanned_at: 0.0,
+            show: Default::default(),
+            mine: false,
+            person_rename: None,
+            scan_seq: 0,
+            fresh_from: 0,
+            overview_problem: None,
+            lingering: Vec::new(),
+            undo: None,
+            came_from: None,
             live: None,
             playback: None,
             import: None,
@@ -917,7 +979,6 @@ impl Default for App {
             offer: None,
             on_call: false,
             toast: None,
-            undo: None,
             toast_held: false,
             restoring: None,
             settings: None,
@@ -959,6 +1020,8 @@ impl App {
         }
         self.selected = Some(id.to_string());
         self.auto_opened = None;
+        self.view = View::Meetings;
+        self.came_from = None;
         self.find.clear();
         self.renaming = None;
         let engine = self.engine.as_ref();
@@ -1317,7 +1380,7 @@ impl App {
         }
     }
 
-    fn close_player(&mut self) {
+    pub(crate) fn close_player(&mut self) {
         if let Some(engine) = &mut self.engine {
             engine.close_player();
         }
@@ -1726,15 +1789,14 @@ impl App {
         if let Some((_, until)) = &mut self.toast {
             *until = self.now + 6.0;
         }
-        self.undo = Some(Undo { meeting, at, open, trashed });
+        self.undo = Some(crate::overview::Undo::Trash(Box::new(InTrash { meeting, at, open, trashed })));
     }
 
-    /// Brings back the meeting last moved to the trash, as it was, and opens it if it was open.
-    /// The folder is moved back in the background, since finding it can mean reading the whole
-    /// trash; the meeting returns when the engine says it is back ([`Update::Restored`]).
-    pub fn undo_trash(&mut self) {
-        let Some(mut undo) = self.undo.take() else { return };
-        self.toast = None;
+    /// Brings back a meeting moved to the trash, as it was, and opens it if it was open; the
+    /// toast's Undo ([`App::undo`]) does this for the last one. The folder is moved back in the
+    /// background, since finding it can mean reading the whole trash; the meeting returns when
+    /// the engine says it is back ([`Update::Restored`]).
+    pub fn untrash(&mut self, mut undo: InTrash) {
         // What it was opened from has done its job.
         self.peek = None;
         if let (Some(engine), Some(trashed)) = (&self.engine, undo.trashed.take()) {
@@ -1745,7 +1807,7 @@ impl App {
         self.put_back(undo);
     }
 
-    fn put_back(&mut self, undo: Undo) {
+    fn put_back(&mut self, undo: InTrash) {
         let id = undo.meeting.id.clone();
         self.meetings.insert(undo.at.min(self.meetings.len()), undo.meeting);
         self.filtered_for = None;
@@ -1889,6 +1951,10 @@ impl App {
             None => true,
         };
         if let Some(m) = self.meeting_mut(&id) {
+            match name.is_empty() {
+                true => m.speakers.remove(&Voice::Other(index).id()),
+                false => m.speakers.insert(Voice::Other(index).id(), name.clone()),
+            };
             if let Some(slot) = m.others.get_mut(index) {
                 *slot = name;
             }
@@ -2180,7 +2246,7 @@ mod tests {
         app.trash("dana");
         assert!(app.meeting("dana").is_none() && app.undo.is_some());
         assert_eq!(app.toast.as_ref().unwrap().0, "Moved to the trash");
-        app.undo_trash();
+        app.undo();
         assert_eq!(app.meetings.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), order, "back in its place");
         assert_eq!(app.selected.as_deref(), Some("dana"), "and open again");
         assert!(app.toast.is_none() && app.undo.is_none());
@@ -2189,13 +2255,13 @@ mod tests {
         app.laid_out_at(700.0);
         app.trash("dana");
         app.toggle_panel(Panel::Sidebar);
-        app.undo_trash();
+        app.undo();
         assert_eq!((app.selected.as_deref(), app.floating()), (Some("dana"), None));
 
         // Anything said after it takes the offer away.
         app.trash("crit");
         app.say("Notes copied");
-        app.undo_trash();
+        app.undo();
         assert!(app.meeting("crit").is_none());
     }
 
@@ -2283,7 +2349,7 @@ mod tests {
         (on_disk.meta.mic, on_disk.meta.status) = (TrackStats { peak: 0.4 }, Status::Recorded);
         on_disk.save().unwrap();
 
-        let engine = Engine::on_library(library);
+        let engine = Engine::on_library(library, Arc::new(|| {}));
         let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
         let id = app.meetings[0].id.clone();
         app.meeting_mut(&id).unwrap().stage = Stage::Transcribing;

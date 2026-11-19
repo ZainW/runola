@@ -144,6 +144,20 @@ enum Command {
         #[command(flatten)]
         json: Json,
     },
+    /// List the action items from every meeting's notes: open ones, unless asked otherwise.
+    Todo {
+        /// Done ones as well as open ones.
+        #[arg(long, conflicts_with = "done")]
+        all: bool,
+        /// Only the ones ticked off.
+        #[arg(long)]
+        done: bool,
+        /// Only yours: for "Me", "You", or your name.
+        #[arg(long)]
+        mine: bool,
+        #[command(flatten)]
+        json: Json,
+    },
     /// Print a meeting's notes and transcript.
     Show {
         #[arg(default_value = "last")]
@@ -301,6 +315,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::List { since, limit, json } => meetings::list(since.as_deref(), limit, json.json),
         Command::Search { words, limit, json } => meetings::search(&words.join(" "), limit, json.json),
         Command::Ask { question, meeting, json } => meetings::ask(&question.join(" "), meeting.as_deref(), json.json),
+        Command::Todo { all, done, mine, json } => meetings::todo(all, done, mine, json.json),
         Command::Show { meeting, notes, mine, transcript, json } => {
             meetings::show(&meeting, meetings::Part::pick(notes, mine, transcript), json.json)
         }

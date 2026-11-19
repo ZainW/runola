@@ -647,6 +647,18 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.instant();
         return true;
     }
+    // Renaming someone everywhere asks first, as a dialog does: Enter renames, Escape doesn't.
+    if matches!(ev.key, Key::Escape | Key::Enter)
+        && s.settings.is_none()
+        && s.person_rename.as_ref().is_some_and(|r| r.confirming)
+    {
+        tx.instant();
+        match ev.key {
+            Key::Enter => s.confirm_person_rename(),
+            _ => s.person_rename = None,
+        }
+        return true;
+    }
     if ev.key == Key::Escape && s.settings.is_some() {
         tx.instant();
         close_settings(s, tx);
@@ -715,7 +727,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "e" if s.editing.is_none() => edit_notes(s, tx),
         "z" if s.undo.is_some() && !ev.mods.shift => {
             tx.instant();
-            s.undo_trash();
+            s.undo();
         }
         _ => return false,
     }

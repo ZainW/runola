@@ -1,6 +1,7 @@
 //! The window: a header across the top, the sidebar, the meeting on a card of paper, and its
 //! transcript on a second card beside it.
 
+pub mod action_items;
 pub mod actions;
 pub mod assistants;
 pub mod components;
@@ -10,6 +11,7 @@ pub mod import;
 pub mod meeting;
 pub mod onboarding;
 pub mod palette;
+pub mod people;
 pub mod settings;
 pub mod sidebar;
 pub mod theme;
@@ -275,7 +277,7 @@ fn toast(s: &App, p: &Pal, message: &str) -> El {
                     .h(24.0)
                     .on_press_tx(|s: &mut App, tx: &mut Tx| {
                         tx.instant();
-                        s.undo_trash();
+                        s.undo();
                     }),
             )
             .on_hover_change(|s: &mut App, over: bool, _: &mut Tx| s.toast_held = over);
@@ -340,10 +342,13 @@ fn header(s: &App, p: &Pal) -> El {
 }
 
 fn card(s: &App, p: &Pal, k: &Kit) -> El {
-    let inner = match (s.open(), &s.import) {
-        (Some(m), _) => meeting::detail(s, p, k, m),
-        (None, Some(import)) => import::card(p, k, import),
-        (None, None) => home::home(s, p, k),
+    let inner = match (s.open(), &s.view, &s.import) {
+        (Some(m), _, _) => meeting::detail(s, p, k, m),
+        (None, crate::app::View::ActionItems, _) => action_items::page(s, p),
+        (None, crate::app::View::People, _) => people::list(s, p),
+        (None, crate::app::View::Person(key), _) => people::page(s, p, k, key),
+        (None, crate::app::View::Meetings, Some(import)) => import::card(p, k, import),
+        (None, crate::app::View::Meetings, None) => home::home(s, p, k),
     };
     col()
         .key("card")
