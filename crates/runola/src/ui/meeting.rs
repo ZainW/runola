@@ -770,9 +770,30 @@ fn action_items(s: &App, p: &Pal, m: &Meeting, items: &[runola_core::action_item
     for (index, item) in items.iter().enumerate() {
         let look =
             crate::ui::action_items::Look { done: done[index], yours: s.overview.is_yours(item), marked: m.doc.marked };
-        c = c.child(crate::ui::action_items::action_row(p, &m.id, index, item, look, None));
+        let times = (!item.at.is_empty()).then(|| item_times(p, index, &item.at));
+        c = c.child(crate::ui::action_items::action_row(p, &m.id, index, item, look, times));
     }
     c
+}
+
+/// The moments an action item was drawn from, under it, each going there as a point's do.
+fn item_times(p: &Pal, index: usize, at: &[u64]) -> El {
+    let mut r = row().gap(2.0).ml(-4.0);
+    for (n, &ms) in at.iter().take(MOST_TIMES).enumerate() {
+        let label = clock((ms / 1000) as u32);
+        r = r.child(
+            el().key(format!("item-{index}-at-{n}"))
+                .role("button")
+                .label(format!("Go to {label} in the transcript"))
+                .help(format!("Go to {label} in the transcript"))
+                .px(4.0)
+                .radius(4.0)
+                .hover(p.hover)
+                .child(text(label).font(mono(11.5, 400.0)).color(p.secondary).single_line())
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| transcript::show_moment(s, tx, ms)),
+        );
+    }
+    r
 }
 
 /// Your own notes, or `none` when you took none.

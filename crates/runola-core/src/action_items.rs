@@ -42,6 +42,9 @@ pub struct Item {
     pub detail: Vec<String>,
     /// Ticked in the notes themselves: `- [x] …`.
     pub ticked: bool,
+    /// The moments in the transcript it was drawn from, in milliseconds, which the notes write
+    /// after it (`[12:20]`). They aren't part of its words, so a tick doesn't depend on them.
+    pub at: Vec<u64>,
 }
 
 impl Item {
@@ -204,6 +207,18 @@ pub fn read(markdown: &str, names: &[&str]) -> Found {
     }
     end(&mut section, lines.len(), &mut sections);
     found.sections = sections;
+    // An item wrapped onto more lines has its times at the end of the last one.
+    for item in &mut found.items {
+        let (markdown, more) = cut_times(&item.markdown);
+        if !more.is_empty() {
+            item.text = unbold(&markdown).trim().to_string();
+            item.markdown = markdown;
+            item.at.extend(more);
+        }
+        for detail in &mut item.detail {
+            *detail = cut_times(detail).0;
+        }
+    }
     found
 }
 
@@ -272,6 +287,9 @@ fn push_words(onto: &mut String, words: &str) {
 
 /// Splits an item into its owner and what is to be done.
 fn split(body: &str, names: &[&str]) -> Item {
+    // Cut first, so an owner written before the times is still found: `… (owner: Priya) [12:20]`.
+    let (body, at) = cut_times(body);
+    let body = body.as_str();
     let plain = unbold(body).trim().to_string();
     let (owner, rest) = match leading_owner(&plain, names) {
         Some((owner, taken)) => (Some(owner), strip_plain_prefix(body, taken)),
@@ -281,7 +299,42 @@ fn split(body: &str, names: &[&str]) -> Item {
         },
     };
     let text = unbold(&rest).trim().to_string();
-    Item { owner, markdown: rest, text, detail: Vec::new(), ticked: false }
+    Item { owner, markdown: rest, text, detail: Vec::new(), ticked: false, at }
+}
+
+/// Cuts the transcript times a point ends with, `[12:20]` or `[12:20, 14:05]`, from its
+/// Markdown, returning what is left and the times in milliseconds. A bold run may close after
+/// them (`**Ship Friday [12:20]**`). Brackets that aren't times are left alone.
+fn cut_times(markdown: &str) -> (String, Vec<u64>) {
+    let mut rest = markdown.trim_end().to_string();
+    let mut times = Vec::new();
+    loop {
+        let bold = rest.ends_with("**") && rest.matches("**").count() % 2 == 0;
+        let inside = if bold { rest[..rest.len() - 2].trim_end() } else { rest.as_str() };
+        let Some(open) = inside.strip_suffix(']').and_then(|t| t.rfind('[')) else { break };
+        let Some(group) = clock_list(&inside[open + 1..inside.len() - 1]) else { break };
+        let mut kept = inside[..open].trim_end().to_string();
+        if bold {
+            match kept.strip_suffix("**") {
+                // The bold held nothing but the times.
+                Some(before) => kept = before.trim_end().to_string(),
+                None => kept.push_str("**"),
+            }
+        }
+        times.splice(0..0, group);
+        rest = kept;
+    }
+    (rest, times)
+}
+
+/// The times in a tag, `12:20, 14:05`, or `None` if anything in it isn't a time.
+fn clock_list(inner: &str) -> Option<Vec<u64>> {
+    let times: Vec<u64> = inner
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '-' | '–' | '—' | '&' | '/'))
+        .filter(|token| !token.is_empty())
+        .map(|token| token.contains(':').then(|| crate::api::parse_clock(token)).flatten())
+        .collect::<Option<_>>()?;
+    (!times.is_empty()).then_some(times)
 }
 
 /// The owner a line starts with, and how many characters of the plain line it and what
@@ -724,6 +777,44 @@ mod tests {
 
     fn read(markdown: &str, names: &[&str]) -> Vec<(Option<String>, String)> {
         parse(markdown, names).into_iter().map(|i| (i.owner, i.text)).collect()
+    }
+
+    #[test]
+    fn the_times_a_point_cites_are_not_its_words() {
+        let notes = "\
+## Action items
+- Priya: confirm the $12 margin with finance by Thursday [02:51]
+- **Ship Friday [12:20, 1:02:05]**
+- Write the FAQ (owner: Aleksandra) [04:10]
+- Marcus: dry-run the migration
+  script on staging [12:34]
+- [Dana K.] book the room
+- Keep [the old plan] for now
+";
+        let items = parse(notes, &[]);
+        let seen: Vec<(Option<&str>, &str, &str, &[u64])> =
+            items.iter().map(|i| (i.owner.as_deref(), i.markdown.as_str(), i.text.as_str(), i.at.as_slice())).collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    Some("Priya"),
+                    "confirm the $12 margin with finance by Thursday",
+                    "confirm the $12 margin with finance by Thursday",
+                    &[171_000][..]
+                ),
+                (None, "**Ship Friday**", "Ship Friday", &[740_000, 3_725_000][..]),
+                (Some("Aleksandra"), "Write the FAQ", "Write the FAQ", &[250_000][..]),
+                (
+                    Some("Marcus"),
+                    "dry-run the migration script on staging",
+                    "dry-run the migration script on staging",
+                    &[754_000][..]
+                ),
+                (Some("Dana K."), "book the room", "book the room", &[][..]),
+                (None, "Keep [the old plan] for now", "Keep [the old plan] for now", &[][..]),
+            ]
+        );
     }
 
     #[test]
