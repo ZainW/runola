@@ -596,7 +596,8 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
     s.settings = None;
 }
 
-/// Moves the selection up or down the sidebar's list.
+/// Moves the selection up or down the sidebar's list. A meeting the filter found in what was
+/// said opens at that line.
 pub fn select_offset(s: &mut App, by: isize) {
     let ids: Vec<String> = s.visible().iter().map(|m| m.id.clone()).collect();
     if ids.is_empty() {
@@ -607,7 +608,28 @@ pub fn select_offset(s: &mut App, by: isize) {
         Some(i) => (i as isize + by).clamp(0, ids.len() as isize - 1) as usize,
         None => 0,
     };
-    s.select(&ids[next]);
+    open_from_list(s, &ids[next]);
+}
+
+/// Opens a meeting picked in the sidebar: at the line the filter found, while it filters.
+pub fn open_from_list(s: &mut App, id: &str) {
+    let line = s.hit_lines.get(id).copied().filter(|_| !s.filter.text.trim().is_empty());
+    match line {
+        Some(line) if s.selected.as_deref() != Some(id) => crate::palette::jump(s, id, Some(line)),
+        _ => s.select(id),
+    }
+}
+
+/// Whether `key` (lowercase, with ⌘ or Ctrl held) is one of the window's shortcuts.
+fn is_shortcut(key: &str, shift: bool, editing: bool, undo: bool) -> bool {
+    match key {
+        "k" | "f" | "l" | "n" | "o" | "," | "\\" | "1" | "2" => true,
+        "r" | "c" => shift,
+        "e" => !editing,
+        // Only while the toast offers to undo; otherwise ⌘Z is the field's.
+        "z" => undo && !shift,
+        _ => false,
+    }
 }
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -631,7 +653,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // The player's keys are for the player in sight, not behind Settings.
-    let player_keys = s.settings.is_none();
+    // Behind the settings sheet or the palette, the player keys are theirs.
+    let player_keys = s.settings.is_none() && s.palette.is_none();
     // Space plays and pauses. It only gets here when no field has the keyboard.
     if player_keys
         && matches!(&ev.key, Key::Text(t) if t == " ")
@@ -663,8 +686,20 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if ev.mods.ctrl => t.to_lowercase(),
         _ => return false,
     };
+    if !is_shortcut(&key, ev.mods.shift, s.editing.is_some(), s.undo.is_some()) {
+        return false;
+    }
+    // A shortcut the palette's field doesn't take still arrives here, open or not: ⌘K closes
+    // the palette, and anything else closes it first, so nothing changes behind it.
+    if s.palette.is_some() {
+        crate::palette::close(s, tx);
+        if key == "k" {
+            return true;
+        }
+    }
     match key.as_str() {
-        "k" => focus_filter(s, tx),
+        "k" => crate::palette::open(s, tx),
+        "f" => focus_filter(s, tx),
         "l" => toggle_transcript(s, tx),
         "n" => new_meeting(s, tx),
         "o" => import_recording(s, tx),
@@ -685,4 +720,22 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_shortcuts_are_known_so_the_palette_closes_before_them() {
+        for key in ["k", "f", "l", "n", "o", ",", "\\", "1", "2", "e"] {
+            assert!(super::is_shortcut(key, false, false, false), "{key}");
+        }
+        assert!(super::is_shortcut("r", true, false, false) && super::is_shortcut("c", true, false, false));
+        // ⌘C, ⌘V and ⌘A are the field's; ⌘E is the editor's while editing; ⌘Z is the field's
+        // unless the toast offers to undo.
+        for key in ["c", "v", "a", "r", "x", "z"] {
+            assert!(!super::is_shortcut(key, false, false, false), "{key}");
+        }
+        assert!(!super::is_shortcut("e", false, true, false));
+        assert!(super::is_shortcut("z", false, false, true) && !super::is_shortcut("z", true, false, true));
+    }
 }

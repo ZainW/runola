@@ -142,10 +142,10 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
 }
 
 /// The list of turns, and how much room a turn is reckoned to take before it is measured.
-const TURNS: &str = "turns";
+pub const TURNS: &str = "turns";
 const ROW_ESTIMATE: f32 = 78.0;
 
-fn turn_key(line: usize) -> String {
+pub fn turn_key(line: usize) -> String {
     format!("turn-{line}")
 }
 

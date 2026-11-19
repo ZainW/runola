@@ -9,6 +9,7 @@ pub mod icons;
 pub mod import;
 pub mod meeting;
 pub mod onboarding;
+pub mod palette;
 pub mod settings;
 pub mod sidebar;
 pub mod theme;
@@ -119,6 +120,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(walk) = &s.onboarding {
         for layer in onboarding::sheet(p, k, walk) {
+            root = root.child(layer);
+        }
+    }
+    if let Some(palette) = &s.palette {
+        for layer in palette::layers(s, p, k, palette) {
             root = root.child(layer);
         }
     }
@@ -320,7 +326,7 @@ fn header(s: &App, p: &Pal) -> El {
                 .width(200.0)
                 .build(p)
                 .mr(6.0)
-                .on_press_tx(actions::focus_filter),
+                .on_press_tx(crate::palette::open),
         )
         .child(
             ChromeButton::new("transcript-toggle", "Transcript")

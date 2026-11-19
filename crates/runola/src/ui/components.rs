@@ -160,9 +160,10 @@ fn off_mac(mac: &str) -> String {
     let mut chars = mac.chars().peekable();
     while let Some(c) = chars.next() {
         if !matches!(c, '⌃' | '⌥' | '⇧' | '⌘') {
-            out.push_str(if c == '↩' { "Enter" } else { "" });
-            if c != '↩' {
-                out.push(c);
+            match c {
+                '↩' => out.push_str("Enter"),
+                '⇥' => out.push_str("Tab"),
+                c => out.push(c),
             }
             continue;
         }
@@ -320,6 +321,7 @@ mod tests {
         assert_eq!(super::off_mac("⇧⌘R"), "Ctrl+Shift+R");
         assert_eq!(super::off_mac("⌘,"), "Ctrl+,");
         assert_eq!(super::off_mac("⌘↩ to stop"), "Ctrl+Enter to stop");
+        assert_eq!(super::off_mac("⇥"), "Tab");
     }
 
     #[test]

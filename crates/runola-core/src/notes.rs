@@ -4,6 +4,7 @@
 //!
 //! Only text is sent: the notes, the transcript and the speaker names.
 
+pub mod ask;
 pub mod local;
 pub mod opencode;
 pub mod templates;
@@ -134,6 +135,46 @@ impl std::fmt::Display for Unavailable {
 }
 
 impl std::error::Error for Unavailable {}
+
+/// What a request asks the model for, as its errors name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Output {
+    Notes,
+    Answer,
+}
+
+impl Output {
+    fn noun(self) -> &'static str {
+        match self {
+            Output::Notes => "the notes",
+            Output::Answer => "the answer",
+        }
+    }
+
+    /// "were finished", "was finished".
+    fn finished(self) -> &'static str {
+        match self {
+            Output::Notes => "were finished",
+            Output::Answer => "was finished",
+        }
+    }
+
+    /// What became of it, after an answer that stopped short.
+    fn lost(self) -> &'static str {
+        match self {
+            Output::Notes => ", so they weren't saved",
+            Output::Answer => "",
+        }
+    }
+
+    /// What was sent, when it was too long.
+    fn sent(self) -> &'static str {
+        match self {
+            Output::Notes => "the transcript",
+            Output::Answer => "the excerpts",
+        }
+    }
+}
 
 /// What went wrong with one request, and whether it is worth another.
 #[derive(Debug)]
@@ -474,12 +515,24 @@ impl Writer {
 
     /// One answer, tried again on rate limits, server errors and dropped connections.
     fn complete(&self, system: &str, user: &str) -> Result<String, Failure> {
+        self.complete_streaming(system, user, Output::Notes, &mut |_| {})
+    }
+
+    /// [`Self::complete`], telling `on_text` the answer so far each time more of it arrives,
+    /// where the provider streams. A try that starts over starts the text over too.
+    fn complete_streaming(
+        &self,
+        system: &str,
+        user: &str,
+        output: Output,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<String, Failure> {
         let mut attempt = 1;
         loop {
             self.cancel.check().map_err(Failure::Fatal)?;
             let result = match &self.backend {
                 Backend::Chat { agent, base_url, api_key, model } => {
-                    self.chat(agent, base_url, api_key, model, system, user)
+                    self.chat(agent, base_url, api_key, model, system, user, output, on_text)
                 }
                 // The generate route takes one prompt and no system role, so the instructions lead.
                 Backend::OpenCode { service, model } => service.generate(
@@ -491,8 +544,10 @@ impl Writer {
                 Ok(text) => {
                     let text = strip_fence(text.trim());
                     if text.is_empty() {
-                        return Err(Failure::Fatal(anyhow!("{} returned no notes", self.label)));
+                        let what = if output == Output::Notes { "no notes" } else { "no answer" };
+                        return Err(Failure::Fatal(anyhow!("{} returned {what}", self.label)));
                     }
+                    on_text(text);
                     return Ok(text.to_owned());
                 }
                 Err(Failure::Retry { why, wait }) if attempt < self.retry.attempts => {
@@ -512,6 +567,7 @@ impl Writer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn chat(
         &self,
         agent: &Agent,
@@ -520,6 +576,8 @@ impl Writer {
         model: &str,
         system: &str,
         user: &str,
+        output: Output,
+        on_text: &mut dyn FnMut(&str),
     ) -> Result<String, Failure> {
         let request = json!({
             "model": model,
@@ -541,7 +599,9 @@ impl Writer {
         }
         let mut response = match post.send_json(&request) {
             Ok(response) => response,
-            Err(e) => return Err(Failure::Retry { why: format!("asking {model} for notes: {e}"), wait: None }),
+            Err(e) => {
+                return Err(Failure::Retry { why: format!("asking {model} for {}: {e}", output.noun()), wait: None });
+            }
         };
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
@@ -563,7 +623,7 @@ impl Writer {
                 429 => Failure::Retry { why: format!("the notes provider is rate limiting (HTTP 429) {detail}"), wait },
                 500.. => Failure::Retry { why: format!("the notes provider answered HTTP {status} {detail}"), wait },
                 _ if context_overflow(&detail) => {
-                    Failure::TooLong(format!("the transcript is longer than {model} reads: {detail}"))
+                    Failure::TooLong(format!("{} is longer than {model} reads: {detail}", output.sent()))
                 }
                 _ => Failure::Fatal(anyhow!("the notes provider answered HTTP {status} {detail}")),
             });
@@ -574,7 +634,7 @@ impl Writer {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
         let (text, finish) = if streamed {
-            self.read_stream(response.into_body().into_reader(), model)?
+            self.read_stream(response.into_body().into_reader(), model, output, on_text)?
         } else {
             // A server that ignores `stream` answers all at once.
             let completion: Completion = response
@@ -589,7 +649,10 @@ impl Writer {
         };
         if finish.as_deref() == Some("length") {
             return Err(Failure::Fatal(anyhow!(
-                "{model} ran out of room before the notes were finished, so they weren't saved. Choose a model that reads more, or give it a longer context."
+                "{model} ran out of room before {} {}{}. Choose a model that reads more, or give it a longer context.",
+                output.noun(),
+                output.finished(),
+                output.lost()
             )));
         }
         Ok(text)
@@ -602,6 +665,8 @@ impl Writer {
         &self,
         body: impl std::io::Read + Send + 'static,
         model: &str,
+        output: Output,
+        on_text: &mut dyn FnMut(&str),
     ) -> Result<(String, Option<String>), Failure> {
         // A few lines in hand at most: a reader that gets ahead waits for this side.
         let (tx, rx) = mpsc::sync_channel(16);
@@ -625,7 +690,7 @@ impl Writer {
                 Some(Ok(None)) if finish.is_some() => break,
                 Some(Ok(None)) => {
                     return Err(Failure::Retry {
-                        why: format!("{model} closed the connection before the notes were finished"),
+                        why: format!("{model} closed the connection before {} {}", output.noun(), output.finished()),
                         wait: None,
                     });
                 }
@@ -637,8 +702,9 @@ impl Writer {
                 }
                 None => {
                     return Err(Failure::Fatal(anyhow!(
-                        "{model} stopped answering for {} seconds, so the notes weren't saved",
-                        wait.as_secs()
+                        "{model} stopped answering for {} seconds{}",
+                        wait.as_secs(),
+                        if output == Output::Notes { ", so the notes weren't saved" } else { "" }
                     )));
                 }
             };
@@ -651,14 +717,15 @@ impl Writer {
             if let Some(error) = chunk.get("error") {
                 let message = error["message"].as_str().map_or_else(|| error.to_string(), str::to_owned);
                 return Err(if context_overflow(&message) {
-                    Failure::TooLong(format!("the transcript is longer than {model} reads: {message}"))
+                    Failure::TooLong(format!("{} is longer than {model} reads: {message}", output.sent()))
                 } else {
                     Failure::Fatal(anyhow!("{model} failed: {message}"))
                 });
             }
             let choice = &chunk["choices"][0];
-            if let Some(piece) = choice["delta"]["content"].as_str() {
+            if let Some(piece) = choice["delta"]["content"].as_str().filter(|piece| !piece.is_empty()) {
                 text.push_str(piece);
+                on_text(&text);
                 if text.len() > MAX_ANSWER {
                     return Err(Failure::Fatal(anyhow!(
                         "{model}'s answer ran past {} MB, so it was stopped",

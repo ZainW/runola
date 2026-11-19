@@ -91,6 +91,7 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
     };
     Meeting {
         id: id.to_string(),
+        uid: id.to_string(),
         title: title.to_string(),
         day,
         when: when.to_string(),
@@ -294,4 +295,32 @@ pub fn microphones() -> Vec<(String, String)> {
     [("airpods", "AirPods Pro"), ("builtin", "MacBook Pro Microphone"), ("display", "Studio Display Microphone")]
         .map(|(id, name)| (id.to_string(), name.to_string()))
         .to_vec()
+}
+
+/// Who answers questions in headless scenes.
+pub const ANSWERED_BY: &str = "glm-5.3";
+
+/// What the notes model would answer about pricing: about the roadmap meeting when it is
+/// `meeting`, else across the library. The sources and the answer citing them.
+pub fn answer(meeting: Option<&str>) -> (Vec<runola_core::notes::ask::Source>, String) {
+    let source = |n: usize, id: &str, title: &str, date: &str| runola_core::notes::ask::Source {
+        n,
+        id: id.into(),
+        uid: id.into(),
+        title: title.into(),
+        date: date.into(),
+    };
+    let roadmap = source(1, "roadmap", TITLE, "Tue 10 Nov");
+    match meeting {
+        Some(_) => (
+            vec![roadmap],
+            "**$12 per seat, billed annually** at launch [M1 01:12]. Monthly billing can come later if churn looks fine [M1 01:12].\n\n- Priya is confirming with finance by Thursday that the margin holds once SSO support costs are added [M1 02:30; M1 02:51].\n- A pilot discount for Hamburg was turned down for now, to revisit after the pilot numbers [M1 13:15]."
+                .into(),
+        ),
+        None => (
+            vec![roadmap, source(2, "kickoff", "Hamburg pilot kickoff", "Thu 5 Nov")],
+            "Pricing was settled in the roadmap review: **$12 per seat, annual only** at launch [M1 01:12], with finance to confirm the margin by Thursday [M1 02:51].\n\n- Hamburg asked for a discounted 20-seat pilot, which was declined for now [M1 13:02; M1 13:15].\n- The kickoff notes don’t mention pricing [M2]."
+                .into(),
+        ),
+    }
 }

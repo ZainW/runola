@@ -493,6 +493,11 @@ impl Engine {
         Ok(())
     }
 
+    /// Wakes the window from another thread.
+    pub fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
     /// Moves to `at` seconds into a meeting's recording, playing on if it was.
     pub fn seek(&mut self, id: &str, at: f64) -> Result<()> {
         self.player_for(id)?.seek(at);
@@ -888,6 +893,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
     };
     Meeting {
         id: m.id(),
+        uid: m.uid(),
         title: m.meta.title.clone(),
         day,
         when,

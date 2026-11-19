@@ -427,6 +427,90 @@ pub fn search(query: &str, limit: usize, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Asks the notes model about one meeting or all of them, printing the answer as it arrives
+/// with each citation written out, then the meetings it cites.
+pub fn ask(question: &str, meeting: Option<&str>, json: bool) -> Result<()> {
+    use runola_core::notes::ask::{self, Event, Scope};
+    let (config, library) = open_library()?;
+    let writer = config.notes_writer()?;
+    let (one, all);
+    let scope = match meeting {
+        Some(query) => {
+            one = find(&library, query)?;
+            Scope::Meeting(&one)
+        }
+        None => {
+            all = library.meetings()?;
+            Scope::All(&all)
+        }
+    };
+    let mut printed = String::new();
+    let mut sources = Vec::new();
+    let mut out = std::io::stdout();
+    let answer = writer.ask(scope, question, &mut |event| match event {
+        Event::Sources(found) => {
+            sources = found.to_vec();
+            if !json {
+                let what = match found {
+                    [one] => format!("Reading {}…", one.title),
+                    many => format!("Reading {} meetings…", many.len()),
+                };
+                eprintln!("{what}");
+            }
+        }
+        Event::Text(text) if !json => {
+            let shown = ask::plain(ask::settled(text), &sources);
+            match shown.strip_prefix(printed.as_str()) {
+                Some(more) => {
+                    let _ = write!(out, "{more}");
+                }
+                // Started over, after the model said it was too long.
+                None => {
+                    let _ = write!(out, "\n{shown}");
+                }
+            }
+            let _ = out.flush();
+            printed = shown;
+        }
+        Event::Text(_) => {}
+    })?;
+    if json {
+        #[derive(Serialize)]
+        struct Asked<'a> {
+            question: &'a str,
+            answer: &'a str,
+            plain: String,
+            sources: &'a [ask::Source],
+        }
+        let plain = ask::plain(&answer.text, &answer.sources);
+        let asked = Asked { question: question.trim(), answer: &answer.text, plain, sources: &answer.sources };
+        println!("{}", serde_json::to_string_pretty(&asked)?);
+        return Ok(());
+    }
+    let whole = ask::plain(&answer.text, &answer.sources);
+    if let Some(rest) = whole.strip_prefix(printed.as_str()) {
+        println!("{rest}");
+    } else {
+        println!("\n{whole}");
+    }
+    let cited: Vec<&ask::Source> = answer
+        .sources
+        .iter()
+        .filter(|s| {
+            ask::pieces(&answer.text, answer.sources.len())
+                .iter()
+                .any(|p| matches!(p, ask::Piece::Cite(c) if c.iter().any(|c| c.source == s.n)))
+        })
+        .collect();
+    if !cited.is_empty() {
+        println!();
+        for source in cited {
+            println!("  {} · {} · runola show {}", source.title, source.date, source.uid);
+        }
+    }
+    Ok(())
+}
+
 /// What `show` prints.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Part {

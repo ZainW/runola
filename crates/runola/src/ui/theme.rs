@@ -28,6 +28,9 @@ pub struct Pal {
     pub paper: Color,
     /// Things that float: buttons on paper, menus, sheets.
     pub elevated: Color,
+    /// What floats over everything, the ⌘K palette: in the dark a step lighter again, so it
+    /// lifts off a dimmed window.
+    pub raised: Color,
     /// Recessed areas inside the paper.
     pub well: Color,
     pub text: Color,
@@ -72,6 +75,7 @@ impl Pal {
             chrome: pick("#F3F1EB", "#131313"),
             paper: pick("#FDFCF9", "#1B1B1B"),
             elevated: pick("#FFFFFF", "#242424"),
+            raised: pick("#FFFFFF", "#2B2B2B"),
             well: pick("#F5F3ED", "#161616"),
             text: pick("#1E1C19", "#ECECEC"),
             secondary: pick("#6B665E", "#A3A3A3"),
