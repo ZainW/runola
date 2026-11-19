@@ -1,12 +1,14 @@
 //! The window: a header across the top, the sidebar, the meeting on a card of paper, and its
 //! transcript on a second card beside it.
 
+pub mod action_items;
 pub mod actions;
 pub mod assistants;
 pub mod components;
 pub mod icons;
 pub mod meeting;
 pub mod onboarding;
+pub mod people;
 pub mod settings;
 pub mod sidebar;
 pub mod theme;
@@ -234,9 +236,12 @@ fn header(s: &App, p: &Pal) -> El {
 }
 
 fn card(s: &App, p: &Pal, k: &Kit) -> El {
-    let inner = match s.open() {
-        Some(m) => meeting::detail(s, p, k, m),
-        None => placeholder(p),
+    let inner = match (s.open(), &s.view) {
+        (Some(m), _) => meeting::detail(s, p, k, m),
+        (None, crate::app::View::ActionItems) => action_items::page(s, p),
+        (None, crate::app::View::People) => people::list(s, p),
+        (None, crate::app::View::Person(key)) => people::page(s, p, k, key),
+        (None, crate::app::View::Meetings) => placeholder(p),
     };
     col()
         .key("card")

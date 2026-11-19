@@ -7,6 +7,7 @@
 //!     notes.md         what you typed during the meeting
 //!     enhanced.md      the notes Runola wrote from yours plus the transcript
 //!     transcript.json  who said what, when
+//!     action-items.json which action items are ticked off (see `action_items`)
 //!     mic.partial.json one track's transcript, while a write-up that failed part-way waits
 //!     mic.ogg          your microphone
 //!     system.ogg       everything the computer played
@@ -504,7 +505,7 @@ impl Meeting {
     }
 
     /// One of the meeting's own locks, waited for. `None` without a lock folder.
-    fn hold(&self, what: &str) -> Result<Option<Held>> {
+    pub(crate) fn hold(&self, what: &str) -> Result<Option<Held>> {
         self.lock_path(what).map(|path| Held::wait(&path)).transpose()
     }
 

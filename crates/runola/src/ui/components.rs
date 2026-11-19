@@ -236,6 +236,28 @@ pub fn voice_disc(p: &Pal, initials: &str, color: Color, size: f32) -> El {
         .child(el().absolute(0.0, 0.0).size(size, size).radius(size / 2.0).border(1.0, p.line).inert())
 }
 
+/// A box to tick an action item off with, in a hit area larger than it looks. Ticked, it fills
+/// with the accent.
+pub fn checkbox(p: &Pal, key: impl Into<String>, label: &str, done: bool) -> El {
+    let mut tick = el().size(16.0, 16.0).radius(4.5).center();
+    tick = if done {
+        tick.fill(p.accent).child(icon(&crate::ui::icons::CHECK, 11.0).color(p.paper))
+    } else {
+        tick.border(1.3, p.strong_line).fill(p.elevated)
+    };
+    el().key(key.into())
+        .role("checkbox")
+        .label(label.to_string())
+        .checked(done)
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .hover(p.hover)
+        .press(p.selected)
+        .help(if done { "Mark as not done" } else { "Mark as done" })
+        .child(tick)
+}
+
 /// A hairline rule.
 pub fn rule(p: &Pal) -> El {
     el().w_full().h(1.0).fill(p.line)

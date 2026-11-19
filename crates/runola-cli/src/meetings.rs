@@ -420,6 +420,79 @@ pub fn search(query: &str, limit: usize, json: bool) -> Result<()> {
     Ok(())
 }
 
+// MARK: Action items
+
+#[derive(Serialize)]
+struct TodoJson {
+    meeting: String,
+    title: String,
+    started_at: String,
+    owner: Option<String>,
+    text: String,
+    done: bool,
+    mine: bool,
+}
+
+pub fn todo(all: bool, done: bool, mine: bool, json: bool) -> Result<()> {
+    use runola_core::overview::{Overview, Show};
+    let (_, library) = open_library()?;
+    let overview = Overview::scan(library.root(), None)?;
+    let show = match (all, done) {
+        (true, _) => Show::All,
+        (_, true) => Show::Done,
+        _ => Show::Open,
+    };
+    let mut found = overview.items(show, mine);
+    if json {
+        let out: Vec<TodoJson> = found
+            .iter()
+            .map(|at| {
+                let entry = &overview.entries[at.entry];
+                let item = &entry.items[at.item];
+                TodoJson {
+                    meeting: entry.id.clone(),
+                    title: entry.title.clone(),
+                    started_at: entry.started_at.timestamp().to_string(),
+                    owner: item.owner.clone(),
+                    text: item.text.clone(),
+                    done: entry.done[at.item],
+                    mine: overview.is_yours(item),
+                }
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if found.is_empty() {
+        let what = match show {
+            Show::Open if mine => "Nothing open is yours.",
+            Show::Open => "No open action items.",
+            Show::Done => "Nothing has been ticked off yet.",
+            Show::All => "No action items in any meeting's notes yet.",
+        };
+        println!("{what}");
+        return Ok(());
+    }
+    // Done and open together are listed meeting by meeting.
+    if show == Show::All {
+        found.sort_by_key(|at| (at.entry, at.item));
+    }
+    let mut last = None;
+    for at in &found {
+        let entry = &overview.entries[at.entry];
+        if last != Some(at.entry) {
+            if last.is_some() {
+                println!();
+            }
+            println!("{} · {}", entry.title, entry.started_at.strftime("%a %-d %b %H:%M"));
+            last = Some(at.entry);
+        }
+        let tick = if entry.done[at.item] { "[x]" } else { "[ ]" };
+        println!("  {tick} {}", entry.items[at.item].line());
+    }
+    Ok(())
+}
+
 /// What `show` prints.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Part {

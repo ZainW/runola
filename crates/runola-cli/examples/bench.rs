@@ -117,7 +117,9 @@ fn make_library(root: &Path, meetings: usize, lines: usize) -> Library {
         let enhanced: Vec<String> = (0..4)
             .map(|h| format!("## Topic {h}\n- **{}**\n- {}\n- {}", rng.sentence(5), rng.sentence(10), rng.sentence(9)))
             .collect();
-        m.set_enhanced(&enhanced.join("\n\n"), "glm-5.3").unwrap();
+        let items =
+            format!("## Action items\n- Priya: {}\n- Me: {}\n- {}", rng.sentence(7), rng.sentence(6), rng.sentence(8));
+        m.set_enhanced(&format!("{}\n\n{items}", enhanced.join("\n\n")), "glm-5.3").unwrap();
         m.modify(|meta| meta.duration_ms = lines as u64 * 6_000).unwrap();
     }
     library
@@ -311,6 +313,24 @@ fn main() {
         time(9, || m.rename_speaker("s2", "Marcus").unwrap()),
     );
     report.add("core", "claim and let go", time(9, || drop(last.claim().unwrap())));
+    let overview = runola_core::overview::Overview::scan(library.root(), None).unwrap();
+    report.add(
+        "core",
+        "action items and people, first read",
+        time(3, || runola_core::overview::Overview::scan(library.root(), None).unwrap()),
+    );
+    report.add(
+        "core",
+        "action items and people, read again unchanged",
+        time(9, || runola_core::overview::Overview::scan(library.root(), Some(&overview)).unwrap()),
+    );
+    report.add("core", "every person, from the overview", time(9, || overview.people().len()));
+    report.add(
+        "core",
+        "open action items, from the overview",
+        time(9, || overview.items(runola_core::overview::Show::Open, false).len()),
+    );
+    report.add("process", "runola todo", run(&bin.join("runola"), &sandbox, &["todo"]));
 
     // MARK: The command line
     let runola = bin.join("runola");

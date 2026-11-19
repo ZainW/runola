@@ -9,7 +9,7 @@ use crate::app::{App, Meeting, NotesTab, Renaming, Stage, Voice};
 use crate::doc::{Block, Doc};
 use crate::ui::actions;
 use crate::ui::components::{
-    Chrome, ChromeButton, action_button, chip, clock, keys, length, level_bar, message, rule, voice_disc,
+    Chrome, ChromeButton, action_button, checkbox, chip, clock, keys, length, level_bar, message, rule, voice_disc,
 };
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
@@ -24,7 +24,7 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         Stage::Unfinished => col().w_full().gap(22.0).child(unfinished(p, m)).child(own_notes(p, &m.notes, false)),
         Stage::Done => match s.tab {
             NotesTab::Enhanced if s.editing.as_ref().is_some_and(|e| e.id == m.id) => notes_editor(s, p, k),
-            NotesTab::Enhanced if !m.doc.is_empty() => enhanced(p, &m.doc),
+            NotesTab::Enhanced if !m.doc.is_empty() => enhanced(s, p, m),
             NotesTab::Enhanced => el().w_full().pt(24.0).center().child(message(
                 p,
                 Some(&I::PEN),
@@ -520,10 +520,18 @@ fn line(p: &Pal, doc: &Doc, block: &Block) -> El {
     rich(content, spans).font(serif(16.0, 400.0).lines(1.6)).color(ink).wrap().selectable(true)
 }
 
-fn enhanced(p: &Pal, doc: &Doc) -> El {
+fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
+    let doc = &m.doc;
     let mut c = col().key("enhanced").w_full().max_w(READING_WIDTH);
     let mut first = true;
+    // The action items are drawn with a box to tick each off, once, wherever their section is.
+    let items = crate::overview::items_of(m);
+    let mut items_drawn = items.is_empty();
     for section in &doc.sections {
+        let ticks = !items.is_empty() && runola_core::action_items::is_heading(&section.heading);
+        if ticks && items_drawn {
+            continue;
+        }
         if !section.heading.is_empty() {
             c = c.child(
                 text(section.heading.clone())
@@ -536,6 +544,11 @@ fn enhanced(p: &Pal, doc: &Doc) -> El {
             );
         }
         first = false;
+        if ticks {
+            items_drawn = true;
+            c = c.child(action_items(s, p, m, &items));
+            continue;
+        }
         for block in &section.blocks {
             c = c.child(match block {
                 Block::Bullet(_) => row()
@@ -559,6 +572,50 @@ fn enhanced(p: &Pal, doc: &Doc) -> El {
             .color(p.tertiary)
             .wrap()
             .pt(18.0),
+        );
+    }
+    c
+}
+
+/// The action items in the notes, each with a box shared with the Action items page.
+fn action_items(s: &App, p: &Pal, m: &Meeting, items: &[runola_core::action_items::Item]) -> El {
+    let done = crate::overview::done_in(s, m, items);
+    let mut c = col().key("action-items").w_full();
+    for (index, item) in items.iter().enumerate() {
+        let ticked = done.get(index).copied().unwrap_or(false);
+        let markdown = match &item.owner {
+            Some(owner) => format!("{owner}: {}", item.markdown),
+            None => item.markdown.clone(),
+        };
+        let block = Block::Bullet(crate::doc::runs(&markdown));
+        let mut words = line(p, &m.doc, &block);
+        if ticked {
+            words = rich(markdown.replace("**", ""), Vec::new())
+                .font(serif(16.0, 400.0).lines(1.6))
+                .color(p.tertiary)
+                .wrap()
+                .selectable(true);
+        }
+        let mut body = col().grow(1.0).shrink().min_w(0.0).child(words);
+        for detail in &item.detail {
+            body =
+                body.child(text(detail.clone()).font(serif(15.0, 400.0).lines(1.5)).color(p.secondary).wrap().pl(2.0));
+        }
+        let (id, text_of) = (m.id.clone(), item.text.clone());
+        c = c.child(
+            row()
+                .key(format!("action-{index}"))
+                .w_full()
+                .gap(7.0)
+                .items_start()
+                .pb(5.0)
+                .child(checkbox(p, format!("tick-{index}"), &item.line(), ticked).mt(1.0).ml(-5.0).on_press_tx(
+                    move |s: &mut App, tx: &mut Tx| {
+                        tx.instant();
+                        s.mark_item(&id, index, &text_of, !ticked);
+                    },
+                ))
+                .child(body),
         );
     }
     c

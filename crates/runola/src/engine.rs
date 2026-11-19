@@ -433,6 +433,11 @@ impl Engine {
         Ok(on_disk.notes_predate_names())
     }
 
+    /// Ticks an action item off, or back on, beside the meeting's notes.
+    pub fn mark_action_item(&self, id: &str, index: usize, text: &str, done: bool) -> Result<()> {
+        self.find(id)?.mark_action_item(index, text, done)
+    }
+
     pub fn keep_from_assistants(&self, id: &str, keep: bool) -> Result<()> {
         self.find(id)?.set_keep_from_assistants(keep)
     }

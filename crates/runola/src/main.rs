@@ -11,6 +11,7 @@ mod desktop;
 mod doc;
 mod engine;
 mod fixtures;
+mod overview;
 mod service;
 mod ui;
 mod updates;
@@ -36,7 +37,7 @@ fn setup(s: &mut App, waker: Waker) {
     }
     let automatic = runola_core::config::Config::load_file().map_or(true, |config| config.updates.automatic);
     s.updater.start(waker.clone(), automatic);
-    match Engine::open(waker).and_then(|engine| Ok((engine.meetings()?, engine))) {
+    match Engine::open(waker.clone()).and_then(|engine| Ok((engine.meetings()?, engine))) {
         Ok((meetings, engine)) => {
             s.meetings = meetings;
             // A write-up cut off by quitting, or a recording cut off by a crash, carries on.
@@ -45,6 +46,7 @@ fn setup(s: &mut App, waker: Waker) {
                     (m.stage, m.problem) = (Stage::Transcribing, None);
                 }
             }
+            s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.engine = Some(engine);
             s.transcribes_here = Engine::transcribes_here();
             // The first time, before anything else is asked of you: where meetings are kept and
@@ -86,6 +88,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     } else if let Some((_, until)) = &s.toast {
         tx.wake_at(*until);
     }
+    // Anything that changes the meetings forgets the last search; the library is read again too.
+    let meetings_changed = s.filtered_for.is_none();
     match s.search_due(clock) {
         Ok(()) => changed |= s.refilter(),
         Err(at) => tx.wake_at(at),
@@ -124,6 +128,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed |= before != s.selected;
     }
     changed |= if s.engine.is_some() { poll_engine(s, clock, tx) } else { poll_made_up(s, clock, tx) };
+    changed |= s.poll_overview(meetings_changed || s.filtered_for.is_none(), tx);
     ui::transcript::follow(s, tx);
     changed
 }
@@ -238,6 +243,75 @@ fn poll_made_up(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
 
 fn library(s: &mut App) {
     s.meetings = fixtures::library();
+    s.overview = fixtures::overview(&s.meetings);
+    s.people = s.overview.people();
+    s.indexed = true;
+}
+
+/// Some action items already ticked off, here and in a meeting's notes.
+fn ticked(s: &mut App) {
+    library(s);
+    s.mark_item("roadmap", 1, "dry-run the migration script on staging", true);
+    s.mark_item("dana", 2, "book a follow-up for December", true);
+    s.mark_item("kickoff", 0, "send the pilot agreement to legal", true);
+}
+
+fn scene_action_items(s: &mut App) {
+    ticked(s);
+    s.show_view(app::View::ActionItems);
+}
+
+/// Every item, done ones under the open ones, kept to yours.
+fn scene_action_items_mine(s: &mut App) {
+    scene_action_items(s);
+    (s.show, s.mine) = (runola_core::overview::Show::All, true);
+}
+
+fn scene_action_items_done(s: &mut App) {
+    scene_action_items(s);
+    s.show = runola_core::overview::Show::Done;
+}
+
+/// A meeting's notes with their action items ticked off where the page ticked them.
+fn scene_after_ticked(s: &mut App) {
+    ticked(s);
+    s.select("roadmap");
+}
+
+fn scene_people(s: &mut App) {
+    ticked(s);
+    s.show_view(app::View::People);
+}
+
+fn scene_person(s: &mut App) {
+    ticked(s);
+    s.show_view(app::View::Person("dana".into()));
+}
+
+/// Priya renamed everywhere, waiting for a yes.
+fn scene_person_rename(s: &mut App) {
+    ticked(s);
+    s.show_view(app::View::Person("priya raman".into()));
+    s.person_rename = Some(overview::PersonRename {
+        key: "priya raman".into(),
+        edit: TextEdit::new("Priya Raman-Shah"),
+        confirming: true,
+    });
+}
+
+/// Dana said to be Dana K., which puts the two together.
+fn scene_person_merge(s: &mut App) {
+    scene_person(s);
+    s.person_rename =
+        Some(overview::PersonRename { key: "dana".into(), edit: TextEdit::new("Dana K."), confirming: true });
+}
+
+/// The name being typed.
+fn scene_person_renaming(s: &mut App) {
+    scene_person(s);
+    let mut edit = TextEdit::new("Dana Kim");
+    edit.focused = true;
+    s.person_rename = Some(overview::PersonRename { key: "dana".into(), edit, confirming: false });
 }
 
 fn scene_home(s: &mut App) {
@@ -570,6 +644,15 @@ const SCENES: &[Scene] = &[
     ("downloading", scene_downloading),
     ("settings-updates", scene_settings_updates),
     ("update-ready", scene_update_ready),
+    ("action-items", scene_action_items),
+    ("action-items-mine", scene_action_items_mine),
+    ("action-items-done", scene_action_items_done),
+    ("after-ticked", scene_after_ticked),
+    ("people", scene_people),
+    ("person", scene_person),
+    ("person-renaming", scene_person_renaming),
+    ("person-rename", scene_person_rename),
+    ("person-merge", scene_person_merge),
 ];
 
 /// Warnings, and what playback says it did, to the terminal and to `runola.log` in the state

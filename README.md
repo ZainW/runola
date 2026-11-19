@@ -159,6 +159,19 @@ The first launch walks through choosing the transcription engine; choose who wri
 Settings (Ctrl+,), or use the environment variables below.
 A meeting that fails to write up keeps its recording and can be retried.
 
+### Action items and people
+
+Above the meetings in the sidebar, **Action items** collects the `## Action items` section of
+every meeting's notes, open ones first, newest meeting first, with a box to tick each off (the
+same box is in the meeting's notes). Ticks are kept beside the notes in `action-items.json`, and
+follow their item by its words when the notes are written again. **Mine** keeps the ones for
+"Me", "You" or your name; **Copy open items** copies them as a Markdown checklist.
+
+**People** lists everyone you named in a meeting, each with their meetings and open action
+items. Renaming someone there renames them in every meeting they were in, after saying how many;
+renaming "Dana" to "Dana K." puts the two together. Only names count: voices aren't matched
+across meetings.
+
 ### Without the window
 
 A running Runola takes commands, so recording can be bound to a key in your compositor:
@@ -213,6 +226,7 @@ The app is also the command line: `runola <command>`. `runola help` lists the co
 runola record "Weekly sync"    # Ctrl-C stops; the notes follow
 runola show                    # the latest meeting's notes and transcript
 runola search pricing          # titles, notes and what was said
+runola todo                    # open action items from every meeting (--all, --done, --mine)
 runola export last -o notes.md # notes as Markdown (--format txt|json, --transcript)
 runola speaker last s1 Priya   # name a voice
 runola doctor                  # check everything, and say how to fix what won't work

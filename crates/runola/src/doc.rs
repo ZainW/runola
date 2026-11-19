@@ -91,7 +91,7 @@ fn bullet(text: &str) -> Option<&str> {
 }
 
 /// Splits a line on `**`: what is inside a pair is yours.
-fn runs(text: &str) -> Vec<Run> {
+pub fn runs(text: &str) -> Vec<Run> {
     let parts: Vec<&str> = text.split("**").collect();
     // An odd `**` has no partner, so it is not markup.
     if parts.len().is_multiple_of(2) {

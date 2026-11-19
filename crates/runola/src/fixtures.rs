@@ -178,9 +178,57 @@ pub fn roadmap() -> Meeting {
     m
 }
 
+/// Gives a made-up meeting finished notes and named voices.
+fn written(mut m: Meeting, others: &[&str], markdown: &str) -> Meeting {
+    m.others = others.iter().map(|name| name.to_string()).collect();
+    m.has_you = true;
+    m.markdown = markdown.to_string();
+    m.doc = doc::parse(markdown);
+    m
+}
+
+const DANA: &str = "\
+## Growth path
+- **Wants to lead the Hamburg rollout.** Agreed she shadows Marcus on the pilot first.
+
+## Action items
+- Dana: draft the rollout plan by Friday
+- Me: ask Marcus about shadowing on the pilot
+- Me: book a follow-up for December
+";
+
+const CRIT: &str = "\
+## Empty states
+- **Too much copy** on the first-run screen. One line, one button.
+
+## Action items
+- Corin: cut the first-run copy to one line
+- Priya Raman: check the empty states with the Hamburg team
+";
+
+const KICKOFF: &str = "\
+## Scope
+- **Twenty seats**, SSO on day one.
+
+## Action items
+- **Dana K.**: send the pilot agreement to legal
+- Marcus: set up the staging tenant
+- You: share the onboarding checklist with Hamburg
+";
+
 pub fn library() -> Vec<Meeting> {
-    let mut dana = brief("dana", "1:1 Dana", "Today", "11:30", 26, Stage::Done);
+    let mut dana = written(brief("dana", "1:1 Dana", "Today", "11:30", 26, Stage::Done), &["Dana"], DANA);
     dana.unread = true;
+    let crit = written(
+        brief("crit", "Design crit: onboarding empty states", "Yesterday", "16:00", 52, Stage::Done),
+        &["Priya Raman", "Corin"],
+        CRIT,
+    );
+    let kickoff = written(
+        brief("kickoff", "Hamburg pilot kickoff", "This week", "Thu", 64, Stage::Done),
+        &["Dana K.", "Marcus Feld", "Speaker 3"],
+        KICKOFF,
+    );
     let mut standup = brief("standup", "Standup", "This week", "Wed", 11, Stage::Unfinished);
     standup.interrupted = true;
     let mut retro = brief("retro", "Retro: checkout incident", "This week", "Tue", 38, Stage::Unfinished);
@@ -188,13 +236,44 @@ pub fn library() -> Vec<Meeting> {
     vec![
         roadmap(),
         dana,
-        brief("crit", "Design crit: onboarding empty states", "Yesterday", "16:00", 52, Stage::Done),
+        crit,
         brief("untitled", "Untitled meeting", "Yesterday", "09:12", 3, Stage::Done),
-        brief("kickoff", "Hamburg pilot kickoff", "This week", "Thu", 64, Stage::Done),
+        kickoff,
         brief("interview", "Interview: staff engineer (loop 2 of 4)", "This week", "Wed", 58, Stage::Done),
         standup,
         retro,
     ]
+}
+
+/// The library seen whole, as the indexer would read it from these meetings on disk: each
+/// started on a fixed day, so scenes look the same whenever they are drawn.
+pub fn overview(meetings: &[Meeting]) -> runola_core::overview::Overview {
+    let started = |id: &str| match id {
+        "roadmap" => "2026-11-10T14:00",
+        "dana" => "2026-11-10T11:30",
+        "crit" => "2026-11-09T16:00",
+        "untitled" => "2026-11-09T09:12",
+        "kickoff" => "2026-11-05T10:00",
+        "interview" => "2026-11-04T15:00",
+        "standup" => "2026-11-04T09:30",
+        _ => "2026-11-03T13:00",
+    };
+    let entries = meetings
+        .iter()
+        .map(|m| {
+            let at: jiff::civil::DateTime = started(&m.id).parse().expect("a made-up date");
+            let at = at.to_zoned(jiff::tz::TimeZone::UTC).expect("a made-up date in UTC");
+            let speakers = m
+                .others
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| !name.is_empty())
+                .map(|(i, name)| (Voice::Other(i).id(), name.clone()))
+                .collect();
+            runola_core::overview::Entry::new(&m.id, &m.title, at, m.minutes as u64 * 60_000, speakers, &m.markdown)
+        })
+        .collect();
+    runola_core::overview::Overview::new(entries, Default::default())
 }
 
 /// The Notes page with OpenCode and LM Studio running here, as found on a typical machine.

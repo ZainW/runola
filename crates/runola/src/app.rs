@@ -305,6 +305,17 @@ pub struct Playback {
     pub playing: bool,
 }
 
+/// What the card shows: a meeting (or nothing), or one of the pages across the library.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Meetings,
+    ActionItems,
+    People,
+    /// One person's page, by [`runola_core::people::Person::key`].
+    Person(String),
+}
+
 /// The pages of the settings sheet, down its sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -506,6 +517,20 @@ pub struct App {
     pub transcribes_here: bool,
     pub meetings: Vec<Meeting>,
     pub selected: Option<String>,
+    /// What the card shows when no meeting is open.
+    pub view: View,
+    /// Every meeting's action items and people, as last read on the indexer's thread.
+    pub overview: runola_core::overview::Overview,
+    pub people: Vec<runola_core::people::Person>,
+    pub indexer: Option<crate::overview::Indexer>,
+    /// The library has been read at least once.
+    pub indexed: bool,
+    /// On the frame clock, when the library was last asked to be read.
+    pub scanned_at: f64,
+    /// Which action items the page shows, and whether only yours.
+    pub show: runola_core::overview::Show,
+    pub mine: bool,
+    pub person_rename: Option<crate::overview::PersonRename>,
     pub live: Option<Live>,
     pub playback: Option<Playback>,
     /// Without an engine: when the current stage of writing up ends, on the frame clock.
@@ -564,6 +589,15 @@ impl Default for App {
             transcribes_here: false,
             meetings: Vec::new(),
             selected: None,
+            view: View::Meetings,
+            overview: Default::default(),
+            people: Vec::new(),
+            indexer: None,
+            indexed: false,
+            scanned_at: 0.0,
+            show: Default::default(),
+            mine: false,
+            person_rename: None,
             live: None,
             playback: None,
             stage_ends: None,
@@ -623,6 +657,7 @@ impl App {
             self.close_player();
         }
         self.selected = Some(id.to_string());
+        self.view = View::Meetings;
         self.find.clear();
         self.renaming = None;
         let engine = self.engine.as_ref();
@@ -822,7 +857,7 @@ impl App {
         }
     }
 
-    fn close_player(&mut self) {
+    pub(crate) fn close_player(&mut self) {
         if let Some(engine) = &mut self.engine {
             engine.close_player();
         }
