@@ -179,9 +179,10 @@ Recordings are kept forever unless Settings → Recording (or `runola setup --ke
 says 90, 30 or 7 days. After that the running Runola deletes a meeting's audio and keeps its
 transcript, notes and details; it checks when it starts and every few hours. Audio is never
 deleted from a meeting not yet written up, one whose write-up failed, one being recorded or
-worked on, or one kept from assistants. Settings asks before a shorter time deletes anything,
-and shows how much room the meetings folder takes. The same page turns off the offer to
-record when a call starts (`runola setup --offer-to-record off`).
+worked on, or one kept from assistants; an imported one counts from when it was imported.
+Settings asks before a shorter time deletes anything, and shows how much room the meetings
+folder takes. The same page turns off the offer to record when a call starts
+(`runola setup --offer-to-record off`).
 
 ### Action items and people
 
@@ -194,7 +195,8 @@ follow their item by its words when the notes are written again. **Mine** keeps 
 **People** lists everyone you named in a meeting, each with their meetings and open action
 items. Renaming someone there renames them in every meeting they were in, after saying how many;
 renaming "Dana" to "Dana K." puts the two together. Only names count: voices aren't matched
-across meetings. A tick or a rename can be undone from the message that says it was done.
+across meetings. A tick, a rename or a move to the trash can be undone from the message that
+says it was done (or ⌘Z / Ctrl+Z while it shows).
 
 ### Without the window
 
@@ -252,6 +254,7 @@ runola import ~/Downloads/zoom_0.mp4  # a recording made elsewhere, written up t
 runola show                    # the latest meeting's notes and transcript
 runola search pricing          # titles, notes and what was said
 runola todo                    # open action items from every meeting (--all, --done, --mine)
+runola ask "what did we agree on pricing?"  # the notes model answers, citing meetings
 runola export last -o notes.md # notes as Markdown (--format txt|json, --transcript)
 runola speaker last s1 Priya   # name a voice
 runola doctor                  # check everything, and say how to fix what won't work
