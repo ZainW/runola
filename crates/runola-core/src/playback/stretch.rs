@@ -15,7 +15,7 @@ const FRAME: usize = 1440;
 const HOP: usize = FRAME / 2;
 const TOLERANCE: usize = 360;
 /// The fastest and slowest it will play.
-pub(crate) const SPEEDS: std::ops::RangeInclusive<f64> = 0.5..=2.0;
+pub(crate) const SPEED_RANGE: std::ops::RangeInclusive<f64> = 0.5..=2.0;
 
 /// Where the audio comes from: the meeting's mix, or a test signal.
 pub(crate) trait Source {
@@ -118,7 +118,7 @@ impl<S: Source> Stretch<S> {
         if self.finished {
             return false;
         }
-        let speed = speed.clamp(*SPEEDS.start(), *SPEEDS.end());
+        let speed = speed.clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end());
         if self.end.is_some_and(|end| self.next >= end as f64) {
             // Past the end: the last frame's fade-out is the last of it.
             self.hop.clone_from(&self.tail);

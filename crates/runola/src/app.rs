@@ -324,15 +324,27 @@ pub fn skip_to(position: f64, by: f64, length: f64) -> f64 {
 const BACK_TO_PREVIOUS: f64 = 1.5;
 
 /// Where the next turn starts, or the one being played (or the one before it, just after it
-/// starts), given where turns start in seconds, in order.
+/// starts), given where turns start in whole seconds, in order. Turns that start in the same
+/// second count as one, or going back would stay where it is.
 pub fn turn_start(starts: &[u32], position: f64, forward: bool) -> Option<f64> {
     let current = starts.partition_point(|at| *at as f64 <= position);
     if forward {
         return starts.get(current).map(|at| *at as f64);
     }
-    let this = current.checked_sub(1)?;
-    let back = if position - starts[this] as f64 > BACK_TO_PREVIOUS { this } else { this.saturating_sub(1) };
-    Some(starts[back] as f64)
+    let this = starts[current.checked_sub(1)?];
+    if position - this as f64 > BACK_TO_PREVIOUS {
+        return Some(this as f64);
+    }
+    let before = starts.iter().rev().find(|at| **at < this).unwrap_or(&this);
+    Some(*before as f64)
+}
+
+/// How the transcript goes to the line being played: gliding there when you ask with the
+/// mouse, jumping there when you move with the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reveal {
+    Glide,
+    Jump,
 }
 
 /// A recording being played back.
@@ -570,6 +582,8 @@ pub struct App {
     /// The transcript keeps the line being played in view. Scrolling it by hand stops that
     /// until you ask for it back, or play from a line.
     pub following: bool,
+    /// The transcript should go to the line being played once, playing or paused.
+    pub reveal: Option<Reveal>,
     /// How fast recordings play, 1.0 being as recorded: one of [`SPEEDS`].
     pub speed: f64,
     /// The notepad of the meeting being recorded, and the text last saved from it.
@@ -625,6 +639,7 @@ impl Default for App {
             find: TextEdit::new(""),
             followed: None,
             following: true,
+            reveal: None,
             speed: 1.0,
             pad: TextEdit::new(""),
             pad_saved: String::new(),
@@ -863,7 +878,7 @@ impl App {
         let position = at.clamp(0.0, length);
         let playing = self.playback.as_ref().is_some_and(|p| p.id == id && p.playing);
         if let Some(Err(e)) = self.engine.as_mut().map(|engine| engine.seek(&id, position)) {
-            return self.say(format!("Couldn’t play the recording: {e:#}"));
+            return self.say(format!("Couldn’t move through the recording: {e:#}"));
         }
         self.playback = Some(Playback { id, position, playing });
     }
@@ -874,10 +889,14 @@ impl App {
         self.playback.as_ref().filter(|p| Some(p.id.as_str()) == id).map_or(0.0, |p| p.position)
     }
 
-    /// Jumps `by` seconds back (negative) or forward.
+    /// Jumps `by` seconds back (negative) or forward. A transcript following playback goes
+    /// with it, a scrolled one stays put.
     pub fn skip(&mut self, by: f64) {
         let Some(length) = self.open().map(|m| m.seconds as f64) else { return };
         self.seek(skip_to(self.playhead(), by, length));
+        if self.following {
+            self.reveal = Some(Reveal::Jump);
+        }
     }
 
     /// Jumps to the start of the next turn, or back to the start of this one (the one before,
@@ -885,8 +904,9 @@ impl App {
     pub fn step_turn(&mut self, forward: bool) {
         let Some(starts) = self.open().map(|m| m.transcript.iter().map(|t| t.at).collect::<Vec<_>>()) else { return };
         if let Some(at) = turn_start(&starts, self.playhead(), forward) {
-            self.follow_again();
             self.seek(at);
+            self.following = true;
+            self.reveal = Some(Reveal::Jump);
         }
     }
 
@@ -894,6 +914,7 @@ impl App {
     pub fn follow_again(&mut self) {
         self.following = true;
         self.followed = None;
+        self.reveal = Some(Reveal::Glide);
     }
 
     /// Plays at the next of [`SPEEDS`], after the fastest going back to 1×.
@@ -903,8 +924,8 @@ impl App {
 
     pub fn set_speed(&mut self, speed: f64) {
         self.speed = nearest_speed(speed);
-        if let Some(Err(e)) = self.engine.as_mut().map(|engine| engine.set_speed(self.speed)) {
-            log::warn!("Couldn't remember the playback speed: {e:#}");
+        if let Some(engine) = &mut self.engine {
+            engine.set_speed(self.speed);
         }
     }
 
@@ -1465,6 +1486,11 @@ mod tests {
         assert_eq!(turn_start(&starts, 2.0, false), None, "before anyone speaks");
         assert_eq!(turn_start(&starts, 2.0, true), Some(5.0));
         assert_eq!(turn_start(&starts, 50.0, true), None, "after the last turn");
+        // Turns starting in the same second are passed together, both ways.
+        let starts = [3, 10, 10, 17];
+        assert_eq!(turn_start(&starts, 10.0, false), Some(3.0));
+        assert_eq!(turn_start(&starts, 3.0, true), Some(10.0));
+        assert_eq!(turn_start(&starts, 10.0, true), Some(17.0));
     }
 
     #[test]
@@ -1500,11 +1526,17 @@ mod tests {
         let first = app.open().unwrap().transcript[0].at as f64;
         app.step_turn(true);
         assert_eq!(app.playhead(), first, "from 0:15, the next turn is the first");
-        assert!(app.following && app.followed.is_none(), "the transcript goes to the turn");
+        assert!(app.following && app.reveal == Some(Reveal::Jump), "the transcript jumps to the turn");
 
         app.following = false;
+        app.reveal = None;
+        app.skip(15.0);
+        assert_eq!(app.reveal, None, "a skip leaves a scrolled transcript alone");
         app.play(Some(100.0));
-        assert!(app.following, "playing from a line or the scrubber follows again");
+        assert!(
+            app.following && app.reveal == Some(Reveal::Glide),
+            "playing from a line or the scrubber follows again"
+        );
     }
 
     /// Stands in for Soniox and the notes model, on one local port.

@@ -572,8 +572,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         close_settings(s, tx);
         return true;
     }
+    // The player's keys are for the player in sight, not behind Settings.
+    let player_keys = s.settings.is_none();
     // Space plays and pauses. It only gets here when no field has the keyboard.
-    if matches!(&ev.key, Key::Text(t) if t == " ")
+    if player_keys
+        && matches!(&ev.key, Key::Text(t) if t == " ")
         && !ev.mods.ctrl
         && !ev.mods.cmd
         && s.open().is_some_and(|m| m.seconds > 0)
@@ -582,7 +585,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // The arrows skip 15 seconds, or with Shift go from turn to turn.
-    if matches!(ev.key, Key::Left | Key::Right)
+    if player_keys
+        && matches!(ev.key, Key::Left | Key::Right)
         && !(ev.mods.ctrl || ev.mods.cmd || ev.mods.alt)
         && s.open().is_some_and(|m| m.seconds > 0)
     {

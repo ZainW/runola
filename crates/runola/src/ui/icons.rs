@@ -86,16 +86,17 @@ icon!(
     "pause",
     r#"<path d="M5.6 3.8v8.4M10.4 3.8v8.4" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#
 );
-// An arrow going back round, and one going forward: skipping 15 seconds.
+// An arrow going back round, and one going forward, with room inside for the seconds:
+// skipping 15 seconds.
 icon!(
     SKIP_BACK,
     "skip-back",
-    r#"<path d="M4.54 5.14A4.9 4.9 0 1 0 8 3.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/><path d="M9.5 2.1L7.9 3.7l1.6 1.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+    r#"<path d="M3.76 4.56A6 6 0 1 0 8 2.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/><path d="M9.5 1.3L8 2.8l1.5 1.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
 );
 icon!(
     SKIP_FORWARD,
     "skip-forward",
-    r#"<path d="M11.46 5.14A4.9 4.9 0 1 1 8 3.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/><path d="M6.5 2.1l1.6 1.6-1.6 1.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+    r#"<path d="M12.24 4.56A6 6 0 1 1 8 2.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/><path d="M6.5 1.3L8 2.8 6.5 4.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
 );
 // A target: back to where playback is.
 icon!(

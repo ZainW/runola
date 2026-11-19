@@ -74,6 +74,9 @@ pub struct Engine {
     player: Option<(String, Player)>,
     /// How fast recordings play, which a new player starts at.
     speed: f64,
+    /// Saves the speed in the settings off the window's thread, since saving reads the
+    /// keyring. Started the first time the speed changes.
+    speed_saver: Option<Sender<f64>>,
     updates_tx: Sender<Update>,
     updates_rx: Receiver<Update>,
     /// The meetings this process is writing up, or will once those before them are done. A
@@ -111,6 +114,7 @@ impl Engine {
             claim: None,
             player: None,
             speed: 1.0,
+            speed_saver: None,
             updates_tx,
             updates_rx,
             working: Arc::default(),
@@ -389,16 +393,29 @@ impl Engine {
     }
 
     /// Plays at `speed` from now on, this recording and the next, and remembers it.
-    pub fn set_speed(&mut self, speed: f64) -> Result<()> {
+    pub fn set_speed(&mut self, speed: f64) {
         self.speed = speed;
         if let Some((_, player)) = &self.player {
             player.set_speed(speed);
         }
-        Config::update(|config| {
-            config.playback.speed = speed as f32;
-            Ok(())
-        })
-        .map(|_| ())
+        let saver = self.speed_saver.get_or_insert_with(|| {
+            let (tx, rx) = channel::<f64>();
+            std::thread::spawn(move || {
+                while let Ok(speed) = rx.recv() {
+                    // Of several quick presses, only the last is written.
+                    let speed = rx.try_iter().last().unwrap_or(speed);
+                    let saved = Config::update(|config| {
+                        config.playback.speed = speed as f32;
+                        Ok(())
+                    });
+                    if let Err(e) = saved {
+                        log::warn!("Couldn't remember the playback speed: {e:#}");
+                    }
+                }
+            });
+            tx
+        });
+        let _ = saver.send(speed);
     }
 
     pub fn pause(&self) {

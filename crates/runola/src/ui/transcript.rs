@@ -8,7 +8,7 @@ use std::rc::Rc;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, row, text};
 use rune_kit::{Kit, Spinner, TextInput};
 
-use crate::app::{App, Meeting, Stage, Voice, speed_label};
+use crate::app::{App, Meeting, Reveal, Stage, Voice, speed_label};
 use crate::ui::components::{Chrome, ChromeButton, clock, level_bar, message, rule, voice_disc};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
@@ -17,7 +17,7 @@ use crate::ui::{actions, meeting};
 use runola_core::search::Needle;
 
 pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
-    let needle = s.find.text.trim().to_lowercase();
+    let needle = needle(s);
     // Each by its place in the whole transcript, which a filter doesn't change.
     let shown = shown(m, &needle);
     let count = match (m.transcript.len(), needle.is_empty()) {
@@ -58,7 +58,9 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         )),
         _ => {
             // Only the turns near the screen are built: a long meeting has thousands.
-            let (id, dark, current) = (m.id.clone(), p.dark, playing_line(s, m));
+            // The line being played, when the find box leaves it showing.
+            let current = playing_line(s, m).filter(|line| shown.binary_search(line).is_ok());
+            let (id, dark) = (m.id.clone(), p.dark);
             let keys = shown.clone();
             let version = (m.id.as_str(), m.transcript.as_ptr() as usize, needle.as_str(), shown.len());
             // Each turn pads itself, so the one being played has room for its wash.
@@ -137,17 +139,31 @@ pub fn playing_line(s: &App, m: &Meeting) -> Option<usize> {
     m.transcript.partition_point(|t| t.at as f64 <= playback.position).checked_sub(1)
 }
 
+/// What is typed in the find box, as it is looked for.
+fn needle(s: &App) -> String {
+    s.find.text.trim().to_lowercase()
+}
+
 /// Keeps the line being played in the middle of the list, once each time playback reaches a
-/// new line, unless the list was scrolled away by hand.
+/// new line, unless the list was scrolled away by hand; and goes to it when asked, playing or
+/// not. A line the find box hides is left alone.
 pub fn follow(s: &mut App, tx: &mut Tx) {
+    let reveal = s.reveal.take();
+    let playing = s.playback.as_ref().is_some_and(|p| p.playing);
     let line = s
         .open()
-        .filter(|_| s.transcript_visible && s.following && s.playback.as_ref().is_some_and(|p| p.playing))
-        .and_then(|m| playing_line(s, m));
-    if line.is_some() && line != s.followed {
-        tx.scroll_center_in(TURNS, turn_key(line.unwrap_or_default()));
+        .filter(|_| s.transcript_visible && s.following && (playing || reveal.is_some()))
+        .and_then(|m| playing_line(s, m).filter(|line| shown(m, &needle(s)).binary_search(line).is_ok()));
+    if let Some(line) = line
+        && (reveal.is_some() || Some(line) != s.followed)
+    {
+        match reveal {
+            Some(Reveal::Jump) => tx.scroll_center_in_instant(TURNS, turn_key(line)),
+            _ => tx.scroll_center_in(TURNS, turn_key(line)),
+        }
     }
-    s.followed = line;
+    // Paused, nothing is followed, so playing again goes back to the line.
+    s.followed = line.filter(|_| playing);
 }
 
 /// Over the bottom of a list scrolled away from playback: a way back to the line being played.
@@ -351,10 +367,12 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
             }
         });
     let transport = row()
+        .gap(3.0)
         .center_y()
         .child(
             ChromeButton::new("skip-back", "Back 15 Seconds")
-                .icon(&I::SKIP_BACK, 14.0)
+                .icon(&I::SKIP_BACK, 18.0)
+                .inset("15")
                 .hint("←")
                 .build(p)
                 .on_press_tx(actions::skip_back),
@@ -368,7 +386,8 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
         )
         .child(
             ChromeButton::new("skip-forward", "Forward 15 Seconds")
-                .icon(&I::SKIP_FORWARD, 14.0)
+                .icon(&I::SKIP_FORWARD, 18.0)
+                .inset("15")
                 .hint("→")
                 .build(p)
                 .on_press_tx(actions::skip_forward),
