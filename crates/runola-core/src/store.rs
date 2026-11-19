@@ -100,6 +100,17 @@ pub struct Meta {
     /// The kind of meeting the notes are written for, when it isn't the one Settings chooses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// The audio was deleted for being older than Settings keeps recordings. The transcript and
+    /// notes stay, but it can never be transcribed again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_removed: Option<AudioRemoved>,
+}
+
+/// When a meeting's audio was deleted, and how long recordings were kept then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioRemoved {
+    pub at: jiff::Timestamp,
+    pub after_days: u32,
 }
 
 /// A write-up that failed.
@@ -149,6 +160,7 @@ impl Library {
                 problems: Vec::new(),
                 failed: None,
                 template: None,
+                audio_removed: None,
             },
         };
         meeting.save()?;
@@ -315,6 +327,41 @@ impl Meeting {
 
     pub fn system_track(&self) -> PathBuf {
         self.dir.join(SYSTEM_TRACK)
+    }
+
+    /// The audio files in the folder: both tracks, and any piece of one a write-up cut off to
+    /// send in parts and didn't get to remove.
+    pub fn audio_files(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(&self.dir) else { return Vec::new() };
+        let cut = |name: &str| [".mic.part", ".system.part"].iter().any(|stem| name.starts_with(stem));
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.ends_with(".ogg") && (name == MIC_TRACK || name == SYSTEM_TRACK || cut(&name))
+            })
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.path())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Deletes the audio, keeping the transcript and notes, and notes that it went. Noted
+    /// first, so nothing tries to transcribe the meeting again once a file is gone. The
+    /// caller holds the [`Claim`]. Returns how many bytes were freed.
+    pub fn remove_audio(&mut self, after_days: u32, _claim: &Claim) -> Result<u64> {
+        let removed = AudioRemoved { at: jiff::Timestamp::now(), after_days };
+        if self.meta.audio_removed.is_none() {
+            self.modify(|meta| meta.audio_removed = Some(removed))?;
+        }
+        let mut freed = 0;
+        for file in self.audio_files() {
+            let size = fs::metadata(&file).map_or(0, |m| m.len());
+            remove_if_there(&file)?;
+            freed += size;
+        }
+        Ok(freed)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -655,6 +702,13 @@ impl Meeting {
     /// notes, so the meeting can be written up afresh (with another engine, say). Speaker
     /// names go too: a new transcript numbers its voices anew.
     pub fn forget_write_up(&mut self) -> Result<()> {
+        if let Some(removed) = self.meta.audio_removed {
+            bail!(
+                "the recording of \"{}\" was removed after {} days, so it can't be written up again from the start; its notes can still be written again",
+                self.meta.title,
+                removed.after_days
+            );
+        }
         for name in [TRANSCRIPT, ENHANCED, ENHANCED_NEW, NOTES_PARTS] {
             remove_if_there(&self.dir.join(name))?;
         }

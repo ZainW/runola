@@ -9,6 +9,7 @@ use rune_kit::{Kit, TextInput};
 use runola_core::config::{Config, LocalModel, NotesProvider};
 use runola_core::notes::local::{self, Preset};
 use runola_core::notes::templates;
+use runola_core::retention::{self, KeepAudio};
 
 use crate::app::{App, NotesDraft, NotesVia, Page, SettingsDraft};
 use crate::ui::components::{Chrome, ChromeButton, action_button, rule};
@@ -56,9 +57,19 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
     } else {
         "You are recorded from this microphone. Everyone else is recorded from what the computer plays, whichever output that is."
     };
-    let folder = labelled(
+    // What the folder takes, beside its name: only for the folder measured, the one in use.
+    let used = (draft.library == draft.library_was).then(|| {
+        let words = match &draft.recording.footprint {
+            None => "Measuring…".to_string(),
+            Some(f) if f.total == 0 => "Empty".to_string(),
+            Some(f) => format!("{}, {} of it audio", retention::size(f.total), retention::size(f.audio)),
+        };
+        text(words).font(ui(11.5, 400.0)).color(p.tertiary).single_line()
+    });
+    let folder = labelled_beside(
         p,
         "Meetings are kept in",
+        used,
         folder_picker(p, "library", &draft.library, |s, tx| choose_library(s, tx, draft_folder)),
         Some(if draft.library == draft.library_was {
             ("Each meeting is a folder of plain files in here.".into(), p.tertiary)
@@ -70,7 +81,9 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             )
         }),
     );
-    let recording = section(p, "Recording", system_audio, vec![labelled(p, "Microphone", picker, None), folder]);
+    let mut fields = vec![labelled(p, "Microphone", picker, None), folder];
+    fields.extend(recording_page(p, k, draft));
+    let recording = section(p, "Recording", system_audio, fields);
 
     let engine = |key: &str, title: &str, local: bool| {
         ChromeButton::new(key, title).style(Chrome::Text).on(draft.local == local).build(p).on_press(
@@ -405,6 +418,226 @@ fn field(
     c
 }
 
+// MARK: Recording
+
+/// Measures what the meetings folder takes, on another thread, while the sheet is open. It
+/// lands through [`poll`]. Made-up libraries take made-up room.
+pub fn measure(s: &mut App) {
+    let Some(draft) = &mut s.settings else { return };
+    let Some(engine) = &s.engine else {
+        draft.recording.footprint = Some(crate::fixtures::footprint());
+        return;
+    };
+    let root = engine.library_root().to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let measured = runola_core::store::Library::open(&root)
+            .and_then(|library| retention::footprint(&library, &jiff::Zoned::now()));
+        match measured {
+            Ok(footprint) => {
+                let _ = tx.send(footprint);
+            }
+            Err(e) => log::warn!("couldn't measure {}: {e:#}", root.display()),
+        }
+    });
+    draft.recording.measuring = Some(rx);
+}
+
+fn poll_footprint(s: &mut App, tx: &mut Tx) -> bool {
+    let Some(draft) = &mut s.settings else { return false };
+    let Some(measuring) = &draft.recording.measuring else { return false };
+    match measuring.try_recv() {
+        Ok(footprint) => draft.recording.footprint = Some(footprint),
+        Err(TryRecvError::Empty) => {
+            tx.wake_after(Duration::from_millis(150));
+            return false;
+        }
+        Err(TryRecvError::Disconnected) => {}
+    }
+    draft.recording.measuring = None;
+    true
+}
+
+/// How long recordings are kept, offering to record calls, and the shortcuts that record.
+fn recording_page(p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
+    let r = &draft.recording;
+    let keep = r.keep_audio;
+    let about = match keep.days() {
+        None => "Recordings stay until you delete the meeting.".to_string(),
+        Some(_) => format!(
+            "After {}, a meeting’s audio is deleted, and its transcript and notes stay. Meetings not yet written up, and those kept from assistants, keep theirs.",
+            keep.name()
+        ),
+    };
+    let mut kept = col().w_full().gap(8.0).child(labelled(
+        p,
+        "Keep recordings",
+        picker(p, "keep-audio", "Keep recordings", keep.name().to_string(), None, pick_keep_audio),
+        Some((about, p.tertiary)),
+    ));
+    if let Some(asked) = r.asked {
+        kept = kept.child(confirm_keep(p, asked, r.footprint.as_ref().map(|f| f.due(asked))));
+    }
+
+    let offers = crate::ui::assistants::rows(
+        p,
+        "calls",
+        vec![crate::ui::assistants::switch_row(
+            p,
+            k,
+            "offer-to-record",
+            "Offer to record when a call starts",
+            if cfg!(target_os = "macos") {
+                "When a meeting app such as Zoom, FaceTime or a browser starts using the microphone, Runola asks whether to record it."
+            } else {
+                "When a meeting app such as Zoom, Teams or a browser starts using the microphone, Runola asks whether to record it."
+            },
+            r.offer_to_record,
+            toggle_offers,
+        )],
+    );
+
+    let shortcut = |title: &str, keys: &str| {
+        row()
+            .w_full()
+            .px(12.0)
+            .py(9.0)
+            .gap(12.0)
+            .center_y()
+            .child(text(title.to_string()).font(ui(12.5, MEDIUM)).color(p.text).grow(1.0).shrink().min_w(0.0))
+            .child(text(crate::ui::components::keys(keys)).font(mono(11.5, 400.0)).color(p.secondary).single_line())
+    };
+    let mut shortcuts = col().key("shortcuts").w_full().gap(8.0).child(labelled(
+        p,
+        "Shortcuts",
+        crate::ui::assistants::rows(
+            p,
+            "shortcut-rows",
+            vec![shortcut("Start recording", "⌘N"), shortcut("Stop and write notes", "⇧⌘R")],
+        ),
+        Some((
+            if cfg!(target_os = "macos") {
+                "While Runola is in front. From anywhere, the menu bar item starts and stops recording.".into()
+            } else {
+                "While Runola is in front. To record from anywhere, bind a key in your desktop to this command, which starts recording or stops and writes up:".into()
+            },
+            p.tertiary,
+        )),
+    ));
+    if !cfg!(target_os = "macos") {
+        let binding = if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            "bind = SUPER SHIFT, R, exec, runola --toggle"
+        } else {
+            "runola --toggle"
+        };
+        shortcuts = shortcuts.child(crate::ui::assistants::snippet(p, "toggle-binding", binding));
+        if draft.cli == Some(false) {
+            shortcuts = shortcuts.child(remark(
+                "The runola command isn’t on your PATH yet. Put it there on the Command line page.".into(),
+                p.amber,
+            ));
+        }
+    }
+    vec![kept.key("keep-recordings"), labelled(p, "Calls", offers, None), shortcuts]
+}
+
+/// Asks before a shorter time deletes recordings: how many, and how much room that frees.
+fn confirm_keep(p: &Pal, asked: KeepAudio, due: Option<(usize, u64)>) -> El {
+    let (count, bytes) = due.unwrap_or_default();
+    let recordings = if count == 1 { "1 recording".to_string() } else { format!("{count} recordings") };
+    let older = asked.name();
+    col()
+        .key("confirm-keep")
+        .role("alertdialog")
+        .label(format!("Remove {recordings}?"))
+        .w_full()
+        .gap(10.0)
+        .px(12.0)
+        .py(12.0)
+        .radius(10.0)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .child(
+            text(format!(
+                "This removes {recordings} older than {older} ({}) now, and after that each one once it is {older} old. Their transcripts and notes stay.",
+                retention::size(bytes)
+            ))
+            .font(ui(12.0, 400.0))
+            .color(p.text)
+            .wrap(),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    action_button(p, "confirm-keep-remove", None, &format!("Remove {recordings}"), true, true)
+                        .on_press(move |s: &mut App| set_keep_audio(s, asked)),
+                )
+                .child(action_button(p, "confirm-keep-cancel", None, "Cancel", false, true).on_press(
+                    |s: &mut App| {
+                        if let Some(draft) = &mut s.settings {
+                            draft.recording.asked = None;
+                        }
+                    },
+                )),
+        )
+}
+
+/// Offers how long to keep recordings. One that would delete some now asks first.
+fn pick_keep_audio(s: &mut App, tx: &mut Tx) {
+    let Some(draft) = &s.settings else { return };
+    let chosen = draft.recording.keep_audio;
+    let menu = rune::PopupMenu::new()
+        .items(KeepAudio::ALL.iter().map(|k| rune::PopupItem::new(k.id(), k.name()).checked(*k == chosen)));
+    tx.popup_menu(menu, "keep-audio", |s: &mut App, picked, _| {
+        let Some(keep) = picked.and_then(KeepAudio::parse) else { return };
+        let due = removed_now(s, keep);
+        let Some(draft) = &mut s.settings else { return };
+        if keep == draft.recording.keep_audio {
+            draft.recording.asked = None;
+        } else if due > 0 {
+            draft.recording.asked = Some(keep);
+        } else {
+            set_keep_audio(s, keep);
+        }
+    });
+}
+
+/// How many recordings `keep` would delete now: from the measurement if it is in, else counted.
+fn removed_now(s: &App, keep: KeepAudio) -> usize {
+    if keep == KeepAudio::Forever {
+        return 0;
+    }
+    if let Some(footprint) = s.settings.as_ref().and_then(|d| d.recording.footprint.as_ref()) {
+        return footprint.due(keep).0;
+    }
+    let Some(engine) = &s.engine else { return 0 };
+    runola_core::store::Library::open(engine.library_root())
+        .and_then(|library| library.meetings())
+        .map_or(0, |meetings| retention::due(&meetings, keep, &jiff::Zoned::now()).len())
+}
+
+/// Keeps recordings for `keep` from now on, and deletes those already older at once.
+fn set_keep_audio(s: &mut App, keep: KeepAudio) {
+    let Some(draft) = &mut s.settings else { return };
+    draft.recording.keep_audio = keep;
+    draft.recording.asked = None;
+    crate::ui::assistants::change_settings(s, |config| config.capture.keep_audio = keep);
+    if let Some(engine) = &s.engine {
+        engine.sweep_audio();
+    }
+}
+
+fn toggle_offers(s: &mut App) {
+    let Some(draft) = &mut s.settings else { return };
+    draft.recording.offer_to_record = !draft.recording.offer_to_record;
+    let on = draft.recording.offer_to_record;
+    crate::ui::assistants::change_settings(s, |config| config.capture.offer_to_record = on);
+    if !on && s.offer.take().is_some() {
+        crate::desktop::withdraw(crate::desktop::Command::Start);
+    }
+}
+
 // MARK: Notes
 
 const NO_KEYRING: &str =
@@ -437,8 +670,14 @@ pub fn notes_opening(config: &Config) -> NotesDraft {
     }
 }
 
-/// Lands the look for what is running here, once it is done. Says whether anything changed.
+/// Lands what was being looked for in the background, once it is in. Says whether anything
+/// changed.
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    poll_footprint(s, tx) | poll_notes(s, tx)
+}
+
+/// Lands the look for what is running here, once it is done.
+fn poll_notes(s: &mut App, tx: &mut Tx) -> bool {
     let Some(draft) = &mut s.settings else { return false };
     let Some(looking) = &draft.notes.looking else { return false };
     let found = match looking.try_recv() {
@@ -606,8 +845,20 @@ fn pick_local_language(s: &mut App, tx: &mut Tx) {
 
 /// A control with its label above and a remark under it.
 fn labelled(p: &Pal, label: &str, control: El, remark: Option<(String, Color)>) -> El {
-    let mut c =
-        col().w_full().gap(5.0).child(text(label.to_string()).font(ui(12.0, MEDIUM)).color(p.text)).child(control);
+    labelled_beside(p, label, None, control, remark)
+}
+
+/// [`labelled`], with something said at the far end of the label's line.
+fn labelled_beside(p: &Pal, label: &str, beside: Option<El>, control: El, remark: Option<(String, Color)>) -> El {
+    let mut line = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(text(label.to_string()).font(ui(12.0, MEDIUM)).color(p.text).grow(1.0).shrink().min_w(0.0));
+    if let Some(beside) = beside {
+        line = line.child(beside);
+    }
+    let mut c = col().w_full().gap(5.0).child(line).child(control);
     if let Some((remark, color)) = remark {
         c = c.child(text(remark).font(ui(11.5, 400.0)).color(color).wrap());
     }
@@ -785,7 +1036,51 @@ fn capitalised(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::library_in;
+    use super::*;
+
+    /// The sheet open on the Recording page of a made-up library, as its scene shows it:
+    /// nothing is written.
+    fn open() -> App {
+        let mut s = App::default();
+        crate::scene_settings(&mut s);
+        s
+    }
+
+    #[test]
+    fn turning_offers_off_takes_back_the_one_showing() {
+        let mut s = open();
+        assert!(s.settings.as_ref().unwrap().recording.offer_to_record, "on unless turned off");
+        s.offer = Some("Firefox".into());
+        toggle_offers(&mut s);
+        assert!(!s.settings.as_ref().unwrap().recording.offer_to_record);
+        assert!(s.offer.is_none());
+        toggle_offers(&mut s);
+        assert!(s.settings.as_ref().unwrap().recording.offer_to_record);
+    }
+
+    #[test]
+    fn a_shorter_time_says_how_many_recordings_go_before_they_do() {
+        let mut s = open();
+        let footprint = s.settings.as_ref().unwrap().recording.footprint.clone().expect("made-up room");
+        assert_eq!(removed_now(&s, KeepAudio::Days30), footprint.due(KeepAudio::Days30).0);
+        assert_eq!(removed_now(&s, KeepAudio::Forever), 0);
+        s.settings.as_mut().unwrap().recording.asked = Some(KeepAudio::Days30);
+        set_keep_audio(&mut s, KeepAudio::Days30);
+        let r = &s.settings.as_ref().unwrap().recording;
+        assert_eq!((r.keep_audio, r.asked), (KeepAudio::Days30, None));
+    }
+
+    #[test]
+    fn a_meeting_without_its_recording_has_nothing_to_play() {
+        let mut s = App { meetings: crate::fixtures::library(), ..App::default() };
+        s.select("roadmap");
+        s.apply(crate::engine::Update::AudioRemoved(vec!["roadmap".into()], 30));
+        let m = s.open().unwrap();
+        assert_eq!(m.audio_removed, Some(30));
+        assert!(!m.playable());
+        s.play(Some(10.0));
+        assert!(s.playback.is_none(), "no player for audio that's gone");
+    }
 
     #[test]
     fn a_folder_of_other_things_gets_a_runola_folder_inside() {

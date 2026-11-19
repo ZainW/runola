@@ -99,6 +99,7 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         recording_problems: Vec::new(),
         template: None,
         edited: false,
+        audio_removed: None,
     }
 }
 
@@ -235,6 +236,15 @@ pub fn notes() -> crate::app::NotesDraft {
         template: runola_core::notes::templates::GENERAL.into(),
         templates,
         no_keyring: false,
+    }
+}
+
+/// What a made-up meetings folder takes: a few months of meetings, most of it audio.
+pub fn footprint() -> runola_core::retention::Footprint {
+    runola_core::retention::Footprint {
+        total: 2_430_000_000,
+        audio: 2_310_000_000,
+        due: [(0, 0), (4, 310_000_000), (12, 1_020_000_000), (19, 1_640_000_000)],
     }
 }
 

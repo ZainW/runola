@@ -11,6 +11,7 @@ use runola_core::config::{COHERE_LANGUAGES, Config, LocalModel, NotesProvider, S
 use runola_core::keys::{self, Secret, Source};
 use runola_core::notes::local::{self, Preset};
 use runola_core::notes::{self, Found, templates};
+use runola_core::retention::KeepAudio;
 
 use crate::term::{self, tilde};
 use crate::{clients, system};
@@ -42,6 +43,49 @@ pub struct SetupArgs {
     /// customer-call, lecture, or one of yours in ~/.config/runola/templates.
     #[arg(long)]
     template: Option<String>,
+    /// How long a written-up meeting keeps its audio: `forever`, `90d`, `30d` or `7d`. After
+    /// that the running Runola deletes it, keeping the transcript and notes.
+    #[arg(long, value_parser = keep_audio)]
+    keep_audio: Option<KeepAudio>,
+    /// Whether to offer to record when a meeting app starts using the microphone.
+    #[arg(long, value_enum)]
+    offer_to_record: Option<OnOff>,
+}
+
+fn keep_audio(text: &str) -> Result<KeepAudio, String> {
+    KeepAudio::parse(text).ok_or_else(|| format!("\"{text}\" isn't one of forever, 90d, 30d or 7d"))
+}
+
+/// Saves how long recordings are kept and whether calls are offered, when asked to, and says
+/// how many recordings a shorter time will remove.
+fn save_recording_choices(keep_audio: Option<KeepAudio>, offer_to_record: Option<OnOff>) -> Result<()> {
+    if keep_audio.is_none() && offer_to_record.is_none() {
+        return Ok(());
+    }
+    let config = Config::update(|config| {
+        if let Some(keep) = keep_audio {
+            config.capture.keep_audio = keep;
+        }
+        if let Some(offer) = offer_to_record {
+            config.capture.offer_to_record = offer == OnOff::On;
+        }
+        Ok(())
+    })?;
+    if let Some(keep) = keep_audio.filter(|k| k.days().is_some()) {
+        let library = runola_core::store::Library::open(config.library_dir()?)?;
+        let going = runola_core::retention::due(&library.meetings()?, keep, &jiff::Zoned::now());
+        if !going.is_empty() {
+            let bytes = going.iter().map(|d| d.bytes).sum();
+            println!(
+                "{} recording{} older than {} ({}) will be removed when Runola next runs. Their transcripts and notes stay.",
+                going.len(),
+                if going.len() == 1 { "" } else { "s" },
+                keep.name(),
+                runola_core::retention::size(bytes)
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -547,6 +591,7 @@ fn local_models_present(model: runola_core::config::LocalModel) -> Option<bool> 
 
 pub fn setup(args: SetupArgs) -> Result<()> {
     let interactive = term::interactive() && !args.yes;
+    let recording = (args.keep_audio, args.offer_to_record);
     // What is shown and asked comes from the settings as read now. Each answer is saved on its
     // own, into the settings as they are on disk then, so a change made elsewhere meanwhile (in
     // the window, or by an assistant) isn't overwritten with what was read here.
@@ -621,6 +666,7 @@ pub fn setup(args: SetupArgs) -> Result<()> {
             }
             Ok(())
         })?;
+        save_recording_choices(recording.0, recording.1)?;
         println!("Saved {}.", tilde(&Config::path()?));
         return doctor();
     }
@@ -772,6 +818,7 @@ pub fn setup(args: SetupArgs) -> Result<()> {
         }
     }
 
+    save_recording_choices(recording.0, recording.1)?;
     Config::update(|config| {
         config.onboarded = true;
         Ok(())

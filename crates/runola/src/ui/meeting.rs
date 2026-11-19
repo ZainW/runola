@@ -362,11 +362,14 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
         Stage::Transcribing | Stage::Writing => {
             r = r.child(action_button(p, "copy", Some(&I::COPY), "Copy notes", true, false)).child(folder());
         }
+        // Without the recording, only notes can be written, and only from a transcript.
+        Stage::Unfinished if m.audio_removed.is_some() && m.heard_by.is_none() => r = r.child(folder()),
         Stage::Unfinished => {
-            let title = match (&m.problem, m.interrupted) {
-                (Some(_), _) => "Try again",
-                (None, true) => "Write up what was recorded",
-                (None, false) => "Write up",
+            let title = match (&m.problem, m.interrupted, m.audio_removed) {
+                (_, _, Some(_)) => "Write notes",
+                (Some(_), _, _) => "Try again",
+                (None, true, _) => "Write up what was recorded",
+                (None, false, _) => "Write up",
             };
             r = r
                 .child(action_button(p, "write-up", Some(&I::PEN), title, true, true).on_press_tx(actions::write_up))

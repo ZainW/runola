@@ -159,6 +159,14 @@ The first launch walks through choosing the transcription engine; choose who wri
 Settings (Ctrl+,), or use the environment variables below.
 A meeting that fails to write up keeps its recording and can be retried.
 
+Recordings are kept forever unless Settings → Recording (or `runola setup --keep-audio 30d`)
+says 90, 30 or 7 days. After that the running Runola deletes a meeting's audio and keeps its
+transcript, notes and details; it checks when it starts and every few hours. Audio is never
+deleted from a meeting not yet written up, one whose write-up failed, one being recorded or
+worked on, or one kept from assistants. Settings asks before a shorter time deletes anything,
+and shows how much room the meetings folder takes. The same page turns off the offer to
+record when a call starts (`runola setup --offer-to-record off`).
+
 ### Without the window
 
 A running Runola takes commands, so recording can be bound to a key in your compositor:
@@ -264,6 +272,9 @@ Meetings are plain folders under `~/Documents/Runola`. Settings live in
 `~/.config/runola/config.toml`:
 
 ```toml
+[capture]
+keep_audio = "30d"                     # or "forever" (the default), "90d", "7d"
+
 [stt.soniox]
 language_hints = ["en"]
 

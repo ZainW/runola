@@ -128,6 +128,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// How often, in seconds, recordings past their time are looked for.
+const SWEEP_EVERY: f64 = 6.0 * 3600.0;
+
 /// The real library: read the recorder, save the notepad, and land background news.
 fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
@@ -156,13 +159,22 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             tx.wake_after(tick);
         }
     }
+    // Recordings older than Settings keeps them go a moment after starting, then a few times
+    // a day, on their own thread.
+    if clock >= s.sweep_at {
+        engine.sweep_audio();
+        s.sweep_at = clock + SWEEP_EVERY;
+    }
+    tx.wake_at(s.sweep_at);
     let updates = engine.updates();
     let detected = engine.detect();
     if detected.settling {
         // A call has to stay open for a few seconds before it counts; look again then.
         tx.wake_after(Duration::from_millis(4200));
     }
-    if let Some(app) = detected.started.filter(|_| s.live.is_none()) {
+    // Read when a call starts, so turning offers off anywhere counts at once.
+    let offers = || runola_core::config::Config::peek().map_or(true, |config| config.capture.offer_to_record);
+    if let Some(app) = detected.started.filter(|_| s.live.is_none() && offers()) {
         desktop::notify(
             &format!("{app} is on a call"),
             "Record it with Runola?",
@@ -175,7 +187,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // A recording started for a call offers to stop when that call ends.
     if s.on_call && !detected.on_call {
-        if let Some(live) = s.live.as_mut().filter(|live| live.source.is_some() && !live.call_ended) {
+        if let Some(live) = s.live.as_mut().filter(|live| live.source.is_some() && !live.call_ended && offers()) {
             // Arriving on its own, it still drops in, so it is noticed.
             tx.animated();
             live.call_ended = true;
@@ -494,6 +506,21 @@ fn scene_update_ready(s: &mut App) {
     s.updater.made_up("0.2.0");
 }
 
+/// Choosing to keep recordings for 30 days, which asks first: some are older.
+fn scene_settings_keep(s: &mut App) {
+    scene_settings(s);
+    s.settings.as_mut().expect("the scene opened settings").recording.asked =
+        Some(runola_core::retention::KeepAudio::Days30);
+}
+
+/// A meeting whose recording was deleted for its age: its notes and transcript, no player.
+fn scene_audio_removed(s: &mut App) {
+    scene_after(s);
+    if let Some(m) = s.meeting_mut("roadmap") {
+        m.audio_removed = Some(30);
+    }
+}
+
 fn scene_offer(s: &mut App) {
     scene_after(s);
     s.offer = Some("Firefox".into());
@@ -523,6 +550,7 @@ fn scene_settings(s: &mut App) {
         library_was: "~/Documents/Runola".into(),
         microphone: Some("airpods".into()),
         microphones: fixtures::microphones(),
+        recording: app::RecordingDraft { footprint: Some(fixtures::footprint()), ..Default::default() },
         problem: None,
     });
 }
@@ -569,6 +597,8 @@ const SCENES: &[Scene] = &[
     ("settings-notes-custom", scene_settings_notes_custom),
     ("downloading", scene_downloading),
     ("settings-updates", scene_settings_updates),
+    ("settings-keep", scene_settings_keep),
+    ("audio-removed", scene_audio_removed),
     ("update-ready", scene_update_ready),
 ];
 

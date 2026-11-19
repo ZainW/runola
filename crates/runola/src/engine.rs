@@ -15,6 +15,7 @@ use runola_core::config::Config;
 use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
 use runola_core::pipeline::{self, Step};
 use runola_core::playback::Player;
+use runola_core::retention::{self, KeepAudio};
 use runola_core::store::{self, DEFAULT_TITLE, Library, Status};
 use runola_core::stt::{Transcript, YOU};
 
@@ -30,6 +31,8 @@ pub enum Update {
     Renamed(String, String, String),
     /// Another Runola (the command line, an assistant) got to the meeting first.
     Elsewhere(String),
+    /// These meetings' recordings were deleted, after so many days.
+    AudioRemoved(Vec<String>, u32),
 }
 
 /// A recording in progress.
@@ -350,6 +353,33 @@ impl Engine {
         true
     }
 
+    /// Deletes, on another thread, the recordings older than Settings keeps them, leaving the
+    /// meetings this process is working on and the one playing. Those that went arrive as an
+    /// [`Update::AudioRemoved`].
+    pub fn sweep_audio(&self) {
+        let keep = Config::peek().map_or_else(|_| KeepAudio::Forever, |config| config.capture.keep_audio);
+        let Some(days) = keep.days() else { return };
+        let (library, tx, waker, working) =
+            (self.library.clone(), self.updates_tx.clone(), self.waker.clone(), self.working.clone());
+        let playing = self.player.as_ref().map(|(id, _)| id.clone());
+        let recording = self.capture.as_ref().map(|(id, _)| id.clone());
+        std::thread::spawn(move || {
+            let leave = |id: &str| {
+                playing.as_deref() == Some(id)
+                    || recording.as_deref() == Some(id)
+                    || working.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
+            };
+            match retention::sweep(&library, keep, &Zoned::now(), leave) {
+                Ok(swept) if !swept.removed.is_empty() => {
+                    let _ = tx.send(Update::AudioRemoved(swept.removed, days));
+                    waker();
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("couldn't look for recordings to remove: {e:#}"),
+            }
+        });
+    }
+
     /// Whether the settings say to transcribe on this machine.
     pub fn transcribes_here() -> bool {
         Config::load().is_ok_and(|config| config.stt_engine() == runola_core::config::SttEngine::Local)
@@ -593,6 +623,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         kept: m.meta.keep_from_assistants,
         template: m.meta.template.clone(),
         edited: m.meta.notes_edited,
+        audio_removed: m.meta.audio_removed.map(|r| r.after_days),
     }
 }
 
