@@ -296,6 +296,9 @@ pub struct Live {
     pub started_by: Option<String>,
     /// The rough transcript, when it is turned on in Settings.
     pub rough: Option<Rough>,
+    /// While the rough transcript is scrolled up from its bottom: how many lines it had then, so
+    /// newer ones can be pointed out.
+    pub rough_away: Option<usize>,
 }
 
 /// A rough transcript heard while the call is on. It lives only here, in memory, and goes when
@@ -306,8 +309,6 @@ pub struct Rough {
     pub state: RoughState,
     /// In the order they were said.
     pub lines: Vec<RoughLine>,
-    /// Some of the call was skipped to keep up.
-    pub skipped: bool,
     /// Changes whenever the rest does, so it is only copied again when it has.
     pub revision: u64,
 }
@@ -324,13 +325,38 @@ pub enum RoughState {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RoughKind {
+    /// Said into your microphone.
+    Me,
+    /// Heard from the computer.
+    Others,
+    /// Audio skipped to keep up.
+    Skipped,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoughLine {
-    /// Said into your microphone; otherwise heard from the computer.
-    pub you: bool,
-    /// Seconds into the recording.
+    /// Stays the line's while others are put in around it.
+    pub id: u64,
+    pub kind: RoughKind,
+    /// Seconds into the recording that it starts and ends.
     pub at: u32,
+    pub until: u32,
     pub text: String,
+}
+
+/// Downloading the models the rough transcript needs, from Settings.
+#[derive(Debug, Clone, Default, PartialEq)]
+// A build without the on-device engine never downloads them.
+#[cfg_attr(not(feature = "local"), allow(dead_code))]
+pub enum ModelFetch {
+    #[default]
+    Idle,
+    /// How far, in percent, once known.
+    Fetching(Option<u8>),
+    Done,
+    Failed(String),
 }
 
 /// A recording being played back.
@@ -434,9 +460,9 @@ pub struct SettingsDraft {
     /// Show a rough transcript during the call.
     pub live: bool,
     /// How much the rough transcript still has to download before it can start, in bytes, as
-    /// of when the sheet opened; and whether that download has been started since.
+    /// of when the sheet opened; and how downloading it is going.
     pub live_download: u64,
-    pub live_fetching: bool,
+    pub live_fetch: ModelFetch,
     /// Why saving failed, if it did.
     pub problem: Option<String>,
 }
@@ -908,6 +934,7 @@ impl App {
             call_ended: false,
             started_by: None,
             rough: self.engine.as_ref().and_then(|engine| engine.rough(None)),
+            rough_away: None,
         });
         self.select(&id);
     }

@@ -79,9 +79,7 @@ pub fn dir() -> Result<PathBuf> {
 /// Whether both models are already on disk, at the size they should be. Cheap: it reads no
 /// model, so a damaged one is only found by [`ensure`].
 pub fn present(dir: &Path, recogniser: &ModelFile) -> bool {
-    [recogniser, &DIARIZER]
-        .iter()
-        .all(|model| std::fs::metadata(dir.join(model.file)).is_ok_and(|m| m.len() == model.bytes))
+    missing(dir, recogniser) == 0
 }
 
 /// How much of the two models is still to be downloaded, in bytes: nothing once both are there.

@@ -584,7 +584,7 @@ mod tests {
             microphones: vec![],
             live: false,
             live_download: 0,
-            live_fetching: false,
+            live_fetch: Default::default(),
             problem: None,
         };
         App { settings: Some(draft), ..App::default() }

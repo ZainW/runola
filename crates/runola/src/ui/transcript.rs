@@ -8,11 +8,11 @@ use std::rc::Rc;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, row, text};
 use rune_kit::{Kit, Spinner, TextInput};
 
-use crate::app::{App, Meeting, Rough, RoughLine, RoughState, Stage, Voice};
+use crate::app::{App, Meeting, Rough, RoughKind, RoughLine, RoughState, Stage, Voice};
 use crate::ui::components::{ChromeButton, clock, level_bar, message, rule, voice_disc};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
-use crate::ui::theme::{CARD_RADIUS, MEDIUM, Pal, SEMIBOLD, mono, ui};
+use crate::ui::theme::{CARD_RADIUS, MEDIUM, Pal, SEMIBOLD, mono, shade, ui};
 use crate::ui::{actions, meeting};
 use runola_core::search::Needle;
 
@@ -399,16 +399,16 @@ fn listening(s: &App, p: &Pal, k: &Kit) -> El {
             .min_h(0.0)
             .child(c.pb(20.0))
             .child(rule(p))
-            .child(rough_transcript(p, k, rough)),
+            .child(rough_transcript(s, p, k, rough)),
     }
 }
 
 /// The rough transcript, newest at the bottom. It follows what is said while scrolled to the
-/// bottom, and stays put once you scroll up to read.
-fn rough_transcript(p: &Pal, k: &Kit, rough: &Rough) -> El {
+/// bottom, and stays put once you scroll up to read, pointing out what has come since.
+fn rough_transcript(s: &App, p: &Pal, k: &Kit, rough: &Rough) -> El {
     let mut note = col().key("rough-note").w_full().px(16.0).py(12.0).gap(4.0).child(
-        text("Rough transcript — the full one, with speakers, comes after the call")
-            .font(ui(12.0, MEDIUM))
+        text("Rough transcript. The full one, with speakers, comes after the call.")
+            .font(ui(12.0, MEDIUM).lines(1.4))
             .color(p.secondary)
             .wrap(),
     );
@@ -419,13 +419,12 @@ fn rough_transcript(p: &Pal, k: &Kit, rough: &Rough) -> El {
                 .color(p.amber)
                 .wrap(),
         );
-    } else if rough.skipped {
-        note = note.child(text("Some of the call was skipped to keep up.").font(ui(11.5, 400.0)).color(p.amber).wrap());
     }
     let centred = |content: El| el().key("rough-waiting").w_full().grow(1.0).min_h(0.0).center().child(content);
     let body = match &rough.state {
         _ if !rough.lines.is_empty() => {
             let (count, dark) = (rough.lines.len(), p.dark);
+            let line_of = |s: &App, i: usize| s.live.as_ref()?.rough.as_ref()?.lines.get(i).cloned();
             let rows = col()
                 .key(ROUGH_LINES)
                 .w_full()
@@ -437,23 +436,33 @@ fn rough_transcript(p: &Pal, k: &Kit, rough: &Rough) -> El {
                 .virtual_rows(
                     count,
                     ROUGH_ESTIMATE,
-                    |_: &App, i| Cow::Owned(rough_key(i)),
+                    move |s: &App, i| Cow::Owned(line_of(s, i).map_or_else(String::new, |line| rough_key(line.id))),
                     move |s: &App, i| {
-                        let Some(line) = s.live.as_ref().and_then(|l| l.rough.as_ref()).and_then(|r| r.lines.get(i))
-                        else {
-                            return el();
-                        };
+                        let Some(line) = line_of(s, i) else { return el() };
                         let look = crate::ui::look(dark);
-                        memo(rough_key(i), (&line.text, line.at, dark), || rough_line(&look.p, line, i))
+                        let version = (&line.text, line.at, line.until, line.kind, dark);
+                        memo(rough_key(line.id), version, || rough_line(&look.p, &line))
                     },
                 );
-            col()
-                .key("rough-scroll")
+            let list = col()
+                .key(ROUGH_SCROLL)
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .child(rows)
                 .scroll(ScrollSpec { stick_bottom: true })
+                // Where the top row is partly scrolled away, it fades into the rule above.
+                .scroll_edge_fade(20.0)
+                .on_at_bottom(|s: &mut App, at: bool| {
+                    let Some(live) = &mut s.live else { return };
+                    let count = live.rough.as_ref().map_or(0, |rough| rough.lines.len());
+                    live.rough_away = if at { None } else { Some(live.rough_away.unwrap_or(count)) };
+                });
+            let mut body = col().key("rough-body").w_full().grow(1.0).min_h(0.0).child(list);
+            if s.live.as_ref().and_then(|live| live.rough_away).is_some_and(|seen| count > seen) {
+                body = body.child(latest(p));
+            }
+            body
         }
         RoughState::GettingModels(percent) => centred(
             col()
@@ -499,28 +508,66 @@ fn rough_transcript(p: &Pal, k: &Kit, rough: &Rough) -> El {
     c.child(body)
 }
 
-/// The rough transcript's list, and how much room a line is reckoned to take.
+/// The rough transcript's scroll and its list, and how much room a line is reckoned to take.
+const ROUGH_SCROLL: &str = "rough-scroll";
 const ROUGH_LINES: &str = "rough-lines";
 const ROUGH_ESTIMATE: f32 = 64.0;
 
-fn rough_key(line: usize) -> String {
-    format!("rough-{line}")
+fn rough_key(id: u64) -> String {
+    format!("rough-{id}")
 }
 
-/// One line of the rough transcript: which side said it, when, and what it sounded like.
-fn rough_line(p: &Pal, line: &RoughLine, i: usize) -> El {
+/// Over the bottom of the rough transcript, scrolled up while more was said: back to the latest.
+fn latest(p: &Pal) -> El {
+    row().key("rough-latest-layer").pin(Some(0.0), None, Some(0.0), Some(12.0)).justify_center().child(
+        row()
+            .key("rough-latest")
+            .role("button")
+            .label("Latest")
+            .help("Back to what’s being said")
+            .h(28.0)
+            .px(12.0)
+            .radius(14.0)
+            .center_y()
+            .fill(p.elevated)
+            .border(1.0, p.line)
+            .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
+            .hover(p.hover)
+            .press(p.hover)
+            .child(text("Latest ↓").font(ui(12.0, MEDIUM)).color(p.text).single_line())
+            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                tx.scroll_to_bottom(ROUGH_SCROLL);
+                if let Some(live) = &mut s.live {
+                    live.rough_away = None;
+                }
+            }),
+    )
+}
+
+/// One line of the rough transcript: which side said it, when, and what it sounded like; or
+/// where some of the call was skipped.
+fn rough_line(p: &Pal, line: &RoughLine) -> El {
+    if line.kind == RoughKind::Skipped {
+        return row().key(rough_key(line.id)).w_full().pb(14.0).child(
+            text(format!("Skipped {}–{} to keep up", clock(line.at), clock(line.until)))
+                .font(ui(11.5, 400.0).features("'tnum' 1"))
+                .color(p.amber)
+                .single_line(),
+        );
+    }
+    let me = line.kind == RoughKind::Me;
     let who = row()
         .gap(8.0)
         .center_y()
         .child(
-            text(if line.you { "You" } else { "Others" })
-                .font(ui(12.0, MEDIUM))
-                .color(if line.you { p.accent } else { p.secondary })
+            text(if me { "Me" } else { "Others" })
+                .font(ui(12.0, if me { MEDIUM } else { 400.0 }))
+                .color(if me { p.text } else { p.secondary })
                 .single_line(),
         )
         .child(text(clock(line.at)).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
     col()
-        .key(rough_key(i))
+        .key(rough_key(line.id))
         .w_full()
         .gap(3.0)
         .pb(14.0)

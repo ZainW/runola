@@ -281,7 +281,7 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         microphones,
         live: config.stt.local.live,
         live_download: if s.engine.is_some() { crate::engine::Engine::rough_download() } else { 0 },
-        live_fetching: false,
+        live_fetch: s.engine.as_ref().map(crate::engine::Engine::rough_fetch).unwrap_or_default(),
         problem,
     });
 }
@@ -490,6 +490,8 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
         return;
     }
     let Some(draft) = &mut s.settings else { return };
+    // Whether the rough transcript is on now; without an engine, as the sheet says.
+    let mut rough = draft.live && draft.local;
     if s.engine.is_some() {
         let mut config = Config::load_file().unwrap_or_default();
         if moved {
@@ -518,9 +520,19 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
             draft.problem = Some(format!("Couldn’t save: {e:#}"));
             return;
         }
+        rough = config.live_transcript();
     }
     s.transcribes_here = s.engine.is_some() && crate::engine::Engine::transcribes_here();
     s.settings = None;
+    // Turned off during a call, it stops now. Turned on, it starts with the next call.
+    if !rough {
+        if let Some(engine) = &mut s.engine {
+            engine.stop_rough();
+        }
+        if let Some(live) = &mut s.live {
+            (live.rough, live.rough_away) = (None, None);
+        }
+    }
 }
 
 /// Moves the selection up or down the sidebar's list.

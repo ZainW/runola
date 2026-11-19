@@ -10,7 +10,7 @@ use runola_core::config::{Config, LocalModel, NotesProvider};
 use runola_core::notes::local::{self, Preset};
 use runola_core::notes::templates;
 
-use crate::app::{App, NotesDraft, NotesVia, Page, SettingsDraft};
+use crate::app::{App, ModelFetch, NotesDraft, NotesVia, Page, SettingsDraft};
 use crate::ui::components::{Chrome, ChromeButton, action_button, rule};
 use crate::ui::icons as I;
 use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, serif, shade, ui};
@@ -122,19 +122,41 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
                 )),
             ));
         }
-        fields.push(crate::ui::assistants::rows(
+        let next_call = starts_next_call(s);
+        let mut live = vec![crate::ui::assistants::switch_row(
             p,
-            "live-transcript",
-            vec![crate::ui::assistants::switch_row(
-                p,
-                k,
-                "live-transcript-switch",
-                "Show a rough transcript during the call (on this computer)",
-                &live_about(draft),
-                draft.live,
-                toggle_live,
-            )],
-        ));
+            k,
+            "live-transcript-switch",
+            "Show a rough transcript during calls",
+            &live_about(draft, next_call),
+            draft.live,
+            toggle_live,
+        )];
+        if let ModelFetch::Failed(why) = &draft.live_fetch {
+            live.push(
+                row()
+                    .key("live-fetch-failed")
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(
+                        text(format!("Couldn’t download the models: {why}"))
+                            .font(ui(11.5, 400.0))
+                            .color(p.red)
+                            .wrap()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(
+                        action_button(p, "live-fetch-again", None, "Try Again", false, true)
+                            .on_press(|s: &mut App| fetch_models(s)),
+                    ),
+            );
+        }
+        fields.push(crate::ui::assistants::rows(p, "live-transcript", live));
         fields.push(again);
         section(
             p,
@@ -363,37 +385,50 @@ fn updates_page(s: &App, p: &Pal, k: &Kit) -> Vec<El> {
     out
 }
 
-/// What the rough transcript switch says: what it is, that it is never kept, and what it still
-/// has to download.
-fn live_about(draft: &SettingsDraft) -> String {
-    let mut about = String::from(
-        "Parakeet hears the call in short pieces as you record, without telling voices apart. It’s only shown, never kept: the notes come from the full transcript, with speakers, after the call.",
-    );
+/// What the rough transcript switch says: that it is never kept, and how its download stands.
+/// `next_call` when it was turned on during a call recorded without it.
+fn live_about(draft: &SettingsDraft, next_call: bool) -> String {
+    let mut about = String::from("Only shown, never saved. Notes still come from the full transcript after the call.");
     if draft.local_model != LocalModel::Parakeet {
-        about.push_str(" It uses Parakeet, whichever model writes the full transcript.");
+        about.push_str(" Uses Parakeet, even with Cohere chosen.");
     }
-    if draft.live_download > 0 {
-        let size = format!("about {} MB", (draft.live_download + 5_000_000) / 10_000_000 * 10);
-        about.push_str(&if draft.live_fetching {
-            format!(" Downloading the models now ({size}). Until they’re here, the transcript panel says so.")
-        } else {
-            format!(" The models aren’t downloaded yet: turning this on downloads them ({size}).")
-        });
+    match draft.live_fetch {
+        ModelFetch::Fetching(Some(percent)) => about.push_str(&format!(" Downloading the models: {percent}%.")),
+        ModelFetch::Fetching(None) => about.push_str(" Downloading the models…"),
+        ModelFetch::Idle if draft.live_download > 0 => about.push_str(&format!(
+            " Turning this on downloads the models first (about {} MB).",
+            (draft.live_download + 5_000_000) / 10_000_000 * 10
+        )),
+        _ => {}
+    }
+    if next_call {
+        about.push_str(" Starts with your next call.");
     }
     about
+}
+
+/// Whether the rough transcript is on in the sheet but the call being recorded started without
+/// it, so it starts with the next one.
+fn starts_next_call(s: &App) -> bool {
+    s.settings.as_ref().is_some_and(|draft| draft.live) && s.live.as_ref().is_some_and(|live| live.rough.is_none())
 }
 
 /// Turning the rough transcript on downloads its models straight away, so the first call
 /// doesn't wait for them.
 fn toggle_live(s: &mut App) {
-    let engine = s.engine.is_some();
     let Some(draft) = &mut s.settings else { return };
     draft.live = !draft.live;
-    if draft.live && draft.live_download > 0 && !draft.live_fetching {
-        draft.live_fetching = true;
-        if engine {
-            crate::engine::Engine::fetch_rough_models();
-        }
+    if draft.live && draft.live_download > 0 && draft.live_fetch == ModelFetch::Idle {
+        fetch_models(s);
+    }
+}
+
+fn fetch_models(s: &mut App) {
+    if let Some(engine) = &s.engine {
+        engine.fetch_rough_models();
+    }
+    if let Some(draft) = &mut s.settings {
+        draft.live_fetch = ModelFetch::Fetching(None);
     }
 }
 
@@ -487,12 +522,21 @@ pub fn notes_opening(config: &Config) -> NotesDraft {
 /// Lands the look for what is running here, once it is done. Says whether anything changed.
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let Some(draft) = &mut s.settings else { return false };
-    let Some(looking) = &draft.notes.looking else { return false };
+    // How the rough transcript's download goes; the engine wakes the window when it moves.
+    let mut changed = false;
+    if let Some(fetch) = s.engine.as_ref().map(crate::engine::Engine::rough_fetch)
+        && fetch != ModelFetch::Idle
+        && fetch != draft.live_fetch
+    {
+        draft.live_fetch = fetch;
+        changed = true;
+    }
+    let Some(looking) = &draft.notes.looking else { return changed };
     let found = match looking.try_recv() {
         Ok(found) => found,
         Err(TryRecvError::Empty) => {
             tx.wake_after(Duration::from_millis(150));
-            return false;
+            return changed;
         }
         Err(TryRecvError::Disconnected) => {
             draft.notes.looking = None;
@@ -832,25 +876,52 @@ fn capitalised(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{library_in, live_about, toggle_live};
+    use super::{library_in, live_about, starts_next_call, toggle_live};
+    use crate::app::ModelFetch;
+
+    #[test]
+    fn turning_the_rough_transcript_off_mid_call_stops_it_when_settings_close() {
+        let mut app = crate::app::App::default();
+        crate::scene_live(&mut app);
+        let tx = &mut rune::Tx::default();
+        crate::ui::actions::open_settings(&mut app, tx);
+        let draft = app.settings.as_mut().unwrap();
+        draft.live = true;
+        crate::ui::actions::close_settings(&mut app, tx);
+        assert!(app.live.as_ref().unwrap().rough.is_some(), "left on, it carries on");
+        crate::ui::actions::open_settings(&mut app, tx);
+        app.settings.as_mut().unwrap().live = false;
+        crate::ui::actions::close_settings(&mut app, tx);
+        let live = app.live.as_ref().unwrap();
+        assert!(live.rough.is_none(), "off, it goes at once, and the recording carries on");
+        crate::ui::actions::open_settings(&mut app, tx);
+        assert!(!starts_next_call(&app));
+        app.settings.as_mut().unwrap().live = true;
+        assert!(starts_next_call(&app), "turned on again mid-call, it says it waits for the next");
+    }
 
     #[test]
     fn the_rough_transcript_switch_says_what_it_downloads_and_starts_it() {
         let mut app = crate::app::App::default();
         crate::scene_settings_live(&mut app);
-        let draft = app.settings.as_ref().unwrap();
-        assert!(!draft.live);
-        assert!(live_about(draft).contains("turning this on downloads them (about 880 MB)"), "{}", live_about(draft));
+        let about = |app: &crate::app::App| live_about(app.settings.as_ref().unwrap(), false);
+        assert!(!app.settings.as_ref().unwrap().live);
+        assert!(about(&app).ends_with("Turning this on downloads the models first (about 880 MB)."), "{}", about(&app));
         toggle_live(&mut app);
         let draft = app.settings.as_ref().unwrap();
-        assert!(draft.live && draft.live_fetching);
-        assert!(live_about(draft).contains("Downloading the models now"));
+        assert!(draft.live && draft.live_fetch == ModelFetch::Fetching(None));
+        assert!(about(&app).contains("Downloading the models…"));
+        app.settings.as_mut().unwrap().live_fetch = ModelFetch::Fetching(Some(42));
+        assert!(about(&app).contains("Downloading the models: 42%."));
         toggle_live(&mut app);
         assert!(!app.settings.as_ref().unwrap().live, "and off again");
         let draft = app.settings.as_mut().unwrap();
-        (draft.live_download, draft.local_model) = (0, runola_core::config::LocalModel::Cohere);
-        let about = live_about(draft);
-        assert!(about.contains("never kept") && about.contains("uses Parakeet") && !about.contains("MB"), "{about}");
+        (draft.live_fetch, draft.local_model) = (ModelFetch::Done, runola_core::config::LocalModel::Cohere);
+        let about = live_about(draft, true);
+        assert_eq!(
+            about,
+            "Only shown, never saved. Notes still come from the full transcript after the call. Uses Parakeet, even with Cohere chosen. Starts with your next call."
+        );
     }
 
     #[test]

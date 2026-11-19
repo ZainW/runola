@@ -73,7 +73,8 @@ if [ -n "$checkout" ]; then
         [ -f "$samples/$clip.ogg" ] || ffmpeg -v error -y -i "$checkout/samples/$clip.wav" -ar 48000 -ac 1 -c:a libopus -b:a 32k "$samples/$clip.ogg"
     done
     RUNOLA_MODELS="$PWD/target/models" RUNOLA_SAMPLES="$samples" \
-        cargo test "$@" -p runola-core -- --ignored --nocapture real_speech a_call_is_written_up
+        cargo test "$@" -p runola-core -- --ignored --nocapture real_speech a_call_is_written_up \
+        --skip real_speech_heard_live
     # The rough transcript: five minutes of speech heard in windows against the same speech
     # transcribed whole (what it costs, and what the window edges lose), one test at a time
     # since each measures the whole process.
