@@ -413,23 +413,39 @@ pub struct RecordingDraft {
     /// Offer to record when a meeting app starts using the microphone.
     pub offer_to_record: bool,
     pub keep_audio: runola_core::retention::KeepAudio,
-    /// A shorter time to keep recordings for, which would delete some now, waiting to be confirmed.
-    pub asked: Option<runola_core::retention::KeepAudio>,
-    /// What the meetings folder takes, once measured, and the measuring under way.
-    pub footprint: Option<runola_core::retention::Footprint>,
-    pub measuring: Option<std::sync::mpsc::Receiver<runola_core::retention::Footprint>>,
+    /// Another time to keep recordings for, being counted or waiting to be confirmed.
+    pub asked: Option<KeepAsked>,
+    /// What the meetings folder takes, or why it couldn't be measured, once known; and the
+    /// measuring under way.
+    pub footprint: Option<Result<runola_core::retention::Footprint, String>>,
+    pub measuring: Option<std::sync::mpsc::Receiver<Result<runola_core::retention::Footprint, String>>>,
 }
 
-impl Default for RecordingDraft {
-    fn default() -> Self {
+impl RecordingDraft {
+    pub fn of(capture: &runola_core::config::CaptureConfig) -> Self {
         RecordingDraft {
-            offer_to_record: true,
-            keep_audio: runola_core::retention::KeepAudio::Forever,
+            offer_to_record: capture.offer_to_record,
+            keep_audio: capture.keep_audio,
             asked: None,
             footprint: None,
             measuring: None,
         }
     }
+}
+
+impl Default for RecordingDraft {
+    fn default() -> Self {
+        RecordingDraft::of(&runola_core::config::CaptureConfig::default())
+    }
+}
+
+/// A time to keep recordings for that would delete some now. Confirming deletes exactly the
+/// ones counted, which is what was shown.
+pub struct KeepAsked {
+    pub keep: runola_core::retention::KeepAudio,
+    /// The meetings it would take audio from now, once counted.
+    pub due: Option<Vec<runola_core::retention::Due>>,
+    pub counting: Option<std::sync::mpsc::Receiver<Result<Vec<runola_core::retention::Due>, String>>>,
 }
 
 /// Who writes the notes, as the Notes page offers it.
@@ -964,7 +980,8 @@ impl App {
             return;
         }
         m.problem = None;
-        m.stage = Stage::Transcribing;
+        // With a transcript already, only the notes are written.
+        m.stage = if m.heard_by.is_some() { Stage::Writing } else { Stage::Transcribing };
         match &self.engine {
             Some(engine) => {
                 engine.write_up(id);
@@ -999,11 +1016,21 @@ impl App {
                 }
             }
             Update::Renamed(id, new_id, title) => self.follow_rename(&id, &new_id, &title),
-            Update::AudioRemoved(ids, days) => {
-                for id in ids {
-                    if let Some(m) = self.meeting_mut(&id) {
+            Update::Audio { removed, days, restored } => {
+                for id in &removed {
+                    if let Some(m) = self.meeting_mut(id) {
                         m.audio_removed = Some(days);
                     }
+                }
+                for id in &restored {
+                    if let Some(m) = self.meeting_mut(id) {
+                        m.audio_removed = None;
+                    }
+                }
+                // The sweep never takes what is in the player, but a player left on a meeting
+                // without audio would only fail.
+                if self.playback.as_ref().is_some_and(|p| removed.contains(&p.id)) {
+                    self.close_player();
                 }
                 // What the folder takes is measured again, if Settings shows it.
                 crate::ui::settings::measure(self);

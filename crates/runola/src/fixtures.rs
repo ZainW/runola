@@ -241,11 +241,18 @@ pub fn notes() -> crate::app::NotesDraft {
 
 /// What a made-up meetings folder takes: a few months of meetings, most of it audio.
 pub fn footprint() -> runola_core::retention::Footprint {
-    runola_core::retention::Footprint {
-        total: 2_430_000_000,
-        audio: 2_310_000_000,
-        due: [(0, 0), (4, 310_000_000), (12, 1_020_000_000), (19, 1_640_000_000)],
-    }
+    runola_core::retention::Footprint { total: 2_430_000_000, audio: 2_310_000_000 }
+}
+
+/// The made-up meetings old enough for `keep` to take their audio: a few months' worth.
+pub fn due(keep: runola_core::retention::KeepAudio) -> Vec<runola_core::retention::Due> {
+    let count = match keep.days() {
+        None => 0,
+        Some(days) if days >= 90 => 4,
+        Some(days) if days >= 30 => 12,
+        Some(_) => 19,
+    };
+    (0..count).map(|i| runola_core::retention::Due { id: format!("made-up-{i}"), bytes: 85_000_000 }).collect()
 }
 
 /// Microphones for the settings sheet, as (id, name).

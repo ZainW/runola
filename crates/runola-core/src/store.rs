@@ -282,6 +282,9 @@ thread_local! {
     /// Makes this thread's next [`Meeting::modify`] fail, as a crash between saving a file and
     /// recording it in `meeting.json` would.
     pub(crate) static FAIL_NEXT_MODIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes this thread's next audio file deletion fail, as a file the system won't let go
+    /// of would.
+    pub(crate) static FAIL_NEXT_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Debug, Clone)]
@@ -348,20 +351,52 @@ impl Meeting {
     }
 
     /// Deletes the audio, keeping the transcript and notes, and notes that it went. Noted
-    /// first, so nothing tries to transcribe the meeting again once a file is gone. The
+    /// first, so nothing tries to transcribe the meeting again once a file is gone. If not one
+    /// file could be deleted, the note is taken back: the recording is all still there. The
     /// caller holds the [`Claim`]. Returns how many bytes were freed.
     pub fn remove_audio(&mut self, after_days: u32, _claim: &Claim) -> Result<u64> {
         let removed = AudioRemoved { at: jiff::Timestamp::now(), after_days };
-        if self.meta.audio_removed.is_none() {
+        let marked_here = self.meta.audio_removed.is_none();
+        if marked_here {
             self.modify(|meta| meta.audio_removed = Some(removed))?;
         }
-        let mut freed = 0;
+        let (mut freed, mut deleted) = (0, 0);
         for file in self.audio_files() {
             let size = fs::metadata(&file).map_or(0, |m| m.len());
-            remove_if_there(&file)?;
+            #[cfg(test)]
+            if FAIL_NEXT_REMOVE.with(|fail| fail.replace(false)) {
+                return self.unmark_unless(deleted, marked_here, anyhow::anyhow!("{} is held", file.display()));
+            }
+            if let Err(e) = remove_if_there(&file) {
+                return self.unmark_unless(deleted, marked_here, e);
+            }
             freed += size;
+            deleted += 1;
         }
         Ok(freed)
+    }
+
+    /// After a removal failed: takes back the note that the audio went if none of it did.
+    fn unmark_unless(&mut self, deleted: usize, marked_here: bool, why: anyhow::Error) -> Result<u64> {
+        if deleted == 0 && marked_here {
+            self.modify(|meta| meta.audio_removed = None)?;
+        }
+        Err(why)
+    }
+
+    /// Whether the audio is noted as removed though every track that heard anything is still
+    /// here: a removal cut off before it deleted anything.
+    pub fn removal_unfinished(&self) -> bool {
+        let there = |heard: bool, path: PathBuf| !heard || path.is_file();
+        self.meta.audio_removed.is_some()
+            && (self.meta.mic.has_audio() || self.meta.system.has_audio())
+            && there(self.meta.mic.has_audio(), self.mic_track())
+            && there(self.meta.system.has_audio(), self.system_track())
+    }
+
+    /// Takes back the note that the audio went, after [`Self::removal_unfinished`].
+    pub fn unmark_audio_removed(&mut self, _claim: &Claim) -> Result<()> {
+        self.modify(|meta| meta.audio_removed = None)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -702,7 +737,9 @@ impl Meeting {
     /// notes, so the meeting can be written up afresh (with another engine, say). Speaker
     /// names go too: a new transcript numbers its voices anew.
     pub fn forget_write_up(&mut self) -> Result<()> {
-        if let Some(removed) = self.meta.audio_removed {
+        // As it is on disk now, not as this was loaded: the audio may have gone since.
+        let on_disk = Meeting::load(&self.dir).ok().and_then(|m| m.meta.audio_removed);
+        if let Some(removed) = on_disk.or(self.meta.audio_removed) {
             bail!(
                 "the recording of \"{}\" was removed after {} days, so it can't be written up again from the start; its notes can still be written again",
                 self.meta.title,

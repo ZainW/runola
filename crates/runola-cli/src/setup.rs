@@ -71,21 +71,33 @@ fn save_recording_choices(keep_audio: Option<KeepAudio>, offer_to_record: Option
         }
         Ok(())
     })?;
-    if let Some(keep) = keep_audio.filter(|k| k.days().is_some()) {
-        let library = runola_core::store::Library::open(config.library_dir()?)?;
-        let going = runola_core::retention::due(&library.meetings()?, keep, &jiff::Zoned::now());
-        if !going.is_empty() {
-            let bytes = going.iter().map(|d| d.bytes).sum();
-            println!(
-                "{} recording{} older than {} ({}) will be removed when Runola next runs. Their transcripts and notes stay.",
-                going.len(),
-                if going.len() == 1 { "" } else { "s" },
-                keep.name(),
-                runola_core::retention::size(bytes)
-            );
-        }
+    if let Some(keep) = keep_audio.filter(|k| k.days().is_some())
+        && let Some(going) = due_now(&config, keep)
+    {
+        println!("{}", going_line(keep, &going));
     }
     Ok(())
+}
+
+/// The meetings whose audio `keep` would take now, if that can be told: the settings are saved
+/// already, so this never fails setup. A folder that isn't there yet holds nothing to count,
+/// and isn't made just to count it.
+fn due_now(config: &Config, keep: KeepAudio) -> Option<Vec<runola_core::retention::Due>> {
+    let dir = config.library_dir().ok().filter(|dir| dir.is_dir())?;
+    let library = runola_core::store::Library::open(dir).ok()?;
+    Some(runola_core::retention::due(&library.meetings().ok()?, keep, &jiff::Zoned::now())).filter(|d| !d.is_empty())
+}
+
+/// What setup says about the audio a shorter time will delete. A running Runola looks every few
+/// hours, so it may not be at once.
+fn going_line(keep: KeepAudio, going: &[runola_core::retention::Due]) -> String {
+    let bytes = going.iter().map(|d| d.bytes).sum();
+    let meetings = if going.len() == 1 { "1 meeting".to_string() } else { format!("{} meetings", going.len()) };
+    format!(
+        "The audio of {meetings} older than {} ({}) will be deleted within a few hours, or when Runola next starts. Transcripts and notes stay.",
+        keep.name(),
+        runola_core::retention::size(bytes)
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1087,6 +1099,21 @@ pub fn autostart(state: Option<OnOff>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counting_what_a_shorter_time_deletes_never_makes_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("not yet");
+        let config = Config { library: Some(missing.clone()), ..Config::default() };
+        assert!(due_now(&config, KeepAudio::Days30).is_none());
+        assert!(!missing.exists(), "not made just to be counted");
+        let going = [runola_core::retention::Due { id: "a".into(), bytes: 2_000_000 }];
+        let line = going_line(KeepAudio::Days30, &going);
+        assert!(
+            line.starts_with("The audio of 1 meeting older than 30 days (2 MB) will be deleted within a few hours"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn a_notes_choice_changes_only_who_writes_them() {

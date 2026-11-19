@@ -281,11 +281,7 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         library_was: library,
         microphone: config.capture.microphone.clone(),
         microphones,
-        recording: crate::app::RecordingDraft {
-            offer_to_record: config.capture.offer_to_record,
-            keep_audio: config.capture.keep_audio,
-            ..Default::default()
-        },
+        recording: crate::app::RecordingDraft::of(&config.capture),
         problem,
     });
     crate::ui::settings::measure(s);
@@ -550,6 +546,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The walkthrough is modal: shortcuts wait until it is done; its key field still types.
     if s.onboarding.is_some() {
         return false;
+    }
+    // A question asked inside the sheet goes first.
+    if ev.key == Key::Escape && crate::ui::settings::dismiss_question(s) {
+        tx.instant();
+        return true;
     }
     if ev.key == Key::Escape && s.settings.is_some() {
         tx.instant();

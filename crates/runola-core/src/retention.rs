@@ -162,16 +162,42 @@ pub struct Swept {
     /// The meetings whose audio went, by id.
     pub removed: Vec<String>,
     pub freed: u64,
+    /// Meetings noted as having lost their audio by a removal cut off before it deleted any,
+    /// whose note was taken back since they aren't due now.
+    pub restored: Vec<String>,
 }
 
-/// Deletes the audio of every meeting `keep` says has had it long enough, except those `leave`
-/// names (the one playing, say). A meeting someone is recording or writing up is claimed, so
-/// it is passed over and looked at again next time. One that fails is logged and passed over.
-pub fn sweep(library: &Library, keep: KeepAudio, now: &Zoned, leave: impl Fn(&str) -> bool) -> Result<Swept> {
+/// Deletes the audio of every meeting `keep` says has had it long enough, or only of those in
+/// `only` when given (the ones a person was shown). A meeting someone is recording or writing
+/// up is claimed, so it is passed over and looked at again next time. `hold` is asked about
+/// each meeting just before its files go, and its answer is kept until they have: `None`
+/// leaves the meeting be (the one playing, say), and holding the answer keeps it from
+/// starting to play meanwhile. A meeting that fails is logged and passed over.
+pub fn sweep<G>(
+    library: &Library,
+    keep: KeepAudio,
+    now: &Zoned,
+    only: Option<&[String]>,
+    hold: impl Fn(&str) -> Option<G>,
+) -> Result<Swept> {
     let mut swept = Swept::default();
-    let Some(days) = keep.days() else { return Ok(swept) };
     for mut meeting in library.meetings()? {
-        if leave(&meeting.id()) || stays(&meeting.meta, Files::of(&meeting), keep, now).is_some() {
+        let id = meeting.id();
+        if meeting.removal_unfinished() && stays(&meeting.meta, Files::of(&meeting), keep, now).is_some() {
+            if let Ok(claim) = meeting.claim()
+                && meeting.reload().is_ok()
+                && meeting.removal_unfinished()
+            {
+                match meeting.unmark_audio_removed(&claim) {
+                    Ok(()) => swept.restored.push(id),
+                    Err(e) => log::warn!("couldn't note that \"{}\" kept its audio: {e:#}", meeting.meta.title),
+                }
+            }
+            continue;
+        }
+        let Some(days) = keep.days() else { continue };
+        if only.is_some_and(|ids| !ids.contains(&id)) || stays(&meeting.meta, Files::of(&meeting), keep, now).is_some()
+        {
             continue;
         }
         let Ok(claim) = meeting.claim() else { continue };
@@ -179,11 +205,12 @@ pub fn sweep(library: &Library, keep: KeepAudio, now: &Zoned, leave: impl Fn(&st
         if meeting.reload().is_err() || stays(&meeting.meta, Files::of(&meeting), keep, now).is_some() {
             continue;
         }
+        let Some(_held) = hold(&id) else { continue };
         match meeting.remove_audio(days, &claim) {
             Ok(freed) => {
                 log::info!("removed the recording of \"{}\", older than {days} days", meeting.meta.title);
                 swept.freed += freed;
-                swept.removed.push(meeting.id());
+                swept.removed.push(id);
             }
             Err(e) => log::warn!("couldn't remove the recording of \"{}\": {e:#}", meeting.meta.title),
         }
@@ -198,29 +225,15 @@ pub struct Footprint {
     pub total: u64,
     /// The recordings in it.
     pub audio: u64,
-    /// For each of [`KeepAudio::ALL`], how many recordings it would delete now, and their size.
-    pub due: [(usize, u64); 4],
 }
 
-impl Footprint {
-    pub fn due(&self, keep: KeepAudio) -> (usize, u64) {
-        KeepAudio::ALL.iter().position(|k| *k == keep).map_or((0, 0), |i| self.due[i])
-    }
-}
-
-/// Measures the meetings folder: what it holds, how much is audio, and what each choice of
-/// how long to keep recordings would delete. Reads every folder, so call it off the UI thread.
-pub fn footprint(library: &Library, now: &Zoned) -> Result<Footprint> {
+/// Measures the meetings folder: what it holds and how much of it is audio. Reads every
+/// folder, so call it off the UI thread.
+pub fn footprint(library: &Library) -> Result<Footprint> {
     let meetings = library.meetings()?;
-    let mut due = [(0, 0); 4];
-    for (slot, keep) in due.iter_mut().zip(KeepAudio::ALL) {
-        let going = self::due(&meetings, keep, now);
-        *slot = (going.len(), going.iter().map(|d| d.bytes).sum());
-    }
     Ok(Footprint {
         total: folder_size(library.root(), true),
         audio: meetings.iter().flat_map(|m| m.audio_files()).map(|f| file_size(&f)).sum(),
-        due,
     })
 }
 
@@ -251,18 +264,25 @@ pub fn size(bytes: u64) -> String {
     const KB: f64 = 1e3;
     const MB: f64 = 1e6;
     const GB: f64 = 1e9;
+    // Rounded first, then put in a unit, so 999.6 KB reads as 1 MB rather than 1000 KB.
     let b = bytes as f64;
-    if b < KB {
-        format!("{bytes} bytes")
-    } else if b < MB {
-        format!("{:.0} KB", b / KB)
-    } else if b < GB {
-        format!("{:.0} MB", b / MB)
-    } else if b < 10.0 * GB {
-        format!("{:.1} GB", b / GB)
-    } else {
-        format!("{:.0} GB", b / GB)
+    if bytes < 1000 {
+        return format!("{bytes} bytes");
     }
+    let kb = (b / KB).round();
+    if kb < 1000.0 {
+        return format!("{kb:.0} KB");
+    }
+    let mb = (b / MB).round();
+    if mb < 1000.0 {
+        return format!("{mb:.0} MB");
+    }
+    let tenths = (b / GB * 10.0).round();
+    if tenths < 100.0 {
+        return format!("{:.1} GB", tenths / 10.0);
+    }
+    let gb = (b / GB).round();
+    if gb < 1000.0 { format!("{gb:.0} GB") } else { format!("{:.1} TB", b / 1e12) }
 }
 
 #[cfg(test)]
@@ -431,6 +451,13 @@ mod tests {
         assert_eq!(size(38_200_000), "38 MB");
         assert_eq!(size(1_400_000_000), "1.4 GB");
         assert_eq!(size(23_000_000_000), "23 GB");
+        // Rounded before the unit is chosen.
+        assert_eq!(size(999_600), "1 MB");
+        assert_eq!(size(999_400), "999 KB");
+        assert_eq!(size(999_600_000), "1.0 GB");
+        assert_eq!(size(9_960_000_000), "10 GB");
+        assert_eq!(size(9_940_000_000), "9.9 GB");
+        assert_eq!(size(999_700_000_000), "1.0 TB");
     }
 
     /// A written-up meeting on disk with both tracks, `minutes` long, started at `started`.
@@ -476,7 +503,7 @@ mod tests {
         assert!(due(&meetings, KeepAudio::Forever, &now).is_empty());
         assert_eq!(due(&meetings, KeepAudio::Days7, &now).len(), 3, "Recent is four days old");
 
-        let swept = sweep(&library, KeepAudio::Days30, &now, |id| id == playing.id()).unwrap();
+        let swept = sweep(&library, KeepAudio::Days30, &now, None, |id| (id != playing.id()).then_some(())).unwrap();
         assert_eq!(swept.removed, vec![old.id()], "the one playing and the one claimed are left");
         assert_eq!(swept.freed, 4_500);
         let read = Meeting::load(old.dir()).unwrap();
@@ -489,9 +516,10 @@ mod tests {
         }
 
         drop(claim);
-        let again = sweep(&library, KeepAudio::Days30, &now, |_| false).unwrap();
+        let again = sweep(&library, KeepAudio::Days30, &now, None, |_| Some(())).unwrap();
         assert_eq!(again.removed.len(), 2, "the claimed one goes once it is let go, with the one that played");
-        assert!(sweep(&library, KeepAudio::Days30, &now, |_| false).unwrap().removed.is_empty(), "once is enough");
+        let once = sweep(&library, KeepAudio::Days30, &now, None, |_| Some(())).unwrap();
+        assert!(once.removed.is_empty(), "once is enough");
     }
 
     #[test]
@@ -512,19 +540,112 @@ mod tests {
     }
 
     #[test]
-    fn the_footprint_counts_the_folder_and_what_each_choice_would_remove() {
+    fn the_footprint_counts_the_folder_and_its_audio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        written_up(&library, "Old", "2026-06-01T09:00:00[UTC]");
+        written_up(&library, "Week", "2026-11-15T09:00:00[UTC]");
+        let found = footprint(&library).unwrap();
+        assert_eq!(found.audio, 2 * 4_000);
+        assert!(found.total > found.audio, "the notes and details count too");
+    }
+
+    #[test]
+    fn a_sweep_after_confirming_takes_only_the_meetings_shown() {
         let tmp = tempfile::tempdir().unwrap();
         let library = Library::open(tmp.path()).unwrap();
         let now = at("2026-11-19T12:00:00[UTC]");
-        written_up(&library, "Old", "2026-06-01T09:00:00[UTC]");
-        written_up(&library, "Month", "2026-10-01T09:00:00[UTC]");
-        written_up(&library, "Week", "2026-11-15T09:00:00[UTC]");
-        let found = footprint(&library, &now).unwrap();
-        assert_eq!(found.audio, 3 * 4_000);
-        assert!(found.total > found.audio, "the notes and details count too");
-        assert_eq!(found.due(KeepAudio::Forever), (0, 0));
-        assert_eq!(found.due(KeepAudio::Days90), (1, 4_000));
-        assert_eq!(found.due(KeepAudio::Days30), (2, 8_000));
-        assert_eq!(found.due(KeepAudio::Days7), (2, 8_000));
+        let shown = written_up(&library, "Shown", "2026-09-01T09:00:00[UTC]");
+        // Written up after the count was shown, or simply not counted then.
+        let later = written_up(&library, "Later", "2026-09-02T09:00:00[UTC]");
+        let ids = [shown.id()];
+        let swept = sweep(&library, KeepAudio::Days30, &now, Some(&ids), |_| Some(())).unwrap();
+        assert_eq!(swept.removed, ids);
+        assert!(!Meeting::load(later.dir()).unwrap().audio_files().is_empty());
+    }
+
+    #[test]
+    fn a_meeting_is_asked_about_at_the_moment_its_files_would_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let now = at("2026-11-19T12:00:00[UTC]");
+        let old = written_up(&library, "Old", "2026-09-01T09:00:00[UTC]");
+        // What is playing is read when asked, not before the sweep starts.
+        let playing = std::sync::Mutex::new(None::<String>);
+        let asked = std::cell::Cell::new(0);
+        let hold = |id: &str| {
+            asked.set(asked.get() + 1);
+            *playing.lock().unwrap() = Some(id.to_string()); // it started playing meanwhile
+            let held = playing.lock().unwrap();
+            (held.as_deref() != Some(id)).then_some(())
+        };
+        assert!(sweep(&library, KeepAudio::Days30, &now, None, hold).unwrap().removed.is_empty());
+        assert_eq!(asked.get(), 1);
+        assert!(!Meeting::load(old.dir()).unwrap().audio_files().is_empty(), "left playing");
+    }
+
+    #[test]
+    fn a_removal_that_deletes_nothing_takes_its_note_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut m = written_up(&library, "Old", "2026-09-01T09:00:00[UTC]");
+        let claim = m.claim().unwrap();
+        crate::store::FAIL_NEXT_REMOVE.with(|fail| fail.set(true));
+        assert!(m.remove_audio(30, &claim).is_err());
+        drop(claim);
+        let read = Meeting::load(m.dir()).unwrap();
+        assert_eq!(read.meta.audio_removed, None, "the recording is all still there");
+        assert_eq!(read.audio_files().len(), 2);
+        read.clone().forget_write_up().unwrap();
+    }
+
+    #[test]
+    fn a_removal_cut_off_before_deleting_anything_is_undone_unless_still_due() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let now = at("2026-11-19T12:00:00[UTC]");
+        // Killed between noting the removal and deleting a file.
+        let mut m = written_up(&library, "Old", "2026-09-01T09:00:00[UTC]");
+        m.modify(|meta| {
+            meta.mic.peak = 0.5;
+            meta.system.peak = 0.5;
+            meta.audio_removed = Some(crate::store::AudioRemoved { at: jiff::Timestamp::now(), after_days: 30 });
+        })
+        .unwrap();
+        assert!(m.removal_unfinished());
+        // Recordings are kept forever now, so it keeps them, and its note goes.
+        let swept = sweep(&library, KeepAudio::Forever, &now, None, |_| Some(())).unwrap();
+        assert_eq!(swept.restored, vec![m.id()]);
+        let read = Meeting::load(m.dir()).unwrap();
+        assert_eq!((read.meta.audio_removed, read.audio_files().len()), (None, 2));
+
+        // Still due, the removal is finished instead.
+        m.reload().unwrap();
+        m.modify(|meta| {
+            meta.audio_removed = Some(crate::store::AudioRemoved { at: jiff::Timestamp::now(), after_days: 30 })
+        })
+        .unwrap();
+        let swept = sweep(&library, KeepAudio::Days30, &now, None, |_| Some(())).unwrap();
+        assert_eq!((swept.removed.len(), swept.restored.len()), (1, 0));
+        let read = Meeting::load(m.dir()).unwrap();
+        assert!(read.audio_files().is_empty() && read.meta.audio_removed.is_some());
+        assert!(!read.removal_unfinished(), "finished");
+    }
+
+    #[test]
+    fn a_meeting_loaded_before_its_audio_went_still_keeps_its_transcript() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let now = at("2026-11-19T12:00:00[UTC]");
+        let m = written_up(&library, "Old", "2026-09-01T09:00:00[UTC]");
+        // Write Up Again loads it, then the sweep gets in before it is claimed.
+        let mut stale = Meeting::load(m.dir()).unwrap();
+        assert_eq!(sweep(&library, KeepAudio::Days30, &now, None, |_| Some(())).unwrap().removed.len(), 1);
+        assert!(stale.meta.audio_removed.is_none(), "it doesn't know yet");
+        let claim = stale.claim().unwrap();
+        assert!(stale.forget_write_up().is_err());
+        drop(claim);
+        let read = Meeting::load(m.dir()).unwrap();
+        assert!(read.transcript().unwrap().is_some() && read.enhanced().unwrap().is_some());
     }
 }

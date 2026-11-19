@@ -162,7 +162,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // Recordings older than Settings keeps them go a moment after starting, then a few times
     // a day, on their own thread.
     if clock >= s.sweep_at {
-        engine.sweep_audio();
+        engine.sweep_audio(None);
         s.sweep_at = clock + SWEEP_EVERY;
     }
     tx.wake_at(s.sweep_at);
@@ -187,7 +187,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // A recording started for a call offers to stop when that call ends.
     if s.on_call && !detected.on_call {
-        if let Some(live) = s.live.as_mut().filter(|live| live.source.is_some() && !live.call_ended && offers()) {
+        if let Some(live) = s.live.as_mut().filter(|live| live.source.is_some() && !live.call_ended) {
             // Arriving on its own, it still drops in, so it is noticed.
             tx.animated();
             live.call_ended = true;
@@ -509,8 +509,9 @@ fn scene_update_ready(s: &mut App) {
 /// Choosing to keep recordings for 30 days, which asks first: some are older.
 fn scene_settings_keep(s: &mut App) {
     scene_settings(s);
+    let keep = runola_core::retention::KeepAudio::Days30;
     s.settings.as_mut().expect("the scene opened settings").recording.asked =
-        Some(runola_core::retention::KeepAudio::Days30);
+        Some(app::KeepAsked { keep, due: Some(fixtures::due(keep)), counting: None });
 }
 
 /// A meeting whose recording was deleted for its age: its notes and transcript, no player.
@@ -550,7 +551,7 @@ fn scene_settings(s: &mut App) {
         library_was: "~/Documents/Runola".into(),
         microphone: Some("airpods".into()),
         microphones: fixtures::microphones(),
-        recording: app::RecordingDraft { footprint: Some(fixtures::footprint()), ..Default::default() },
+        recording: app::RecordingDraft { footprint: Some(Ok(fixtures::footprint())), ..Default::default() },
         problem: None,
     });
 }

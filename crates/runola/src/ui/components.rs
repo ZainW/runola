@@ -215,6 +215,25 @@ pub fn action_button(
     }
 }
 
+/// A secondary button for an action that deletes something: red words, never the fill that
+/// marks the one primary action.
+pub fn destructive_button(p: &Pal, key: impl Into<String>, title: &str) -> El {
+    row()
+        .key(key.into())
+        .role("button")
+        .label(title.to_string())
+        .h(30.0)
+        .px(12.0)
+        .center_y()
+        .radius(8.0)
+        .fill(p.elevated)
+        .border(1.0, p.line)
+        .child(text(title.to_string()).font(ui(12.5, SEMIBOLD)).color(p.red).single_line())
+        .hover(p.hover)
+        .press(p.hover)
+        .press_scale(0.98)
+}
+
 /// A small rounded tag: durations, engines, states.
 pub fn chip(p: &Pal, glyph: Option<&'static Icon>, label: &str, tint: Color, fill: Option<Color>, is_mono: bool) -> El {
     let mut c = row().h(22.0).px(8.0).gap(5.0).center_y().radius(6.0).fill(fill.unwrap_or(p.hover));
