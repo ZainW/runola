@@ -543,6 +543,16 @@ pub fn open_from_list(s: &mut App, id: &str) {
     }
 }
 
+/// Whether `key` (lowercase, with ⌘ or Ctrl held) is one of the window's shortcuts.
+fn is_shortcut(key: &str, shift: bool, editing: bool) -> bool {
+    match key {
+        "k" | "f" | "l" | "n" | "," | "\\" | "1" | "2" => true,
+        "r" | "c" => shift,
+        "e" => !editing,
+        _ => false,
+    }
+}
+
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.onboarding.is_some() {
         tx.instant();
@@ -573,6 +583,17 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if ev.mods.ctrl => t.to_lowercase(),
         _ => return false,
     };
+    if !is_shortcut(&key, ev.mods.shift, s.editing.is_some()) {
+        return false;
+    }
+    // A shortcut the palette's field doesn't take still arrives here, open or not: ⌘K closes
+    // the palette, and anything else closes it first, so nothing changes behind it.
+    if s.palette.is_some() {
+        crate::palette::close(s, tx);
+        if key == "k" {
+            return true;
+        }
+    }
     match key.as_str() {
         "k" => crate::palette::open(s, tx),
         "f" => focus_filter(s, tx),
@@ -591,4 +612,20 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_shortcuts_are_known_so_the_palette_closes_before_them() {
+        for key in ["k", "f", "l", "n", ",", "\\", "1", "2", "e"] {
+            assert!(super::is_shortcut(key, false, false), "{key}");
+        }
+        assert!(super::is_shortcut("r", true, false) && super::is_shortcut("c", true, false));
+        // ⌘C, ⌘V and ⌘A are the field's; ⌘E is the editor's while editing.
+        for key in ["c", "v", "a", "r", "x"] {
+            assert!(!super::is_shortcut(key, false, false), "{key}");
+        }
+        assert!(!super::is_shortcut("e", false, true));
+    }
 }

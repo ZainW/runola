@@ -70,6 +70,7 @@ fn transcript() -> Vec<Turn> {
 fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, stage: Stage) -> Meeting {
     Meeting {
         id: id.to_string(),
+        uid: id.to_string(),
         title: title.to_string(),
         day,
         when: when.to_string(),
@@ -254,7 +255,7 @@ pub fn answer(meeting: Option<&str>) -> (Vec<runola_core::notes::ask::Source>, S
     let source = |n: usize, id: &str, title: &str, date: &str| runola_core::notes::ask::Source {
         n,
         id: id.into(),
-        uid: format!("m{n}"),
+        uid: id.into(),
         title: title.into(),
         date: date.into(),
     };

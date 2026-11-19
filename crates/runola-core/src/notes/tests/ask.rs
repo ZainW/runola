@@ -91,11 +91,86 @@ fn excerpts_fit_the_room_and_keep_the_lines_around_a_match() {
 }
 
 #[test]
-fn a_question_nothing_mentions_reads_the_latest_notes() {
+fn a_question_nothing_mentions_is_not_sent_unless_it_is_about_lately() {
     let (_tmp, meetings) = library();
     let prompt = ask::gather(Scope::All(&meetings), "Who is the CFO?", None).unwrap();
+    assert!(prompt.sources.is_empty(), "nothing is sent for words no meeting holds");
+    let prompt = ask::gather(Scope::All(&meetings), "What happened this week?", None).unwrap();
     let titles: Vec<&str> = prompt.sources.iter().map(|s| s.title.as_str()).collect();
-    assert_eq!(titles, ["Hiring plan", "Pricing call"], "newest first, those with notes");
+    assert_eq!(titles, ["Hiring plan", "Pricing call"], "newest first, the empty one left out");
+}
+
+#[test]
+fn a_meeting_with_only_a_transcript_counts_as_recent() {
+    let (tmp, _) = library();
+    let library = Library::open(tmp.path()).unwrap();
+    let mut said = library.create("Hallway chat", "2026-11-14T09:00:00[UTC]".parse().unwrap()).unwrap();
+    said.set_transcript(&Transcript { engine: "test".into(), segments: vec![segment("s1", 0, "Hello there.")] })
+        .unwrap();
+    let meetings = library.meetings().unwrap();
+    let prompt = ask::gather(Scope::All(&meetings), "Catch me up on the latest", None).unwrap();
+    assert_eq!(prompt.sources[0].title, "Hallway chat");
+}
+
+#[test]
+fn numbers_and_words_match_what_was_said_not_its_times_or_names() {
+    assert_eq!(ask::keywords("what about sprint 2 and Q1?"), ["sprint", "q1"]);
+    assert!(ask::holds("we raised prices", "price"));
+    assert!(!ask::holds("the sprice", "price"), "a word starts where the match does");
+    assert!(ask::holds("$12 a seat", "12") && !ask::holds("120 seats", "12"), "a number is whole");
+    let tmp = tempfile::tempdir().unwrap();
+    let library = Library::open(tmp.path()).unwrap();
+    let mut m = library.create("Budget", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+    // Said at 00:12, by a speaker whose label is a number: neither is what was said.
+    m.set_transcript(&Transcript { engine: "test".into(), segments: vec![segment("s12", 12_000, "Hello.")] }).unwrap();
+    let meetings = library.meetings().unwrap();
+    assert!(ask::gather(Scope::All(&meetings), "who said 12?", None).unwrap().sources.is_empty());
+}
+
+#[test]
+fn a_meeting_that_cant_be_read_is_left_out_not_fatal() {
+    let (_tmp, meetings) = library();
+    let hiring = named(&meetings, "Hiring plan");
+    std::fs::write(hiring.dir().join("transcript.json"), "{ pricing, not json").unwrap();
+    let prompt = ask::gather(Scope::All(&meetings), "pricing", None).unwrap();
+    let titles: Vec<&str> = prompt.sources.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(titles, ["Pricing call"]);
+}
+
+#[test]
+fn meetings_kept_from_assistants_are_left_out_of_all_but_can_be_asked_about() {
+    let (tmp, _) = library();
+    let library = Library::open(tmp.path()).unwrap();
+    let mut pricing = library.find("Pricing call").unwrap();
+    pricing.set_keep_from_assistants(true).unwrap();
+    let meetings = library.meetings().unwrap();
+    let all = ask::gather(Scope::All(&meetings), "pricing", None).unwrap();
+    assert!(all.sources.iter().all(|s| s.title != "Pricing call"), "{:?}", all.sources);
+    let one = ask::gather(Scope::Meeting(named(&meetings, "Pricing call")), "pricing", None).unwrap();
+    assert_eq!(one.sources[0].title, "Pricing call", "asked about by name, it is answered");
+}
+
+#[test]
+fn an_answer_still_arriving_shows_no_half_written_citation() {
+    assert_eq!(ask::settled("Twelve dollars [M1 01:"), "Twelve dollars");
+    assert_eq!(ask::settled("Twelve dollars [M1 01:12] a "), "Twelve dollars [M1 01:12] a");
+    assert_eq!(ask::settled("Twelve"), "Twelve");
+}
+
+#[test]
+fn an_empty_answer_says_answer_not_notes() {
+    let (_tmp, meetings) = library();
+    let (base, _sent) = provider(vec![completion("  ")]);
+    let error = quick(Writer::new(base, "k", "m")).ask(Scope::All(&meetings), "pricing?", &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("returned no answer"), "{error}");
+}
+
+#[test]
+fn a_question_no_meeting_mentions_is_answered_without_asking() {
+    let (_tmp, meetings) = library();
+    let writer = Writer::new("http://127.0.0.1:9/v1", "k", "m");
+    let answer = writer.ask(Scope::All(&meetings), "Who is the CFO?", &mut |_| {}).unwrap();
+    assert_eq!((answer.text.as_str(), answer.sources.len()), (ask::NOT_MENTIONED, 0));
 }
 
 #[test]

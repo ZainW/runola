@@ -33,22 +33,24 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
         .shrink()
         .min_h(0.0)
         .radius(12.0)
-        .fill(p.elevated)
-        .border(1.0, p.line)
+        .fill(p.raised)
+        // In the dark a shadow can't be seen: a faint light ring draws the edge instead.
+        .border(1.0, if p.dark { rune::Color::WHITE.alpha(0.09) } else { p.line })
         .shadow(12.0, 40.0, shade(if p.dark { 0.5 } else { 0.18 }))
         .clip_rounded(12.0)
         .child(field(s, p, k, palette))
         .child(rule(p))
         .child(body)
         .child(rule(p))
-        .child(footer(s, p, palette))
+        .child(footer(p, palette))
         .modal_tx(true, palette::close);
+    let dim = if p.dark { 0.4 } else { 0.12 };
     vec![
         el().key("palette-scrim")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .fill(shade(0.12))
+            .fill(shade(dim))
             .a11y_hidden()
             .transition(rune::Transition::opacity().springs(rune::tok::motion::pair::SNAP)),
         col()
@@ -66,6 +68,7 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
 }
 
 fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
+    let dark = p.dark;
     let placeholder = match s.open() {
         Some(_) => "Find, run a command, or ask about this meeting",
         None => "Find, run a command, or ask about your meetings",
@@ -77,7 +80,7 @@ fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
         .text_style(ui(15.0, 400.0))
         .placeholder(placeholder)
         .label("Search and ask")
-        .active_descendant(palette.ask.is_none().then(|| palette::row_key(palette.selected)))
+        .active_descendant(palette.selected.filter(|_| palette.ask.is_none()).map(palette::row_key))
         .on_edit(|s: &mut App| &mut s.palette.as_mut().expect("the palette is open").query)
         .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
             rune::Key::Up => {
@@ -88,17 +91,14 @@ fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
                 palette::move_by(s, tx, 1);
                 true
             }
-            rune::Key::Tab if !ev.mods.shift => {
-                palette::ask_now(s, tx);
-                true
-            }
+            rune::Key::Tab if !ev.mods.shift => palette::tab(s, tx),
             rune::Key::Escape => {
-                palette::close(s, tx);
+                palette::back_or_close(s, tx);
                 true
             }
             _ => false,
         })
-        .on_submit(palette::enter)
+        .on_submit(move |s: &mut App, tx: &mut Tx| palette::enter(s, tx, dark))
         .build(k);
     row()
         .key("palette-field")
@@ -126,6 +126,7 @@ fn heading(item: &Item) -> &'static str {
 fn results(s: &App, p: &Pal, palette: &Palette) -> El {
     let items = palette::items(s);
     let typed = palette.query.text.trim();
+    let dark = p.dark;
     let mut list = col().key("palette-results").w_full().px(6.0).py(6.0);
     let searched = palette.searched_for.as_deref().is_some_and(|f| !f.is_empty());
     if searched && palette.found.is_empty() && palette.question().is_none() {
@@ -155,7 +156,7 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
                     .pb(4.0),
             );
         }
-        let selected = at == palette.selected;
+        let selected = Some(at) == palette.selected;
         let content = match item {
             Item::Ask => ask_row(s, p, palette),
             Item::Recent(id) => match s.meeting(id) {
@@ -175,9 +176,10 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
             .key(palette::row_key(at))
             .role("option")
             .w_full()
-            .radius(8.0)
+            // Inside the list's 6 pt inset of a 12 pt panel.
+            .radius(6.0)
             .child(content)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| palette::activate(s, tx, &picked));
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| palette::activate(s, tx, &picked, dark));
         r = if selected { r.fill(p.selected) } else { r.hover(p.hover) };
         list = list.child(r);
     }
@@ -243,7 +245,7 @@ fn ask_row(s: &App, p: &Pal, palette: &Palette) -> El {
             p,
             &I::WARNING,
             text("Asking needs a notes model").font(ui(13.5, MEDIUM)).color(p.text).single_line(),
-            Some("Set one up in Settings → Notes".into()),
+            Some(format!("{} Set one up in Settings → Notes.", first_sentence(why))),
             Some(keys("↩")),
         );
         return r.help(why.clone());
@@ -271,7 +273,9 @@ fn answer(s: &App, p: &Pal, asking: &Asking) -> El {
     if let Some(problem) = &asking.problem {
         return finish(c.child(failure(p, problem)));
     }
-    if asking.answer.trim().is_empty() {
+    // While it arrives, a citation still being written isn't shown as raw brackets.
+    let shown = if asking.done { asking.answer.as_str() } else { ask::settled(&asking.answer) };
+    if shown.trim().is_empty() {
         let reading = match (asking.sources.len(), &asking.meeting) {
             (_, Some(_)) => "Reading the meeting…".to_string(),
             (0, None) => "Looking through your meetings…".to_string(),
@@ -291,7 +295,7 @@ fn answer(s: &App, p: &Pal, asking: &Asking) -> El {
             ),
         );
     }
-    for (i, block) in asking.answer.trim().split('\n').filter(|l| !l.trim().is_empty()).enumerate() {
+    for (i, block) in shown.trim().split('\n').filter(|l| !l.trim().is_empty()).enumerate() {
         c = c.child(paragraph(p, &asking.sources, all, block, i));
     }
     if !asking.done {
@@ -396,8 +400,9 @@ fn styled(p: &Pal, sources: &[Source], all: bool, body: &str) -> (String, Vec<Sp
                 for cite in cites {
                     let Some(source) = sources.get(cite.source - 1) else { continue };
                     let again = before.replace(cite.source) == Some(cite.source);
+                    // One chip never breaks across lines.
                     let label = match (all && !again, cite.at_ms) {
-                        (true, Some(ms)) => format!("{} {}", short(&source.title), runola_core::api::clock(ms)),
+                        (true, Some(ms)) => format!("{}\u{a0}{}", short(&source.title), runola_core::api::clock(ms)),
                         (true, None) => short(&source.title),
                         (false, Some(ms)) => runola_core::api::clock(ms),
                         (false, None) => "notes".to_string(),
@@ -428,11 +433,16 @@ fn styled(p: &Pal, sources: &[Source], all: bool, body: &str) -> (String, Vec<Sp
 
 fn short(title: &str) -> String {
     if title.chars().count() <= SHORT_TITLE {
-        return title.to_string();
+        return title.replace(' ', "\u{a0}");
     }
     let cut: String = title.chars().take(SHORT_TITLE).collect();
     let at_word = cut.rfind(' ').filter(|i| *i > SHORT_TITLE / 2).map_or(cut.as_str(), |i| &cut[..i]);
-    format!("{}…", at_word.trim_end_matches([',', ':', ' ']))
+    format!("{}…", at_word.trim_end_matches([',', ':', ' '])).replace(' ', "\u{a0}")
+}
+
+/// The first sentence of a reason, for a line with no room for more.
+fn first_sentence(why: &str) -> &str {
+    why.find(". ").map_or(why, |at| &why[..=at])
 }
 
 fn link_id(source: usize, at_ms: Option<u64>) -> String {
@@ -447,20 +457,21 @@ fn parse_link(id: &str) -> Option<(usize, Option<u64>)> {
     Some((source.parse().ok()?, at.parse().ok()))
 }
 
-/// Goes to a cited moment: the meeting, at the line said then.
+/// Goes to a cited moment: the meeting, at the line said then. It is found by its stable id,
+/// so a meeting renamed since still opens.
 fn follow(s: &mut App, tx: &mut Tx, source: usize, at_ms: Option<u64>) {
-    let Some(id) = s
+    let Some(uid) = s
         .palette
         .as_ref()
         .and_then(|p| p.ask.as_ref())
         .and_then(|a| a.sources.get(source.wrapping_sub(1)))
-        .map(|source| source.id.clone())
+        .map(|source| source.uid.clone())
     else {
         return;
     };
-    if s.meeting(&id).is_none() {
+    let Some(id) = palette::cited_meeting(s, &uid) else {
         return s.say("That meeting isn’t in the list any more.");
-    }
+    };
     palette::close(s, tx);
     palette::jump_to_moment(s, &id, at_ms);
 }
@@ -492,7 +503,7 @@ fn sources(s: &App, p: &Pal, all: &[Source], cited: &[(usize, Option<u64>)]) -> 
     );
     for &(n, at_ms) in cited {
         let Some(source) = all.get(n - 1) else { continue };
-        let known = s.meeting(&source.id).is_some();
+        let known = palette::cited_meeting(s, &source.uid).is_some();
         let at = at_ms.map(runola_core::api::clock);
         let r = row()
             .key(format!("source-{n}"))
@@ -560,7 +571,7 @@ fn failure(p: &Pal, problem: &str) -> El {
 }
 
 /// The keys, and who answers.
-fn footer(s: &App, p: &Pal, palette: &Palette) -> El {
+fn footer(p: &Pal, palette: &Palette) -> El {
     let hint = |key: &str, what: &str| {
         row()
             .gap(5.0)
@@ -571,7 +582,10 @@ fn footer(s: &App, p: &Pal, palette: &Palette) -> El {
     let mut r = row().key("palette-footer").w_full().h(36.0).px(16.0).gap(14.0).center_y();
     match &palette.ask {
         Some(asking) => {
-            r = r.child(hint("↩", "Ask again")).child(hint("esc", "Close"));
+            if asking.done {
+                r = r.child(hint("↩", "Ask again"));
+            }
+            r = r.child(hint("esc", "Back"));
             if asking.done && asking.problem.is_none() && !asking.answer.trim().is_empty() {
                 let copy = ask::plain(&asking.answer, &asking.sources);
                 r = r.child(
@@ -595,7 +609,6 @@ fn footer(s: &App, p: &Pal, palette: &Palette) -> El {
     let who = match &palette.model {
         Some(Ok(model)) => format!("Answers from {model}"),
         Some(Err(_)) => "No notes model set up".to_string(),
-        None if s.engine.is_some() => String::new(),
         None => String::new(),
     };
     r.child(text(who).font(ui(11.5, 400.0)).color(p.tertiary).single_line().truncate().shrink().min_w(0.0))
@@ -618,10 +631,10 @@ mod tests {
         assert_eq!(parse_link(&link_id(1, Some(72_000))), Some((1, Some(72_000))));
         assert_eq!(parse_link(&link_id(2, None)), Some((2, None)));
         let (words, _, _) = styled(&p, std::slice::from_ref(&source), true, "Yes [M1 01:12].");
-        assert_eq!(words, "Yes\u{a0}Pricing call 01:12.");
-        assert_eq!(short("Q1 roadmap review and pricing follow-up with Priya"), "Q1 roadmap…");
+        assert_eq!(words, "Yes\u{a0}Pricing\u{a0}call\u{a0}01:12.", "a chip never breaks");
+        assert_eq!(short("Q1 roadmap review and pricing follow-up with Priya"), "Q1\u{a0}roadmap…");
         let (words, _, links) = styled(&p, std::slice::from_ref(&source), true, "No [M1 13:02; M1 13:15].");
-        assert_eq!(words, "No\u{a0}Pricing call 13:02\u{a0}13:15.", "the title once");
+        assert_eq!(words, "No\u{a0}Pricing\u{a0}call\u{a0}13:02\u{a0}13:15.", "the title once");
         assert_eq!(links.len(), 2);
     }
 

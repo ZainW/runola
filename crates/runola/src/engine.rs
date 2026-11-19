@@ -576,6 +576,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
     let problem = m.meta.failed.as_ref().filter(|_| stage == Stage::Unfinished).map(|f| f.reason.clone());
     Meeting {
         id: m.id(),
+        uid: m.uid(),
         title: m.meta.title.clone(),
         day,
         when,

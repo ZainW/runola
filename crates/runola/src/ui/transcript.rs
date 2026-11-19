@@ -111,6 +111,8 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
 
 /// The list of turns, and how much room a turn is reckoned to take before it is measured.
 pub const TURNS: &str = "turns";
+/// How a lit line goes dark.
+const FADE: rune::Spring = rune::Spring::new(0.3, 0.0);
 const ROW_ESTIMATE: f32 = 78.0;
 
 pub fn turn_key(line: usize) -> String {
@@ -272,6 +274,9 @@ fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool) 
             .my(-6.0)
             .radius(8.0)
             .fill(if lit(s, m, line) { p.accent.alpha(0.12) } else { p.accent.alpha(0.0) })
+            // The tint goes in 0.3 s, settling, once the moment is up (at once under Reduce
+            // Motion). It comes in at once: jumping here commits instantly.
+            .motion(FADE)
             .child(who)
             .child(
                 text(t.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.text).wrap().selectable(true).pl(27.0),

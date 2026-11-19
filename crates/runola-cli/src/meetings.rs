@@ -452,7 +452,7 @@ pub fn ask(question: &str, meeting: Option<&str>, json: bool) -> Result<()> {
             }
         }
         Event::Text(text) if !json => {
-            let shown = ask::plain(streamed_so_far(text), &sources);
+            let shown = ask::plain(ask::settled(text), &sources);
             match shown.strip_prefix(printed.as_str()) {
                 Some(more) => {
                     let _ = write!(out, "{more}");
@@ -502,13 +502,6 @@ pub fn ask(question: &str, meeting: Option<&str>, json: bool) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// What of an answer still arriving can be printed for good: all of it but a citation still
-/// being written, and the spaces before it, which a citation takes.
-fn streamed_so_far(text: &str) -> &str {
-    let open = text.rfind('[').filter(|at| !text[*at..].contains(']'));
-    text[..open.unwrap_or(text.len())].trim_end_matches(' ')
 }
 
 /// What `show` prints.
@@ -882,13 +875,6 @@ pub fn watch() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_answer_prints_as_it_arrives_without_half_a_citation() {
-        assert_eq!(streamed_so_far("Twelve dollars [M1 01:"), "Twelve dollars");
-        assert_eq!(streamed_so_far("Twelve dollars [M1 01:12] a "), "Twelve dollars [M1 01:12] a");
-        assert_eq!(streamed_so_far("Twelve"), "Twelve");
-    }
 
     #[test]
     fn a_meeting_exports_in_each_format() {

@@ -8,7 +8,9 @@ use runola_core::jobs::Cancel;
 use runola_core::notes::ask::{self, Source};
 use runola_core::search::Needle;
 
-use crate::app::{App, Flash, Match, Page};
+use std::collections::HashSet;
+
+use crate::app::{App, Flash, Match, Page, Typing};
 
 /// How long a line jumped to stays lit, in seconds.
 const FLASH: f64 = 1.6;
@@ -17,18 +19,18 @@ const PER_MEETING: usize = 3;
 const MOST_FOUND: usize = 30;
 /// How many of the latest meetings an empty palette offers.
 const RECENT: usize = 5;
-/// How long typing pauses before the palette searches, in seconds.
-const TYPING_PAUSE: f64 = 0.1;
 
 pub struct Palette {
     pub query: TextEdit,
-    /// The row picked with the arrow keys, by position in [`items`].
-    pub selected: usize,
+    /// The row Enter does, by position in [`items`]: the first, unless that is asking about
+    /// words that aren't a question, which only an arrow key or Tab picks.
+    pub selected: Option<usize>,
     /// What the meetings say about what was typed, and what it was found for.
     pub found: Vec<(String, Match)>,
     pub searched_for: Option<String>,
-    /// What was typed last, and on the frame clock when.
-    typed: Option<(String, f64)>,
+    /// Every meeting that held `searched_for`, by id, so typing on looks only in those.
+    matched: Option<(String, HashSet<String>)>,
+    typing: Typing,
     /// Ask about every meeting, rather than the open one.
     pub everywhere: bool,
     pub ask: Option<Asking>,
@@ -195,7 +197,8 @@ impl Command {
         words.iter().all(|w| own.iter().any(|o| o.starts_with(w.as_str())))
     }
 
-    fn run(self, s: &mut App, tx: &mut Tx) {
+    /// Does it. `dark` is how the window looks now, which switching appearance turns over.
+    fn run(self, s: &mut App, tx: &mut Tx, dark: bool) {
         use crate::ui::actions;
         match self {
             Command::NewMeeting => actions::new_meeting(s, tx),
@@ -208,7 +211,7 @@ impl Command {
             Command::Sidebar => actions::toggle_sidebar(s, tx),
             Command::Appearance => {
                 tx.instant();
-                s.dark = Some(!crate::ui::shown_dark());
+                s.dark = Some(!dark);
             }
             Command::Settings(page) => settings_at(s, tx, page),
         }
@@ -245,10 +248,11 @@ impl Palette {
         };
         Palette {
             query: TextEdit::new(""),
-            selected: 0,
+            selected: Some(0),
             found: Vec::new(),
             searched_for: None,
-            typed: None,
+            matched: None,
+            typing: Typing::default(),
             everywhere: s.open().is_none(),
             ask: None,
             model,
@@ -318,32 +322,97 @@ pub fn move_by(s: &mut App, tx: &mut Tx, by: isize) {
     if count == 0 || palette.ask.is_some() {
         return;
     }
-    palette.selected = (palette.selected as isize + by).rem_euclid(count as isize) as usize;
+    let next = match palette.selected {
+        Some(at) => (at as isize + by).rem_euclid(count as isize) as usize,
+        None if by > 0 => 0,
+        None => count - 1,
+    };
+    palette.selected = Some(next);
     tx.instant();
-    tx.scroll_into_view_in("palette-results", row_key(palette.selected));
+    tx.scroll_into_view_in("palette-results", row_key(next));
 }
 
 pub fn row_key(at: usize) -> String {
     format!("row-{at}")
 }
 
-/// Does what the picked row is for.
-pub fn enter(s: &mut App, tx: &mut Tx) {
-    let Some(palette) = &s.palette else { return };
-    if let Some(asking) = &palette.ask {
-        // Edited since it was asked, it is asked again.
-        if asking.question != palette.query.text.trim() {
-            ask_now(s, tx);
-        }
-        return;
-    }
-    let selected = palette.selected;
-    if let Some(item) = items(s).get(selected).cloned() {
-        activate(s, tx, &item);
+/// The row Enter does once `palette` has searched: none when the first row is asking about
+/// words that aren't a question, so Enter never sends your meetings anywhere by surprise.
+fn first_row(s: &App) -> Option<usize> {
+    let palette = s.palette.as_ref()?;
+    match items(s).first() {
+        Some(Item::Ask) if palette.question().is_none() => None,
+        Some(_) => Some(0),
+        None => None,
     }
 }
 
-pub fn activate(s: &mut App, tx: &mut Tx, item: &Item) {
+/// What Enter does now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Enter {
+    /// The answer is done (or failed): ask it again.
+    AskAgain,
+    Row(Item),
+    Nothing,
+}
+
+/// What Enter should do, bringing the palette up to date with the typing first: an answer
+/// typed over is dropped, and results a pause behind the typing are searched again.
+pub fn what_enter_does(s: &mut App) -> Enter {
+    let Some(palette) = &mut s.palette else { return Enter::Nothing };
+    let typed = palette.query.text.trim().to_string();
+    // Typed over since it was asked, it is a new search, or a new question.
+    if palette.ask.as_ref().is_some_and(|a| a.question != typed) {
+        palette.ask = None;
+    }
+    if let Some(asking) = &palette.ask {
+        return if asking.done { Enter::AskAgain } else { Enter::Nothing };
+    }
+    // Enter before the search has caught up with the typing does what the words now find.
+    if palette.searched_for.as_deref() != Some(Needle::new(&typed).text.as_str()) {
+        search_now(s);
+    }
+    let picked = s.palette.as_ref().and_then(|p| p.selected);
+    picked.and_then(|at| items(s).get(at).cloned()).map_or(Enter::Nothing, Enter::Row)
+}
+
+/// Enter: the picked row, or asking again once an answer is done. `dark` is how the window
+/// looks now.
+pub fn enter(s: &mut App, tx: &mut Tx, dark: bool) {
+    match what_enter_does(s) {
+        Enter::AskAgain => ask_now(s, tx),
+        Enter::Row(item) => activate(s, tx, &item, dark),
+        Enter::Nothing => {}
+    }
+}
+
+/// Whether Tab asks: only something typed and not yet asked. Otherwise Tab moves on as it
+/// would, to the choice of meetings.
+pub fn tab_asks(s: &App) -> bool {
+    s.palette.as_ref().is_some_and(|p| p.ask.is_none() && !p.query.text.trim().is_empty())
+}
+
+/// Tab: asks, when [`tab_asks`]. Returns whether it did.
+pub fn tab(s: &mut App, tx: &mut Tx) -> bool {
+    let asks = tab_asks(s);
+    if asks {
+        ask_now(s, tx);
+    }
+    asks
+}
+
+/// Esc: from an answer back to what was found, else closes.
+pub fn back_or_close(s: &mut App, tx: &mut Tx) {
+    let Some(palette) = s.palette.as_mut().filter(|p| p.ask.is_some()) else { return close(s, tx) };
+    tx.instant();
+    palette.ask = None;
+    let first = first_row(s);
+    if let Some(palette) = &mut s.palette {
+        palette.selected = first;
+    }
+}
+
+pub fn activate(s: &mut App, tx: &mut Tx, item: &Item, dark: bool) {
     match item {
         Item::Ask => ask_now(s, tx),
         Item::Recent(id) => {
@@ -358,7 +427,7 @@ pub fn activate(s: &mut App, tx: &mut Tx, item: &Item) {
         }
         Item::Command(command) => {
             close(s, tx);
-            command.run(s, tx);
+            command.run(s, tx, dark);
         }
     }
 }
@@ -392,15 +461,31 @@ pub fn jump_to_moment(s: &mut App, id: &str, at_ms: Option<u64>) {
     jump(s, id, line);
 }
 
-/// When the sidebar's filter has narrowed the list and nothing is open, opens the best match,
-/// at the line it matched when that is where.
+/// When the sidebar filter's words change, opens the best match if nothing is open or what
+/// is open the filter opened: at the line it matched, when that is where. A meeting you open
+/// yourself stays; so does what is open when the list changes under the same words (a meeting
+/// trashed, a recording thrown away).
 pub fn open_top_hit(s: &mut App) {
-    if s.selected.is_some() || s.filter.text.trim().is_empty() {
+    let words = s.filter.text.trim().to_lowercase();
+    if words == s.auto_for {
+        return;
+    }
+    s.auto_for = words.clone();
+    let ours = s.selected.is_none() || s.selected == s.auto_opened;
+    if words.is_empty() || !ours {
         return;
     }
     let Some(id) = s.visible().first().map(|m| m.id.clone()) else { return };
-    let line = s.hit_lines.get(&id).copied();
-    jump(s, &id, line);
+    if s.selected.as_deref() != Some(id.as_str()) {
+        let line = s.hit_lines.get(&id).copied();
+        jump(s, &id, line);
+    }
+    s.auto_opened = Some(id);
+}
+
+/// The meeting a cited source is, by its stable id: a renamed meeting is still found.
+pub fn cited_meeting(s: &App, uid: &str) -> Option<String> {
+    s.meetings.iter().find(|m| m.uid == uid).map(|m| m.id.clone())
 }
 
 /// Asks the notes model what is typed, about the open meeting or all of them.
@@ -529,6 +614,8 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let mut changed = false;
     if let Some(flash) = &s.flash {
         if flash.until <= s.now {
+            // The tint fades on its own spring; this commit isn't cut, so it can.
+            tx.animated();
             s.flash = None;
             changed = true;
         } else {
@@ -594,41 +681,58 @@ fn search(s: &mut App, tx: &mut Tx) -> bool {
     if palette.searched_for.as_deref() == Some(needle.text.as_str()) {
         return false;
     }
-    let since = match &palette.typed {
-        Some((seen, since)) if *seen == needle.text => *since,
-        _ => {
-            palette.typed = Some((needle.text.clone(), now));
-            now
-        }
-    };
-    // The first letters search at once; after that, a pause in typing.
-    if palette.searched_for.as_deref().is_some_and(|before| !before.is_empty()) && now < since + TYPING_PAUSE {
-        tx.wake_at(since + TYPING_PAUSE);
+    if let Err(due) = palette.typing.due(&needle.text, palette.searched_for.as_deref(), now) {
+        tx.wake_at(due);
         return false;
     }
-    let found = find(s, &needle);
-    let Some(palette) = &mut s.palette else { return false };
-    palette.found = found;
-    palette.searched_for = Some(needle.text);
-    palette.selected = 0;
+    search_now(s);
     true
 }
 
-/// The places the meetings say `needle`, newest meeting first.
+/// Searches the meetings for what is typed, now.
+pub fn search_now(s: &mut App) {
+    let Some(palette) = &s.palette else { return };
+    let needle = Needle::new(&palette.query.text);
+    let found = find(s, &needle);
+    let Some(palette) = &mut s.palette else { return };
+    palette.found = found;
+    palette.searched_for = Some(needle.text);
+    let first = first_row(s);
+    if let Some(palette) = &mut s.palette {
+        palette.selected = first;
+    }
+}
+
+/// The places the meetings say `needle`, newest meeting first. Typing on from words already
+/// searched looks only in the meetings that held them, unless what a meeting says has changed.
 pub fn find(s: &mut App, needle: &Needle) -> Vec<(String, Match)> {
     if needle.text.is_empty() {
+        if let Some(palette) = &mut s.palette {
+            palette.matched = None;
+        }
         return Vec::new();
     }
-    s.read_for(needle, |_| true);
+    let before = s.palette.as_mut().and_then(|p| p.matched.take());
+    let changed = s.index_loaded();
+    let narrowing = before.filter(|(words, _)| !changed && !words.is_empty() && needle.text.contains(words.as_str()));
+    let candidate = |m: &crate::app::Meeting| narrowing.as_ref().is_none_or(|(_, ids)| ids.contains(&m.id));
+    s.read_for(needle, candidate);
     let empty = runola_core::search::Index::default();
-    let mut found = Vec::new();
-    for m in &s.meetings {
+    let (mut found, mut matched) = (Vec::new(), HashSet::new());
+    for m in s.meetings.iter().filter(|m| candidate(m)) {
         let index = s.indexes.get(&m.id).filter(|_| m.loaded).map_or(&empty, |(_, index)| index);
-        let left = (MOST_FOUND - found.len()).min(PER_MEETING);
-        found.extend(m.find_all(index, needle, left).into_iter().map(|hit| (m.id.clone(), hit)));
-        if found.len() >= MOST_FOUND {
-            break;
+        let left = (MOST_FOUND - found.len()).clamp(1, PER_MEETING);
+        let here = m.find_all(index, needle, left);
+        if here.is_empty() {
+            continue;
         }
+        matched.insert(m.id.clone());
+        if found.len() < MOST_FOUND {
+            found.extend(here.into_iter().take(MOST_FOUND - found.len()).map(|hit| (m.id.clone(), hit)));
+        }
+    }
+    if let Some(palette) = &mut s.palette {
+        palette.matched = Some((needle.text.clone(), matched));
     }
     found
 }
@@ -644,12 +748,116 @@ mod tests {
     }
 
     fn typed(app: &mut App, text: &str) {
-        let palette = app.palette.as_mut().unwrap();
-        palette.query = TextEdit::new(text);
-        let needle = Needle::new(text);
-        let found = find(app, &needle);
-        let palette = app.palette.as_mut().unwrap();
-        (palette.found, palette.searched_for) = (found, Some(needle.text));
+        app.palette.as_mut().unwrap().query = TextEdit::new(text);
+        search_now(app);
+    }
+
+    fn filter(app: &mut App, text: &str) {
+        app.filter = TextEdit::new(text);
+        if app.refilter() {
+            open_top_hit(app);
+        }
+    }
+
+    #[test]
+    fn the_filter_replaces_what_it_opened_as_the_words_grow() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        filter(&mut app, "r");
+        assert_eq!(app.selected.as_deref(), Some("roadmap"), "the best match for one letter");
+        for end in 2..="retro".len() {
+            filter(&mut app, &"retro"[..end]);
+        }
+        assert_eq!(app.visible().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["retro"]);
+        assert_eq!(app.selected.as_deref(), Some("retro"), "what it opened follows the words");
+        // A meeting you open stays open as you type.
+        app.select("dana");
+        filter(&mut app, "retr");
+        assert_eq!(app.selected.as_deref(), Some("dana"));
+    }
+
+    #[test]
+    fn a_meeting_trashed_while_filtering_opens_nothing_else() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        filter(&mut app, "pilot");
+        let opened = app.selected.clone().unwrap();
+        app.trash(&opened);
+        assert!(app.selected.is_none());
+        // The list is searched again under the same words, as the window's poll does.
+        filter(&mut app, "pilot");
+        assert!(app.selected.is_none(), "nothing opens by itself: {:?}", app.selected);
+    }
+
+    #[test]
+    fn enter_never_asks_about_words_that_found_nothing() {
+        let mut app = app();
+        typed(&mut app, "fzz");
+        assert_eq!(items(&app), [Item::Ask]);
+        assert_eq!(app.palette.as_ref().unwrap().selected, None, "asking isn't picked for words");
+        assert_eq!(what_enter_does(&mut app), Enter::Nothing);
+        typed(&mut app, "what is fzz?");
+        assert_eq!(what_enter_does(&mut app), Enter::Row(Item::Ask), "a question is asked");
+    }
+
+    #[test]
+    fn enter_asks_again_once_an_answer_is_done_and_tab_only_asks_once() {
+        let mut app = app();
+        app.select("roadmap");
+        typed(&mut app, "What did we agree on pricing?");
+        assert!(tab_asks(&app));
+        made_up_answer(&mut app, 0.5);
+        assert!(!tab_asks(&app), "asked already: Tab moves on");
+        assert_eq!(what_enter_does(&mut app), Enter::Nothing, "still answering");
+        made_up_answer(&mut app, 1.0);
+        assert_eq!(what_enter_does(&mut app), Enter::AskAgain);
+        // Typed over, it is a new question.
+        typed(&mut app, "What did we agree on SSO?");
+        assert_eq!(what_enter_does(&mut app), Enter::Row(Item::Ask));
+        assert!(app.palette.as_ref().unwrap().ask.is_none());
+        typed(&mut app, "  ");
+        assert!(!tab_asks(&app), "nothing typed: Tab moves on");
+    }
+
+    #[test]
+    fn enter_does_what_the_words_find_now_not_a_pause_ago() {
+        let mut app = app();
+        typed(&mut app, "dana");
+        // Typed on before the search caught up.
+        app.palette.as_mut().unwrap().query = TextEdit::new("hamburg pilot kick");
+        match what_enter_does(&mut app) {
+            Enter::Row(Item::Found(at)) => assert_eq!(app.palette.as_ref().unwrap().found[at].0, "kickoff"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn typing_on_narrows_the_search_without_losing_anything() {
+        let mut app = app();
+        let word = "migration";
+        for end in 1..=word.len() {
+            typed(&mut app, &word[..end]);
+            let mut fresh = self::app();
+            typed(&mut fresh, &word[..end]);
+            assert_eq!(app.palette.as_ref().unwrap().found, fresh.palette.as_ref().unwrap().found, "{}", &word[..end]);
+        }
+        let matched = &app.palette.as_ref().unwrap().matched.as_ref().unwrap().1;
+        assert_eq!(matched.iter().collect::<Vec<_>>(), ["roadmap"], "the next letter looks only here");
+    }
+
+    #[test]
+    fn snippets_leave_out_markdown_marks() {
+        let mut app = app();
+        typed(&mut app, "hamburg pilot");
+        let palette = app.palette.as_ref().unwrap();
+        let notes = palette.found.iter().find(|(_, m)| m.place == runola_core::search::Place::Notes).unwrap();
+        assert!(notes.1.snippet.as_ref().unwrap().text.starts_with("Hamburg pilot"), "{:?}", notes.1.snippet);
+    }
+
+    #[test]
+    fn a_cited_meeting_is_found_by_its_id_after_a_rename() {
+        let mut app = app();
+        app.meeting_mut("roadmap").unwrap().id = "2026-11-10 Q1 roadmap, renamed".into();
+        assert_eq!(cited_meeting(&app, "roadmap").as_deref(), Some("2026-11-10 Q1 roadmap, renamed"));
+        assert_eq!(cited_meeting(&app, "gone"), None);
     }
 
     #[test]

@@ -311,7 +311,7 @@ impl Service {
             let mut response = match request.send_json(&body) {
                 Ok(response) => response,
                 Err(ureq::Error::Timeout(_)) => {
-                    return Err(Failure::Fatal(anyhow!("OpenCode took more than 15 minutes to write the notes")));
+                    return Err(Failure::Fatal(anyhow!("OpenCode took more than 15 minutes to answer")));
                 }
                 Err(e) => return Err(Failure::Retry { why: format!("reaching OpenCode: {e}"), wait: None }),
             };

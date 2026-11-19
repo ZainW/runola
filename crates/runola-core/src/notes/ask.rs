@@ -79,6 +79,8 @@ pub struct Prompt {
 
 /// Said without asking the model, when there are no meetings with anything in them to read.
 pub const NOTHING_TO_READ: &str = "There is nothing in your meetings to answer from yet.";
+/// Said without asking the model, when no meeting holds any of the question's words.
+pub const NOT_MENTIONED: &str = "None of your meetings mention that.";
 
 impl Writer {
     /// Answers `question` from the meetings in `scope`, telling `on` which meetings it reads
@@ -99,12 +101,18 @@ impl Writer {
         loop {
             let prompt = gather(scope, question, context.map(room))?;
             if prompt.sources.is_empty() {
-                on(Event::Text(NOTHING_TO_READ));
-                return Ok(Answer { text: NOTHING_TO_READ.into(), sources: Vec::new() });
+                let said = match scope {
+                    Scope::All(meetings) if meetings.iter().any(|m| m.has_transcript() || m.has_enhanced()) => {
+                        NOT_MENTIONED
+                    }
+                    _ => NOTHING_TO_READ,
+                };
+                on(Event::Text(said));
+                return Ok(Answer { text: said.into(), sources: Vec::new() });
             }
             on(Event::Sources(&prompt.sources));
             let user = format!("Today is {today}.\n\n{}\nQuestion: {question}\n", prompt.excerpts);
-            match self.complete_streaming(ASK_PROMPT, &user, &mut |text| on(Event::Text(text))) {
+            match self.complete_streaming(ASK_PROMPT, &user, super::Output::Answer, &mut |text| on(Event::Text(text))) {
                 Err(Failure::TooLong(why)) if tries < SHRINK_TRIES => {
                     tries += 1;
                     let smaller = context.map_or(FALLBACK_CONTEXT, |c| c * 2 / 3);
@@ -135,7 +143,9 @@ pub fn keywords(question: &str) -> Vec<String> {
     for word in question.split(|c: char| !(c.is_alphanumeric() || c == '$' || c == '-' || c == '\'')) {
         let word = word.trim_matches(|c: char| c == '-' || c == '\'').to_lowercase();
         let word = word.strip_suffix("'s").unwrap_or(&word);
-        let long_enough = word.chars().count() >= 3 || word.chars().any(|c| c.is_ascii_digit());
+        // "sprint 2" is not searched for its 2, which is in every time and speaker label.
+        let long_enough =
+            word.chars().count() >= 3 || (word.chars().count() >= 2 && word.chars().any(|c| c.is_ascii_digit()));
         if !long_enough || COMMON.contains(&word) {
             continue;
         }
@@ -150,13 +160,24 @@ pub fn keywords(question: &str) -> Vec<String> {
     words
 }
 
+/// Whether lowercase `text` holds `word` starting a word: "price" finds "prices", not
+/// "sprice". A word with a digit must end there too, so "12" doesn't find "120".
+pub fn holds(text: &str, word: &str) -> bool {
+    let whole = word.chars().any(|c| c.is_ascii_digit());
+    text.match_indices(word).any(|(at, _)| {
+        let starts = text[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+        let ends = text[at + word.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+        starts && (ends || !whole)
+    })
+}
+
 /// One meeting read in full, with how well each line matches the question's words.
 struct Read<'a> {
     meeting: &'a Meeting,
     /// The finished notes, else your own.
     notes: String,
     lines: Vec<String>,
-    /// For each line, how many of the words it holds.
+    /// For each line, how many of the words what was said holds.
     scores: Vec<usize>,
     /// Distinct words found anywhere in the meeting, and in how many places.
     words: usize,
@@ -167,25 +188,26 @@ impl<'a> Read<'a> {
     fn of(meeting: &'a Meeting, words: &[String]) -> Result<Read<'a>> {
         let enhanced = meeting.enhanced()?.unwrap_or_default();
         let notes = if enhanced.trim().is_empty() { meeting.notes()? } else { enhanced };
-        let lines: Vec<String> = match meeting.transcript()? {
-            Some(transcript) => super::render_transcript(meeting, &transcript).lines().map(str::to_owned).collect(),
+        let transcript = meeting.transcript()?;
+        let lines: Vec<String> = match &transcript {
+            Some(transcript) => super::render_transcript(meeting, transcript).lines().map(str::to_owned).collect(),
             None => Vec::new(),
         };
         let found = |text: &str| -> BTreeSet<usize> {
             let lower = text.replace("**", "").to_lowercase();
-            words.iter().enumerate().filter(|(_, w)| lower.contains(w.as_str())).map(|(i, _)| i).collect()
+            words.iter().enumerate().filter(|(_, w)| holds(&lower, w)).map(|(i, _)| i).collect()
         };
-        let scores: Vec<usize> = lines.iter().map(|line| found(line).len()).collect();
+        // What was said, not the time and name in front of it.
+        let said = transcript.iter().flat_map(|t| t.segments.iter().map(|s| s.text.as_str()));
         let mut everywhere = found(&meeting.meta.title);
         let mut places = everywhere.len();
-        for line in notes.lines() {
+        let mut scores = Vec::with_capacity(lines.len());
+        for (line, is_said) in notes.lines().map(|l| (l, false)).chain(said.map(|l| (l, true))) {
             let here = found(line);
             places += here.len();
-            everywhere.extend(here);
-        }
-        for line in &lines {
-            let here = found(line);
-            places += here.len();
+            if is_said {
+                scores.push(here.len());
+            }
             everywhere.extend(here);
         }
         Ok(Read { meeting, notes, lines, scores, words: everywhere.len(), places })
@@ -196,13 +218,35 @@ impl<'a> Read<'a> {
     }
 }
 
+/// Whether a question is about the latest meetings in general, which can be answered from
+/// their notes though none of its words are in them.
+pub fn about_recent(question: &str) -> bool {
+    const RECENT: &[&str] = &[
+        "recent",
+        "recently",
+        "latest",
+        "last",
+        "lately",
+        "today",
+        "yesterday",
+        "week",
+        "month",
+        "summarise",
+        "summarize",
+        "summary",
+        "catch",
+        "happened",
+    ];
+    question.split(|c: char| !c.is_alphanumeric()).any(|word| RECENT.contains(&word.to_lowercase().as_str()))
+}
+
 /// The excerpts to answer `question` from, within `room` tokens, or everything in the scope
 /// when there is no limit.
 pub fn gather(scope: Scope, question: &str, room: Option<u64>) -> Result<Prompt> {
     let words = keywords(question);
     let chosen: Vec<Read> = match scope {
         Scope::Meeting(m) => vec![Read::of(m, &words)?].into_iter().filter(|r| !r.is_empty()).collect(),
-        Scope::All(meetings) => choose(meetings, &words)?,
+        Scope::All(meetings) => choose(meetings, question, &words),
     };
     let sources: Vec<Source> = chosen
         .iter()
@@ -219,41 +263,43 @@ pub fn gather(scope: Scope, question: &str, room: Option<u64>) -> Result<Prompt>
     Ok(Prompt { excerpts, sources })
 }
 
-/// The meetings most about the question's words, best first, or the latest ones when none
-/// holds any of them.
-fn choose<'a>(meetings: &'a [Meeting], words: &[String]) -> Result<Vec<Read<'a>>> {
+/// The meetings most about the question's words, best first. A question none of them
+/// mention gets none, unless it is about the latest meetings, which are read by their notes.
+/// Meetings kept from assistants are left out: an answer across meetings is an assistant's
+/// work, even one in the window. A meeting that can't be read is passed over.
+fn choose<'a>(meetings: &'a [Meeting], question: &str, words: &[String]) -> Vec<Read<'a>> {
+    let shown = || meetings.iter().filter(|m| !m.meta.keep_from_assistants);
+    let read = |m: &'a Meeting| match Read::of(m, words) {
+        Ok(read) => Some(read),
+        Err(e) => {
+            log::warn!("left {} out of the answer: {e:#}", m.dir().display());
+            None
+        }
+    };
     // The files are looked at quickly first: most meetings hold none of the words.
-    let maybe: Vec<&Meeting> = if words.is_empty() {
+    let mut found: Vec<Read> = if words.is_empty() {
         Vec::new()
     } else {
-        meetings
-            .iter()
+        shown()
             .filter(|m| {
                 let title = m.meta.title.to_lowercase();
-                words.iter().any(|w| title.contains(w.as_str()) || crate::search::might_contain(m, w))
+                words.iter().any(|w| holds(&title, w) || crate::search::might_contain(m, w))
             })
+            .filter_map(read)
+            .filter(|r| r.words > 0)
             .collect()
     };
-    let mut read: Vec<Read> = maybe
-        .into_iter()
-        .map(|m| Read::of(m, words))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|r| r.words > 0)
-        .collect();
-    if read.is_empty() {
-        return Ok(meetings
-            .iter()
-            .filter_map(|m| Read::of(m, words).ok())
-            .filter(|r| !r.notes.trim().is_empty())
-            .take(LATEST)
-            .collect());
+    if found.is_empty() {
+        if !about_recent(question) {
+            return Vec::new();
+        }
+        return shown().filter_map(read).filter(|r| !r.is_empty()).take(LATEST).collect();
     }
     // More of the words first, then more places they appear; newer first between equals,
     // which the library's order already is.
-    read.sort_by(|a, b| b.words.cmp(&a.words).then(b.places.cmp(&a.places)));
-    read.truncate(MOST_MEETINGS);
-    Ok(read)
+    found.sort_by(|a, b| b.words.cmp(&a.words).then(b.places.cmp(&a.places)));
+    found.truncate(MOST_MEETINGS);
+    found
 }
 
 /// Each meeting as the prompt shows it: its notes, then what was said, whole when there is
@@ -456,6 +502,13 @@ pub fn plain(text: &str, sources: &[Source]) -> String {
         }
     }
     out
+}
+
+/// What of an answer still arriving can be shown for good: all of it but a citation still
+/// being written, and the spaces before it, which a citation takes.
+pub fn settled(text: &str) -> &str {
+    let open = text.rfind('[').filter(|at| !text[*at..].contains(']'));
+    text[..open.unwrap_or(text.len())].trim_end_matches(' ')
 }
 
 /// Whether what was typed reads as a question to ask, rather than words to find.

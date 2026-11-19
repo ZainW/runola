@@ -42,8 +42,20 @@ the Ask row); `runola ask "<question>" [--meeting <id>] [--json]` asks from a te
 - **All meetings**: the question's words, without the small and common ones, pick the
   meetings that mention them most (at most eight), and only their notes and the transcript
   lines around each match are sent, fitted to the model's context (16k tokens assumed when it
-  isn't known). A question none of them mention gets the latest meetings' notes.
+  isn't known). Words match what was said, not the times and names in front of it, and only
+  where a word starts; a number must match whole and have two digits or more. A meeting that
+  can't be read is left out with a warning.
+- **Nothing is sent** when no meeting holds any of the question's words: the answer is "None
+  of your meetings mention that." Only a question about lately ("what happened this week?",
+  "catch me up") is answered from the five latest meetings that have anything in them.
+- **Kept from assistants** (the More menu's *Keep from Assistants*): such a meeting is left
+  out of All meetings, because an answer across your meetings is an assistant's work even in
+  the window. Asking about it directly, with it open and *This meeting* chosen, still works:
+  you picked it.
 - A model that says the prompt was too long is asked again with fewer excerpts.
+- In the palette, Enter only asks for a question or a row you picked; words that found
+  nothing do nothing. Tab asks what is typed; once it is asked, Tab moves to the choice of
+  meetings, Enter asks again when the answer is done, and Esc goes back to what was found.
 - The answer cites `[M2 12:04]`: the meeting's number in the prompt and the time. The window
   shows those as links that open the meeting at that line, and the command line writes the
   meeting's title in. The prompt tells the model to say plainly when the meetings don't answer
