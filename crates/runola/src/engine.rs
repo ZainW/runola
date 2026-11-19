@@ -639,6 +639,8 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         problem,
         recording_problems: m.meta.problems.clone(),
         downloading: None,
+        step: None,
+        time_left: Default::default(),
         dir: Some(m.dir().to_path_buf()),
         loaded: false,
         kept: m.meta.keep_from_assistants,

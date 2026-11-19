@@ -14,6 +14,8 @@ use runola_core::control::{Origin, Request};
 use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
 use runola_core::pipeline::{self, Step};
 use runola_core::store::{DEFAULT_TITLE, Library, Meeting, Status};
+use runola_core::stt::Progress;
+use runola_core::time_left::TimeLeft;
 use serde::Serialize;
 
 use crate::term::{self, shell_quote, tilde};
@@ -265,7 +267,12 @@ fn wait_for(folder: &str, interrupts: usize) -> Result<()> {
         match status.working.iter().find(|job| job.meeting == folder) {
             Some(job) => {
                 if job.step != said {
-                    eprint!("\r{:40}\r{}…", "", job.step);
+                    // A Runola from before steps said where they stand ended them without "…".
+                    let line = match job.step.contains('…') {
+                        true => runola_core::stt::capitalised(&job.step),
+                        false => format!("{}…", runola_core::stt::capitalised(&job.step)),
+                    };
+                    eprint!("\r{:width$}\r{line}", "", width = said.chars().count() + 1);
                     std::io::stderr().flush().ok();
                     said = job.step.clone();
                 }
@@ -581,11 +588,47 @@ fn exported(meeting: &Meeting, format: Format, transcript: bool) -> Result<Strin
 
 // MARK: Writing up
 
-fn progress(step: Step) {
-    match step {
-        Step::Downloading(percent) => eprint!("\rDownloading the transcription models… {percent}% "),
-        Step::Transcribing => eprintln!("Transcribing…"),
-        Step::Writing => eprintln!("Writing notes…"),
+/// Shows how a write-up done here is going: each kind of step on a line of its own, rewritten
+/// in place as it moves on.
+struct Shown {
+    started: Instant,
+    left: TimeLeft,
+    /// The line as it stands, and which kind of step it is for.
+    said: String,
+    kind: Option<std::mem::Discriminant<Step>>,
+}
+
+impl Shown {
+    fn new() -> Self {
+        Self { started: Instant::now(), left: TimeLeft::default(), said: String::new(), kind: None }
+    }
+
+    fn step(&mut self, step: Step) {
+        let now = self.started.elapsed().as_secs_f64();
+        if let Step::Transcribing(Progress::Done(done)) = step {
+            self.left.observe(now, done.into());
+        }
+        let line = step.sentence(self.left.left(now));
+        if line == self.said {
+            return;
+        }
+        let kind = Some(std::mem::discriminant(&step));
+        if self.kind.is_some() && self.kind != kind {
+            eprintln!();
+        } else {
+            eprint!("\r{:width$}\r", "", width = self.said.chars().count());
+        }
+        eprint!("{line}");
+        std::io::stderr().flush().ok();
+        (self.said, self.kind) = (line, kind);
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        if self.kind.is_some() {
+            eprintln!();
+        }
     }
 }
 
@@ -643,10 +686,14 @@ pub fn write_up(query: &str, again: bool, template: Option<&str>) -> Result<()> 
     in_service_or_here(
         query,
         |meeting| Request::WriteUp { meeting, again },
-        |config, meeting| match again {
-            // Held from clearing it to the end, so no one else starts on it in between.
-            true => pipeline::write_up_again(config, meeting, &mut progress, &runola_core::jobs::Cancel::never()),
-            false => pipeline::write_up(config, meeting, &mut progress),
+        |config, meeting| {
+            let mut shown = Shown::new();
+            let mut progress = |step| shown.step(step);
+            match again {
+                // Held from clearing it to the end, so no one else starts on it in between.
+                true => pipeline::write_up_again(config, meeting, &mut progress, &runola_core::jobs::Cancel::never()),
+                false => pipeline::write_up(config, meeting, &mut progress),
+            }
         },
     )
 }
@@ -656,7 +703,10 @@ pub fn rewrite_notes(query: &str, template: Option<&str>) -> Result<()> {
     in_service_or_here(
         query,
         |meeting| Request::RewriteNotes { meeting },
-        |config, meeting| pipeline::write_notes(config, meeting, &mut progress),
+        |config, meeting| {
+            let mut shown = Shown::new();
+            pipeline::write_notes(config, meeting, &mut |step| shown.step(step))
+        },
     )
 }
 
@@ -664,7 +714,9 @@ pub fn transcribe(query: &str) -> Result<()> {
     let (config, library) = open_library()?;
     let mut meeting = find(&library, query)?;
     let started = Instant::now();
-    pipeline::transcribe_and_save(&config, &mut meeting, &mut progress)?;
+    let mut shown = Shown::new();
+    pipeline::transcribe_and_save(&config, &mut meeting, &mut |step| shown.step(step))?;
+    drop(shown);
     service::changed(&meeting.id());
     let transcript = meeting
         .transcript()?
