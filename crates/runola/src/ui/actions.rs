@@ -238,6 +238,7 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
     let id = m.id.clone();
     let idle = !m.working() && !s.is_recording(&id);
     let kept = m.kept;
+    let audio = m.audio_removed.is_none();
     let (has_notes, has_transcript) = (!m.markdown.trim().is_empty(), !m.transcript.is_empty());
     // The title can be changed while recording, but not while a write-up reads the folder.
     let renamable = !m.working();
@@ -250,7 +251,8 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         .item(PopupItem::new("save", "Save as Markdown…").enabled(has_notes || has_transcript))
         .item(PopupItem::new("folder", "Show in Folder").enabled(m.dir.is_some()))
         .separator()
-        .item(PopupItem::new("again", "Write Up Again").enabled(idle && m.stage == Stage::Done))
+        // From the start means transcribing again, which needs the recording.
+        .item(PopupItem::new("again", "Write Up Again").enabled(idle && m.stage == Stage::Done && audio))
         .item(PopupItem::new("template", "Notes For…").enabled(idle))
         .separator()
         .item(PopupItem::new("keep", "Keep from Assistants").checked(kept))
@@ -333,10 +335,12 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         language: config.stt.local.language.clone(),
         library: library.clone(),
         library_was: library,
-        microphone: config.capture.microphone,
+        microphone: config.capture.microphone.clone(),
         microphones,
+        recording: crate::app::RecordingDraft::of(&config.capture),
         problem,
     });
+    crate::ui::settings::measure(s);
 }
 
 /// The menu id that stands for "whatever the system's default microphone is". Menu ids can't
@@ -599,6 +603,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.onboarding.is_some() {
         return false;
     }
+    // A question asked inside the sheet goes first.
+    if ev.key == Key::Escape && crate::ui::settings::dismiss_question(s) {
+        tx.instant();
+        return true;
+    }
     if ev.key == Key::Escape && s.settings.is_some() {
         tx.instant();
         close_settings(s, tx);
@@ -611,7 +620,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && matches!(&ev.key, Key::Text(t) if t == " ")
         && !ev.mods.ctrl
         && !ev.mods.cmd
-        && s.open().is_some_and(|m| m.seconds > 0)
+        && s.open().is_some_and(|m| m.playable())
     {
         toggle_play(s, tx);
         return true;
@@ -620,7 +629,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if player_keys
         && matches!(ev.key, Key::Left | Key::Right)
         && !(ev.mods.ctrl || ev.mods.cmd || ev.mods.alt)
-        && s.open().is_some_and(|m| m.seconds > 0)
+        && s.open().is_some_and(|m| m.playable())
     {
         let forward = ev.key == Key::Right;
         tx.instant();

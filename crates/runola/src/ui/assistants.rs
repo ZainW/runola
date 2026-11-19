@@ -291,7 +291,7 @@ pub(crate) fn switch_row(
 }
 
 /// Something to copy: a command or the lines to paste into a file.
-fn snippet(p: &Pal, key: &str, body: &str) -> El {
+pub(crate) fn snippet(p: &Pal, key: &str, body: &str) -> El {
     let copied = body.to_string();
     row()
         .key(key.to_string())
@@ -582,6 +582,7 @@ mod tests {
             library_was: "~/Documents/Runola".into(),
             microphone: None,
             microphones: vec![],
+            recording: Default::default(),
             problem: None,
         };
         App { settings: Some(draft), ..App::default() }

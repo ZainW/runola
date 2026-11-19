@@ -269,6 +269,13 @@ fn transcribe_with(
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<stt::Transcript> {
+    if let Some(removed) = meeting.meta.audio_removed {
+        bail!(
+            "the recording of \"{}\" was removed after {} days, so there is nothing to transcribe",
+            meeting.meta.title,
+            removed.after_days
+        );
+    }
     let (mic, system) = (meeting.mic_track(), meeting.system_track());
     let tracks = Tracks {
         mic: meeting.meta.mic.has_audio().then_some(mic.as_path()),

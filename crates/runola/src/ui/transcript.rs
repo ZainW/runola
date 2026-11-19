@@ -117,8 +117,19 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .child(head)
         .child(rule(p))
         .child(body);
-    if m.seconds > 0 && !matches!(m.stage, Stage::Recording) {
+    if m.playable() && !matches!(m.stage, Stage::Recording) {
         card = card.child(rule(p)).child(player(s, p, m));
+    } else if let Some(days) = m.audio_removed {
+        card = card.child(rule(p)).child(
+            row().key("audio-removed").w_full().h(40.0).px(16.0).center_y().child(
+                text(format!("The recording was removed after {days} days."))
+                    .font(ui(12.0, 400.0))
+                    .color(p.tertiary)
+                    .single_line()
+                    .truncate()
+                    .min_w(0.0),
+            ),
+        );
     }
     if !m.transcript.is_empty() {
         card = card.child(find_box(s, p, k));
@@ -291,8 +302,17 @@ fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, lit:
     if editing.is_some() {
         return turn_row(s, p, k, m, line, current, lit);
     }
-    let version =
-        (&t.text, t.at, current, lit, m.voice_name(t.voice), m.guess(t.voice).map(|g| &g.name), m.working(), p.dark);
+    let version = (
+        &t.text,
+        t.at,
+        current,
+        lit,
+        m.voice_name(t.voice),
+        m.guess(t.voice).map(|g| &g.name),
+        m.working(),
+        m.playable(),
+        p.dark,
+    );
     memo(turn_key(line), version, || turn_row(s, p, k, m, line, current, lit))
 }
 
@@ -338,22 +358,25 @@ fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, 
         .child(voice_disc(p, &m.voice_initials(t.voice), p.voice(index), 20.0))
         .child(name)
         .child({
-            // The time is a button: press it to hear this moment.
+            let time = text(clock(t.at))
+                .font(mono(11.0, if current { 500.0 } else { 400.0 }))
+                .color(if current { p.accent } else { p.tertiary })
+                .single_line();
+            // The time is a button: press it to hear this moment, while there is a recording.
             let at = t.at as f64;
-            el().key("at")
-                .role("button")
-                .label(format!("Play from {}", clock(t.at)))
-                .px(4.0)
-                .radius(4.0)
-                .hover(p.hover)
-                .help("Play from here")
-                .child(
-                    text(clock(t.at))
-                        .font(mono(11.0, if current { 500.0 } else { 400.0 }))
-                        .color(if current { p.accent } else { p.tertiary })
-                        .single_line(),
-                )
-                .on_press(move |s: &mut App| s.play(Some(at)))
+            match m.playable() {
+                true => el()
+                    .key("at")
+                    .role("button")
+                    .label(format!("Play from {}", clock(t.at)))
+                    .px(4.0)
+                    .radius(4.0)
+                    .hover(p.hover)
+                    .help("Play from here")
+                    .child(time)
+                    .on_press(move |s: &mut App| s.play(Some(at))),
+                false => el().key("at").px(4.0).child(time),
+            }
         });
     let mut turn = col().key(turn_key(line)).w_full().gap(4.0).px(10.0).py(8.0).radius(8.0);
     if current {

@@ -17,6 +17,7 @@ use runola_core::import;
 use runola_core::jobs::{Cancel, Cancelled};
 use runola_core::pipeline::{self, Step};
 use runola_core::playback::Player;
+use runola_core::retention::{self, KeepAudio};
 use runola_core::store::{self, DEFAULT_TITLE, Library, Status};
 use runola_core::stt::{Transcript, YOU};
 
@@ -38,6 +39,13 @@ pub enum Update {
     Imported(Result<String, String>),
     /// The import was stopped, and left nothing.
     ImportStopped,
+    /// These meetings' recordings were deleted, after so many days; those `restored` were
+    /// noted as deleted by a removal that was cut off, and keep theirs after all.
+    Audio {
+        removed: Vec<String>,
+        days: u32,
+        restored: Vec<String>,
+    },
 }
 
 /// A recording in progress.
@@ -80,6 +88,8 @@ pub struct Engine {
     claim: Option<store::Claim>,
     /// The meeting being played back.
     player: Option<(String, Player)>,
+    /// The meeting in the player, shared with sweeps, which never delete its audio.
+    playing: Arc<Mutex<Option<String>>>,
     /// How fast recordings play, which a new player starts at.
     speed: f64,
     /// Saves the speed in the settings off the window's thread, since saving reads the
@@ -123,6 +133,7 @@ impl Engine {
             capture: None,
             claim: None,
             player: None,
+            playing: Arc::default(),
             speed: 1.0,
             speed_saver: None,
             updates_tx,
@@ -425,6 +436,34 @@ impl Engine {
         true
     }
 
+    /// Deletes, on another thread, the recordings older than Settings keeps them, or only those
+    /// of `only` (the meetings Settings showed when you confirmed), leaving the meetings this
+    /// process is working on and the one in the player. Also takes back the note on a meeting
+    /// whose removal was cut off before it deleted anything. What changed arrives as an
+    /// [`Update::Audio`].
+    pub fn sweep_audio(&self, only: Option<Vec<String>>) {
+        let keep = Config::peek().map_or_else(|_| KeepAudio::Forever, |config| config.capture.keep_audio);
+        let (library, tx, waker, working, playing) = (
+            self.library.clone(),
+            self.updates_tx.clone(),
+            self.waker.clone(),
+            self.working.clone(),
+            self.playing.clone(),
+        );
+        let recording = self.capture.as_ref().map(|(id, _)| id.clone());
+        std::thread::spawn(move || {
+            match sweep_in(&library, keep, only.as_deref(), &playing, recording.as_deref(), &working) {
+                Ok(swept) if !swept.removed.is_empty() || !swept.restored.is_empty() => {
+                    let days = keep.days().unwrap_or_default();
+                    let _ = tx.send(Update::Audio { removed: swept.removed, days, restored: swept.restored });
+                    waker();
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("couldn't look for recordings to remove: {e:#}"),
+            }
+        });
+    }
+
     /// Whether the settings say to transcribe on this machine.
     pub fn transcribes_here() -> bool {
         Config::load().is_ok_and(|config| config.stt_engine() == runola_core::config::SttEngine::Local)
@@ -446,10 +485,23 @@ impl Engine {
 
     fn player_for(&mut self, id: &str) -> Result<&Player> {
         if self.player.as_ref().is_none_or(|(playing, _)| playing != id) {
-            let on_disk = self.find(id)?;
-            let player = Player::open(&on_disk.mic_track(), &on_disk.system_track())?;
-            player.set_speed(self.speed);
-            self.player = Some((id.to_string(), player));
+            // Named as playing before its files are opened, under the lock a sweep holds while it
+            // deletes: either the sweep leaves this meeting, or its files are gone before this
+            // opens them and playing fails plainly.
+            let shared = self.playing.clone();
+            let mut playing = shared.lock().unwrap_or_else(|e| e.into_inner());
+            *playing = Some(id.to_string());
+            let opened = self.find(id).and_then(|m| Player::open(&m.mic_track(), &m.system_track()));
+            match opened {
+                Ok(player) => {
+                    player.set_speed(self.speed);
+                    self.player = Some((id.to_string(), player));
+                }
+                Err(e) => {
+                    *playing = self.player.as_ref().map(|(id, _)| id.clone());
+                    return Err(e);
+                }
+            }
         }
         Ok(&self.player.as_ref().expect("a player was just ensured").1)
     }
@@ -493,6 +545,7 @@ impl Engine {
 
     pub fn close_player(&mut self) {
         self.player = None;
+        *self.playing.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Where playback is, in seconds, and whether it is still going.
@@ -565,6 +618,8 @@ impl Engine {
         let mut on_disk = self.find(id)?;
         // Not while someone else is writing it up: their transcript would land on the clean slate.
         let claim = on_disk.claim()?;
+        // Read again now it is ours: its audio may have gone since it was loaded.
+        on_disk.reload()?;
         on_disk.forget_write_up()?;
         drop(claim);
         Ok(())
@@ -739,6 +794,7 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         template: m.meta.template.clone(),
         edited: m.meta.notes_edited,
         imported: m.meta.imported.as_ref().map(|from| from.file.clone()),
+        audio_removed: m.meta.audio_removed.map(|r| r.after_days),
     }
 }
 
@@ -773,6 +829,27 @@ fn place_voices(m: &mut Meeting, on_disk: &store::Meeting, transcript: &Transcri
     m.said = transcript.segments.clone();
     // Who the voices might be is worked out when the meeting is opened (`App::select`), not
     // here: searching loads every meeting, and guessing is the costly part of loading one.
+}
+
+/// A sweep of `library` (see [`retention::sweep`]) that leaves the meeting `playing`, the one
+/// `recording`, and those being written up in `working`. Whether one is playing is asked just
+/// before its files go, and held until they have.
+fn sweep_in(
+    library: &Library,
+    keep: KeepAudio,
+    only: Option<&[String]>,
+    playing: &Mutex<Option<String>>,
+    recording: Option<&str>,
+    working: &Mutex<HashSet<String>>,
+) -> Result<retention::Swept> {
+    let hold = |id: &str| {
+        let held = playing.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = held.as_deref() == Some(id)
+            || recording == Some(id)
+            || working.lock().unwrap_or_else(|e| e.into_inner()).contains(id);
+        (!busy).then_some(held)
+    };
+    retention::sweep(library, keep, &Zoned::now(), only, hold)
 }
 
 /// Whether a file can be made in `dir`, checked with one that is new and gone again at once.
@@ -1004,5 +1081,47 @@ mod tests {
         assert!(engine.trash(&m.id()).is_err());
         assert!(m.dir().is_dir(), "left where the write-up expects it");
         drop(claim);
+    }
+
+    /// A written-up meeting with audio, recorded long ago.
+    fn old_meeting(library: &Library, title: &str, started: &str) -> store::Meeting {
+        let mut m = library.create(title, at(started)).unwrap();
+        std::fs::write(m.mic_track(), b"audio").unwrap();
+        m.modify(|meta| meta.status = Status::Recorded).unwrap();
+        let said = runola_core::stt::Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hi".into() };
+        m.set_transcript(&Transcript { engine: "local:parakeet".into(), segments: vec![said] }).unwrap();
+        m.set_enhanced("## Notes", "model").unwrap();
+        m
+    }
+
+    #[test]
+    fn a_sweep_leaves_what_plays_records_or_is_written_up_at_that_moment() {
+        let (_tmp, library) = library();
+        let playing = old_meeting(&library, "Playing", "2026-01-05T09:00:00[UTC]");
+        let working = old_meeting(&library, "Working", "2026-01-06T09:00:00[UTC]");
+        let free = old_meeting(&library, "Free", "2026-01-07T09:00:00[UTC]");
+        let shared = Mutex::new(Some(playing.id()));
+        let busy = Mutex::new(HashSet::from([working.id()]));
+        let swept = sweep_in(&library, KeepAudio::Days30, None, &shared, None, &busy).unwrap();
+        assert_eq!(swept.removed, vec![free.id()]);
+        for kept in [&playing, &working] {
+            assert!(kept.mic_track().is_file(), "{}", kept.meta.title);
+        }
+        // Once it stops playing, it goes like any other.
+        *shared.lock().unwrap() = None;
+        let swept = sweep_in(&library, KeepAudio::Days30, None, &shared, None, &busy).unwrap();
+        assert_eq!(swept.removed, vec![playing.id()]);
+    }
+
+    #[test]
+    fn write_up_again_never_clears_a_meeting_whose_audio_went_after_it_was_listed() {
+        let (_tmp, library) = library();
+        let m = old_meeting(&library, "Old", "2026-01-05T09:00:00[UTC]");
+        let engine = Engine::on(library.clone(), Arc::new(|| {}));
+        // The window listed it with audio; then a sweep took it.
+        sweep_in(&library, KeepAudio::Days30, None, &Mutex::new(None), None, &Mutex::default()).unwrap();
+        assert!(engine.forget_write_up(&m.id()).is_err());
+        let read = store::Meeting::load(m.dir()).unwrap();
+        assert!(read.transcript().unwrap().is_some() && read.enhanced().unwrap().is_some());
     }
 }

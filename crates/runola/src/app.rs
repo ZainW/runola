@@ -124,9 +124,16 @@ pub struct Meeting {
     pub edited: bool,
     /// The name of the file it was imported from, for one not recorded here.
     pub imported: Option<String>,
+    /// The recording was deleted, after this many days, keeping the transcript and notes.
+    pub audio_removed: Option<u32>,
 }
 
 impl Meeting {
+    /// Whether there is a recording to play.
+    pub fn playable(&self) -> bool {
+        self.seconds > 0 && self.audio_removed.is_none()
+    }
+
     pub fn voice_name(&self, voice: Voice) -> String {
         match voice {
             Voice::You => "Me".to_string(),
@@ -478,8 +485,51 @@ pub struct SettingsDraft {
     pub microphone: Option<String>,
     /// The microphones connected when the sheet opened, as (id, name).
     pub microphones: Vec<(String, String)>,
+    /// Calls, keeping recordings, and what the meetings folder takes.
+    pub recording: RecordingDraft,
     /// Why saving failed, if it did.
     pub problem: Option<String>,
+}
+
+/// The Recording page, besides the microphone and the folder. Each choice here is saved as it
+/// is made.
+pub struct RecordingDraft {
+    /// Offer to record when a meeting app starts using the microphone.
+    pub offer_to_record: bool,
+    pub keep_audio: runola_core::retention::KeepAudio,
+    /// Another time to keep recordings for, being counted or waiting to be confirmed.
+    pub asked: Option<KeepAsked>,
+    /// What the meetings folder takes, or why it couldn't be measured, once known; and the
+    /// measuring under way.
+    pub footprint: Option<Result<runola_core::retention::Footprint, String>>,
+    pub measuring: Option<std::sync::mpsc::Receiver<Result<runola_core::retention::Footprint, String>>>,
+}
+
+impl RecordingDraft {
+    pub fn of(capture: &runola_core::config::CaptureConfig) -> Self {
+        RecordingDraft {
+            offer_to_record: capture.offer_to_record,
+            keep_audio: capture.keep_audio,
+            asked: None,
+            footprint: None,
+            measuring: None,
+        }
+    }
+}
+
+impl Default for RecordingDraft {
+    fn default() -> Self {
+        RecordingDraft::of(&runola_core::config::CaptureConfig::default())
+    }
+}
+
+/// A time to keep recordings for that would delete some now. Confirming deletes exactly the
+/// ones counted, which is what was shown.
+pub struct KeepAsked {
+    pub keep: runola_core::retention::KeepAudio,
+    /// The meetings it would take audio from now, once counted.
+    pub due: Option<Vec<runola_core::retention::Due>>,
+    pub counting: Option<std::sync::mpsc::Receiver<Result<Vec<runola_core::retention::Due>, String>>>,
 }
 
 /// Who writes the notes, as the Notes page offers it.
@@ -687,6 +737,8 @@ pub struct App {
     pub played_at: f64,
     /// Looking for, downloading and holding a new version.
     pub updater: crate::updates::Updater,
+    /// When, on the frame clock, to next delete recordings older than Settings keeps them.
+    pub sweep_at: f64,
     /// The tray icon, where the desktop has a tray. It remembers what it last showed.
     #[cfg(target_os = "linux")]
     pub tray: Option<crate::desktop::Tray>,
@@ -738,6 +790,7 @@ impl Default for App {
             now: 0.0,
             played_at: 0.0,
             updater: Default::default(),
+            sweep_at: 0.0,
             #[cfg(target_os = "linux")]
             tray: None,
         }
@@ -934,7 +987,9 @@ impl App {
     /// Plays the open meeting's recording from `at` seconds, or from where it was left.
     /// Playing from a chosen moment brings the transcript back to it.
     pub fn play(&mut self, at: Option<f64>) {
-        let Some((id, length)) = self.open().map(|m| (m.id.clone(), m.seconds as f64)) else { return };
+        let Some((id, length)) = self.open().filter(|m| m.playable()).map(|m| (m.id.clone(), m.seconds as f64)) else {
+            return;
+        };
         if self.live.is_some() {
             return self.say("Playback waits until the recording stops, or it would record itself.");
         }
@@ -954,7 +1009,9 @@ impl App {
 
     /// Moves the open meeting's playhead to `at` seconds, playing on if it was playing.
     pub fn seek(&mut self, at: f64) {
-        let Some((id, length)) = self.open().map(|m| (m.id.clone(), m.seconds as f64)) else { return };
+        let Some((id, length)) = self.open().filter(|m| m.playable()).map(|m| (m.id.clone(), m.seconds as f64)) else {
+            return;
+        };
         if self.live.is_some() {
             return self.say("Playback waits until the recording stops, or it would record itself.");
         }
@@ -1144,7 +1201,8 @@ impl App {
             return;
         }
         m.problem = None;
-        m.stage = Stage::Transcribing;
+        // With a transcript already, only the notes are written.
+        m.stage = if m.heard_by.is_some() { Stage::Writing } else { Stage::Transcribing };
         (m.step, m.time_left) = (None, TimeLeft::default());
         match &self.engine {
             Some(engine) => {
@@ -1265,6 +1323,25 @@ impl App {
                         Some(("Show", crate::desktop::Command::Show)),
                     );
                 }
+            }
+            Update::Audio { removed, days, restored } => {
+                for id in &removed {
+                    if let Some(m) = self.meeting_mut(id) {
+                        m.audio_removed = Some(days);
+                    }
+                }
+                for id in &restored {
+                    if let Some(m) = self.meeting_mut(id) {
+                        m.audio_removed = None;
+                    }
+                }
+                // The sweep never takes what is in the player, but a player left on a meeting
+                // without audio would only fail.
+                if self.playback.as_ref().is_some_and(|p| removed.contains(&p.id)) {
+                    self.close_player();
+                }
+                // What the folder takes is measured again, if Settings shows it.
+                crate::ui::settings::measure(self);
             }
             Update::Elsewhere(id) => {
                 let Some(engine) = &self.engine else { return };

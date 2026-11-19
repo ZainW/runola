@@ -17,6 +17,7 @@ pub mod notes;
 pub mod paths;
 pub mod pipeline;
 pub mod playback;
+pub mod retention;
 pub mod search;
 pub mod speakers;
 pub mod store;
