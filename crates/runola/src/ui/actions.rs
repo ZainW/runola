@@ -33,8 +33,11 @@ pub fn new_meeting(s: &mut App, tx: &mut Tx) {
 }
 
 /// Asks for a recording made elsewhere and makes a meeting of it.
-pub fn import_recording(_: &mut App, tx: &mut Tx) {
+pub fn import_recording(s: &mut App, tx: &mut Tx) {
     tx.instant();
+    if s.live.is_some() {
+        return s.say("Stop recording first, then import.");
+    }
     // The desktop portal matches its patterns by case, and cameras save `.MOV`.
     let upper: Vec<String> = runola_core::import::EXTENSIONS.iter().map(|e| e.to_uppercase()).collect();
     let extensions: Vec<&str> =
@@ -43,7 +46,9 @@ pub fn import_recording(_: &mut App, tx: &mut Tx) {
         rune::FileDialogOptions { title: "Import a recording".into(), directory: downloads(), ..Default::default() }
             .filter("Recordings and videos", &extensions);
     tx.open_file(options, |s: &mut App, picked, _| match picked {
-        Ok(Some(file)) => s.import(file),
+        Ok(Some(file)) => {
+            s.import(file);
+        }
         Ok(None) => {}
         Err(e) => s.say(format!("Couldn’t show the file chooser: {e}")),
     });
@@ -54,8 +59,7 @@ pub fn import_dropped(s: &mut App, files: &[std::path::PathBuf], tx: &mut Tx) {
     tx.instant();
     s.dropping = false;
     let Some(first) = files.first() else { return };
-    s.import(first.clone());
-    if files.len() > 1 && s.import.is_some() {
+    if s.import(first.clone()) && files.len() > 1 {
         s.say("One recording at a time: the first is being imported.");
     }
 }

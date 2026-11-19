@@ -76,6 +76,7 @@ fn formats_are_told_apart_by_their_first_bytes() {
     assert_eq!(detect(b"\0\0\0\x08wide\0\0\0\0mdat").unwrap(), Container::Mp4, "QuickTime without ftyp");
 
     let refused = |head: &[u8]| detect(head).unwrap_err().0;
+    assert!(refused(b"RF64\xff\xff\xff\xffWAVEds64").contains("RF64"), "named, not called damaged");
     let wma = refused(&[0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11]);
     assert!(wma.contains("WMA") && wma.contains("M4A, MP3"), "says what does work: {wma}");
     assert!(refused(b"#!AMR\n").contains("AMR"));
@@ -84,7 +85,7 @@ fn formats_are_told_apart_by_their_first_bytes() {
     assert!(refused(b"\0\0\0\x18ftypheic").contains("picture"));
     assert!(refused(b"%PDF-1.7").contains("document"));
     assert!(refused(b"").contains("empty"));
-    assert!(refused(b"hello, world").contains("can't read"));
+    assert!(refused(b"hello, world").contains("can’t read"));
 }
 
 #[test]
@@ -133,7 +134,7 @@ fn tag_dates_need_a_time_of_day() {
 
 #[test]
 fn start_times_come_from_inside_the_file_first() {
-    let modified = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+    let modified = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000);
     let started = |name: &str, container| started_at(&media(name), container, &[], Some(modified)).timestamp();
     for (name, container) in [
         ("tone.m4a", Container::Mp4),
@@ -144,7 +145,7 @@ fn start_times_come_from_inside_the_file_first() {
         assert_eq!(started(name, container).as_second(), 1_794_319_323, "{name}: 2026-11-10T14:02:03Z");
     }
     // No date inside: when the file was last changed.
-    assert_eq!(started("tone.mp3", Container::Mp3).as_second(), 1_800_000_000);
+    assert_eq!(started("tone.mp3", Container::Mp3).as_second(), 1_790_000_000);
     // A tag with one, where the container has none.
     let tags = [("date".to_string(), "2026-11-10T14:02:03Z".to_string())];
     let tagged = started_at(&media("tone.flac"), Container::Flac, &tags, Some(modified));
@@ -236,11 +237,11 @@ fn a_file_that_cant_be_read_leaves_nothing_behind() {
     let silent = tmp.path().join("silent.wav");
     wav(&silent, 16_000, 1, 2.0, 0.0);
     let cases = [
-        (write("cut short.m4a", &m4a), "couldn't be read"),
-        (write("garbage.m4a", &garbage), "couldn't be read"),
+        (write("cut short.m4a", &m4a), "couldn’t be read"),
+        (write("garbage.m4a", &garbage), "couldn’t be read"),
         (write("song.wma", &[0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9]), "WMA"),
         (write("empty.mp3", b""), "empty"),
-        (write("notes.txt", b"just some notes"), "can't read"),
+        (write("notes.txt", b"just some notes"), "can’t read"),
         (silent, "silent"),
         (media("picture-only.mp4"), "no sound"),
         (tmp.path().to_path_buf(), "folder"),
@@ -353,4 +354,204 @@ fn mvhd_and_date_utc_are_found_however_they_are_laid_out() {
     // Without one, nothing: never a guess.
     std::fs::write(&path, &mkv[..21]).unwrap();
     assert!(matroska_created(&path).is_none());
+}
+
+/// A WAV whose header says what `rate`, `riff` and `data` say, around four seconds of a tone.
+fn wav_with(path: &Path, rate: Option<u32>, riff: Option<u32>, data: Option<u32>) {
+    wav(path, 16_000, 1, 4.0, 0.4);
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut put = |at: usize, value: Option<u32>| {
+        if let Some(value) = value {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    };
+    put(4, riff);
+    put(24, rate);
+    put(28, rate.map(|rate| rate.wrapping_mul(2)));
+    put(40, data);
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn damaged_copies_of_every_sample_never_panic_or_leave_anything() {
+    // Symphonia asserts on some damage (Matroska's EBML header, MP4's sample tables); a panic
+    // must come back as a damaged file, never escape and leave an import hanging.
+    let dir = tempfile::tempdir().unwrap();
+    let (_tmp, library) = library();
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    let (mut kept, mut refused) = (0, 0);
+    for name in [
+        "tone.m4a",
+        "tone.mp4",
+        "tone.mov",
+        "tone.mp3",
+        "tone.aac",
+        "tone.wav",
+        "tone.aiff",
+        "tone.flac",
+        "tone.ogg",
+        "tone.opus",
+        "tone.webm",
+    ] {
+        let original = std::fs::read(media(name)).unwrap();
+        for i in 0..48 {
+            let mut bytes = original.clone();
+            match i % 4 {
+                // Bits flipped anywhere.
+                0 | 1 => (0..1 + next() % 8).for_each(|_| {
+                    let at = next() % bytes.len();
+                    bytes[at] ^= 1 << (next() % 8);
+                }),
+                // In the headers, where the parsers trust what they read.
+                2 => (0..1 + next() % 4).for_each(|_| {
+                    let at = next() % bytes.len().min(512);
+                    bytes[at] = next() as u8;
+                }),
+                // Cut off anywhere.
+                _ => bytes.truncate(next() % bytes.len()),
+            }
+            let path = dir.path().join(format!("{i}-{name}"));
+            std::fs::write(&path, &bytes).unwrap();
+            match run(&library, &path) {
+                Ok(meeting) => {
+                    kept += 1;
+                    assert!(meeting.meta.duration_ms <= 3000, "{name} #{i}: {} ms", meeting.meta.duration_ms);
+                    std::fs::remove_dir_all(meeting.dir()).unwrap();
+                }
+                Err(e) => {
+                    refused += 1;
+                    assert!(e.is::<Unreadable>(), "{name} #{i}: {e:#}");
+                }
+            }
+            assert_eq!(everything_in(&library), Vec::<String>::new(), "{name} #{i} left something");
+        }
+    }
+    println!("{kept} damaged copies kept what they could, {refused} refused");
+}
+
+/// A WebM that makes Symphonia's Matroska reader panic, every time.
+pub(crate) fn panicking_webm() -> Vec<u8> {
+    let mut bytes = std::fs::read(media("tone.webm")).unwrap();
+    bytes[4] = 0;
+    bytes
+}
+
+#[test]
+fn a_decoder_that_panics_is_a_damaged_file() {
+    let (tmp, library) = library();
+    let file = tmp.path().join("meet.webm");
+    std::fs::write(&file, panicking_webm()).unwrap();
+    let decoding = std::panic::catch_unwind(|| {
+        let source = MediaSourceStream::new(Box::new(std::io::Cursor::new(panicking_webm())), Default::default());
+        symphonia::default::get_probe()
+            .format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default())
+            .map(|_| ())
+    });
+    assert!(decoding.is_err(), "Symphonia still panics on this, so the test still tests something");
+    let error = run(&library, &file).unwrap_err();
+    assert!(error.is::<Unreadable>() && format!("{error}").contains("may be damaged"), "{error:#}");
+    assert_eq!(everything_in(&library), Vec::<String>::new());
+}
+
+#[test]
+fn rates_no_recording_has_are_refused() {
+    let (tmp, library) = library();
+    for rate in [0, 1, 400, 1_000_000] {
+        let file = tmp.path().join(format!("{rate}.wav"));
+        wav_with(&file, Some(rate), None, None);
+        let message = format!("{:#}", run(&library, &file).unwrap_err());
+        assert!(message.contains("damaged"), "{rate}: {message}");
+        assert_eq!(everything_in(&library), Vec::<String>::new());
+    }
+    let file = tmp.path().join("phone.wav");
+    wav_with(&file, Some(8_000), None, None);
+    assert!(run(&library, &file).is_ok(), "telephone audio is a recording");
+}
+
+#[test]
+fn a_wav_still_being_written_is_kept_and_says_so() {
+    let (tmp, library) = library();
+    // As recorders leave the header until they finish: no length, or one for the whole disk.
+    for (riff, data) in [(0, u32::MAX), (u32::MAX, u32::MAX), (0, 0), (100, 320_000)] {
+        let file = tmp.path().join("growing.wav");
+        wav_with(&file, None, Some(riff), Some(data));
+        let meeting = run(&library, &file).unwrap_or_else(|e| panic!("{riff} {data}: {e:#}"));
+        assert!((meeting.meta.duration_ms as i64 - 4000).abs() < 50, "{riff} {data}");
+        let note = meeting.meta.problems.first().unwrap_or_else(|| panic!("{riff} {data}: no note"));
+        assert!(note.contains("0:04") && !note.contains(":16:"), "{riff} {data}: {note}");
+        std::fs::remove_dir_all(meeting.dir()).unwrap();
+    }
+}
+
+#[test]
+fn box_sizes_that_overflow_are_not_followed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("huge.mp4");
+    let mut mp4 = Vec::new();
+    mp4.extend_from_slice(&1u32.to_be_bytes());
+    mp4.extend_from_slice(b"free");
+    mp4.extend_from_slice(&u64::MAX.to_be_bytes());
+    mp4.extend_from_slice(&[0; 32]);
+    std::fs::write(&path, &mp4).unwrap();
+    assert!(mp4_created(&path).is_none());
+    mp4[8..16].copy_from_slice(&(u64::MAX - 4).to_be_bytes());
+    std::fs::write(&path, &mp4).unwrap();
+    assert!(mp4_created(&path).is_none());
+}
+
+#[test]
+fn the_same_file_imported_twice_is_two_meetings() {
+    let (tmp, library) = library();
+    let file = tmp.path().join("Sync.wav");
+    wav(&file, 16_000, 1, 1.0, 0.4);
+    let first = run(&library, &file).unwrap();
+    let second = run(&library, &file).unwrap();
+    assert_ne!(first.uid(), second.uid());
+    assert_eq!(library.find(&first.uid()).unwrap().dir(), first.dir());
+    assert_eq!(library.find(&second.uid()).unwrap().dir(), second.dir());
+    // However the clock falls, a uid taken is never handed out again.
+    let at = first.meta.started_at.clone();
+    assert_ne!(crate::store::uid_for(&unique(&library, at).unwrap()), first.uid());
+}
+
+#[test]
+fn a_file_dated_when_no_recording_could_be_starts_now() {
+    let (tmp, library) = library();
+    let file = tmp.path().join("odd.wav");
+    wav(&file, 16_000, 1, 1.0, 0.4);
+    let epoch = std::time::SystemTime::UNIX_EPOCH;
+    for modified in [epoch, epoch + std::time::Duration::from_secs(1_950_000_000)] {
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+        let meeting = run(&library, &file).unwrap();
+        let off = (meeting.meta.started_at.timestamp() - Timestamp::now()).get_seconds().abs();
+        assert!(off < 60, "{modified:?} became {}", meeting.meta.started_at);
+    }
+}
+
+#[test]
+fn stopped_as_it_finishes_is_stopped() {
+    let (tmp, library) = library();
+    let file = tmp.path().join("short.wav");
+    wav(&file, 16_000, 1, 1.0, 0.4);
+    let cancel = Cancel::default();
+    let stopping = cancel.clone();
+    let outcome = import(
+        &library,
+        &file,
+        &Options::default(),
+        &mut |done| {
+            if done >= 1.0 {
+                stopping.cancel();
+            }
+        },
+        &cancel,
+    );
+    assert!(outcome.unwrap_err().is::<Cancelled>());
+    assert_eq!(everything_in(&library), Vec::<String>::new());
 }

@@ -82,7 +82,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| runola_core::import::EXTENSIONS.iter().any(|known| known.eq_ignore_ascii_case(e)))
         })
-        .on_drop_hover(|s: &mut App, over, _| s.dropping = over)
+        // Not while recording, when importing isn't offered.
+        .on_drop_hover(|s: &mut App, over, tx: &mut Tx| {
+            tx.animated();
+            s.dropping = over && s.live.is_none();
+        })
         .on_drop_rejected(|s: &mut App, files, _| {
             let name = files.first().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned());
             s.say(format!(

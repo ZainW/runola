@@ -10,11 +10,15 @@ use crate::ui::components::{action_button, keys, progress_bar};
 use crate::ui::icons as I;
 use crate::ui::meeting::status_box;
 use crate::ui::theme::LineHeight as _;
-use crate::ui::theme::{BOLD, MEDIUM, Pal, READING_WIDTH, mono, serif, ui};
+use crate::ui::theme::{BOLD, MEDIUM, Pal, READING_WIDTH, SEMIBOLD, mono, serif, shade, ui};
 
-/// The import on the card, where a meeting would be.
+/// The import on the card, where a meeting would be: what the meeting will be called, and
+/// how far the file has been read, or why it couldn't be.
 pub fn card(p: &Pal, k: &Kit, import: &Import) -> El {
-    let label = if import.failed.is_some() { "Not imported" } else { "Importing a recording" };
+    let label = match import.failed {
+        Some(_) => format!("Not imported · {}", import.name),
+        None => format!("Importing {}", import.name),
+    };
     let mut page = col()
         .key("import-page")
         .w_full()
@@ -22,9 +26,9 @@ pub fn card(p: &Pal, k: &Kit, import: &Import) -> El {
         .pt(30.0)
         .pb(48.0)
         .gap(14.0)
-        .child(text(label).font(mono(11.5, 400.0)).color(p.tertiary).single_line())
+        .child(text(label).font(mono(11.5, 400.0)).color(p.tertiary).single_line().truncate().max_w(READING_WIDTH))
         .child(
-            text(import.name.clone())
+            text(import.title.clone())
                 .font(serif(27.0, BOLD).lines(1.3))
                 .color(p.text)
                 .wrap()
@@ -34,29 +38,23 @@ pub fn card(p: &Pal, k: &Kit, import: &Import) -> El {
     let (status, buttons) = match &import.failed {
         None => {
             let percent = (import.progress * 100.0).floor() as u32;
-            let status = status_box(
-                p,
-                "importing",
-                Spinner::new().size(16.0).build(k),
-                format!("Reading the recording… {percent}%"),
-                format!(
-                    "Its sound is copied into your library as one track. {} stays where it is, unchanged.",
-                    import.name
-                ),
-            );
+            let doing = match import.stopping {
+                true => "Stopping…".to_string(),
+                false => format!("Reading the recording… {percent}%"),
+            };
             let status = col()
                 .w_full()
                 .max_w(READING_WIDTH)
                 .gap(10.0)
-                .child(status)
-                .child(progress_bar(p, "import-progress", import.progress))
-                .child(
-                    text("Then it is transcribed and the notes are written, as after a call. With no microphone of yours in it, nobody is “Me”: name the voices once the transcript is in.")
-                        .font(ui(12.0, 400.0))
-                        .color(p.secondary)
-                        .wrap(),
-                );
-            let stop = action_button(p, "stop-import", None, "Stop importing", false, true).on_press_tx(
+                .child(status_box(
+                    p,
+                    "importing",
+                    Spinner::new().size(16.0).build(k),
+                    doing,
+                    format!("{} stays where it is.", import.name),
+                ))
+                .child(progress_bar(p, "import-progress", import.progress));
+            let stop = action_button(p, "stop-import", None, "Stop importing", false, !import.stopping).on_press_tx(
                 |s: &mut App, tx: &mut Tx| {
                     tx.instant();
                     s.dismiss_import();
@@ -91,9 +89,14 @@ pub fn card(p: &Pal, k: &Kit, import: &Import) -> El {
 /// The import in the sidebar, under New meeting, so it can be found again from a meeting.
 pub fn sidebar_row(s: &App, p: &Pal, import: &Import) -> El {
     let shown = s.selected.is_none();
-    let (line, tint) = match &import.failed {
-        Some(_) => ("Couldn’t import it".to_string(), p.amber),
-        None => (format!("Importing… {}%", (import.progress * 100.0).floor() as u32), p.secondary),
+    let (line, tint, label) = match (&import.failed, import.stopping) {
+        (Some(_), _) => ("Couldn’t import it".to_string(), p.amber, format!("Couldn’t import {}", import.name)),
+        (None, true) => ("Stopping…".to_string(), p.secondary, format!("Stopping the import of {}", import.name)),
+        (None, false) => (
+            format!("Importing… {}%", (import.progress * 100.0).floor() as u32),
+            p.secondary,
+            format!("Importing {}", import.name),
+        ),
     };
     let glyph = if import.failed.is_some() { &I::WARNING } else { &I::IMPORT };
     let card = row()
@@ -115,39 +118,36 @@ pub fn sidebar_row(s: &App, p: &Pal, import: &Import) -> El {
                 .child(text(line).font(ui(11.5, 400.0).features("'tnum' 1")).color(tint).single_line()),
         );
     let card = if shown { card.fill(p.selected) } else { card.hover(p.hover).press(p.hover) };
-    el().key("import-row").role("button").label(format!("Importing {}", import.name)).w_full().child(card).on_press_tx(
-        |s: &mut App, tx: &mut Tx| {
-            tx.instant();
-            s.show_import();
-        },
-    )
+    el().key("import-row").role("button").label(label).w_full().child(card).on_press_tx(|s: &mut App, tx: &mut Tx| {
+        tx.instant();
+        s.show_import();
+    })
 }
 
-/// Over the whole window while a recording is dragged in.
+/// Over the whole window while a recording is dragged in: the window steps back behind a
+/// scrim so the accent outline is what reads.
 pub fn drop_layer(p: &Pal) -> El {
-    el().key("drop-layer").absolute(0.0, 0.0).w_full().h_full().padding(6.0).inert().child(
-        el().w_full()
-            .h_full()
-            .radius(14.0)
-            .fill(p.accent.alpha(0.06))
-            .border(2.0, p.accent.alpha(0.55))
-            .center()
-            .child(
+    el().key("drop-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(p.chrome.alpha(0.82))
+        .padding(8.0)
+        .inert()
+        .transition(rune::Transition::opacity().springs(rune::tok::motion::pair::SNAP))
+        .child(
+            el().w_full().h_full().radius(14.0).fill(p.accent.alpha(0.05)).border(2.0, p.accent).center().child(
                 row()
-                    .h(40.0)
-                    .px(16.0)
-                    .gap(9.0)
-                    .radius(20.0)
+                    .h(44.0)
+                    .px(18.0)
+                    .gap(10.0)
+                    .radius(22.0)
                     .center_y()
                     .fill(p.elevated)
                     .border(1.0, p.line)
-                    .child(icon(&I::IMPORT, 14.0).color(p.accent))
-                    .child(
-                        text("Drop to make a meeting of this recording")
-                            .font(ui(12.5, MEDIUM))
-                            .color(p.text)
-                            .single_line(),
-                    ),
+                    .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
+                    .child(icon(&I::IMPORT, 15.0).color(p.accent))
+                    .child(text("Drop to import").font(ui(13.0, SEMIBOLD)).color(p.text).single_line()),
             ),
-    )
+        )
 }

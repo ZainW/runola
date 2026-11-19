@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use jiff::{Timestamp, Zoned, tz::TimeZone};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CodecParameters, DecoderOptions};
-use symphonia::core::errors::Error as Bad;
+use symphonia::core::errors::Error as DecodeError;
 use symphonia::core::formats::{FormatOptions, Packet};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey};
@@ -88,9 +88,12 @@ fn unreadable(why: impl Into<String>) -> anyhow::Error {
 /// What kind of file `head`, its first bytes, begins, or why Runola won't read it.
 pub fn detect(head: &[u8]) -> std::result::Result<Container, Unreadable> {
     let at = |offset: usize, magic: &[u8]| head.get(offset..offset + magic.len()) == Some(magic);
-    let refuse = |what: &str| Err(Unreadable(format!("Runola can't read {what}. It reads {READS}.")));
-    if at(0, b"RIFF") && at(8, b"WAVE") || at(0, b"RF64") || at(0, b"BW64") {
+    let refuse = |what: &str| Err(Unreadable(format!("Runola can’t read {what}. It reads {READS}.")));
+    if at(0, b"RIFF") && at(8, b"WAVE") {
         return Ok(Container::Wav);
+    }
+    if at(0, b"RF64") || at(0, b"BW64") {
+        return refuse("RF64 or BW64 WAV files, the kind made for recordings over 4 GB");
     }
     if at(0, b"RIFF") && at(8, b"AVI ") {
         return refuse("AVI videos");
@@ -113,7 +116,7 @@ pub fn detect(head: &[u8]) -> std::result::Result<Container, Unreadable> {
     // MP4 starts with `ftyp`; old QuickTime files go straight to their other boxes.
     if [&b"ftyp"[..], b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"].iter().any(|kind| at(4, kind)) {
         if at(8, b"heic") || at(8, b"heix") || at(8, b"mif1") || at(8, b"avif") {
-            return Err(Unreadable("That's a picture, not a recording.".into()));
+            return Err(Unreadable("That’s a picture, not a recording.".into()));
         }
         return Ok(Container::Mp4);
     }
@@ -140,10 +143,10 @@ pub fn detect(head: &[u8]) -> std::result::Result<Container, Unreadable> {
     }
     let picture = at(0, b"\x89PNG") || at(0, &[0xFF, 0xD8, 0xFF]) || at(0, b"GIF8");
     if picture {
-        return Err(Unreadable("That's a picture, not a recording.".into()));
+        return Err(Unreadable("That’s a picture, not a recording.".into()));
     }
     if at(0, b"%PDF") || at(0, b"PK\x03\x04") {
-        return Err(Unreadable("That's a document, not a recording.".into()));
+        return Err(Unreadable("That’s a document, not a recording.".into()));
     }
     if head.is_empty() {
         return Err(Unreadable("The file is empty.".into()));
@@ -166,6 +169,9 @@ pub struct Options {
 ///
 /// Fails with [`Unreadable`] for a file that isn't a recording Runola can read, and with
 /// [`crate::jobs::Cancelled`] once `cancel` is set. Either way the library is as it was.
+///
+/// A file damaged in a way the decoders don't expect can make them panic. That is caught here
+/// and said as a damaged file, so no caller is left waiting on an import that died.
 pub fn import(
     library: &Library,
     file: &Path,
@@ -173,7 +179,36 @@ pub fn import(
     on_progress: &mut dyn FnMut(f32),
     cancel: &Cancel,
 ) -> Result<Meeting> {
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let guarded = std::panic::AssertUnwindSafe(|| import_unguarded(library, file, options, on_progress, cancel));
+    match std::panic::catch_unwind(guarded) {
+        Ok(outcome) => outcome,
+        // What was staged went as the panic unwound.
+        Err(_) => {
+            log::warn!("decoding {} panicked", file.display());
+            Err(damaged(&name_of(file)))
+        }
+    }
+}
+
+fn name_of(file: &Path) -> String {
+    file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// What a file that couldn't be read is told.
+fn damaged(name: &str) -> anyhow::Error {
+    unreadable(format!(
+        "{name} couldn’t be read. It may be damaged, or not finished downloading; if it plays elsewhere, try saving it again as M4A or MP3."
+    ))
+}
+
+fn import_unguarded(
+    library: &Library,
+    file: &Path,
+    options: &Options,
+    on_progress: &mut dyn FnMut(f32),
+    cancel: &Cancel,
+) -> Result<Meeting> {
+    let name = name_of(file);
     let info = std::fs::metadata(file).with_context(|| format!("reading {}", file.display()))?;
     if !info.is_file() {
         return Err(unreadable(format!("{name} is a folder, not a recording.")));
@@ -189,14 +224,28 @@ pub fn import(
         return Err(unreadable(format!("{name} is silent all the way through, so there is nothing to transcribe.")));
     }
     let title = options.title.clone().unwrap_or_else(|| title_from(file));
-    let mut meta = Meta::new(title, started_at(file, container, &decoded.tags, info.modified().ok()));
+    let started = unique(library, started_at(file, container, &decoded.tags, info.modified().ok()))?;
+    let mut meta = Meta::new(title, started);
     meta.duration_ms = decoded.samples * 1000 / SAMPLE_RATE as u64;
     meta.status = Status::Recorded;
     meta.system = decoded.stats;
     meta.problems = decoded.problems;
     meta.template = options.template.clone();
     meta.imported = Some(Imported { file: name, format: format_name(file, container) });
+    // Stopped just as it finished is stopped still.
+    cancel.check()?;
     library.adopt(staged, meta)
+}
+
+/// `at`, moved on a nanosecond at a time until no meeting in the library has its id
+/// ([`crate::store::uid_for`]): a meeting's id is its start, to the nanosecond, and the same
+/// file imported twice starts at the same moment.
+fn unique(library: &Library, mut at: Zoned) -> Result<Zoned> {
+    let taken: std::collections::HashSet<String> = library.meetings()?.iter().map(Meeting::uid).collect();
+    while taken.contains(&crate::store::uid_for(&at)) {
+        at = at.checked_add(jiff::SignedDuration::from_nanos(1))?;
+    }
+    Ok(at)
 }
 
 fn read_head(file: &Path, head: &mut [u8]) -> Result<usize> {
@@ -252,12 +301,23 @@ struct Counted {
     file: File,
     at: Arc<AtomicU64>,
     len: u64,
+    /// Sizes read in place of the file's, at these offsets: a WAV's RIFF and data sizes, made
+    /// as large as they go when the recorder that wrote it hadn't filled them in.
+    sizes: Vec<(u64, [u8; 4])>,
 }
 
 impl Read for Counted {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let from = self.at.load(Ordering::Relaxed);
         let n = self.file.read(buf)?;
-        self.at.fetch_add(n as u64, Ordering::Relaxed);
+        for (offset, size) in &self.sizes {
+            for (i, byte) in size.iter().enumerate() {
+                if let Some(slot) = (offset + i as u64).checked_sub(from).filter(|at| *at < n as u64) {
+                    buf[slot as usize] = *byte;
+                }
+            }
+        }
+        self.at.store(from + n as u64, Ordering::Relaxed);
         Ok(n)
     }
 }
@@ -288,24 +348,44 @@ fn decode_into(
     on_progress: &mut dyn FnMut(f32),
     cancel: &Cancel,
 ) -> Result<Decoded> {
-    let what = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let damaged = || {
+    let what = name_of(file);
+    let damaged = || damaged(&what);
+    let no_codec = || {
         unreadable(format!(
-            "{what} couldn't be read. It may be damaged, or not finished downloading; if it plays elsewhere, try saving it again as M4A or MP3."
+            "Runola can’t read the sound in {what}. It reads AAC, MP3, Opus, Vorbis, FLAC, ALAC and PCM audio."
         ))
     };
-    let opened = File::open(file).with_context(|| format!("opening {}", file.display()))?;
-    let len = opened.metadata().map(|m| m.len()).unwrap_or(0);
     let at = Arc::new(AtomicU64::new(0));
-    let source = MediaSourceStream::new(Box::new(Counted { file: opened, at: at.clone(), len }), Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension(container.extension());
-    let mut probed = symphonia::default::get_probe()
-        .format(&hint, source, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|e| {
-            log::warn!("probing {}: {e}", file.display());
-            damaged()
-        })?;
+    let mut len = 0;
+    let mut probe = |no_length: bool| -> Result<symphonia::core::probe::ProbeResult> {
+        let opened = File::open(file).with_context(|| format!("opening {}", file.display()))?;
+        len = opened.metadata().map(|m| m.len()).unwrap_or(0);
+        at.store(0, Ordering::Relaxed);
+        let sizes = match no_length {
+            true => unfilled_wav_sizes(file),
+            false => Vec::new(),
+        };
+        let counted = Counted { file: opened, at: at.clone(), len, sizes };
+        let source = MediaSourceStream::new(Box::new(counted), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension(container.extension());
+        symphonia::default::get_probe()
+            .format(&hint, source, &FormatOptions::default(), &MetadataOptions::default())
+            .map_err(|e| {
+                log::warn!("probing {}: {e}", file.display());
+                damaged()
+            })
+    };
+    // A WAV still being recorded says it is shorter than it is, or nothing at all: what is
+    // there is read, as a file that ends early is.
+    let mut no_length = false;
+    let mut probed = match probe(false) {
+        Err(_) if container == Container::Wav => {
+            no_length = true;
+            probe(true)?
+        }
+        outcome => outcome?,
+    };
     let mut tags = Vec::new();
     if let Some(mut outside) = probed.metadata.get()
         && let Some(revision) = outside.skip_to_latest()
@@ -322,19 +402,18 @@ fn decode_into(
     }) else {
         // A picture's track has no sample rate; sound in a codec Runola lacks still has one.
         let has_sound = format.tracks().iter().any(|t| t.codec_params.sample_rate.is_some());
-        return Err(unreadable(match has_sound {
-            true => format!(
-                "Runola can't read the sound in {what}. It reads AAC, MP3, Opus, Vorbis, FLAC, ALAC and PCM audio."
-            ),
-            false => format!("{what} has no sound in it."),
-        }));
+        return Err(match has_sound {
+            true => no_codec(),
+            false => unreadable(format!("{what} has no sound in it.")),
+        });
     };
     let (id, params) = (chosen.id, chosen.codec_params.clone());
+    if let Some(rate) = params.sample_rate.filter(|rate| !RATES.contains(rate)) {
+        return Err(odd_rate(&what, rate));
+    }
     let mut decoder = Decoder::for_track(&params).map_err(|e| {
         log::warn!("no decoder for {}: {e:#}", file.display());
-        unreadable(format!(
-            "Runola can't read the sound in {what}. It reads AAC, MP3, Opus, Vorbis, FLAC, ALAC and PCM audio."
-        ))
+        no_codec()
     })?;
 
     let out = File::create(track).with_context(|| format!("creating {}", track.display()))?;
@@ -350,9 +429,9 @@ fn decode_into(
         cancel.check()?;
         let packet = match format.next_packet() {
             Ok(packet) => packet,
-            Err(Bad::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(DecodeError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             // A new stream chained on (a second Ogg stream, say) is past what a meeting holds.
-            Err(Bad::ResetRequired) => break,
+            Err(DecodeError::ResetRequired) => break,
             Err(e) => {
                 log::warn!("reading {} stopped: {e}", file.display());
                 problem = Some(e.to_string());
@@ -365,7 +444,7 @@ fn decode_into(
         mixed.clear();
         let rate = match decoder.decode(&packet, &mut mixed) {
             Ok(rate) => rate,
-            Err(e) if bad_packets < 1000 => {
+            Err(e) if bad_packets < DAMAGED_PACKETS_SKIPPED => {
                 // A damaged frame here and there is skipped, as players do.
                 bad_packets += 1;
                 log::debug!("skipping a packet of {}: {e:#}", file.display());
@@ -376,6 +455,9 @@ fn decode_into(
                 break;
             }
         };
+        if !RATES.contains(&rate) {
+            return Err(odd_rate(&what, rate));
+        }
         let to_write: &[f32] = if rate == SAMPLE_RATE {
             &mixed
         } else {
@@ -391,6 +473,11 @@ fn decode_into(
         };
         peak = to_write.iter().fold(peak, |peak, s| peak.max(s.abs()));
         writer.push(to_write)?;
+        if writer.samples() > LONGEST {
+            return Err(unreadable(format!(
+                "{what} runs longer than a day, which no meeting does. It may be damaged."
+            )));
+        }
         let done = (at.load(Ordering::Relaxed) as f32 / len.max(1) as f32).min(1.0);
         if done - said >= 0.005 {
             said = done;
@@ -407,7 +494,12 @@ fn decode_into(
     on_progress(1.0);
 
     let mut problems = Vec::new();
-    let expected = params.n_frames.zip(params.sample_rate).map(|(frames, rate)| frames * 1000 / rate.max(1) as u64);
+    // A length past a day is a placeholder (a WAV still being written says 4 GB), not one.
+    let expected = params
+        .n_frames
+        .zip(params.sample_rate)
+        .map(|(frames, rate)| frames.saturating_mul(1000) / rate.max(1) as u64)
+        .filter(|ms| *ms <= LONGEST * 1000 / SAMPLE_RATE as u64);
     let got = samples * 1000 / SAMPLE_RATE as u64;
     let short = expected.is_some_and(|expected| got + 2000 < expected);
     if problem.is_some() || short {
@@ -416,11 +508,56 @@ fn decode_into(
             None => format!("only the first {} could be read", clock(got)),
         };
         problems.push(format!("The file ended early: {read}. It may be damaged, or not finished downloading."));
+    } else if no_length || expected.is_none() && container == Container::Wav {
+        problems.push(format!(
+            "The file doesn’t say how long it is, as when it is still being recorded: the {} there was read.",
+            clock(got)
+        ));
     }
     if bad_packets > 0 {
         log::warn!("{bad_packets} damaged packets skipped in {}", file.display());
     }
     Ok(Decoded { samples, stats: TrackStats { peak: peak.min(1.0) }, problems, tags })
+}
+
+/// The sample rates real recordings use lie in here: telephone audio at the low end, studio
+/// audio at the top. Outside it the file is damaged, and decoding it would make hours of noise.
+const RATES: std::ops::RangeInclusive<u32> = 4_000..=384_000;
+
+/// How long a meeting can be, in samples at 48 kHz: a day.
+const LONGEST: u64 = 24 * 60 * 60 * SAMPLE_RATE as u64;
+
+/// Damaged packets skipped, as players skip them, before the file counts as ending there.
+const DAMAGED_PACKETS_SKIPPED: u32 = 1000;
+
+fn odd_rate(what: &str, rate: u32) -> anyhow::Error {
+    unreadable(format!("{what} says its sound has {rate} samples a second, which no recording has. It may be damaged."))
+}
+
+/// Where a WAV's sizes are that a recorder still writing it may have left unfilled: the RIFF
+/// size always, and the data chunk's when it says nothing is there. Each is made the largest
+/// a size can be, so the sound is read to the end of the file.
+fn unfilled_wav_sizes(file: &Path) -> Vec<(u64, [u8; 4])> {
+    let most = u32::MAX.to_le_bytes();
+    let mut sizes = vec![(4, most)];
+    let mut head = Vec::new();
+    if File::open(file).and_then(|f| f.take(64 * 1024).read_to_end(&mut head)).is_err() {
+        return sizes;
+    }
+    let mut at = 12usize;
+    while let Some(chunk) = head.get(at..at + 8) {
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+        if &chunk[..4] == b"data" {
+            if size == 0 {
+                sizes.push((at as u64 + 4, most));
+            }
+            break;
+        }
+        // Chunks are padded to an even length.
+        let Some(next) = at.checked_add(8 + size + (size & 1)) else { break };
+        at = next;
+    }
+    sizes
 }
 
 fn clock(ms: u64) -> String {
@@ -521,15 +658,12 @@ fn started_at(
             &["com.apple.quicktime.creationdate", "creation_time", "date", "originaldate", "icrd", "tdrc", "©day"];
         KEYS.iter().find_map(|key| tags.iter().filter(|(k, _)| k == key).find_map(|(_, value)| moment(value)))
     };
-    let modified = || modified.and_then(|at| Timestamp::try_from(at).ok());
+    let modified = || modified.and_then(|at| Timestamp::try_from(at).ok()).filter(plausible);
     let when = embedded.filter(plausible).or_else(tagged).or_else(modified).unwrap_or_else(Timestamp::now);
-    // A meeting's id is its start to the nanosecond, and two imports of the same file would
-    // otherwise share one. The file's time is to the second at best, so the nanoseconds are
-    // free to tell them apart.
-    let when = match when.subsec_nanosecond() {
-        0 => Timestamp::new(when.as_second(), Timestamp::now().subsec_nanosecond().max(1)).unwrap_or(when),
-        _ => when,
-    };
+    // A meeting's id is its start to the nanosecond, so two imports of one file mustn't share
+    // one. Nobody reads a start closer than the minute, so the nanoseconds are free to tell
+    // them apart: they are this moment's, and [`unique`] makes sure.
+    let when = Timestamp::new(when.as_second(), Timestamp::now().subsec_nanosecond()).unwrap_or(when);
     when.to_zoned(TimeZone::system())
 }
 
@@ -592,8 +726,9 @@ fn mp4_created(file: &Path) -> Option<Timestamp> {
 
 /// The box `kind` among those from `start` to `end`: where its contents start and end.
 fn find_box(f: &mut (impl Read + Seek), start: u64, end: u64, kind: &[u8; 4]) -> Option<(u64, u64)> {
+    // Every size is read from the file, so none is trusted to add up.
     let mut at = start;
-    while at + 8 <= end {
+    while at.checked_add(8)? <= end {
         f.seek(SeekFrom::Start(at)).ok()?;
         let mut header = [0u8; 8];
         f.read_exact(&mut header).ok()?;
@@ -611,10 +746,14 @@ fn find_box(f: &mut (impl Read + Seek), start: u64, end: u64, kind: &[u8; 4]) ->
         if size < body - at {
             return None;
         }
+        let next = at.checked_add(size)?;
         if &header[4..] == kind {
-            return Some((body, (at + size).min(end)));
+            return Some((body, next.min(end)));
         }
-        at += size;
+        if next > end {
+            return None;
+        }
+        at = next;
     }
     None
 }

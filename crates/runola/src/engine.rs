@@ -317,6 +317,7 @@ impl Engine {
         let (library, tx, waker, importing) =
             (self.library.clone(), self.updates_tx.clone(), self.waker.clone(), self.importing.clone());
         std::thread::spawn(move || {
+            let mut ended = Ended { importing, tx: tx.clone(), waker: waker.clone(), update: None };
             let mut said = 0.0;
             let outcome = import::import(
                 &library,
@@ -332,8 +333,7 @@ impl Engine {
                 },
                 &cancel,
             );
-            *importing.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let update = match outcome {
+            ended.update = Some(match outcome {
                 Ok(meeting) => Update::Imported(Ok(meeting.id())),
                 Err(e) if e.is::<Cancelled>() => Update::ImportStopped,
                 Err(e) => {
@@ -343,9 +343,7 @@ impl Engine {
                         None => format!("{e:#}"),
                     }))
                 }
-            };
-            let _ = tx.send(update);
-            waker();
+            });
         });
         Ok(())
     }
@@ -541,6 +539,27 @@ impl Engine {
         let moved = trash::delete(self.library.root().join(id)).context("moving the meeting to the trash");
         drop(claim);
         moved
+    }
+}
+
+/// Says an import ended, however it did, as it goes: one that died some way nobody planned
+/// for would otherwise leave its card waiting, and every import after it refused.
+struct Ended {
+    importing: Arc<Mutex<Option<Cancel>>>,
+    tx: Sender<Update>,
+    waker: Waker,
+    /// How it went, once it is known.
+    update: Option<Update>,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        *self.importing.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let update = self.update.take().unwrap_or_else(|| {
+            Update::Imported(Err("The import stopped unexpectedly. The file may be damaged.".into()))
+        });
+        let _ = self.tx.send(update);
+        (self.waker)();
     }
 }
 
@@ -834,6 +853,47 @@ mod tests {
         let ours: Vec<&String> =
             done.iter().filter(|t| ["Recorded", "Half done", "Cut short"].contains(&t.as_str())).collect();
         assert_eq!(ours, ["Recorded", "Half done", "Cut short"], "one after another, oldest first");
+    }
+
+    /// The news from an import, waited for.
+    fn imported(engine: &Engine) -> Update {
+        let started = Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(30) {
+            if let Some(update) = engine.updates().into_iter().find(|u| !matches!(u, Update::Importing(_))) {
+                return update;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the import never said how it went");
+    }
+
+    #[test]
+    fn an_import_always_says_how_it_went_and_frees_the_way_for_the_next() {
+        let (tmp, library) = library();
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../runola-core/tests/media");
+        let engine = Engine::on(library, Arc::new(|| {}));
+        // Damaged where the decoders assert, and panic: a WebM with its EBML header broken.
+        let mut webm = std::fs::read(media.join("tone.webm")).unwrap();
+        webm[4] = 0;
+        let damaged = tmp.path().join("damaged.webm");
+        std::fs::write(&damaged, webm).unwrap();
+        engine.import(damaged).unwrap();
+        assert!(engine.import(media.join("tone.m4a")).is_err(), "one at a time");
+        assert!(matches!(imported(&engine), Update::Imported(Err(why)) if why.contains("damaged")));
+        engine.import(media.join("tone.m4a")).unwrap();
+        let Update::Imported(Ok(id)) = imported(&engine) else { panic!("the next import goes ahead") };
+        assert!(engine.reload(&id).is_ok());
+
+        // However the thread ends, even in a way nobody planned for, the window hears.
+        *engine.importing.lock().unwrap() = Some(Cancel::default());
+        drop(Ended {
+            importing: engine.importing.clone(),
+            tx: engine.updates_tx.clone(),
+            waker: engine.waker.clone(),
+            update: None,
+        });
+        assert!(matches!(imported(&engine), Update::Imported(Err(_))));
+        assert!(engine.importing.lock().unwrap().is_none(), "and another can start");
     }
 
     #[test]

@@ -364,21 +364,17 @@ fn scene_working(s: &mut App) {
 /// A Meet recording a third read, its card open.
 fn scene_import_progress(s: &mut App) {
     library(s);
-    s.import = Some(app::Import {
-        name: "Q1 roadmap review (2026-11-10 14:00 GMT-5).mp4".into(),
-        progress: 0.34,
-        failed: None,
-    });
+    let mut import = app::Import::of(std::path::Path::new("Q1 roadmap review (2026-11-10 14:00 GMT-5).mp4"));
+    import.progress = 0.34;
+    s.import = Some(import);
 }
 
 /// A file that wasn’t a recording Runola reads: the card says why, and that nothing was added.
 fn scene_import_failed(s: &mut App) {
     library(s);
-    s.import = Some(app::Import {
-        name: "Board call.wma".into(),
-        progress: 0.0,
-        failed: Some(runola_core::import::detect(&[0x30, 0x26, 0xB2, 0x75]).unwrap_err().0),
-    });
+    let mut import = app::Import::of(std::path::Path::new("Board call.wma"));
+    import.failed = Some(runola_core::import::detect(&[0x30, 0x26, 0xB2, 0x75]).unwrap_err().0);
+    s.import = Some(import);
 }
 
 /// An imported recording being transcribed: one track, nobody is "Me".

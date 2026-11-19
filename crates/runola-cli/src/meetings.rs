@@ -619,9 +619,53 @@ pub fn import(file: &std::path::Path, title: Option<String>, template: Option<&s
     for problem in &meeting.meta.problems {
         eprintln!("warning: {problem}");
     }
-    eprintln!("Imported as \"{}\".", meeting.id());
-    service::changed(&meeting.id());
-    write_up(&meeting.id(), false, None)
+    let folder = meeting.id();
+    eprintln!("Imported as \"{folder}\".");
+    service::changed(&folder);
+    // Ctrl-C after the last look at it, as the file was finishing: the meeting is in, and
+    // that is where it stops.
+    if INTERRUPTS.load(Ordering::Relaxed) > 0 {
+        bail!("stopped before writing it up; `runola write-up {}` does that", shell_quote(&folder));
+    }
+    in_service_or_here(&folder, |meeting| Request::WriteUp { meeting, again: false }, write_up_until_ctrl_c)
+}
+
+/// Writes a meeting up here, stopping on Ctrl-C. Ctrl-C is counted rather than left to end
+/// the program once [`listen_for_ctrl_c`] is listening, so the write-up is told to stop; if it
+/// can't at once (a part being transcribed on this machine runs to its end), Runola goes,
+/// leaving what was done for `runola write-up` to carry on from.
+fn write_up_until_ctrl_c(config: &Config, meeting: &mut Meeting) -> Result<()> {
+    use runola_core::jobs::{Cancel, Cancelled};
+    let cancel = Cancel::default();
+    let pressed = INTERRUPTS.load(Ordering::Relaxed);
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let carry_on =
+        format!("Stopped. What was done is kept: `runola write-up {}` carries on.", shell_quote(&meeting.id()));
+    let (stop, done, said) = (cancel.clone(), finished.clone(), carry_on.clone());
+    std::thread::spawn(move || {
+        while INTERRUPTS.load(Ordering::Relaxed) == pressed {
+            if done.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stop.cancel();
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(2) {
+            if done.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("\n{said}");
+        std::process::exit(130);
+    });
+    let outcome = pipeline::write_up_with(config, meeting, &mut progress, &cancel);
+    finished.store(true, Ordering::Relaxed);
+    match outcome {
+        Err(e) if e.is::<Cancelled>() => Err(Coded::new(exit::FAILED, carry_on).into()),
+        outcome => outcome,
+    }
 }
 
 // MARK: Writing up
