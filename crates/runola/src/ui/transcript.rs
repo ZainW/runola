@@ -110,10 +110,10 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
 }
 
 /// The list of turns, and how much room a turn is reckoned to take before it is measured.
-const TURNS: &str = "turns";
+pub const TURNS: &str = "turns";
 const ROW_ESTIMATE: f32 = 78.0;
 
-fn turn_key(line: usize) -> String {
+pub fn turn_key(line: usize) -> String {
     format!("turn-{line}")
 }
 
@@ -191,9 +191,15 @@ fn turn(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool) -> E
     if editing.is_some() {
         return turn_row(s, p, k, m, line, current);
     }
+    let lit = lit(s, m, line);
     let version =
-        (&t.text, t.at, current, m.voice_name(t.voice), m.guess(t.voice).map(|g| &g.name), m.working(), p.dark);
+        (&t.text, t.at, current, m.voice_name(t.voice), m.guess(t.voice).map(|g| &g.name), m.working(), p.dark, lit);
     memo(turn_key(line), version, || turn_row(s, p, k, m, line, current))
+}
+
+/// Whether this line was just jumped to, and is lit for a moment.
+fn lit(s: &App, m: &Meeting, line: usize) -> bool {
+    s.flash.as_ref().is_some_and(|f| f.id == m.id && f.line == line)
 }
 
 fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool) -> El {
@@ -255,13 +261,22 @@ fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool) 
                 )
                 .on_press(move |s: &mut App| s.play(Some(at)))
         });
-    col()
-        .key(turn_key(line))
-        .w_full()
-        .gap(4.0)
-        .pb(16.0)
-        .child(who)
-        .child(text(t.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.text).wrap().selectable(true).pl(27.0))
+    // Lit, the line sits on a tint that reaches a little past its text.
+    col().key(turn_key(line)).w_full().gap(4.0).pb(16.0).child(
+        col()
+            .w_full()
+            .gap(4.0)
+            .px(8.0)
+            .mx(-8.0)
+            .py(6.0)
+            .my(-6.0)
+            .radius(8.0)
+            .fill(if lit(s, m, line) { p.accent.alpha(0.12) } else { p.accent.alpha(0.0) })
+            .child(who)
+            .child(
+                text(t.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.text).wrap().selectable(true).pl(27.0),
+            ),
+    )
 }
 
 fn speaker_name(p: &Pal, m: &Meeting, voice: Voice, named: bool) -> El {

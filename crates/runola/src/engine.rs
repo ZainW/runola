@@ -367,6 +367,18 @@ impl Engine {
         Ok(())
     }
 
+    /// Moves a meeting's playback to `at` seconds, if it has a player open, without playing.
+    pub fn seek(&self, id: &str, at: f64) {
+        if let Some((_, player)) = self.player.as_ref().filter(|(playing, _)| playing == id) {
+            player.seek(at);
+        }
+    }
+
+    /// Wakes the window from another thread.
+    pub fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
     pub fn pause(&self) {
         if let Some((_, player)) = &self.player {
             player.pause();

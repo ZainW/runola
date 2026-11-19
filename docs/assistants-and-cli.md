@@ -213,6 +213,7 @@ runola record [title]        record through the service; Ctrl-C stops and writes
 runola toggle | start | stop (--toggle and friends still work)
 runola list [--since 7d]
 runola search <words>
+runola ask <question> [--meeting <id>]
 runola show [meeting] [--notes | --transcript]
 runola export [meeting] [--format md|txt|json] [--transcript] [-o file]
 runola write-up [meeting] [--again]

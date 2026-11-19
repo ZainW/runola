@@ -4,6 +4,7 @@
 //!
 //! Only text is sent: the notes, the transcript and the speaker names.
 
+pub mod ask;
 pub mod local;
 pub mod opencode;
 pub mod templates;
@@ -443,12 +444,18 @@ impl Writer {
 
     /// One answer, tried again on rate limits, server errors and dropped connections.
     fn complete(&self, system: &str, user: &str) -> Result<String, Failure> {
+        self.complete_streaming(system, user, &mut |_| {})
+    }
+
+    /// [`Self::complete`], telling `on_text` the answer so far each time more of it arrives,
+    /// where the provider streams. A try that starts over starts the text over too.
+    fn complete_streaming(&self, system: &str, user: &str, on_text: &mut dyn FnMut(&str)) -> Result<String, Failure> {
         let mut attempt = 1;
         loop {
             self.cancel.check().map_err(Failure::Fatal)?;
             let result = match &self.backend {
                 Backend::Chat { agent, base_url, api_key, model } => {
-                    self.chat(agent, base_url, api_key, model, system, user)
+                    self.chat(agent, base_url, api_key, model, system, user, on_text)
                 }
                 // The generate route takes one prompt and no system role, so the instructions lead.
                 Backend::OpenCode { service, model } => service.generate(
@@ -462,6 +469,7 @@ impl Writer {
                     if text.is_empty() {
                         return Err(Failure::Fatal(anyhow!("{} returned no notes", self.label)));
                     }
+                    on_text(text);
                     return Ok(text.to_owned());
                 }
                 Err(Failure::Retry { why, wait }) if attempt < self.retry.attempts => {
@@ -481,6 +489,7 @@ impl Writer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn chat(
         &self,
         agent: &Agent,
@@ -489,6 +498,7 @@ impl Writer {
         model: &str,
         system: &str,
         user: &str,
+        on_text: &mut dyn FnMut(&str),
     ) -> Result<String, Failure> {
         let request = json!({
             "model": model,
@@ -543,7 +553,7 @@ impl Writer {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
         let (text, finish) = if streamed {
-            self.read_stream(response.into_body().into_reader(), model)?
+            self.read_stream(response.into_body().into_reader(), model, on_text)?
         } else {
             // A server that ignores `stream` answers all at once.
             let completion: Completion = response
@@ -571,6 +581,7 @@ impl Writer {
         &self,
         body: impl std::io::Read + Send + 'static,
         model: &str,
+        on_text: &mut dyn FnMut(&str),
     ) -> Result<(String, Option<String>), Failure> {
         // A few lines in hand at most: a reader that gets ahead waits for this side.
         let (tx, rx) = mpsc::sync_channel(16);
@@ -626,8 +637,9 @@ impl Writer {
                 });
             }
             let choice = &chunk["choices"][0];
-            if let Some(piece) = choice["delta"]["content"].as_str() {
+            if let Some(piece) = choice["delta"]["content"].as_str().filter(|piece| !piece.is_empty()) {
                 text.push_str(piece);
+                on_text(&text);
                 if text.len() > MAX_ANSWER {
                     return Err(Failure::Fatal(anyhow!(
                         "{model}'s answer ran past {} MB, so it was stopped",

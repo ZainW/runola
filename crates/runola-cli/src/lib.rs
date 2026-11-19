@@ -120,6 +120,17 @@ enum Command {
         #[command(flatten)]
         json: Json,
     },
+    /// Ask the notes model a question about your meetings, or one of them. Only the parts of
+    /// meetings that mention the question's words are sent, with their notes.
+    Ask {
+        #[arg(required = true)]
+        question: Vec<String>,
+        /// Ask about this meeting alone, rather than all of them.
+        #[arg(long)]
+        meeting: Option<String>,
+        #[command(flatten)]
+        json: Json,
+    },
     /// Print a meeting's notes and transcript.
     Show {
         #[arg(default_value = "last")]
@@ -275,6 +286,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Stop => meetings::stop(),
         Command::List { since, limit, json } => meetings::list(since.as_deref(), limit, json.json),
         Command::Search { words, limit, json } => meetings::search(&words.join(" "), limit, json.json),
+        Command::Ask { question, meeting, json } => meetings::ask(&question.join(" "), meeting.as_deref(), json.json),
         Command::Show { meeting, notes, mine, transcript, json } => {
             meetings::show(&meeting, meetings::Part::pick(notes, mine, transcript), json.json)
         }

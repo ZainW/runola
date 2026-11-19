@@ -103,6 +103,21 @@ impl Index {
         Some(self.ends.partition_point(|end| *end <= at))
     }
 
+    /// Every text, by position and in order, that holds `needle`, up to `limit` of them.
+    pub fn find_all(&self, needle: &Needle, limit: usize) -> Vec<usize> {
+        let mut found: Vec<usize> = Vec::new();
+        for at in needle.finder.find_iter(self.lower.as_bytes()) {
+            let text = self.ends.partition_point(|end| *end <= at);
+            if found.last() != Some(&text) {
+                if found.len() == limit {
+                    break;
+                }
+                found.push(text);
+            }
+        }
+        found
+    }
+
     /// How much text it holds, in bytes.
     pub fn len(&self) -> usize {
         self.lower.len()
@@ -390,6 +405,9 @@ mod tests {
             assert_eq!(snippet.text[snippet.hit.0..snippet.hit.1].to_lowercase(), needle.text);
         }
         assert!(Index::new([]).find(&Needle::new("a")).is_none());
+        assert_eq!(index.find_all(&Needle::new("i"), 10), [0, 3, 4], "each text once, in order");
+        assert_eq!(index.find_all(&Needle::new("i"), 2), [0, 3]);
+        assert!(index.find_all(&Needle::new("zebra"), 10).is_empty());
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod components;
 pub mod icons;
 pub mod meeting;
 pub mod onboarding;
+pub mod palette;
 pub mod settings;
 pub mod sidebar;
 pub mod theme;
@@ -47,8 +48,18 @@ pub fn look(dark: bool) -> Rc<Look> {
     })
 }
 
+thread_local! {
+    static SHOWN_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the window was last drawn dark, for switching appearance from outside the view.
+pub fn shown_dark() -> bool {
+    SHOWN_DARK.with(std::cell::Cell::get)
+}
+
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = s.dark.unwrap_or_else(|| cx.system_dark());
+    SHOWN_DARK.with(|shown| shown.set(dark));
     let look = look(dark);
     let (p, k) = (&look.p, &*look.k);
     let mut body = row().key("body").w_full().grow(1.0).min_h(0.0);
@@ -81,6 +92,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(walk) = &s.onboarding {
         for layer in onboarding::sheet(p, k, walk) {
+            root = root.child(layer);
+        }
+    }
+    if let Some(palette) = &s.palette {
+        for layer in palette::layers(s, p, k, palette) {
             root = root.child(layer);
         }
     }
@@ -220,7 +236,7 @@ fn header(s: &App, p: &Pal) -> El {
                 .width(200.0)
                 .build(p)
                 .mr(6.0)
-                .on_press_tx(actions::focus_filter),
+                .on_press_tx(crate::palette::open),
         )
         .child(
             ChromeButton::new("transcript-toggle", "Transcript")

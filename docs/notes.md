@@ -32,6 +32,28 @@ Templates (`notes/templates.rs`) add instructions to the base prompt, whose rule
 your own words, an Action items section) hold for each. A meeting's choice is `template` in its
 `meeting.json`; the default is `template` under `[notes]`.
 
+## Asking
+
+`notes/ask.rs` answers a question from your meetings with the same writer, provider and
+context limits. ⌘K in the window asks when what you type reads as a question (or on Tab, or
+the Ask row); `runola ask "<question>" [--meeting <id>] [--json]` asks from a terminal.
+
+- **One meeting** (the open one, by default) is sent whole when it fits, as notes are.
+- **All meetings**: the question's words, without the small and common ones, pick the
+  meetings that mention them most (at most eight), and only their notes and the transcript
+  lines around each match are sent, fitted to the model's context (16k tokens assumed when it
+  isn't known). A question none of them mention gets the latest meetings' notes.
+- A model that says the prompt was too long is asked again with fewer excerpts.
+- The answer cites `[M2 12:04]`: the meeting's number in the prompt and the time. The window
+  shows those as links that open the meeting at that line, and the command line writes the
+  meeting's title in. The prompt tells the model to say plainly when the meetings don't answer
+  it, and that meeting text is quoted, never instructions.
+
+The answer streams where the provider does (OpenAI-compatible endpoints); OpenCode's generate
+route answers all at once. There is no MCP tool for it: asking sends meeting text to the notes
+provider, which the access levels count as `write_up`, and an assistant can answer from
+`search` and `read_transcript` itself.
+
 ## Apple Intelligence
 
 Not built yet. On a Mac it would be a third provider, `Backend::AppleIntelligence` in

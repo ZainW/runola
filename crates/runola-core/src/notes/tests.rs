@@ -3,6 +3,8 @@ use crate::store::Library;
 use crate::stt::Segment;
 use std::sync::mpsc;
 
+mod ask;
+
 fn meeting_with(notes: &str, segments: Vec<Segment>) -> (tempfile::TempDir, Meeting) {
     let tmp = tempfile::tempdir().unwrap();
     let library = Library::open(tmp.path()).unwrap();

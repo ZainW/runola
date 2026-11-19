@@ -11,6 +11,7 @@ mod desktop;
 mod doc;
 mod engine;
 mod fixtures;
+mod palette;
 mod service;
 mod ui;
 mod updates;
@@ -87,8 +88,17 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_at(*until);
     }
     match s.search_due(clock) {
-        Ok(()) => changed |= s.refilter(),
+        Ok(()) if s.refilter() => {
+            changed = true;
+            // A filter that finds something opens the best of it, when nothing is open.
+            palette::open_top_hit(s);
+        }
+        Ok(()) => {}
         Err(at) => tx.wake_at(at),
+    }
+    changed |= palette::poll(s, tx);
+    if let Some(line) = s.scroll_to_line.take() {
+        tx.scroll_center_in(ui::transcript::TURNS, ui::transcript::turn_key(line));
     }
     changed |= ui::settings::poll(s, tx);
     let (updated, say, check_at) = s.updater.poll(clock);
@@ -263,6 +273,67 @@ fn scene_search(s: &mut App) {
     library(s);
     s.filter = TextEdit::new("discount");
     s.refilter();
+    palette::open_top_hit(s);
+}
+
+/// The filter found words only said in a meeting: it opens there, at the line, lit.
+fn scene_search_line(s: &mut App) {
+    library(s);
+    s.filter = TextEdit::new("twenty seats");
+    s.refilter();
+    palette::open_top_hit(s);
+}
+
+/// The palette over the open meeting, before anything is typed.
+fn scene_palette(s: &mut App) {
+    scene_after(s);
+    s.palette = Some(palette::Palette::new(s));
+}
+
+/// Words typed: what the meetings say, then the commands, then asking.
+fn scene_palette_results(s: &mut App) {
+    scene_palette(s);
+    type_in_palette(s, "pilot");
+}
+
+fn type_in_palette(s: &mut App, words: &str) {
+    let needle = runola_core::search::Needle::new(words);
+    let found = palette::find(s, &needle);
+    let p = s.palette.as_mut().expect("the scene opened the palette");
+    p.query = TextEdit::new(words);
+    (p.found, p.searched_for) = (found, Some(needle.text));
+}
+
+/// A question asked about the open meeting, `shown` of the way through its answer.
+fn asked(s: &mut App, everywhere: bool, shown: f64) {
+    scene_palette(s);
+    let question = "What did we agree on pricing?";
+    type_in_palette(s, question);
+    s.palette.as_mut().expect("the scene opened the palette").everywhere = everywhere;
+    palette::made_up_answer(s, shown);
+}
+
+/// The answer streaming in.
+fn scene_ask_answering(s: &mut App) {
+    asked(s, false, 0.45);
+}
+
+/// The answer done, with the moments it cites.
+fn scene_ask_answer(s: &mut App) {
+    asked(s, false, 1.0);
+}
+
+/// Asked across every meeting.
+fn scene_ask_all(s: &mut App) {
+    asked(s, true, 1.0);
+}
+
+/// Nobody is set up to answer: the Ask row says so and leads to Settings.
+fn scene_ask_no_provider(s: &mut App) {
+    scene_palette(s);
+    type_in_palette(s, "what did Hamburg ask for?");
+    s.palette.as_mut().expect("the scene opened the palette").model =
+        Some(Err("The notes model needs an API key. Add one in Settings, or set OPENCODE_API_KEY.".into()));
 }
 
 fn scene_playing(s: &mut App) {
@@ -542,6 +613,13 @@ const SCENES: &[Scene] = &[
     ("mine", scene_mine),
     ("find", scene_find),
     ("search", scene_search),
+    ("search-line", scene_search_line),
+    ("palette", scene_palette),
+    ("palette-results", scene_palette_results),
+    ("ask-answering", scene_ask_answering),
+    ("ask-answer", scene_ask_answer),
+    ("ask-all", scene_ask_all),
+    ("ask-no-provider", scene_ask_no_provider),
     ("playing", scene_playing),
     ("long", scene_long),
     ("editing", scene_editing),

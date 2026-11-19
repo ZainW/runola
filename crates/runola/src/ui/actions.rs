@@ -519,7 +519,8 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
     s.settings = None;
 }
 
-/// Moves the selection up or down the sidebar's list.
+/// Moves the selection up or down the sidebar's list. A meeting the filter found in what was
+/// said opens at that line.
 pub fn select_offset(s: &mut App, by: isize) {
     let ids: Vec<String> = s.visible().iter().map(|m| m.id.clone()).collect();
     if ids.is_empty() {
@@ -530,7 +531,16 @@ pub fn select_offset(s: &mut App, by: isize) {
         Some(i) => (i as isize + by).clamp(0, ids.len() as isize - 1) as usize,
         None => 0,
     };
-    s.select(&ids[next]);
+    open_from_list(s, &ids[next]);
+}
+
+/// Opens a meeting picked in the sidebar: at the line the filter found, while it filters.
+pub fn open_from_list(s: &mut App, id: &str) {
+    let line = s.hit_lines.get(id).copied().filter(|_| !s.filter.text.trim().is_empty());
+    match line {
+        Some(line) if s.selected.as_deref() != Some(id) => crate::palette::jump(s, id, Some(line)),
+        _ => s.select(id),
+    }
 }
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -564,7 +574,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     };
     match key.as_str() {
-        "k" => focus_filter(s, tx),
+        "k" => crate::palette::open(s, tx),
+        "f" => focus_filter(s, tx),
         "l" => toggle_transcript(s, tx),
         "n" => new_meeting(s, tx),
         "r" if ev.mods.shift => stop(s, tx),

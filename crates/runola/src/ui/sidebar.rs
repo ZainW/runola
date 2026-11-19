@@ -337,7 +337,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         .child(card)
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
-            s.select(&id);
+            actions::open_from_list(s, &id);
             tx.focus("library", false);
         })
         .on_secondary_press(move |s: &mut App, at, tx: &mut Tx| {

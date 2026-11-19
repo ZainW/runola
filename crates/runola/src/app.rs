@@ -14,7 +14,7 @@ use runola_core::stt::{Segment, YOU};
 
 use crate::engine::{Engine, Update};
 pub use runola_core::search::Snippet;
-use runola_core::search::{Index, Needle};
+use runola_core::search::{Index, Needle, Place};
 
 /// Who said a line: you (the microphone), or one of the voices on the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,19 +185,41 @@ impl Meeting {
 
     /// Looks for `needle` in the meeting, searching its texts through `index`. A match in the
     /// title needs no explaining; a match anywhere else comes with the words around it.
-    pub fn find(&self, index: &Index, needle: &Needle) -> Option<Option<Snippet>> {
+    pub fn find_where(&self, index: &Index, needle: &Needle) -> Option<Match> {
         if self.title.to_lowercase().contains(&needle.text) {
-            return Some(None);
+            return Some(Match { place: Place::Title, snippet: None, line: None });
         }
-        let snippet = match index.find(needle)? {
-            0 => self.notes.lines().find_map(|line| Snippet::around(line, &needle.text, None)),
-            1 => self.markdown.lines().find_map(|line| Snippet::around(line, &needle.text, None)),
+        self.found_at(index.find(needle)?, needle)
+    }
+
+    /// Up to `limit` places `needle` is in the meeting: the title, then your notes, the
+    /// finished notes and each line of the transcript that says it.
+    pub fn find_all(&self, index: &Index, needle: &Needle, limit: usize) -> Vec<Match> {
+        let mut found = Vec::new();
+        if self.title.to_lowercase().contains(&needle.text) {
+            found.push(Match { place: Place::Title, snippet: None, line: None });
+        }
+        let left = limit.saturating_sub(found.len());
+        found.extend(index.find_all(needle, left).into_iter().filter_map(|at| self.found_at(at, needle)));
+        found
+    }
+
+    /// The match in the text at `at` of [`Meeting::index`].
+    fn found_at(&self, at: usize, needle: &Needle) -> Option<Match> {
+        let in_lines = |text: &str| text.lines().find_map(|line| Snippet::around(line, &needle.text, None));
+        let (place, snippet, line) = match at {
+            0 => (Place::MyNotes, in_lines(&self.notes), None),
+            1 => (Place::Notes, in_lines(&self.markdown), None),
             n => {
                 let t = self.transcript.get(n - 2)?;
-                Snippet::around(&t.text, &needle.text, Some(&self.voice_name(t.voice)))
+                (
+                    Place::Transcript,
+                    Snippet::around(&t.text, &needle.text, Some(&self.voice_name(t.voice))),
+                    Some(n - 2),
+                )
             }
         };
-        snippet.map(Some)
+        Some(Match { place, snippet: Some(snippet?), line })
     }
 
     /// The meeting as a document to copy or save, with what was said if `transcript`.
@@ -236,6 +258,25 @@ impl Meeting {
 }
 
 pub type Stamp = ((usize, usize), (usize, usize), usize, (usize, usize));
+
+/// Where a search matched in a meeting, and the words around it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Match {
+    pub place: Place,
+    /// None for the title, which is shown whole.
+    pub snippet: Option<Snippet>,
+    /// The transcript line, by position, for a match in what was said.
+    pub line: Option<usize>,
+}
+
+/// A transcript line lit for a moment after a search or an answer jumped to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Flash {
+    pub id: String,
+    pub line: usize,
+    /// On the frame clock.
+    pub until: f64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NotesTab {
@@ -520,6 +561,8 @@ pub struct App {
     pub filter: TextEdit,
     /// What the filter found, by meeting, and the filter text it was found for.
     pub hits: std::collections::HashMap<String, Option<Snippet>>,
+    /// The transcript line the filter found in a meeting, where that is what matched.
+    pub hit_lines: std::collections::HashMap<String, usize>,
     pub filtered_for: Option<String>,
     /// What the filter last read, and on the frame clock when: a search waits for a pause in typing.
     pub typed: Option<(String, f64)>,
@@ -544,6 +587,12 @@ pub struct App {
     pub settings: Option<SettingsDraft>,
     /// The first-run walkthrough, while it shows.
     pub onboarding: Option<Onboarding>,
+    /// The ⌘K palette, while it is open.
+    pub palette: Option<crate::palette::Palette>,
+    /// The transcript line just jumped to, lit for a moment, and the line to scroll to once
+    /// the transcript is on screen.
+    pub flash: Option<Flash>,
+    pub scroll_to_line: Option<usize>,
     /// `Some` once you pick an appearance; otherwise the system's.
     pub dark: Option<bool>,
     pub now: f64,
@@ -575,6 +624,7 @@ impl Default for App {
             drag_from: 0.0,
             filter: TextEdit::new(""),
             hits: Default::default(),
+            hit_lines: Default::default(),
             filtered_for: None,
             typed: None,
             indexes: Default::default(),
@@ -590,6 +640,9 @@ impl Default for App {
             toast: None,
             settings: None,
             onboarding: None,
+            palette: None,
+            flash: None,
+            scroll_to_line: None,
             dark: None,
             now: 0.0,
             played_at: 0.0,
@@ -679,23 +732,14 @@ impl App {
         let narrowing = !changed
             && self.filtered_for.as_deref().is_some_and(|before| !before.is_empty() && needle.text.contains(before));
         let before = std::mem::take(&mut self.hits);
+        self.hit_lines.clear();
         let candidate = |m: &Meeting| !narrowing || before.contains_key(&m.id);
         if !needle.text.is_empty() {
-            // A meeting is read in full the first time a search may find something in it; one
-            // whose files can't contain the words is passed over (its title is in memory).
-            if let Some(engine) = &self.engine {
-                let unread: Vec<String> =
-                    self.meetings.iter().filter(|m| !m.loaded && candidate(m)).map(|m| m.id.clone()).collect();
-                if !unread.is_empty() {
-                    let wanted = engine.might_say(unread, &needle.text);
-                    engine.load_all(self.meetings.iter_mut().filter(|m| wanted.contains(&m.id)).collect());
-                }
-            }
-            self.index_loaded();
+            self.read_for(&needle, candidate);
             let (empty, indexes) = (Index::default(), &self.indexes);
             let find = |m: &&Meeting| {
                 let index = indexes.get(&m.id).filter(|_| m.loaded).map_or(&empty, |(_, index)| index);
-                Some((m.id.clone(), m.find(index, &needle)?))
+                Some((m.id.clone(), m.find_where(index, &needle)?))
             };
             let candidates: Vec<&Meeting> = self.meetings.iter().filter(|m| candidate(m)).collect();
             // A few meetings at a time on every core: a word in none of them reads them all.
@@ -707,16 +751,40 @@ impl App {
                     .chunks(chunk)
                     .map(|part| scope.spawn(move || part.iter().filter_map(find).collect::<Vec<_>>()))
                     .collect();
-                workers.into_iter().flat_map(|w| w.join().expect("a search thread panicked")).collect()
+                workers
+                    .into_iter()
+                    .flat_map(|w| w.join().expect("a search thread panicked"))
+                    .map(|(id, found)| {
+                        if let Some(line) = found.line {
+                            self.hit_lines.insert(id.clone(), line);
+                        }
+                        (id, found.snippet)
+                    })
+                    .collect()
             });
         }
         self.filtered_for = Some(needle.text);
         true
     }
 
+    /// Reads in full, and indexes, the meetings `candidate` picks that a search for `needle`
+    /// may find something in. A meeting is read the first time a search may find something in
+    /// it; one whose files can't contain the words is passed over (its title is in memory).
+    pub fn read_for(&mut self, needle: &Needle, candidate: impl Fn(&Meeting) -> bool) {
+        if let Some(engine) = &self.engine {
+            let unread: Vec<String> =
+                self.meetings.iter().filter(|m| !m.loaded && candidate(m)).map(|m| m.id.clone()).collect();
+            if !unread.is_empty() {
+                let wanted = engine.might_say(unread, &needle.text);
+                engine.load_all(self.meetings.iter_mut().filter(|m| wanted.contains(&m.id)).collect());
+            }
+        }
+        self.index_loaded();
+    }
+
     /// Indexes the meetings read in full that are new to it or whose texts changed, on every
     /// core at once: the first search reads hundreds. Returns whether any had changed.
-    fn index_loaded(&mut self) -> bool {
+    pub fn index_loaded(&mut self) -> bool {
         let indexes = &self.indexes;
         let mut changed = false;
         let stale: Vec<&Meeting> = self
@@ -811,6 +879,21 @@ impl App {
         if let Some(playback) = &mut self.playback {
             playback.playing = false;
         }
+    }
+
+    /// Moves the open meeting's playback to `at` seconds without starting it, so Play starts
+    /// there. Playing already, it carries on from there.
+    pub fn seek(&mut self, at: f64) {
+        let Some((id, length)) = self.open().map(|m| (m.id.clone(), m.seconds as f64)) else { return };
+        if self.live.is_some() || length <= 0.0 {
+            return;
+        }
+        let position = at.clamp(0.0, length);
+        let playing = self.playback.as_ref().is_some_and(|p| p.id == id && p.playing);
+        if let Some(engine) = &self.engine {
+            engine.seek(&id, position);
+        }
+        self.playback = Some(Playback { id, position, playing });
     }
 
     pub fn toggle_play(&mut self) {
