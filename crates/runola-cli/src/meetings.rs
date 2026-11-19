@@ -586,6 +586,98 @@ fn exported(meeting: &Meeting, format: Format, transcript: bool) -> Result<Strin
     Ok(if format == Format::Md { export.markdown() } else { export.text() })
 }
 
+// MARK: Importing
+
+/// Makes a meeting from a recording made elsewhere, then writes it up: in the running Runola,
+/// so the window shows it, or here. Ctrl-C while the file is read stops, leaving nothing.
+pub fn import(file: &std::path::Path, title: Option<String>, template: Option<&str>) -> Result<()> {
+    use runola_core::import::{self, Options};
+    // A template that doesn't exist is said before the file is read, not after.
+    let template = template.map(template_id).transpose()?.flatten();
+    let (_, library) = open_library()?;
+    listen_for_ctrl_c()?;
+    let cancel = runola_core::jobs::Cancel::default();
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut said = None;
+    let imported = import::import(
+        &library,
+        file,
+        &Options { title, template },
+        &mut |done| {
+            if INTERRUPTS.load(Ordering::Relaxed) > 0 {
+                cancel.cancel();
+            }
+            let percent = (done * 100.0) as u8;
+            if said != Some(percent) {
+                said = Some(percent);
+                eprint!("\rReading {name}… {percent}% ");
+                std::io::stderr().flush().ok();
+            }
+        },
+        &cancel,
+    );
+    if said.is_some() {
+        eprintln!();
+    }
+    let meeting = match imported {
+        Err(e) if e.is::<runola_core::jobs::Cancelled>() => bail!("stopped; nothing was imported"),
+        outcome => outcome?,
+    };
+    for problem in &meeting.meta.problems {
+        eprintln!("warning: {problem}");
+    }
+    let folder = meeting.id();
+    eprintln!("Imported as \"{folder}\".");
+    service::changed(&folder);
+    // Ctrl-C after the last look at it, as the file was finishing: the meeting is in, and
+    // that is where it stops.
+    if INTERRUPTS.load(Ordering::Relaxed) > 0 {
+        bail!("stopped before writing it up; `runola write-up {}` does that", shell_quote(&folder));
+    }
+    in_service_or_here(&folder, |meeting| Request::WriteUp { meeting, again: false }, write_up_until_ctrl_c)
+}
+
+/// Writes a meeting up here, stopping on Ctrl-C. Ctrl-C is counted rather than left to end
+/// the program once [`listen_for_ctrl_c`] is listening, so the write-up is told to stop; if it
+/// can't at once (a part being transcribed on this machine runs to its end), Runola goes,
+/// leaving what was done for `runola write-up` to carry on from.
+fn write_up_until_ctrl_c(config: &Config, meeting: &mut Meeting) -> Result<()> {
+    use runola_core::jobs::{Cancel, Cancelled};
+    let cancel = Cancel::default();
+    let pressed = INTERRUPTS.load(Ordering::Relaxed);
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let carry_on =
+        format!("Stopped. What was done is kept: `runola write-up {}` carries on.", shell_quote(&meeting.id()));
+    let (stop, done, said) = (cancel.clone(), finished.clone(), carry_on.clone());
+    std::thread::spawn(move || {
+        while INTERRUPTS.load(Ordering::Relaxed) == pressed {
+            if done.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stop.cancel();
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(2) {
+            if done.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("\n{said}");
+        std::process::exit(130);
+    });
+    let outcome = {
+        let mut shown = Shown::new();
+        pipeline::write_up_with(config, meeting, &mut |step| shown.step(step), &cancel)
+    };
+    finished.store(true, Ordering::Relaxed);
+    match outcome {
+        Err(e) if e.is::<Cancelled>() => Err(Coded::new(exit::FAILED, carry_on).into()),
+        outcome => outcome,
+    }
+}
+
 // MARK: Writing up
 
 /// Shows how a write-up done here is going: each kind of step on a line of its own, rewritten
@@ -654,24 +746,25 @@ fn in_service_or_here(
     show(&meeting.id(), Part::All, false)
 }
 
+/// The template `--template` names, by id: `None` for `default`, which follows the settings.
+fn template_id(wanted: &str) -> Result<Option<String>> {
+    use runola_core::notes::templates;
+    if wanted == "default" {
+        return Ok(None);
+    }
+    let found = templates::find(wanted, templates::dir().as_deref()).with_context(|| {
+        let known: Vec<String> = templates::all(templates::dir().as_deref()).into_iter().map(|t| t.id).collect();
+        format!("there is no notes template \"{wanted}\"; there are {}", known.join(", "))
+    })?;
+    Ok(Some(found.id))
+}
+
 /// Keeps `--template` with the meeting. Says whether it has notes already.
 fn choose_template(query: &str, template: Option<&str>) -> Result<bool> {
-    use runola_core::notes::templates;
     let (_, library) = open_library()?;
     let mut meeting = find(&library, query)?;
     if let Some(wanted) = template {
-        let id = match wanted {
-            "default" => None,
-            _ => Some(
-                templates::find(wanted, templates::dir().as_deref())
-                    .with_context(|| {
-                        let known: Vec<String> =
-                            templates::all(templates::dir().as_deref()).into_iter().map(|t| t.id).collect();
-                        format!("there is no notes template \"{wanted}\"; there are {}", known.join(", "))
-                    })?
-                    .id,
-            ),
-        };
+        let id = template_id(wanted)?;
         let _claim = meeting.claim()?;
         meeting.reload()?;
         meeting.set_template(id.as_deref())?;

@@ -72,8 +72,10 @@ if [ -n "$checkout" ]; then
     for clip in jfk multitalker-2spk-mix dots-full; do
         [ -f "$samples/$clip.ogg" ] || ffmpeg -v error -y -i "$checkout/samples/$clip.wav" -ar 48000 -ac 1 -c:a libopus -b:a 32k "$samples/$clip.ogg"
     done
+    # A recording made elsewhere, to import: stereo AAC at 44.1 kHz, as a phone saves one.
+    [ -f "$samples/multitalker-2spk-mix.m4a" ] || ffmpeg -v error -y -i "$checkout/samples/multitalker-2spk-mix.wav" -ar 44100 -ac 2 -c:a aac -b:a 96k "$samples/multitalker-2spk-mix.m4a"
     RUNOLA_MODELS="$PWD/target/models" RUNOLA_SAMPLES="$samples" \
-        cargo test "$@" -p runola-core -- --ignored --nocapture real_speech a_call_is_written_up
+        cargo test "$@" -p runola-core -- --ignored --nocapture real_speech a_call_is_written_up an_imported_recording
 else
     echo "transcribe.cpp's samples aren't checked out: skipping the local engine tests"
 fi

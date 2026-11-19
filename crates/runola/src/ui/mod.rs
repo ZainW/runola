@@ -5,6 +5,7 @@ pub mod actions;
 pub mod assistants;
 pub mod components;
 pub mod icons;
+pub mod import;
 pub mod meeting;
 pub mod onboarding;
 pub mod settings;
@@ -67,7 +68,36 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         body = body
             .child(row().key("transcript-column").h_full().pr(GUTTER).pb(GUTTER).child(transcript::panel(s, p, k, m)));
     }
-    let mut root = col().key("root").w_full().h_full().fill(p.chrome).child(header(s, p)).child(body);
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(p.chrome)
+        .child(header(s, p))
+        .child(body)
+        // A recording dropped anywhere on the window is imported.
+        .on_drop_files(actions::import_dropped)
+        .accepts_files(|file: &std::path::Path| {
+            file.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| runola_core::import::EXTENSIONS.iter().any(|known| known.eq_ignore_ascii_case(e)))
+        })
+        // Not while recording, when importing isn't offered.
+        .on_drop_hover(|s: &mut App, over, tx: &mut Tx| {
+            tx.animated();
+            s.dropping = over && s.live.is_none();
+        })
+        .on_drop_rejected(|s: &mut App, files, _| {
+            let name = files.first().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned());
+            s.say(format!(
+                "{} isn’t a recording Runola can import. It reads {}.",
+                name.unwrap_or_else(|| "That".into()),
+                runola_core::import::READS
+            ));
+        });
+    if s.dropping {
+        root = root.child(import::drop_layer(p));
+    }
     if let Some(app) = s.offer.as_ref().filter(|_| s.live.is_none()) {
         root = root.child(offer(p, app));
     }
@@ -234,9 +264,10 @@ fn header(s: &App, p: &Pal) -> El {
 }
 
 fn card(s: &App, p: &Pal, k: &Kit) -> El {
-    let inner = match s.open() {
-        Some(m) => meeting::detail(s, p, k, m),
-        None => placeholder(p),
+    let inner = match (s.open(), &s.import) {
+        (Some(m), _) => meeting::detail(s, p, k, m),
+        (None, Some(import)) => import::card(p, k, import),
+        (None, None) => placeholder(p),
     };
     col()
         .key("card")

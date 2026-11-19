@@ -268,7 +268,9 @@ pub fn transcribe(
     });
     let failed = |track: Track| format!("{} couldn't be transcribed", capitalised(track.named()));
     let segments = match jobs.as_slice() {
-        [(track, _, _)] => number_speakers(heard.remove(0).with_context(|| failed(*track))?),
+        // One track is the whole recording: an imported one is kept as the system track, and
+        // calling it that would only confuse.
+        [_] => number_speakers(heard.remove(0).context(ALONE_FAILED)?),
         _ => {
             let (you, others) = (heard.remove(1), heard.remove(0));
             let kept = |done: Track| format!("({} was, and is kept for the next try)", done.named());
@@ -286,6 +288,9 @@ pub fn transcribe(
     };
     Ok(Transcript { engine: name, segments })
 }
+
+/// Why a recording of one track has no transcript.
+const ALONE_FAILED: &str = "The recording couldn't be transcribed";
 
 /// What a track's thread says of it.
 enum News {

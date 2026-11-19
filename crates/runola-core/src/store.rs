@@ -11,6 +11,11 @@
 //!     mic.ogg          your microphone
 //!     system.ogg       everything the computer played
 //! ```
+//!
+//! An imported recording (a Zoom download, a voice memo) is one mixed track with nobody's
+//! microphone apart, so it is kept as `system.ogg` alone, and `meeting.json` names the file it
+//! came from. Older Runolas read it as a recording with the microphone silent: one track,
+//! diarized into speakers, which is what it is.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -100,6 +105,42 @@ pub struct Meta {
     /// The kind of meeting the notes are written for, when it isn't the one Settings chooses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// Made from a recording imported from a file, rather than recorded here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported: Option<Imported>,
+}
+
+impl Meta {
+    /// A meeting about to be recorded: nothing in it yet.
+    pub fn new(title: String, started_at: Zoned) -> Meta {
+        Meta {
+            title,
+            started_at,
+            duration_ms: 0,
+            status: Status::Recording,
+            mic: TrackStats::default(),
+            system: TrackStats::default(),
+            speakers: BTreeMap::new(),
+            transcribed_with: None,
+            enhanced_with: None,
+            enhanced_names: None,
+            notes_edited: false,
+            keep_from_assistants: false,
+            problems: Vec::new(),
+            failed: None,
+            template: None,
+            imported: None,
+        }
+    }
+}
+
+/// Where an imported meeting's audio came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Imported {
+    /// The file's name, never its path.
+    pub file: String,
+    /// What it was, as people call it: "M4A", "WebM".
+    pub format: String,
 }
 
 /// A write-up that failed.
@@ -131,28 +172,57 @@ impl Library {
         let title = clean_title(title);
         let dir = free_dir(&self.root, &folder_name(&started_at, &title), None)?;
         fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let meeting = Meeting {
-            dir,
-            meta: Meta {
-                title,
-                started_at,
-                duration_ms: 0,
-                status: Status::Recording,
-                mic: TrackStats::default(),
-                system: TrackStats::default(),
-                speakers: BTreeMap::new(),
-                transcribed_with: None,
-                enhanced_with: None,
-                enhanced_names: None,
-                notes_edited: false,
-                keep_from_assistants: false,
-                problems: Vec::new(),
-                failed: None,
-                template: None,
-            },
-        };
+        let meeting = Meeting { dir, meta: Meta::new(title, started_at) };
         meeting.save()?;
         Ok(meeting)
+    }
+
+    /// A hidden folder in the library to build a meeting in, out of sight until
+    /// [`Library::adopt`] moves it into place whole. Dropped without that, it goes, with
+    /// whatever was put in it. Ones a crash left behind are cleared away here, once old.
+    pub fn stage(&self) -> Result<Staged> {
+        let six_hours = std::time::Duration::from_secs(6 * 60 * 60);
+        if let Ok(entries) = fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > six_hours));
+                if entry.file_name().to_string_lossy().starts_with(STAGING) && stale {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let now = jiff::Timestamp::now().as_nanosecond();
+        let name = format!("{STAGING}{}-{now:x}", std::process::id());
+        let dir = self.root.join(name);
+        fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        Ok(Staged { dir: Some(dir) })
+    }
+
+    /// Makes a staged folder a meeting: writes `meta` into it and moves it into the library
+    /// under the meeting's name, in one step, so the library never holds half of it.
+    pub fn adopt(&self, mut staged: Staged, mut meta: Meta) -> Result<Meeting> {
+        let from = staged.dir().to_path_buf();
+        meta.title = clean_title(&meta.title);
+        let name = folder_name(&meta.started_at, &meta.title);
+        write_atomic(&from.join(META), &serde_json::to_string_pretty(&meta)?)?;
+        // Another meeting may take the name between looking and moving: then the next one.
+        let mut last = None;
+        for _ in 0..5 {
+            let dir = free_dir(&self.root, &name, None)?;
+            match rename_new(&from, &dir) {
+                Ok(()) => {
+                    staged.dir = None;
+                    let _ = crate::fsx::sync_dir(&self.root);
+                    return Ok(Meeting { dir, meta });
+                }
+                Err(e) if dir.exists() => last = Some(e),
+                Err(e) => return Err(e).with_context(|| format!("moving the new meeting to {}", dir.display())),
+            }
+        }
+        Err(last.map_or_else(|| anyhow::anyhow!("no free name"), anyhow::Error::from))
+            .with_context(|| format!("moving the new meeting into {}", self.root.display()))
     }
 
     /// Whether `dir` already holds a meeting, judged from its first few hundred entries
@@ -173,6 +243,8 @@ impl Library {
         // cores at once.
         let load = |part: &[PathBuf]| -> Vec<Meeting> {
             part.iter()
+                // A meeting still being put together (see [`Library::stage`]) isn't one yet.
+                .filter(|dir| !dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(STAGING)))
                 .filter(|dir| dir.join(META).is_file())
                 .filter_map(|dir| match Meeting::load(dir) {
                     Ok(meeting) => Some(meeting),
@@ -257,6 +329,41 @@ pub fn resolve_in(meetings: &[Meeting], query: &str) -> Result<Meeting> {
             )
         }
     }
+}
+
+/// What a folder a meeting is being put together in starts with. Meeting folders start
+/// with a date, so never with this.
+const STAGING: &str = ".importing-";
+
+/// A folder a meeting is being put together in: see [`Library::stage`].
+#[derive(Debug)]
+pub struct Staged {
+    dir: Option<PathBuf>,
+}
+
+impl Staged {
+    pub fn dir(&self) -> &Path {
+        self.dir.as_deref().expect("a staged folder is only emptied when adopted")
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take()
+            && let Err(e) = fs::remove_dir_all(&dir)
+        {
+            log::warn!("couldn't remove {}: {e}", dir.display());
+        }
+    }
+}
+
+/// Renames `from` to `to`, which must not exist. A plain rename would replace an empty
+/// folder there; this never replaces anything.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
 }
 
 /// A file name of its own, not a path: no separators, no `.` or `..`.

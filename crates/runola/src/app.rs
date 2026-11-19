@@ -122,6 +122,8 @@ pub struct Meeting {
     pub template: Option<String>,
     /// The finished notes were changed by hand since they were written.
     pub edited: bool,
+    /// The name of the file it was imported from, for one not recorded here.
+    pub imported: Option<String>,
 }
 
 impl Meeting {
@@ -579,6 +581,39 @@ pub fn library_or_default(config: &runola_core::config::Config) -> std::path::Pa
     config.library_dir().unwrap_or_else(|_| std::path::PathBuf::from("~/Documents/Runola"))
 }
 
+/// A recording made elsewhere, being made into a meeting.
+#[derive(Clone, Debug)]
+pub struct Import {
+    /// The file's name.
+    pub name: String,
+    /// What the meeting will be called, from the file's name.
+    pub title: String,
+    /// How much of it has been read, 0 to 1.
+    pub progress: f32,
+    /// Asked to stop, and waiting for the engine to say it has.
+    pub stopping: bool,
+    /// Why it couldn't be imported. Nothing was added to the library.
+    pub failed: Option<String>,
+}
+
+impl Import {
+    /// A file just chosen, about to be read.
+    pub fn of(file: &std::path::Path) -> Import {
+        Import {
+            name: file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            title: runola_core::import::title_from(file),
+            progress: 0.0,
+            stopping: false,
+            failed: None,
+        }
+    }
+
+    /// Being read, rather than stopped or failed.
+    pub fn running(&self) -> bool {
+        self.failed.is_none()
+    }
+}
+
 pub struct App {
     pub engine: Option<Engine>,
     /// Why there is no engine although this is not a headless run: the settings or the library
@@ -592,6 +627,11 @@ pub struct App {
     pub selected: Option<String>,
     pub live: Option<Live>,
     pub playback: Option<Playback>,
+    /// The recording being imported, or the one that just failed to, until dismissed. Its card
+    /// shows while no meeting is open.
+    pub import: Option<Import>,
+    /// Files are being dragged over the window, and it would take them.
+    pub dropping: bool,
     /// Without an engine: when the current stage of writing up ends, on the frame clock.
     pub stage_ends: Option<f64>,
     pub tab: NotesTab,
@@ -663,6 +703,8 @@ impl Default for App {
             selected: None,
             live: None,
             playback: None,
+            import: None,
+            dropping: false,
             stage_ends: None,
             tab: NotesTab::default(),
             sidebar_visible: true,
@@ -1112,6 +1154,56 @@ impl App {
         }
     }
 
+    /// Imports a recording made elsewhere as a new meeting, showing how it goes on its card;
+    /// once it is in, it is written up like any other. One at a time, and not while recording.
+    /// Says whether it started; when it didn't, a toast said why.
+    pub fn import(&mut self, file: std::path::PathBuf) -> bool {
+        let import = Import::of(&file);
+        if self.live.is_some() {
+            self.say("Stop recording first, then import.");
+            return false;
+        }
+        if let Some(busy) = self.import.as_ref().filter(|i| i.running()) {
+            self.say(format!("One recording at a time: {} is still being imported.", busy.name));
+            return false;
+        }
+        if let Some(why) = self.unavailable.clone() {
+            self.say(why);
+            return false;
+        }
+        if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.import(file)) {
+            self.say(format!("Couldn’t import {}: {e:#}", import.name));
+            return false;
+        }
+        self.show_import();
+        self.import = Some(import);
+        true
+    }
+
+    /// Opens the import's card, in place of the open meeting.
+    pub fn show_import(&mut self) {
+        self.commit_title();
+        if self.editing.is_some() {
+            self.finish_editing_notes();
+        }
+        self.close_player();
+        self.selected = None;
+        self.renaming = None;
+    }
+
+    /// Stops the import under way, or puts away the one that failed.
+    pub fn dismiss_import(&mut self) {
+        let Some(import) = &mut self.import else { return };
+        match (&self.engine, import.running()) {
+            // It goes once the engine says it has stopped, having cleared away what it made.
+            (Some(engine), true) => {
+                import.stopping = true;
+                engine.stop_import();
+            }
+            _ => self.import = None,
+        }
+    }
+
     /// Whether closing the window should leave Runola running: there is a tray icon or menu
     /// bar item to bring it back from, or a recording or write-up that must not be cut off.
     pub fn outlives_its_window(&self) -> bool {
@@ -1121,7 +1213,9 @@ impl App {
         let tray = crate::desktop::menu_bar::showing();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let tray = false;
-        tray || self.live.is_some() || self.meetings.iter().any(Meeting::working)
+        tray || self.live.is_some()
+            || self.meetings.iter().any(Meeting::working)
+            || self.import.as_ref().is_some_and(Import::running)
     }
 
     /// Lands news from a write-up running in the background.
@@ -1146,6 +1240,32 @@ impl App {
                 }
             }
             Update::Renamed(id, new_id, title) => self.follow_rename(&id, &new_id, &title),
+            Update::Importing(done) => {
+                if let Some(import) = &mut self.import {
+                    import.progress = done;
+                }
+            }
+            Update::ImportStopped => self.import = None,
+            Update::Imported(Ok(id)) => {
+                let watching = self.selected.is_none();
+                self.import = None;
+                self.refresh();
+                if watching {
+                    self.select(&id);
+                }
+                self.write_up(&id);
+            }
+            Update::Imported(Err(why)) => {
+                let Some(import) = &mut self.import else { return };
+                import.failed = Some(why.clone());
+                if self.selected.is_some() || !crate::desktop::window_showing() {
+                    crate::desktop::notify(
+                        &format!("{} wasn’t imported", import.name),
+                        &why,
+                        Some(("Show", crate::desktop::Command::Show)),
+                    );
+                }
+            }
             Update::Elsewhere(id) => {
                 let Some(engine) = &self.engine else { return };
                 let fresh = engine.reload(&id);
@@ -1670,6 +1790,34 @@ mod tests {
         app.trash("dana");
         assert_eq!(app.meetings.len(), before - 1);
         assert!(app.meeting("dana").is_none() && app.selected.is_none());
+    }
+
+    #[test]
+    fn an_import_keeps_runola_open_and_waits_its_turn() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        assert!(app.import("Weekly sync (2026-11-10 14:02 GMT-5).m4a".into()));
+        assert!(app.selected.is_none(), "its card shows");
+        let import = app.import.clone().unwrap();
+        assert_eq!(
+            (import.title.as_str(), import.name.as_str()),
+            ("Weekly sync", "Weekly sync (2026-11-10 14:02 GMT-5).m4a")
+        );
+        assert!(app.outlives_its_window(), "closing the window mustn't drop it");
+        assert!(!app.import("b.mp3".into()), "one at a time");
+        assert!(app.toast.as_ref().unwrap().0.starts_with("One recording at a time"));
+
+        // Failed, it no longer holds Runola open, and the next can start.
+        app.import.as_mut().unwrap().failed = Some("damaged".into());
+        assert!(!app.outlives_its_window());
+        assert!(app.import("b.mp3".into()));
+
+        // Not while recording: the way in is hidden then, and the keys and drops agree.
+        app.import = None;
+        app.start();
+        assert!(!app.import("c.mp3".into()));
+        assert!(app.import.is_none());
+        assert_eq!(app.toast.as_ref().unwrap().0, "Stop recording first, then import.");
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod control;
 pub mod detect;
 pub mod export;
 pub mod fsx;
+pub mod import;
 pub mod jobs;
 pub mod keys;
 pub mod notes;

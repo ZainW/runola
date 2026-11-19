@@ -100,6 +100,19 @@ enum Command {
     /// Stop recording, and write the meeting up.
     Stop,
 
+    /// Make a meeting from a recording made elsewhere (a Zoom or Meet download, a voice memo,
+    /// a video), then write it up. The file is only read: it stays where it is, unchanged.
+    Import {
+        /// M4A, MP3, WAV, FLAC, Ogg, Opus, WebM, MP4 or MOV.
+        file: std::path::PathBuf,
+        /// Name for the meeting, instead of one made from the file's name.
+        #[arg(long)]
+        title: Option<String>,
+        /// The kind of meeting to write the notes for, kept with it (`runola setup` lists them).
+        #[arg(long)]
+        template: Option<String>,
+    },
+
     /// List meetings, newest first.
     List {
         /// Only meetings since then: 7d, 2w, 24h, or a date such as 2026-11-01.
@@ -273,6 +286,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Toggle => meetings::toggle(),
         Command::Start { title } => meetings::start(title),
         Command::Stop => meetings::stop(),
+        Command::Import { file, title, template } => meetings::import(&file, title, template.as_deref()),
         Command::List { since, limit, json } => meetings::list(since.as_deref(), limit, json.json),
         Command::Search { words, limit, json } => meetings::search(&words.join(" "), limit, json.json),
         Command::Show { meeting, notes, mine, transcript, json } => {
@@ -339,6 +353,10 @@ impl log::Log for StderrLog {
     }
 
     fn log(&self, record: &log::Record) {
+        // What the audio decoders note about a file's layout is for their developers.
+        if record.target().starts_with("symphonia") {
+            return;
+        }
         eprintln!("{}: {}", record.level().as_str().to_lowercase(), record.args());
     }
 

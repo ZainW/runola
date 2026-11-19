@@ -16,7 +16,15 @@ use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, ui};
 
 pub fn sidebar(s: &App, p: &Pal, k: &Kit, dark: bool) -> El {
     let mut c = col().key("sidebar").w(s.sidebar_width).h_full().min_h(0.0).fill(p.chrome);
-    c = c.child(el().px(8.0).pt(2.0).pb(6.0).child(if s.live.is_some() { recording(s, p) } else { new_meeting(p) }));
+    let mut start = col().px(8.0).pt(2.0).pb(6.0).gap(1.0);
+    start = match s.live.is_some() {
+        true => start.child(recording(s, p)),
+        false => start.child(new_meeting(p)).child(import_recording(p)),
+    };
+    if let Some(import) = &s.import {
+        start = start.child(crate::ui::import::sidebar_row(s, p, import));
+    }
+    c = c.child(start);
     c = c.child(row().key("filter-row").pl(10.0).pr(10.0).pt(4.0).center_y().child(filter_box(s, p, k)));
     c = c.child(list(s, p));
     c.child(footer(s, p, dark))
@@ -42,6 +50,29 @@ fn new_meeting(p: &Pal) -> El {
         .child(el().grow(1.0))
         .child(text(keys("⌘N")).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
         .on_press_tx(actions::new_meeting)
+}
+
+/// The other way in: a recording made elsewhere, made into a meeting.
+fn import_recording(p: &Pal) -> El {
+    row()
+        .key("import-recording")
+        .w_full()
+        .role("button")
+        .label("Import recording…")
+        .h(30.0)
+        .px(10.0)
+        .gap(9.0)
+        .center_y()
+        .radius(8.0)
+        .hover(p.hover)
+        .press(p.hover)
+        .hover_group()
+        .help(format!("Make a meeting from a recording or video file  {}", keys("⌘O")))
+        .child(el().size(20.0, 20.0).center().child(icon(&I::IMPORT, 13.0).color(p.secondary).group_color(p.text)))
+        .child(text("Import recording…").font(ui(12.5, MEDIUM)).color(p.secondary).group_color(p.text).single_line())
+        .child(el().grow(1.0))
+        .child(text(keys("⌘O")).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
+        .on_press_tx(actions::import_recording)
 }
 
 /// What is being recorded, wherever you are in the library.

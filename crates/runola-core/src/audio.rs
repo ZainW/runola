@@ -13,7 +13,7 @@ pub const SAMPLE_RATE: u32 = 48_000;
 /// 20 ms, the frame size Opus is tuned for.
 const FRAME: usize = 960;
 /// Largest frame an Opus packet can decode to (120 ms).
-const MAX_FRAME: usize = 5760;
+pub(crate) const MAX_FRAME: usize = 5760;
 /// Flush a page every second so a crash loses at most that much audio.
 const PACKETS_PER_PAGE: u32 = 50;
 
@@ -202,17 +202,19 @@ impl<W: Write> OggOpusWriter<W> {
     }
 }
 
-struct Decoder(*mut sys::OpusDecoder);
+/// An Opus decoder at 48 kHz, mono: a stereo stream is mixed down as it is decoded.
+pub(crate) struct Decoder(*mut sys::OpusDecoder);
 
 impl Decoder {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let mut err = 0;
         let ptr = unsafe { sys::opus_decoder_create(SAMPLE_RATE as i32, 1, &mut err) };
         check(err, "creating Opus decoder")?;
         Ok(Decoder(ptr))
     }
 
-    fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<usize> {
+    /// Decodes one packet into `out`, which takes [`MAX_FRAME`] samples, returning how many.
+    pub(crate) fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<usize> {
         let n = unsafe {
             sys::opus_decode_float(
                 self.0,
