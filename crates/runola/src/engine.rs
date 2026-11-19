@@ -72,6 +72,8 @@ pub struct Engine {
     claim: Option<store::Claim>,
     /// The meeting being played back.
     player: Option<(String, Player)>,
+    /// How fast recordings play, which a new player starts at.
+    speed: f64,
     updates_tx: Sender<Update>,
     updates_rx: Receiver<Update>,
     /// The meetings this process is writing up, or will once those before them are done. A
@@ -96,7 +98,8 @@ impl Engine {
             wake();
         })
         .ok();
-        Ok(Engine { _watcher: watcher, mic_events, ..Engine::on(library, waker) })
+        let speed = crate::app::nearest_speed(config.playback.speed as f64);
+        Ok(Engine { _watcher: watcher, mic_events, speed, ..Engine::on(library, waker) })
     }
 
     /// An engine on `library` that notices no calls.
@@ -107,6 +110,7 @@ impl Engine {
             capture: None,
             claim: None,
             player: None,
+            speed: 1.0,
             updates_tx,
             updates_rx,
             working: Arc::default(),
@@ -357,14 +361,44 @@ impl Engine {
 
     /// Plays a meeting's recording from `at` seconds.
     pub fn play(&mut self, id: &str, at: f64) -> Result<()> {
-        if self.player.as_ref().is_none_or(|(playing, _)| playing != id) {
-            let on_disk = self.find(id)?;
-            self.player = Some((id.to_string(), Player::open(&on_disk.mic_track(), &on_disk.system_track())?));
-        }
-        let (_, player) = self.player.as_ref().expect("a player was just ensured");
+        let player = self.player_for(id)?;
         player.seek(at);
         player.play();
         Ok(())
+    }
+
+    /// Moves to `at` seconds into a meeting's recording, playing on if it was.
+    pub fn seek(&mut self, id: &str, at: f64) -> Result<()> {
+        self.player_for(id)?.seek(at);
+        Ok(())
+    }
+
+    fn player_for(&mut self, id: &str) -> Result<&Player> {
+        if self.player.as_ref().is_none_or(|(playing, _)| playing != id) {
+            let on_disk = self.find(id)?;
+            let player = Player::open(&on_disk.mic_track(), &on_disk.system_track())?;
+            player.set_speed(self.speed);
+            self.player = Some((id.to_string(), player));
+        }
+        Ok(&self.player.as_ref().expect("a player was just ensured").1)
+    }
+
+    /// The speed recordings play at.
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    /// Plays at `speed` from now on, this recording and the next, and remembers it.
+    pub fn set_speed(&mut self, speed: f64) -> Result<()> {
+        self.speed = speed;
+        if let Some((_, player)) = &self.player {
+            player.set_speed(speed);
+        }
+        Config::update(|config| {
+            config.playback.speed = speed as f32;
+            Ok(())
+        })
+        .map(|_| ())
     }
 
     pub fn pause(&self) {

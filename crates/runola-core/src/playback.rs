@@ -2,20 +2,57 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use anyhow::Result;
 
 use crate::audio::{SAMPLE_RATE, TrackReader};
 
+use stretch::{SPEEDS, Source, Stretch};
+
 /// What the player and its audio thread both see.
-#[derive(Default)]
 pub(crate) struct Shared {
-    /// The next sample to be played.
+    /// The next sample of the recording to be played.
     position: AtomicU64,
     playing: AtomicBool,
     /// Playback ran off the end of the recording.
     ended: AtomicBool,
+    /// How fast it plays, 1.0 being as recorded, as the bits of an `f32`.
+    speed: AtomicU32,
+    /// Seeks asked for that the audio thread hasn't made yet. Until it has, what it plays is
+    /// from before, so it leaves the position the seek set alone.
+    seeking: AtomicU32,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Shared {
+            position: AtomicU64::new(0),
+            playing: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            speed: AtomicU32::new(1f32.to_bits()),
+            seeking: AtomicU32::new(0),
+        }
+    }
+}
+
+impl Shared {
+    fn speed(&self) -> f64 {
+        f32::from_bits(self.speed.load(Ordering::Relaxed)) as f64
+    }
+
+    /// The audio thread says where in the recording it has got to, in samples.
+    fn played_to(&self, sample: f64) {
+        if self.seeking.load(Ordering::Relaxed) == 0 {
+            self.position.store(sample.max(0.0).round() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// The audio thread has made a seek to `sample`.
+    fn sought(&self, sample: u64) {
+        self.position.store(sample, Ordering::Relaxed);
+        let _ = self.seeking.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
 }
 
 pub(crate) enum Command {
@@ -24,6 +61,9 @@ pub(crate) enum Command {
     Seek(u64),
     Quit,
 }
+
+/// The meeting's mix at the speed it is played.
+pub(crate) type Stretched = Stretch<Mixer>;
 
 /// The two tracks of a meeting, read together.
 pub(crate) struct Mixer {
@@ -48,14 +88,16 @@ impl Mixer {
             _ => Ok(Mixer { tracks: open, scratch: Vec::new() }),
         }
     }
+}
 
-    pub(crate) fn seek(&mut self, sample: u64) -> Result<()> {
+impl Source for Mixer {
+    fn seek(&mut self, sample: u64) -> Result<()> {
         self.tracks.iter_mut().try_for_each(|track| track.seek(sample))
     }
 
     /// Fills `out` with the mix. Returns how many samples had audio behind them; less than
     /// `out.len()` means every track has ended.
-    pub(crate) fn read(&mut self, out: &mut [f32]) -> usize {
+    fn read(&mut self, out: &mut [f32]) -> usize {
         out.fill(0.0);
         self.scratch.resize(out.len(), 0.0);
         let mut longest = 0;
@@ -81,13 +123,15 @@ impl Player {
     pub fn open(mic: &Path, system: &Path) -> Result<Player> {
         let mixer = Mixer::open(&[mic, system])?;
         let shared = Arc::new(Shared::default());
-        let backend = platform::start(mixer, shared.clone())?;
+        let backend = platform::start(Stretch::new(mixer), shared.clone())?;
         Ok(Player { shared, backend })
     }
 
     pub fn play(&self) {
         // Playing from the end starts over.
         if self.shared.ended.swap(false, Ordering::Relaxed) {
+            self.shared.seeking.fetch_add(1, Ordering::Relaxed);
+            self.shared.position.store(0, Ordering::Relaxed);
             self.backend.send(Command::Seek(0));
         }
         // Said at once, not when the audio thread gets to it: whoever asks straight after
@@ -104,9 +148,21 @@ impl Player {
     pub fn seek(&self, seconds: f64) {
         let sample = (seconds.max(0.0) * SAMPLE_RATE as f64) as u64;
         // Shown at once, so a scrubber does not jump back while the audio thread catches up.
+        self.shared.seeking.fetch_add(1, Ordering::Relaxed);
         self.shared.position.store(sample, Ordering::Relaxed);
         self.shared.ended.store(false, Ordering::Relaxed);
         self.backend.send(Command::Seek(sample));
+    }
+
+    /// Plays at `speed` times as fast as it was recorded, from 0.5 to 2, with voices kept at
+    /// their own pitch. It takes effect within 15 ms, playing or not.
+    pub fn set_speed(&self, speed: f64) {
+        let speed = speed.clamp(*SPEEDS.start(), *SPEEDS.end()) as f32;
+        self.shared.speed.store(speed.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.shared.speed()
     }
 
     /// Seconds into the recording.
@@ -118,6 +174,8 @@ impl Player {
         self.shared.playing.load(Ordering::Relaxed)
     }
 }
+
+mod stretch;
 
 #[cfg(all(target_os = "linux", not(feature = "cpal-backend")))]
 #[path = "playback/pipewire.rs"]
@@ -208,6 +266,15 @@ mod tests {
         player.play();
         sleep(Duration::from_millis(400));
         assert!(player.is_playing() && player.position() < 1.0, "{}", player.position());
+
+        // Twice as fast moves through the recording twice as fast.
+        player.pause();
+        player.seek(0.0);
+        player.set_speed(2.0);
+        player.play();
+        sleep(Duration::from_millis(700));
+        let at = player.position();
+        assert!(player.is_playing() && (1.0..1.9).contains(&at), "about 1.4 s in at 2×: {at}");
         drop(player);
         if let Some(listener) = listener {
             assert!(listener.stop().unwrap().system.has_audio(), "the sink really received sound");

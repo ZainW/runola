@@ -1,5 +1,5 @@
-//! Linux playback through PipeWire: one mono 48 kHz output stream, fed from the mixer on the
-//! loop's own thread.
+//! Linux playback through PipeWire: one mono 48 kHz output stream, fed from the mix at the
+//! chosen speed on the loop's own thread.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -14,7 +14,7 @@ use pw::properties::properties;
 use pw::spa;
 use pw::stream::{StreamFlags, StreamRc};
 
-use super::{Command, Mixer, Shared};
+use super::{Command, Shared, Stretched};
 use crate::audio::SAMPLE_RATE;
 
 pub(super) struct Handle {
@@ -38,7 +38,7 @@ impl Drop for Handle {
     }
 }
 
-pub(super) fn start(mixer: Mixer, shared: Arc<Shared>) -> Result<Handle> {
+pub(super) fn start(mixer: Stretched, shared: Arc<Shared>) -> Result<Handle> {
     let (commands, inbox) = pw::channel::channel::<Command>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
     let thread = std::thread::Builder::new()
@@ -54,7 +54,7 @@ pub(super) fn start(mixer: Mixer, shared: Arc<Shared>) -> Result<Handle> {
 }
 
 fn run(
-    mixer: Mixer,
+    mixer: Stretched,
     shared: Arc<Shared>,
     inbox: pw::channel::Receiver<Command>,
     ready: &mpsc::Sender<Result<()>>,
@@ -88,7 +88,8 @@ fn run(
                 let room = bytes.len() / 4;
                 let frames = if wanted == 0 { room } else { wanted.min(room) };
                 samples.resize(frames, 0.0);
-                let heard = mixer.borrow_mut().read(&mut samples);
+                let mut mixer = mixer.borrow_mut();
+                let heard = mixer.read(&mut samples, shared.speed());
                 for (out, sample) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&samples) {
                     *out = sample.to_le_bytes();
                 }
@@ -96,7 +97,7 @@ fn run(
                 *chunk.offset_mut() = 0;
                 *chunk.stride_mut() = 4;
                 *chunk.size_mut() = (frames * 4) as u32;
-                shared.position.fetch_add(heard as u64, Ordering::Relaxed);
+                shared.played_to(mixer.position());
                 if heard < frames {
                     // The recording is over: stop asking for audio.
                     shared.playing.store(false, Ordering::Relaxed);
@@ -151,7 +152,7 @@ fn run(
             Command::Seek(sample) => {
                 // A track that cannot seek falls silent rather than playing the wrong moment.
                 let _ = mixer.borrow_mut().seek(sample);
-                shared.position.store(sample, Ordering::Relaxed);
+                shared.sought(sample);
                 // Drop what was queued from the old position.
                 let _ = stream.flush(false);
             }

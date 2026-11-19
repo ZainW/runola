@@ -86,6 +86,23 @@ icon!(
     "pause",
     r#"<path d="M5.6 3.8v8.4M10.4 3.8v8.4" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#
 );
+// An arrow going back round, and one going forward: skipping 15 seconds.
+icon!(
+    SKIP_BACK,
+    "skip-back",
+    r#"<path d="M4.54 5.14A4.9 4.9 0 1 0 8 3.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/><path d="M9.5 2.1L7.9 3.7l1.6 1.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);
+icon!(
+    SKIP_FORWARD,
+    "skip-forward",
+    r#"<path d="M11.46 5.14A4.9 4.9 0 1 1 8 3.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/><path d="M6.5 2.1l1.6 1.6-1.6 1.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);
+// A target: back to where playback is.
+icon!(
+    TO_NOW,
+    "to-now",
+    r#"<circle cx="8" cy="8" r="5" stroke="currentColor" stroke-width="1.4" fill="none"/><circle cx="8" cy="8" r="1.9" fill="currentColor"/>"#
+);
 icon!(STOP, "stop", r#"<rect x="4" y="4" width="8" height="8" rx="1.8" fill="currentColor"/>"#);
 icon!(
     MIC,

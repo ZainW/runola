@@ -296,6 +296,45 @@ pub struct Live {
     pub started_by: Option<String>,
 }
 
+/// The speeds a recording can be played at, in the order the speed button goes through them.
+pub const SPEEDS: [f64; 4] = [1.0, 1.25, 1.5, 2.0];
+
+/// The one of [`SPEEDS`] closest to `speed`, as read from settings that may say anything.
+pub fn nearest_speed(speed: f64) -> f64 {
+    SPEEDS.into_iter().min_by(|a, b| (a - speed).abs().total_cmp(&(b - speed).abs())).unwrap_or(1.0)
+}
+
+pub fn next_speed(speed: f64) -> f64 {
+    let at = SPEEDS.iter().position(|s| *s == nearest_speed(speed)).unwrap_or(0);
+    SPEEDS[(at + 1) % SPEEDS.len()]
+}
+
+/// "1×", "1.25×".
+pub fn speed_label(speed: f64) -> String {
+    format!("{}×", (speed * 100.0).round() / 100.0)
+}
+
+/// Where a skip of `by` seconds from `position` lands, inside a recording `length` long.
+pub fn skip_to(position: f64, by: f64, length: f64) -> f64 {
+    (position + by).clamp(0.0, length.max(0.0))
+}
+
+/// Within this long of a turn's start, going back goes to the turn before, as a music player's
+/// back button does.
+const BACK_TO_PREVIOUS: f64 = 1.5;
+
+/// Where the next turn starts, or the one being played (or the one before it, just after it
+/// starts), given where turns start in seconds, in order.
+pub fn turn_start(starts: &[u32], position: f64, forward: bool) -> Option<f64> {
+    let current = starts.partition_point(|at| *at as f64 <= position);
+    if forward {
+        return starts.get(current).map(|at| *at as f64);
+    }
+    let this = current.checked_sub(1)?;
+    let back = if position - starts[this] as f64 > BACK_TO_PREVIOUS { this } else { this.saturating_sub(1) };
+    Some(starts[back] as f64)
+}
+
 /// A recording being played back.
 pub struct Playback {
     /// The meeting being played.
@@ -528,6 +567,11 @@ pub struct App {
     pub find: TextEdit,
     /// The transcript line last scrolled to while the recording played.
     pub followed: Option<usize>,
+    /// The transcript keeps the line being played in view. Scrolling it by hand stops that
+    /// until you ask for it back, or play from a line.
+    pub following: bool,
+    /// How fast recordings play, 1.0 being as recorded: one of [`SPEEDS`].
+    pub speed: f64,
     /// The notepad of the meeting being recorded, and the text last saved from it.
     pub pad: TextEdit,
     pub pad_saved: String,
@@ -580,6 +624,8 @@ impl Default for App {
             indexes: Default::default(),
             find: TextEdit::new(""),
             followed: None,
+            following: true,
+            speed: 1.0,
             pad: TextEdit::new(""),
             pad_saved: String::new(),
             editing: None,
@@ -788,6 +834,7 @@ impl App {
     }
 
     /// Plays the open meeting's recording from `at` seconds, or from where it was left.
+    /// Playing from a chosen moment brings the transcript back to it.
     pub fn play(&mut self, at: Option<f64>) {
         let Some((id, length)) = self.open().map(|m| (m.id.clone(), m.seconds as f64)) else { return };
         if self.live.is_some() {
@@ -801,7 +848,64 @@ impl App {
         if let Some(Err(e)) = self.engine.as_mut().map(|engine| engine.play(&id, position)) {
             return self.say(format!("Couldn’t play the recording: {e:#}"));
         }
+        if at.is_some() {
+            self.follow_again();
+        }
         self.playback = Some(Playback { id, position, playing: true });
+    }
+
+    /// Moves the open meeting's playhead to `at` seconds, playing on if it was playing.
+    pub fn seek(&mut self, at: f64) {
+        let Some((id, length)) = self.open().map(|m| (m.id.clone(), m.seconds as f64)) else { return };
+        if self.live.is_some() {
+            return self.say("Playback waits until the recording stops, or it would record itself.");
+        }
+        let position = at.clamp(0.0, length);
+        let playing = self.playback.as_ref().is_some_and(|p| p.id == id && p.playing);
+        if let Some(Err(e)) = self.engine.as_mut().map(|engine| engine.seek(&id, position)) {
+            return self.say(format!("Couldn’t play the recording: {e:#}"));
+        }
+        self.playback = Some(Playback { id, position, playing });
+    }
+
+    /// Where the open meeting's playhead is, in seconds: the start until it has played.
+    pub fn playhead(&self) -> f64 {
+        let id = self.selected.as_deref();
+        self.playback.as_ref().filter(|p| Some(p.id.as_str()) == id).map_or(0.0, |p| p.position)
+    }
+
+    /// Jumps `by` seconds back (negative) or forward.
+    pub fn skip(&mut self, by: f64) {
+        let Some(length) = self.open().map(|m| m.seconds as f64) else { return };
+        self.seek(skip_to(self.playhead(), by, length));
+    }
+
+    /// Jumps to the start of the next turn, or back to the start of this one (the one before,
+    /// right after it starts), and shows it.
+    pub fn step_turn(&mut self, forward: bool) {
+        let Some(starts) = self.open().map(|m| m.transcript.iter().map(|t| t.at).collect::<Vec<_>>()) else { return };
+        if let Some(at) = turn_start(&starts, self.playhead(), forward) {
+            self.follow_again();
+            self.seek(at);
+        }
+    }
+
+    /// The transcript follows playback again, and goes to where it is.
+    pub fn follow_again(&mut self) {
+        self.following = true;
+        self.followed = None;
+    }
+
+    /// Plays at the next of [`SPEEDS`], after the fastest going back to 1×.
+    pub fn cycle_speed(&mut self) {
+        self.set_speed(next_speed(self.speed));
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = nearest_speed(speed);
+        if let Some(Err(e)) = self.engine.as_mut().map(|engine| engine.set_speed(self.speed)) {
+            log::warn!("Couldn't remember the playback speed: {e:#}");
+        }
     }
 
     pub fn pause(&mut self) {
@@ -827,6 +931,7 @@ impl App {
             engine.close_player();
         }
         self.playback = None;
+        self.follow_again();
     }
 
     /// Starts a new meeting and opens its notepad.
@@ -1341,6 +1446,66 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn skips_stay_inside_the_recording() {
+        assert_eq!(skip_to(100.0, -15.0, 600.0), 85.0);
+        assert_eq!(skip_to(100.0, 15.0, 600.0), 115.0);
+        assert_eq!(skip_to(10.0, -15.0, 600.0), 0.0);
+        assert_eq!(skip_to(595.0, 15.0, 600.0), 600.0);
+    }
+
+    #[test]
+    fn going_back_a_turn_restarts_it_then_goes_to_the_one_before() {
+        let starts = [5, 20, 42];
+        assert_eq!(turn_start(&starts, 30.0, true), Some(42.0));
+        assert_eq!(turn_start(&starts, 30.0, false), Some(20.0), "well into a turn: its start");
+        assert_eq!(turn_start(&starts, 20.5, false), Some(5.0), "just after it starts: the one before");
+        assert_eq!(turn_start(&starts, 6.0, false), Some(5.0), "the first turn has none before it");
+        assert_eq!(turn_start(&starts, 2.0, false), None, "before anyone speaks");
+        assert_eq!(turn_start(&starts, 2.0, true), Some(5.0));
+        assert_eq!(turn_start(&starts, 50.0, true), None, "after the last turn");
+    }
+
+    #[test]
+    fn the_speed_button_goes_round_the_speeds() {
+        let mut speed = 1.0;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            speed = next_speed(speed);
+            seen.push(speed_label(speed));
+        }
+        assert_eq!(seen, ["1.25×", "1.5×", "2×", "1×", "1.25×"]);
+        // Whatever the settings file says, it plays at one of them.
+        assert_eq!(nearest_speed(1.4), 1.5);
+        assert_eq!(nearest_speed(9.0), 2.0);
+        assert_eq!(nearest_speed(f64::NAN), 1.0);
+    }
+
+    #[test]
+    fn skipping_keeps_playing_or_paused_and_turns_bring_the_transcript_back() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        app.skip(15.0);
+        let playback = app.playback.as_ref().unwrap();
+        assert_eq!((playback.position, playback.playing), (15.0, false), "skipping before playing stays paused");
+        app.play(None);
+        app.skip(-30.0);
+        assert_eq!((app.playhead(), app.playback.as_ref().unwrap().playing), (0.0, true));
+
+        // Scrolled away by hand, a skip leaves the transcript where you put it; a turn doesn't.
+        app.following = false;
+        app.skip(15.0);
+        assert!(!app.following);
+        let first = app.open().unwrap().transcript[0].at as f64;
+        app.step_turn(true);
+        assert_eq!(app.playhead(), first, "from 0:15, the next turn is the first");
+        assert!(app.following && app.followed.is_none(), "the transcript goes to the turn");
+
+        app.following = false;
+        app.play(Some(100.0));
+        assert!(app.following, "playing from a line or the scrubber follows again");
+    }
 
     /// Stands in for Soniox and the notes model, on one local port.
     fn services() -> String {
