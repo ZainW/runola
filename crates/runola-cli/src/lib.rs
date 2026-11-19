@@ -272,6 +272,7 @@ fn parse_access(words: &str) -> Result<BTreeSet<Access>, String> {
 
 /// Runs the command line on `args` (without the program name) and says how it went.
 pub fn run(args: Vec<OsString>) -> ExitCode {
+    quiet_when_the_reader_goes();
     log::set_logger(&StderrLog).ok();
     log::set_max_level(log::LevelFilter::Warn);
     let cli = match Cli::try_parse_from(std::iter::once(OsString::from("runola")).chain(args)) {
@@ -337,8 +338,13 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Cli(command) => setup::cli(command),
         Command::Autostart { state } => setup::autostart(state),
         Command::Completions { shell } => {
-            clap_complete::generate(shell, &mut Cli::command(), "runola", &mut std::io::stdout());
-            Ok(())
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "runola", &mut script);
+            use std::io::Write as _;
+            match std::io::stdout().lock().write_all(&script) {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+                _ => Ok(()),
+            }
         }
         Command::Mcp { access } => mcp::serve(access),
         Command::Update { check } => update(check),
@@ -390,9 +396,40 @@ impl log::Log for StderrLog {
     fn flush(&self) {}
 }
 
+/// A reader that stops early, as `runola todo | head` does, closes the pipe under the output,
+/// and `println!` then panics. That is not a failure: the command ends there, quietly and
+/// successfully, as other command-line tools do. (The signal itself stays ignored, so writes to
+/// the running Runola's socket still fail as errors rather than ending the process.)
+fn quiet_when_the_reader_goes() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied());
+        if message.is_some_and(stdout_closed) {
+            std::process::exit(0);
+        }
+        before(info);
+    }));
+}
+
+/// Whether a panic says stdout's reader went away.
+fn stdout_closed(message: &str) -> bool {
+    message.starts_with("failed printing to stdout") && message.contains(&format!("os error {}", libc::EPIPE))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_reader_gone_from_stdout_counts_as_the_end() {
+        assert!(stdout_closed("failed printing to stdout: Broken pipe (os error 32)"));
+        assert!(!stdout_closed("failed printing to stdout: No space left on device (os error 28)"));
+        assert!(!stdout_closed("called `Option::unwrap()` on a `None` value"));
+    }
 
     #[test]
     fn the_command_line_is_well_formed() {
