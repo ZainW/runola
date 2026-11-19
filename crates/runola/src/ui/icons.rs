@@ -104,6 +104,12 @@ icon!(
     "to-now",
     r#"<circle cx="8" cy="8" r="5" stroke="currentColor" stroke-width="1.4" fill="none"/><circle cx="8" cy="8" r="1.9" fill="currentColor"/>"#
 );
+// An arrow down to a line: on to the latest of a list that grows.
+icon!(
+    TO_LATEST,
+    "to-latest",
+    r#"<path d="M8 2.8v7.6M4.8 7.4L8 10.6l3.2-3.2M4.2 13.2h7.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);
 icon!(STOP, "stop", r#"<rect x="4" y="4" width="8" height="8" rx="1.8" fill="currentColor"/>"#);
 icon!(
     MIC,

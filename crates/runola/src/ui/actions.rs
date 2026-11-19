@@ -354,6 +354,9 @@ pub fn open_settings_at(s: &mut App, _: &mut Tx, page: Page) {
         microphone: config.capture.microphone.clone(),
         microphones,
         recording: crate::app::RecordingDraft::of(&config.capture),
+        live: config.stt.local.live,
+        live_download: if s.engine.is_some() { crate::engine::Engine::rough_download() } else { 0 },
+        live_fetch: s.engine.as_ref().map(crate::engine::Engine::rough_fetch).unwrap_or_default(),
         problem,
     });
     crate::ui::settings::measure(s);
@@ -563,6 +566,8 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
         return;
     }
     let Some(draft) = &mut s.settings else { return };
+    // Whether the rough transcript is on now; without an engine, as the sheet says.
+    let mut rough = draft.live && draft.local;
     if s.engine.is_some() {
         let mut config = Config::load_file().unwrap_or_default();
         if moved {
@@ -572,6 +577,7 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
         config.stt.engine = if draft.local { SttEngine::Local } else { SttEngine::Soniox };
         config.stt.local.model = draft.local_model;
         config.stt.local.language = draft.language.clone();
+        config.stt.local.live = draft.live;
         config.stt.soniox.api_key = draft.soniox_key.text.trim().to_string();
         config.notes.base_url = draft.notes_url.text.trim().to_string();
         config.notes.model = draft.notes_model.text.trim().to_string();
@@ -590,10 +596,20 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
             draft.problem = Some(format!("Couldn’t save: {e:#}"));
             return;
         }
+        rough = config.live_transcript();
     }
     s.transcribes_here = s.engine.is_some() && crate::engine::Engine::transcribes_here();
     s.models_here = s.engine.is_some() && crate::engine::Engine::local_models_present();
     s.settings = None;
+    // Turned off during a call, it stops now. Turned on, it starts with the next call.
+    if !rough {
+        if let Some(engine) = &mut s.engine {
+            engine.stop_rough();
+        }
+        if let Some(live) = &mut s.live {
+            (live.rough, live.rough_away) = (None, None);
+        }
+    }
 }
 
 /// Moves the selection up or down the sidebar's list. A meeting the filter found in what was

@@ -189,8 +189,12 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         let problems_changed = live.problems != recording.problems;
         (live.base, live.since, live.mic, live.system) = (recording.seconds, clock, recording.mic, recording.system);
         live.problems = recording.problems;
+        if let Some(rough) = engine.rough(live.rough.as_ref().map(|rough| rough.revision)) {
+            live.rough = Some(rough);
+            changed = true;
+        }
         tx.wake_after(tick);
-        changed = showing || problems_changed;
+        changed |= showing || problems_changed;
         if recording.failed {
             // The disk filled up, say: keep what was saved and write it up.
             s.stop();
@@ -298,6 +302,18 @@ fn poll_made_up(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         };
         live.mic = (0.04 + wave(0.9, 0.55)) as f32;
         live.system = (0.05 + wave(0.5, -0.2)) as f32;
+        // A made-up rough transcript hears another line every few seconds.
+        if let Some(rough) =
+            live.rough.as_mut().filter(|r| r.state == app::RoughState::Listening && !r.lines.is_empty())
+        {
+            while rough.revision < 1 + (clock / 3.0) as u64 {
+                let last = rough.lines.last().map_or(0, |line| line.until);
+                let mut line = rough.lines[rough.revision as usize % rough.lines.len()].clone();
+                (line.id, line.at, line.until) = (1000 + rough.revision, last + 2, last + 6);
+                rough.lines.push(line);
+                rough.revision += 1;
+            }
+        }
         tx.wake_after(Duration::from_millis(120));
         changed = true;
     }
@@ -607,8 +623,56 @@ fn scene_during(s: &mut App) {
         problems: Vec::new(),
         call_ended: false,
         started_by: None,
+        rough: None,
+        rough_away: None,
     });
     s.select("roadmap");
+}
+
+/// The rough transcript on, twelve minutes into the call.
+fn scene_live(s: &mut App) {
+    scene_during(s);
+    let lines = [
+        (false, 744, "So on pricing, the thing we keep hearing is that the starter tier is too thin to be worth it."),
+        (true, 751, "Right, and the jump to team is steep."),
+        (false, 755, "Exactly. Priya had the numbers on how many trials stall at that step."),
+        (false, 768, "It was about a third of them, mostly teams of two or three people who never invite anyone else."),
+        (true, 779, "Then a smaller team plan might do more than a discount."),
+        (false, 786, "Maybe. I'd want to see what it does to the annual deals before we commit to anything like that."),
+        (true, 797, "Fair. Can you pull the last two quarters?"),
+        (false, 802, "Yeah, I'll have it by Thursday."),
+    ];
+    let live = s.live.as_mut().expect("the scene is recording");
+    live.rough = Some(app::Rough {
+        state: app::RoughState::Listening,
+        lines: lines
+            .iter()
+            .enumerate()
+            .map(|(i, &(me, at, text))| app::RoughLine {
+                id: i as u64,
+                kind: if me { app::RoughKind::Me } else { app::RoughKind::Others },
+                at,
+                until: at + 5,
+                text: text.into(),
+            })
+            .collect(),
+        revision: 1,
+    });
+}
+
+/// The rough transcript on, its models still downloading.
+fn scene_live_models(s: &mut App) {
+    scene_during(s);
+    let live = s.live.as_mut().expect("the scene is recording");
+    live.rough = Some(app::Rough { state: app::RoughState::GettingModels(Some(42)), lines: Vec::new(), revision: 1 });
+}
+
+/// The rough transcript fell behind and skipped some of the call.
+fn scene_live_skipped(s: &mut App) {
+    scene_live(s);
+    let rough = s.live.as_mut().and_then(|live| live.rough.as_mut()).expect("the scene has a rough transcript");
+    let skipped = app::RoughLine { id: 99, kind: app::RoughKind::Skipped, at: 791, until: 796, text: String::new() };
+    rough.lines.insert(6, skipped);
 }
 
 fn scene_no_mic(s: &mut App) {
@@ -895,8 +959,26 @@ fn scene_settings(s: &mut App) {
         microphone: Some("airpods".into()),
         microphones: fixtures::microphones(),
         recording: app::RecordingDraft { footprint: Some(Ok(fixtures::footprint())), ..Default::default() },
+        live: false,
+        live_download: 0,
+        live_fetch: app::ModelFetch::Idle,
         problem: None,
     });
+}
+
+/// The rough transcript turned on, and its download failed.
+fn scene_settings_live_failed(s: &mut App) {
+    scene_settings_live(s);
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    draft.live = true;
+    draft.live_fetch = app::ModelFetch::Failed("downloading the parakeet-tdt-0.6b-v3 model: connecting".into());
+}
+
+/// The rough transcript about to be turned on, before the models are here.
+fn scene_settings_live(s: &mut App) {
+    scene_settings_local(s);
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    draft.live_download = 878_818_912;
 }
 
 /// A named starting state for headless renders.
@@ -905,6 +987,9 @@ type Scene = (&'static str, fn(&mut App));
 const SCENES: &[Scene] = &[
     ("home", scene_home),
     ("during", scene_during),
+    ("live", scene_live),
+    ("live-models", scene_live_models),
+    ("live-skipped", scene_live_skipped),
     ("assistant-recording", scene_assistant_recording),
     ("settings-assistants", scene_settings_assistants),
     ("settings-command-line", scene_settings_command_line),
@@ -947,6 +1032,8 @@ const SCENES: &[Scene] = &[
     ("settings", scene_settings),
     ("settings-local", scene_settings_local),
     ("settings-cohere", scene_settings_cohere),
+    ("settings-live", scene_settings_live),
+    ("settings-live-failed", scene_settings_live_failed),
     ("onboarding", scene_onboarding),
     ("onboarding-folder", scene_onboarding_folder),
     ("onboarding-where", scene_onboarding_where),

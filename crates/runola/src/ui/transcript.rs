@@ -6,9 +6,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
-use rune_kit::{Kit, TextInput};
+use rune_kit::{Kit, Spinner, TextInput};
 
-use crate::app::{App, Cited, Meeting, Panel, Reveal, Stage, Voice, speed_label};
+use crate::app::{
+    App, Cited, Meeting, Panel, Reveal, Rough, RoughKind, RoughLine, RoughState, Stage, Voice, speed_label,
+};
 use crate::ui::components::{Chrome, ChromeButton, clock, level_bar, message, rule, voice_disc};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
@@ -44,7 +46,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                 .on_press_tx(actions::toggle_transcript),
         );
     let body = match m.stage {
-        Stage::Recording => listening(s, p),
+        Stage::Recording => listening(s, p, k),
         Stage::Transcribing | Stage::Writing => waiting(p),
         _ if m.transcript.is_empty() => el().w_full().grow(1.0).center().child(message(
             p,
@@ -185,17 +187,30 @@ pub fn follow(s: &mut App, tx: &mut Tx) {
 
 /// Over the bottom of a list scrolled away from playback: a way back to the line being played.
 fn back_to_now(p: &Pal) -> El {
+    follow_pill(p, "to-now", "Back to now", &I::TO_NOW, "Follow playback again", actions::follow_again)
+}
+
+/// A pill over the bottom of a list scrolled away from where it would follow, to go back there:
+/// playback's line in a finished transcript, the latest line in a rough one.
+fn follow_pill(
+    p: &Pal,
+    key: &str,
+    label: &str,
+    glyph: &'static rune::Icon,
+    help: &str,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
     row()
-        .key("to-now-layer")
+        .key(format!("{key}-layer"))
         .pin(Some(0.0), None, Some(0.0), Some(12.0))
         .justify_center()
         .transition(rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()))
         .child(
             row()
-                .key("to-now")
+                .key(key.to_string())
                 .role("button")
-                .label("Back to Now")
-                .help("Follow playback again")
+                .label(label.to_string())
+                .help(help.to_string())
                 .h(30.0)
                 .pl(10.0)
                 .pr(12.0)
@@ -208,9 +223,9 @@ fn back_to_now(p: &Pal) -> El {
                 .hover_group()
                 .hover(p.selected)
                 .press(p.selected)
-                .child(icon(&I::TO_NOW, 12.0).color(p.accent))
-                .child(text("Back to now").font(ui(12.5, MEDIUM)).color(p.text).single_line())
-                .on_press_tx(actions::follow_again),
+                .child(icon(glyph, 12.0).color(p.accent))
+                .child(text(label.to_string()).font(ui(12.5, MEDIUM)).color(p.text).single_line())
+                .on_press_tx(press),
         )
 }
 
@@ -498,9 +513,11 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
         .child(speed)
 }
 
-/// The call is still on: the clock, and proof that both sides are being heard.
-fn listening(s: &App, p: &Pal) -> El {
+/// The call is still on: the clock, and proof that both sides are being heard. With the rough
+/// transcript on, what is being said, below them.
+fn listening(s: &App, p: &Pal, k: &Kit) -> El {
     let live = s.live.as_ref();
+    let rough = live.and_then(|l| l.rough.as_ref());
     let (mic, system) = live.map_or((0.0, 0.0), |l| (l.mic, l.system));
     let bars_width = s.transcript_width - 2.0 * 24.0 - 56.0;
     let meter = |label: &str, key: &str, level: f32| {
@@ -514,7 +531,6 @@ fn listening(s: &App, p: &Pal) -> El {
     let mut c = col()
         .key("listening")
         .w_full()
-        .grow(1.0)
         .padding(24.0)
         .gap(18.0)
         .child(
@@ -534,13 +550,15 @@ fn listening(s: &App, p: &Pal) -> El {
                         .single_line(),
                 ),
         )
-        .child(col().gap(10.0).child(meter("Me", "mic", mic)).child(meter("Others", "system", system)))
-        .child(
+        .child(col().gap(10.0).child(meter("Me", "mic", mic)).child(meter("Others", "system", system)));
+    if rough.is_none() {
+        c = c.child(
             text("The transcript appears here when the call ends. Until then, nothing leaves this machine.")
                 .font(ui(12.5, 400.0).lines(1.5))
                 .color(p.secondary)
                 .wrap(),
         );
+    }
     if let Some(by) = live.and_then(|l| l.started_by.clone()) {
         c = c.child(
             text(format!("{by} started this recording. Stop it whenever you like."))
@@ -557,7 +575,179 @@ fn listening(s: &App, p: &Pal) -> El {
                 .wrap(),
         );
     }
-    c
+    match rough {
+        None => c.grow(1.0),
+        Some(rough) => col()
+            .key("listening-rough")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(c.pb(20.0))
+            .child(rule(p))
+            .child(rough_transcript(s, p, k, rough)),
+    }
+}
+
+/// The rough transcript, newest at the bottom. It follows what is said while scrolled to the
+/// bottom, and stays put once you scroll up to read, pointing out what has come since.
+fn rough_transcript(s: &App, p: &Pal, k: &Kit, rough: &Rough) -> El {
+    let mut note = col().key("rough-note").w_full().px(16.0).py(12.0).gap(4.0).child(
+        text("Rough transcript. The full one, with speakers, comes after the call.")
+            .font(ui(12.0, MEDIUM).lines(1.4))
+            .color(p.secondary)
+            .wrap(),
+    );
+    if let RoughState::Failed(why) = &rough.state {
+        note = note.child(
+            text(format!("It stopped: {why}. The recording carries on."))
+                .font(ui(11.5, 400.0).lines(1.4))
+                .color(p.amber)
+                .wrap(),
+        );
+    }
+    let centred = |content: El| el().key("rough-waiting").w_full().grow(1.0).min_h(0.0).center().child(content);
+    let body = match &rough.state {
+        _ if !rough.lines.is_empty() => {
+            let (count, dark) = (rough.lines.len(), p.dark);
+            let line_of = |s: &App, i: usize| s.live.as_ref()?.rough.as_ref()?.lines.get(i).cloned();
+            let rows = col()
+                .key(ROUGH_LINES)
+                .w_full()
+                .px(16.0)
+                .pt(14.0)
+                .pb(4.0)
+                .growth(GrowthSpec::default())
+                .virtual_rows_version((rough.revision, count))
+                .virtual_rows(
+                    count,
+                    ROUGH_ESTIMATE,
+                    move |s: &App, i| Cow::Owned(line_of(s, i).map_or_else(String::new, |line| rough_key(line.id))),
+                    move |s: &App, i| {
+                        let Some(line) = line_of(s, i) else { return el() };
+                        let look = crate::ui::look(dark);
+                        let version = (&line.text, line.at, line.until, line.kind, dark);
+                        memo(rough_key(line.id), version, || rough_line(&look.p, &line))
+                    },
+                );
+            let list = col()
+                .key(ROUGH_SCROLL)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(rows)
+                .scroll(ScrollSpec { stick_bottom: true })
+                // Where the top row is partly scrolled away, it fades into the rule above.
+                .scroll_edge_fade(20.0)
+                .on_at_bottom(|s: &mut App, at: bool| {
+                    let Some(live) = &mut s.live else { return };
+                    let count = live.rough.as_ref().map_or(0, |rough| rough.lines.len());
+                    live.rough_away = if at { None } else { Some(live.rough_away.unwrap_or(count)) };
+                });
+            let mut body = col().key("rough-body").w_full().grow(1.0).min_h(0.0).child(list);
+            if s.live.as_ref().and_then(|live| live.rough_away).is_some_and(|seen| count > seen) {
+                body = body.child(latest(p));
+            }
+            body
+        }
+        RoughState::GettingModels(percent) => centred(
+            col()
+                .items_center()
+                .gap(6.0)
+                .padding(24.0)
+                .child(el().pb(6.0).child(Spinner::new().size(16.0).build(k)))
+                .child(
+                    text(match percent {
+                        Some(percent) => format!("Getting the models… {percent}%"),
+                        None => "Getting the models…".to_string(),
+                    })
+                    .font(ui(12.5, MEDIUM).features("'tnum' 1"))
+                    .color(p.text)
+                    .single_line(),
+                )
+                .child(
+                    text("The rough transcript starts once they’re here. They download once, and the recording isn’t affected.")
+                        .font(ui(12.5, 400.0).lines(1.5))
+                        .color(p.secondary)
+                        .wrap()
+                        .max_w(280.0)
+                        .align(rune::Align::Center),
+                ),
+        ),
+        RoughState::Starting => centred(
+            col()
+                .items_center()
+                .gap(6.0)
+                .child(el().pb(6.0).child(Spinner::new().size(16.0).build(k)))
+                .child(text("Starting the rough transcript…").font(ui(12.5, MEDIUM)).color(p.text).single_line()),
+        ),
+        RoughState::Listening => centred(message(p, None, &["Listening. What’s said shows here a few seconds later."])),
+        RoughState::Failed(_) => {
+            centred(message(p, None, &["The full transcript still comes after the call, as it always does."]))
+        }
+    };
+    let mut c = col().key("rough").w_full().grow(1.0).min_h(0.0).child(note);
+    if !rough.lines.is_empty() {
+        // The lines scroll under it.
+        c = c.child(rule(p));
+    }
+    c.child(body)
+}
+
+/// The rough transcript's scroll and its list, and how much room a line is reckoned to take.
+const ROUGH_SCROLL: &str = "rough-scroll";
+const ROUGH_LINES: &str = "rough-lines";
+const ROUGH_ESTIMATE: f32 = 64.0;
+
+fn rough_key(id: u64) -> String {
+    format!("rough-{id}")
+}
+
+/// Over the bottom of the rough transcript, scrolled up while more was said: back to the latest.
+fn latest(p: &Pal) -> El {
+    follow_pill(
+        p,
+        "rough-latest",
+        "Latest",
+        &I::TO_LATEST,
+        "Back to what’s being said",
+        |s: &mut App, tx: &mut Tx| {
+            tx.scroll_to_bottom(ROUGH_SCROLL);
+            if let Some(live) = &mut s.live {
+                live.rough_away = None;
+            }
+        },
+    )
+}
+
+/// One line of the rough transcript: which side said it, when, and what it sounded like; or
+/// where some of the call was skipped.
+fn rough_line(p: &Pal, line: &RoughLine) -> El {
+    if line.kind == RoughKind::Skipped {
+        return row().key(rough_key(line.id)).w_full().pb(14.0).child(
+            text(format!("Skipped {}–{} to keep up", clock(line.at), clock(line.until)))
+                .font(ui(11.5, 400.0).features("'tnum' 1"))
+                .color(p.amber)
+                .single_line(),
+        );
+    }
+    let me = line.kind == RoughKind::Me;
+    let who = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(if me { "Me" } else { "Others" })
+                .font(ui(12.0, if me { MEDIUM } else { 400.0 }))
+                .color(if me { p.text } else { p.secondary })
+                .single_line(),
+        )
+        .child(text(clock(line.at)).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+    col()
+        .key(rough_key(line.id))
+        .w_full()
+        .gap(3.0)
+        .pb(14.0)
+        .child(who)
+        .child(text(line.text.clone()).font(ui(13.5, 400.0).lines(1.5)).color(p.secondary).wrap().selectable(true))
 }
 
 /// While the meeting is written up. The notes card says how it is going; this only says

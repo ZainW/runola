@@ -175,11 +175,14 @@ pub struct LocalConfig {
     /// What meetings are spoken in, as an ISO code, for a model that must be told. Parakeet
     /// finds it by itself and ignores this.
     pub language: String,
+    /// Show a rough transcript while the call is on, heard by Parakeet on this computer. It is
+    /// only shown, never kept: the notes come from the full transcript after the call.
+    pub live: bool,
 }
 
 impl Default for LocalConfig {
     fn default() -> Self {
-        Self { model: LocalModel::default(), language: "en".to_owned() }
+        Self { model: LocalModel::default(), language: "en".to_owned(), live: false }
     }
 }
 
@@ -524,6 +527,12 @@ impl Config {
         }
     }
 
+    /// Whether to show a rough transcript during calls: turned on, and transcribing on this
+    /// computer. Audio is never streamed to Soniox.
+    pub fn live_transcript(&self) -> bool {
+        self.stt.local.live && self.stt_engine() == SttEngine::Local
+    }
+
     pub fn soniox(&self) -> Result<Soniox> {
         let config = &self.stt.soniox;
         if config.api_key.is_empty() {
@@ -665,6 +674,14 @@ mod tests {
         assert_eq!(chosen.stt.local.language_hint(), Some("ja"));
         let unknown = load(Some("[stt.local]\nmodel = \"cohere\"\nlanguage = \"tlh\"\n"), &[]).unwrap();
         assert_eq!(unknown.stt.local.language_hint(), Some("en"), "one it doesn't take falls back to English");
+    }
+
+    #[test]
+    fn the_rough_transcript_is_off_unless_turned_on_and_never_with_soniox() {
+        assert!(!load(None, &[]).unwrap().live_transcript(), "off to begin with");
+        assert!(load(Some("[stt.local]\nlive = true\n"), &[]).unwrap().live_transcript());
+        let soniox = "[stt]\nengine = \"soniox\"\n[stt.local]\nlive = true\n[stt.soniox]\napi_key = \"k\"\n";
+        assert!(!load(Some(soniox), &[]).unwrap().live_transcript(), "audio is never streamed to Soniox");
     }
 
     #[test]
