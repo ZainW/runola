@@ -46,6 +46,8 @@ pub enum Update {
         days: u32,
         restored: Vec<String>,
     },
+    /// A meeting moved to the trash is back in the library, or couldn't be brought back.
+    Restored(String, Result<(), String>),
 }
 
 /// A recording in progress.
@@ -105,7 +107,7 @@ pub struct Engine {
     waker: Waker,
     mic_events: Receiver<MicEvent>,
     /// Kept alive so detection keeps running. `None` where it isn't available.
-    _watcher: Option<Watcher>,
+    watcher: Option<Watcher>,
     detector: MeetingDetector,
 }
 
@@ -122,7 +124,7 @@ impl Engine {
         })
         .ok();
         let speed = crate::app::nearest_speed(config.playback.speed as f64);
-        Ok(Engine { _watcher: watcher, mic_events, speed, ..Engine::on(library, waker) })
+        Ok(Engine { watcher, mic_events, speed, ..Engine::on(library, waker) })
     }
 
     /// An engine on `library` that notices no calls.
@@ -142,7 +144,7 @@ impl Engine {
             importing: Arc::default(),
             waker,
             mic_events: channel().1,
-            _watcher: None,
+            watcher: None,
             detector: MeetingDetector::default(),
         }
     }
@@ -378,6 +380,20 @@ impl Engine {
     /// Does nothing if this process is already writing it up.
     pub fn write_up(&self, id: &str) -> bool {
         self.in_background(id, |meeting, on_step| pipeline::write_up(&Config::load()?, meeting, on_step))
+    }
+
+    /// [`Engine::write_up`], transcribing on this computer this once, whatever Settings choose.
+    pub fn write_up_here(&self, id: &str) -> bool {
+        self.in_background(id, |meeting, on_step| {
+            let mut config = Config::load()?;
+            config.stt.engine = runola_core::config::SttEngine::Local;
+            pipeline::write_up(&config, meeting, on_step)
+        })
+    }
+
+    /// Whether Runola notices calls starting here, to offer to record them.
+    pub fn detects_calls(&self) -> bool {
+        self.watcher.is_some()
     }
 
     /// Writes a meeting's notes again, with its speakers' names as they are now, on another thread.
@@ -631,8 +647,9 @@ impl Engine {
         self.find(id).is_ok_and(|m| m.claimed_elsewhere())
     }
 
-    /// Moves a meeting's folder to the trash, where it can still be recovered.
-    pub fn trash(&mut self, id: &str) -> Result<()> {
+    /// Moves a meeting's folder to the trash, where it can still be recovered, and says where
+    /// it went for [`Engine::restore`].
+    pub fn trash(&mut self, id: &str) -> Result<Trashed> {
         if self.busy_elsewhere(id) {
             anyhow::bail!("it is being recorded or written up elsewhere");
         }
@@ -642,10 +659,113 @@ impl Engine {
         if self.player.as_ref().is_some_and(|(playing, _)| playing == id) {
             self.player = None;
         }
-        let moved = trash::delete(self.library.root().join(id)).context("moving the meeting to the trash");
+        // As the trash will record it, so it can be found there again.
+        let dir = std::fs::canonicalize(self.library.root().join(id)).context("finding the meeting's folder")?;
+        let moved = to_trash(&dir).context("moving the meeting to the trash");
         drop(claim);
-        moved
+        Ok(Trashed { dir, in_trash: moved? })
     }
+
+    /// Puts a meeting moved to the trash back where it was, on another thread: finding it can
+    /// mean reading everything in the trash. How it went arrives as [`Update::Restored`].
+    pub fn restore(&self, id: &str, trashed: Trashed) {
+        let (id, tx, waker) = (id.to_string(), self.updates_tx.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let outcome = restore_now(&trashed).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Update::Restored(id, outcome));
+            waker();
+        });
+    }
+
+    /// Whether the local engine's models for the chosen model are on disk already. Never,
+    /// built without the local engine.
+    pub fn local_models_present() -> bool {
+        #[cfg(feature = "local")]
+        {
+            use runola_core::stt::local::models;
+            let Ok(config) = Config::load() else { return false };
+            models::dir().is_ok_and(|dir| models::present(&dir, models::recogniser(config.stt.local.model)))
+        }
+        #[cfg(not(feature = "local"))]
+        false
+    }
+
+    /// An engine on `library` for tests, which notices no calls.
+    #[cfg(test)]
+    pub fn on_library(library: Library) -> Engine {
+        Engine::on(library, Arc::new(|| {}))
+    }
+
+    /// [`Engine::write_up`] with a job of the test's choosing, such as one with its own settings.
+    #[cfg(test)]
+    pub fn write_up_with(&self, id: &str, job: Job) -> bool {
+        self.in_background(id, job)
+    }
+}
+
+/// Puts a meeting's folder back from the trash, unless something else has taken its place.
+fn restore_now(trashed: &Trashed) -> Result<()> {
+    if trashed.dir.exists() {
+        anyhow::bail!("another meeting has its folder now");
+    }
+    from_trash(trashed)
+}
+
+/// A meeting's folder in the trash.
+pub struct Trashed {
+    /// Where it was, and goes back to.
+    dir: std::path::PathBuf,
+    /// Where it is now, where the trash says.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    in_trash: Option<std::path::PathBuf>,
+}
+
+/// Moves `dir` to the trash, returning where it went when the trash says.
+#[cfg(target_os = "macos")]
+fn to_trash(dir: &Path) -> Result<Option<std::path::PathBuf>> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let path = dir.to_str().context("the folder's name isn't UTF-8")?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    let mut put = None;
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut put))
+        .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
+    Ok(put.and_then(|url| url.path()).map(|path| std::path::PathBuf::from(path.to_string())))
+}
+
+/// Moves `dir` to the trash, which keeps where it came from.
+#[cfg(not(target_os = "macos"))]
+fn to_trash(dir: &Path) -> Result<Option<std::path::PathBuf>> {
+    trash::delete(dir)?;
+    Ok(None)
+}
+
+/// The folder moved back from where the Trash put it. macOS guards the Trash: without Full
+/// Disk Access the move may be refused, and then the Finder's Put Back still works.
+#[cfg(target_os = "macos")]
+fn from_trash(trashed: &Trashed) -> Result<()> {
+    let from = trashed.in_trash.as_deref().context("the Trash didn’t say where it put it")?;
+    // Asking whether it is there can be refused as well, so only the move itself says.
+    std::fs::rename(from, &trashed.dir).map_err(|e| {
+        log::warn!("couldn't move {} back out of the Trash: {e}", from.display());
+        match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow::anyhow!("it isn’t in the Trash any more"),
+            _ => anyhow::anyhow!(
+                "macOS didn’t let Runola into the Trash. It’s still there: choose Put Back on it in the Finder"
+            ),
+        }
+    })
+}
+
+/// The newest item in the trash that came from the folder, put back.
+#[cfg(not(target_os = "macos"))]
+fn from_trash(trashed: &Trashed) -> Result<()> {
+    let item = trash::os_limited::list()?
+        .into_iter()
+        .filter(|item| item.original_path() == trashed.dir)
+        .max_by_key(|item| item.time_deleted)
+        .context("it isn’t in the trash any more")?;
+    Ok(trash::os_limited::restore_all([item])?)
 }
 
 /// Says an import ended, however it did, as it goes: one that died some way nobody planned
@@ -694,7 +814,7 @@ fn load_from(root: &std::path::Path, m: &mut Meeting) {
 
 /// Something done to a meeting on disk, reporting its steps as it goes. It reads the settings
 /// itself, afresh each time, so a key just added in Settings is used.
-type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
+pub type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
 
 /// Does `job` to a meeting the caller has taken on, here and now, and says how it went.
 fn run(
@@ -759,13 +879,19 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         Status::Recorded | Status::Transcribed => (Stage::Unfinished, false),
         Status::Enhanced => (Stage::Done, false),
     };
-    let problem = m.meta.failed.as_ref().filter(|_| stage == Stage::Unfinished).map(|f| f.reason.clone());
+    let silent = m.meta.status == Status::Recorded && !m.meta.mic.has_audio() && !m.meta.system.has_audio();
+    let problem = match &m.meta.failed {
+        Some(failed) if stage == Stage::Unfinished => Some(failed.reason.clone()),
+        // Kept for its notes, but there is nothing to write up.
+        _ if silent => Some(crate::app::SILENT.to_string()),
+        _ => None,
+    };
     Meeting {
         id: m.id(),
         title: m.meta.title.clone(),
         day,
         when,
-        date: started.strftime("%a %-d %b · %H:%M").to_string(),
+        date: started.strftime(crate::app::DATE_FORMAT).to_string(),
         minutes: m.meta.duration_ms.div_ceil(60_000) as u32,
         seconds: (m.meta.duration_ms / 1000) as u32,
         stage,
@@ -784,6 +910,8 @@ fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
         written_by: m.meta.enhanced_with.clone(),
         unread: false,
         problem,
+        transcribed: matches!(m.meta.status, Status::Transcribed | Status::Enhanced),
+        here_once: false,
         recording_problems: m.meta.problems.clone(),
         downloading: None,
         step: None,
@@ -951,6 +1079,15 @@ mod tests {
         assert_eq!((m.stage, m.interrupted), (Stage::Unfinished, true));
     }
 
+    #[test]
+    fn a_silent_recording_still_reads_as_silent_after_a_restart() {
+        let (_tmp, library) = library();
+        let mut on_disk = library.create("Nobody spoke", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        on_disk.modify(|meta| meta.status = Status::Recorded).unwrap();
+        let m = summary(&on_disk, &at("2026-11-10T15:00:00[UTC]"));
+        assert_eq!((m.stage, m.problem.as_deref()), (Stage::Unfinished, Some(crate::app::SILENT)));
+    }
+
     /// Write-ups done by the tests below, in order, and a gate that holds them until opened.
     static DONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1069,6 +1206,37 @@ mod tests {
         assert_eq!(app_name("Google Chrome input"), "Google Chrome");
         assert_eq!(app_name("ZOOM VoiceEngine"), "Zoom");
         assert_eq!(app_name("Firefox"), "Firefox");
+    }
+
+    /// Moves a meeting to the real trash, so only with a throwaway one: `scripts/real-test.sh`.
+    #[test]
+    #[ignore = "uses the desktop's trash; run scripts/real-test.sh"]
+    fn a_real_meeting_comes_back_from_the_trash() {
+        let data = std::env::var("XDG_DATA_HOME").unwrap_or_default();
+        assert!(data.contains("runola-real-test"), "the trash must be the throwaway one");
+        std::fs::create_dir_all(&data).unwrap();
+        // Beside the trash, on the same disk, as a library in your home folder is.
+        let tmp = tempfile::tempdir_in(&data).unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let m = library.create("Thrown away", at("2026-11-10T09:00:00.41[UTC]")).unwrap();
+        std::fs::write(m.dir().join("notes.md"), "keep me").unwrap();
+        let mut engine = Engine::on(library, Arc::new(|| {}));
+        let trashed = engine.trash(&m.id()).unwrap();
+        assert!(!m.dir().exists(), "moved out of the library");
+        let back = |engine: &Engine, trashed| {
+            engine.restore(&m.id(), trashed);
+            loop {
+                if let Some(Update::Restored(_, outcome)) = engine.updates().pop() {
+                    return outcome;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let dir = trashed.dir.clone();
+        back(&engine, trashed).unwrap();
+        assert_eq!(std::fs::read_to_string(m.dir().join("notes.md")).unwrap(), "keep me", "back as it was");
+        let again = Trashed { dir, in_trash: None };
+        assert!(back(&engine, again).is_err(), "and only once");
     }
 
     #[test]

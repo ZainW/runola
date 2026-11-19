@@ -67,13 +67,34 @@ fn transcript() -> Vec<Turn> {
     ]
 }
 
+/// The made-up meetings' "today": Tuesday 10 November 2026, where it is now 15:00.
+const TODAY: i8 = 10;
+const NOW: (i8, i8) = (15, 0);
+
+/// When a made-up meeting started, `days_ago` before [`TODAY`], as the card writes it.
+fn date(days_ago: i8, hour: i8, minute: i8) -> String {
+    jiff::civil::date(2026, 11, TODAY - days_ago).at(hour, minute, 0, 0).strftime(crate::app::DATE_FORMAT).to_string()
+}
+
 fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, stage: Stage) -> Meeting {
+    // The sidebar's "now", "Thu" or "16:00" read back into a date and time. A meeting this
+    // week is put at the hour it is now; its day is what the sidebar shows.
+    let days_ago = match day {
+        "Today" => 0,
+        "Yesterday" => 1,
+        // Days back from a Tuesday.
+        _ => ["Tue", "Mon", "Sun", "Sat", "Fri", "Thu", "Wed"].iter().position(|d| *d == when).unwrap_or(6) as i8,
+    };
+    let (hour, minute) = match when.split_once(':') {
+        Some((h, m)) => (h.parse().unwrap_or(NOW.0), m.parse().unwrap_or(NOW.1)),
+        None => NOW,
+    };
     Meeting {
         id: id.to_string(),
         title: title.to_string(),
         day,
         when: when.to_string(),
-        date: format!("{day} · {when}"),
+        date: date(days_ago, hour, minute),
         minutes,
         seconds: minutes * 60 + 10,
         stage,
@@ -92,6 +113,8 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         written_by: None,
         unread: false,
         problem: None,
+        transcribed: stage == Stage::Done,
+        here_once: false,
         downloading: None,
         step: None,
         time_left: Default::default(),
@@ -161,11 +184,7 @@ pub fn blank(id: String) -> Meeting {
 /// written again keep the transcript and the names.
 pub fn write_up(m: &mut Meeting) {
     if m.transcript.is_empty() {
-        m.others = others();
-        m.has_you = true;
-        m.transcript = transcript();
-        m.said = said(&m.transcript);
-        m.guess_names();
+        transcribe(m);
     }
     m.markdown = ENHANCED.to_string();
     m.read_doc();
@@ -173,10 +192,20 @@ pub fn write_up(m: &mut Meeting) {
     m.written_by = Some("glm-5.3".into());
 }
 
+/// Gives a made-up meeting the roadmap meeting's transcript.
+pub fn transcribe(m: &mut Meeting) {
+    m.others = others();
+    m.has_you = true;
+    m.transcript = transcript();
+    m.said = said(&m.transcript);
+    m.transcribed = true;
+    m.heard_by = Some("Soniox".into());
+    m.guess_names();
+}
+
 /// The roadmap meeting, written up.
 pub fn roadmap() -> Meeting {
     let mut m = brief("roadmap", TITLE, "Today", "14:00", 47, Stage::Done);
-    m.date = "Tue 10 Nov · 14:00".into();
     m.notes = NOTES.to_string();
     write_up(&mut m);
     m
@@ -187,17 +216,19 @@ pub fn library() -> Vec<Meeting> {
     dana.unread = true;
     let mut standup = brief("standup", "Standup", "This week", "Wed", 11, Stage::Unfinished);
     standup.interrupted = true;
-    let mut retro = brief("retro", "Retro: checkout incident", "This week", "Tue", 38, Stage::Unfinished);
-    retro.problem = Some("Soniox needs an API key. Add one in Settings, or set SONIOX_API_KEY.".into());
+    let mut retro = brief("retro", "Retro: checkout incident", "This week", "Fri", 38, Stage::Unfinished);
+    retro.problem = Some(
+        "The microphone track couldn't be transcribed: uploading audio to Soniox: Soniox rejected the API key".into(),
+    );
     vec![
         roadmap(),
         dana,
         brief("crit", "Design crit: onboarding empty states", "Yesterday", "16:00", 52, Stage::Done),
         brief("untitled", "Untitled meeting", "Yesterday", "09:12", 3, Stage::Done),
+        retro,
         brief("kickoff", "Hamburg pilot kickoff", "This week", "Thu", 64, Stage::Done),
         brief("interview", "Interview: staff engineer (loop 2 of 4)", "This week", "Wed", 58, Stage::Done),
         standup,
-        retro,
     ]
 }
 

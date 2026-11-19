@@ -4,28 +4,31 @@ use rune::{Key, KeyEvent, PopupItem, PopupMenu, TextEdit, Tx};
 use runola_core::config::{Config, NotesProvider, SttEngine};
 use runola_core::notes::local::Preset;
 
-use crate::app::{App, NotesTab, NotesVia, SettingsDraft, Stage};
+use crate::app::{App, NotesTab, NotesVia, Page, Panel, SettingsDraft, Stage};
 
 pub fn toggle_sidebar(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    s.sidebar_visible = !s.sidebar_visible;
+    s.toggle_panel(Panel::Sidebar);
 }
 
 pub fn toggle_transcript(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    s.transcript_visible = !s.transcript_visible;
+    s.toggle_panel(Panel::Transcript);
 }
 
 /// Shows the sidebar and puts the caret in its filter.
 pub fn focus_filter(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    s.sidebar_visible = true;
+    if !s.showing(Panel::Sidebar) {
+        s.show_panel(Panel::Sidebar);
+    }
     tx.focus("filter/input", true);
     tx.select_all_text("filter/input");
 }
 
 pub fn new_meeting(s: &mut App, tx: &mut Tx) {
     tx.instant();
+    s.peek = None;
     s.start();
     if s.live.is_some() {
         tx.focus("pad", true);
@@ -74,6 +77,14 @@ pub fn write_up(s: &mut App, tx: &mut Tx) {
     tx.instant();
     if let Some(id) = s.selected.clone() {
         s.write_up(&id);
+    }
+}
+
+/// Writes up the open meeting, transcribing it on this computer this once.
+pub fn write_up_here(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    if let Some(id) = s.selected.clone() {
+        s.write_up_here(&id);
     }
 }
 
@@ -164,7 +175,7 @@ fn downloads() -> Option<std::path::PathBuf> {
 /// Opens the open meeting's finished notes for editing.
 pub fn edit_notes(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    s.tab = NotesTab::Enhanced;
+    s.tab = NotesTab::Notes;
     s.edit_notes();
     if s.editing.is_some() {
         tx.focus("notes-editor", true);
@@ -287,7 +298,12 @@ pub fn dismiss_offer(s: &mut App, _: &mut Tx) {
     s.offer = None;
 }
 
-pub fn open_settings(s: &mut App, _: &mut Tx) {
+pub fn open_settings(s: &mut App, tx: &mut Tx) {
+    open_settings_at(s, tx, Page::Recording);
+}
+
+/// Opens Settings on `page`.
+pub fn open_settings_at(s: &mut App, _: &mut Tx, page: Page) {
     // The file as written, so a key that only lives in the environment is never saved.
     let (config, problem) = match &s.engine {
         Some(_) => match Config::load_file() {
@@ -314,7 +330,7 @@ pub fn open_settings(s: &mut App, _: &mut Tx) {
         None => crate::fixtures::assistants(),
     };
     s.settings = Some(SettingsDraft {
-        page: crate::app::Page::Recording,
+        page,
         assistants: opening.assistants,
         access: opening.access,
         clients: opening.clients,
@@ -576,6 +592,7 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
         }
     }
     s.transcribes_here = s.engine.is_some() && crate::engine::Engine::transcribes_here();
+    s.models_here = s.engine.is_some() && crate::engine::Engine::local_models_present();
     s.settings = None;
 }
 
@@ -658,9 +675,13 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             open_settings(s, tx);
         }
         "\\" => toggle_sidebar(s, tx),
-        "1" => set_tab(s, tx, NotesTab::Enhanced),
+        "1" => set_tab(s, tx, NotesTab::Notes),
         "2" => set_tab(s, tx, NotesTab::Mine),
         "e" if s.editing.is_none() => edit_notes(s, tx),
+        "z" if s.undo.is_some() && !ev.mods.shift => {
+            tx.instant();
+            s.undo_trash();
+        }
         _ => return false,
     }
     true

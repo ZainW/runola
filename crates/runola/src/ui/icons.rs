@@ -136,3 +136,9 @@ icon!(
     "import",
     r#"<path d="M8 2.6v7M5.3 7L8 9.7 10.7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M2.8 10.2v1.4c0 .9.7 1.6 1.6 1.6h7.2c.9 0 1.6-.7 1.6-1.6v-1.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#
 );
+// An arrow coming round again: try again.
+icon!(
+    RETRY,
+    "retry",
+    r#"<path d="M13.6 8a5.6 5.6 0 1 1-5.6-5.6c1.57 0 3.07.62 4.19 1.71L13.6 5.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M13.6 2.4v3h-3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);

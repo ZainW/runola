@@ -11,6 +11,8 @@ pub const HEADER_HEIGHT: f32 = 40.0;
 /// The margin between a card and the window's edges, and between cards.
 pub const GUTTER: f32 = 8.0;
 pub const CARD_RADIUS: f32 = 12.0;
+/// The narrowest the meeting's card gets beside the panels. Narrower, and a panel gives way.
+pub const CARD_MIN_WIDTH: f32 = 440.0;
 /// Room for the close, minimise and zoom buttons at the left of the header. Elsewhere the
 /// system draws its own title bar, so the header starts at the gutter.
 pub const TRAFFIC_LIGHTS_WIDTH: f32 = if cfg!(target_os = "macos") { 76.0 } else { 8.0 };

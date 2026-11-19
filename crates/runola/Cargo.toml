@@ -13,12 +13,15 @@ runola-cli = { path = "../runola-cli", default-features = false }
 jiff = "0.2"
 anyhow.workspace = true
 log = "0.4"
-trash = "5"
 
 [features]
 default = ["local"]
 # Transcription on this machine. Needs CMake and a C++ compiler to build.
 local = ["runola-core/local", "runola-cli/local"]
+
+# macOS asks NSFileManager directly, which says where in the Trash a meeting went.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+trash = "5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
@@ -26,7 +29,7 @@ ksni = { version = "0.3", default-features = false, features = ["async-io", "blo
 # The menu bar item and notifications.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSGeometry", "NSSet", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSFileManager", "NSGeometry", "NSSet", "NSString", "NSURL"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSBitmapImageRep", "NSButton", "NSButtonCell", "NSCell", "NSControl", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-core-foundation"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 block2 = "0.6"
