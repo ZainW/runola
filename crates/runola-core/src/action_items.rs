@@ -309,7 +309,7 @@ fn cut_times(markdown: &str) -> (String, Vec<u64>) {
     let mut rest = markdown.trim_end().to_string();
     let mut times = Vec::new();
     loop {
-        let bold = rest.ends_with("**") && rest.matches("**").count() % 2 == 0;
+        let bold = rest.ends_with("**") && rest.matches("**").count().is_multiple_of(2);
         let inside = if bold { rest[..rest.len() - 2].trim_end() } else { rest.as_str() };
         let Some(open) = inside.strip_suffix(']').and_then(|t| t.rfind('[')) else { break };
         let Some(group) = clock_list(&inside[open + 1..inside.len() - 1]) else { break };
