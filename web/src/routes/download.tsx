@@ -238,7 +238,8 @@ function Released({ release }: { release: Release }) {
         </h2>
         <ul {...stylex.props(styles.list)}>
           <li>
-            A short walkthrough asks where meetings should be transcribed. On this computer is the default: pick
+            A short walkthrough asks where meetings should be kept (<Code>~/Documents/Runola</Code> unless you pick
+            another folder), then where they should be transcribed. On this computer is the default: pick
             Parakeet or Cohere Transcribe, and the model downloads with the first meeting. To use Soniox instead,
             paste its key. Settings → Transcription runs the walkthrough again.
           </li>

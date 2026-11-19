@@ -195,6 +195,7 @@ const FILES = [
   ['notes.md', 'What you typed during the call'],
   ['enhanced.md', 'The notes Runola wrote'],
   ['transcript.json', 'Who said what, and when'],
+  ['action-items.json', 'Which action items you ticked off'],
   ['mic.ogg', 'Your microphone'],
   ['system.ogg', 'Everything the computer played'],
 ] as const

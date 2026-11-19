@@ -171,9 +171,10 @@ added to the instructions. More in [docs/notes.md](docs/notes.md).
 cargo run -p runola        # your library, recording for real
 ```
 
-The first launch walks through choosing the transcription engine; choose who writes the notes in
-Settings (Ctrl+,), or use the environment variables below.
-A meeting that fails to write up keeps its recording and can be retried.
+The first launch walks through choosing where meetings are kept and the transcription engine;
+choose who writes the notes in Settings (Ctrl+,), or use the environment variables below.
+A meeting that fails to write up keeps its recording and can be retried. ⌘K (Ctrl+K on Linux)
+finds meetings, runs commands and asks the notes model about them.
 
 Recordings are kept forever unless Settings → Recording (or `runola setup --keep-audio 30d`)
 says 90, 30 or 7 days. After that the running Runola deletes a meeting's audio and keeps its
@@ -279,7 +280,7 @@ settings file, which only you can read, and `runola doctor` says so.
 
 ### In the background
 
-Settings → In the background (or `runola autostart on`) starts Runola at login with no window,
+Settings → Command line (or `runola autostart on`) starts Runola at login with no window,
 so hotkeys and assistants always find it. `runola cli install` links `runola` into
 `~/.local/bin` where the installer hasn't. Both are off unless you turn them on.
 
@@ -302,7 +303,8 @@ the running Runola, which shows who started it. *Keep from Assistants* in a meet
 (`runola hide`) leaves it out of everything they see. The design is in
 [docs/assistants-and-cli.md](docs/assistants-and-cli.md).
 
-Meetings are plain folders under `~/Documents/Runola`. Settings live in
+Meetings are plain folders under `~/Documents/Runola`, or the folder chosen on first launch or
+in Settings → Recording. Settings live in
 `~/.config/runola/config.toml`:
 
 ```toml
