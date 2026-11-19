@@ -432,7 +432,7 @@ pub fn activate(s: &mut App, tx: &mut Tx, item: &Item, dark: bool) {
         Item::Found(at) => {
             let Some((id, found)) = s.palette.as_ref().and_then(|p| p.found.get(*at)).cloned() else { return };
             close(s, tx);
-            jump(s, &id, found.line);
+            jump(s, &id, found.line, true);
         }
         Item::Command(command) => {
             close(s, tx);
@@ -442,16 +442,20 @@ pub fn activate(s: &mut App, tx: &mut Tx, item: &Item, dark: bool) {
 }
 
 /// Opens a meeting, and if `line` is given shows it in the transcript: scrolled to, lit for a
-/// moment, with the player moved there but not playing.
-pub fn jump(s: &mut App, id: &str, line: Option<usize>) {
+/// moment, with the player moved there but not playing. A jump you asked for (`float`: a
+/// palette or sidebar pick, a cited moment) calls the transcript up even in a window too narrow
+/// for it, floating it over the card. One the filter makes as you type or arrow through the
+/// list only asks for it beside the card, so the list keeps the keyboard.
+pub fn jump(s: &mut App, id: &str, line: Option<usize>, float: bool) {
     if s.selected.as_deref() != Some(id) {
         s.select(id);
     }
     let Some(line) = line else { return };
     let Some(at) = s.meeting(id).and_then(|m| m.transcript.get(line)).map(|t| t.at) else { return };
-    // In a window too narrow for it, the transcript floats over the card.
-    if !s.showing(Panel::Transcript) {
+    if float && !s.showing(Panel::Transcript) {
         s.show_panel(Panel::Transcript);
+    } else {
+        s.transcript_visible = true;
     }
     s.find.clear();
     s.cited = Some(Cited { id: id.to_string(), line, until: s.now + FLASH, fading: false });
@@ -464,7 +468,8 @@ pub fn jump(s: &mut App, id: &str, line: Option<usize>) {
     }
 }
 
-/// [`jump`] to the moment `at_ms` of a meeting, at the line being said then.
+/// [`jump`] to the moment `at_ms` of a meeting, at the line being said then, calling the
+/// transcript up wherever it fits.
 pub fn jump_to_moment(s: &mut App, id: &str, at_ms: Option<u64>) {
     // Opening it reads it in full, if it wasn't.
     if s.selected.as_deref() != Some(id) {
@@ -475,7 +480,7 @@ pub fn jump_to_moment(s: &mut App, id: &str, at_ms: Option<u64>) {
         // The line said then; a moment before the first line is the first line.
         (!said.is_empty()).then(|| said.partition_point(|t| t.at as u64 * 1000 <= ms).saturating_sub(1))
     });
-    jump(s, id, line);
+    jump(s, id, line, true);
 }
 
 /// When the sidebar filter's words change, opens the best match if nothing is open or what
@@ -495,7 +500,7 @@ pub fn open_top_hit(s: &mut App) {
     let Some(id) = s.visible().first().map(|m| m.id.clone()) else { return };
     if s.selected.as_deref() != Some(id.as_str()) {
         let line = s.hit_lines.get(&id).copied();
-        jump(s, &id, line);
+        jump(s, &id, line, false);
     }
     s.auto_opened = Some(id);
 }
@@ -911,9 +916,59 @@ mod tests {
     fn a_line_jumped_to_in_a_narrow_window_floats_the_transcript_over_the_card() {
         let mut app = app();
         app.laid_out_at(760.0);
-        jump(&mut app, "roadmap", Some(9));
+        jump(&mut app, "roadmap", Some(9), true);
         assert_eq!(app.floating(), Some(Panel::Transcript));
         assert_eq!(Command::Transcript.title(&app), "Hide transcript");
+    }
+
+    /// The filter, typed into or arrowed through, in a window too narrow for the sidebar (as a
+    /// tiling compositor can make it), so ⌘F floats the sidebar over the card.
+    fn filtering_narrow(words: &str) -> App {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.laid_out_at(700.0);
+        app.toggle_panel(Panel::Sidebar);
+        assert_eq!(app.floating(), Some(Panel::Sidebar), "⌘F calls the sidebar up over the card");
+        app.filter = TextEdit::new(words);
+        app.refilter();
+        app
+    }
+
+    #[test]
+    fn what_the_filter_opens_as_you_type_leaves_the_sidebar_and_its_field_in_place() {
+        let mut app = filtering_narrow("twenty seats");
+        open_top_hit(&mut app);
+        assert_eq!(app.selected.as_deref(), Some("roadmap"));
+        assert_eq!(app.cited.as_ref().map(|c| c.line), Some(9), "lit for when the transcript shows");
+        assert_eq!(app.floating(), Some(Panel::Sidebar), "the transcript doesn't float over the field");
+        assert!(app.transcript_visible);
+
+        // Arrowing through the list is the same.
+        crate::ui::actions::select_offset(&mut app, 1);
+        crate::ui::actions::select_offset(&mut app, -1);
+        assert_eq!(app.floating(), Some(Panel::Sidebar));
+
+        // Where there is room, the transcript is beside the card, as before.
+        let mut wide = App { meetings: crate::fixtures::library(), ..App::default() };
+        wide.laid_out_at(1240.0);
+        wide.transcript_visible = false;
+        wide.filter = TextEdit::new("twenty seats");
+        wide.refilter();
+        open_top_hit(&mut wide);
+        assert_eq!((wide.docked(), wide.floating()), ([true, true], None));
+    }
+
+    #[test]
+    fn a_match_pressed_in_a_floating_sidebar_shows_its_line_in_the_transcript() {
+        let mut app = filtering_narrow("twenty seats");
+        let list_keeps_the_keyboard = crate::ui::actions::pick_from_list(&mut app, "roadmap");
+        assert_eq!(app.floating(), Some(Panel::Transcript), "the sidebar goes, the line shows");
+        assert_eq!(app.cited.as_ref().map(|c| c.line), Some(9));
+        assert!(!list_keeps_the_keyboard);
+
+        // A meeting pressed without a line to show just closes the sidebar.
+        let mut app = filtering_narrow("");
+        assert!(crate::ui::actions::pick_from_list(&mut app, "dana"));
+        assert_eq!((app.selected.as_deref(), app.floating()), (Some("dana"), None));
     }
 
     #[test]
@@ -931,7 +986,7 @@ mod tests {
         let mut app = app();
         app.transcript_visible = false;
         app.now = 10.0;
-        jump(&mut app, "roadmap", Some(9));
+        jump(&mut app, "roadmap", Some(9), true);
         assert_eq!(app.selected.as_deref(), Some("roadmap"));
         assert!(app.transcript_visible);
         let lit = app.cited.as_ref().map(|c| (c.id.as_str(), c.line, c.until, c.fading));

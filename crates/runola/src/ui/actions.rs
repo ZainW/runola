@@ -624,16 +624,28 @@ pub fn select_offset(s: &mut App, by: isize) {
         Some(i) => (i as isize + by).clamp(0, ids.len() as isize - 1) as usize,
         None => 0,
     };
-    open_from_list(s, &ids[next]);
+    open_from_list(s, &ids[next], false);
 }
 
 /// Opens a meeting picked in the sidebar: at the line the filter found, while it filters.
-pub fn open_from_list(s: &mut App, id: &str) {
+/// `float` as for [`crate::palette::jump`]: true for a press, false for the arrow keys.
+pub fn open_from_list(s: &mut App, id: &str, float: bool) {
     let line = s.hit_lines.get(id).copied().filter(|_| !s.filter.text.trim().is_empty());
     match line {
-        Some(line) if s.selected.as_deref() != Some(id) => crate::palette::jump(s, id, Some(line)),
+        Some(line) if s.selected.as_deref() != Some(id) => crate::palette::jump(s, id, Some(line), float),
         _ => s.select(id),
     }
+}
+
+/// A meeting pressed in the sidebar's list. A sidebar floating over the card goes once it has
+/// done its job; a transcript floated to show the line the filter found stays, and keeps the
+/// keyboard. Returns whether the list should have it.
+pub fn pick_from_list(s: &mut App, id: &str) -> bool {
+    open_from_list(s, id, true);
+    if s.floating() == Some(Panel::Sidebar) {
+        s.peek = None;
+    }
+    s.floating() != Some(Panel::Transcript)
 }
 
 /// Whether `key` (lowercase, with ⌘ or Ctrl held) is one of the window's shortcuts.

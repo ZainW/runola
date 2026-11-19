@@ -422,10 +422,9 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         .child(card)
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
-            actions::open_from_list(s, &id);
-            // A sidebar floating over the card goes once it has done its job.
-            s.peek = None;
-            tx.focus("library", false);
+            if actions::pick_from_list(s, &id) {
+                tx.focus("library", false);
+            }
         })
         .on_secondary_press(move |s: &mut App, at, tx: &mut Tx| {
             tx.instant();
