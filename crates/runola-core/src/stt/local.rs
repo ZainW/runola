@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, anyhow};
 use transcribe_cpp::{DiarizeOptions, Model, RunOptions, SpeakerSegment};
 
-use super::{Engine, Piece, Utterance, group};
+use super::{Engine, Piece, Progress, Report, Utterance, group};
 use crate::audio::{SAMPLE_RATE, SPEECH_RATE, TrackReader, to_speech_rate};
 
 /// One slice of level-measuring, 30 ms.
@@ -25,6 +25,11 @@ const MAX_UNTIMED_CHUNK: usize = SPEECH_RATE as usize * 20;
 /// A piece shorter than this (400 ms) between two changes of speaker is joined to the one
 /// before: alone it is a fragment of a word, which a model without timings makes things up from.
 const SHORTEST_PIECE: usize = SPEECH_RATE as usize * 2 / 5;
+/// How long telling the speakers apart takes, next to transcribing the same length of audio,
+/// for sharing out the progress. With Parakeet, five minutes of talk (`a_long_track`) took 10 s
+/// for the words and 4 to 5 s more for the speakers. Cohere Transcribe is slower at the words,
+/// so with it the speakers are less of the work than this says.
+const DIARIZING: f64 = 0.4;
 
 /// Transcribes on this machine. One is made per meeting: the models it loads stay loaded for
 /// both tracks and go when it does, so they don't hold on to memory between meetings.
@@ -93,17 +98,26 @@ impl Local {
         Ok(slot.clone().expect("loaded above"))
     }
 
-    fn transcribe_here(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>> {
+    fn transcribe_here(&self, audio: &Path, diarize: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
+        report(Progress::Done(0.0));
         let pcm = speech_audio(audio)?;
-        if self.model.word_timings { self.timed(&pcm, diarize) } else { self.untimed(&pcm, diarize) }
+        let heard = if self.model.word_timings {
+            self.timed(&pcm, diarize, report)
+        } else {
+            self.untimed(&pcm, diarize, report)
+        };
+        report(Progress::Done(1.0));
+        heard
     }
 
     /// A model that times each word: the words first, then each goes to whoever was speaking.
-    fn timed(&self, pcm: &[f32], diarize: bool) -> Result<Vec<Utterance>> {
+    fn timed(&self, pcm: &[f32], diarize: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
         let chunks = chunks(pcm, &speech_regions(pcm), MAX_CHUNK);
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
+        let words_share = if diarize { 1.0 / (1.0 + DIARIZING) } else { 1.0 };
+        let mut said = Said::new(&chunks, 0.0, words_share, report);
         let mut session = self
             .model(|l| &mut l.recogniser, &self.recogniser)
             .and_then(|m| Ok(m.session()?))
@@ -113,6 +127,7 @@ impl Local {
         for chunk in chunks {
             let offset_ms = samples_to_ms(chunk.start);
             let heard = session.run(&pcm[chunk.clone()], &options).context("transcribing")?;
+            said.done(&chunk);
             if heard.words.is_empty() && !heard.text.trim().is_empty() {
                 // A model without word timings still says what was said, and roughly when.
                 words.push(Word {
@@ -139,13 +154,16 @@ impl Local {
 
     /// A model that says only what was said in a piece, not when: who speaks when comes first,
     /// and the speech is cut wherever the speaker changes, so each piece is one voice.
-    fn untimed(&self, pcm: &[f32], diarize: bool) -> Result<Vec<Utterance>> {
+    fn untimed(&self, pcm: &[f32], diarize: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
         let regions = speech_regions(pcm);
         if regions.is_empty() {
             return Ok(Vec::new());
         }
         let turns = if diarize { self.turns(pcm)? } else { Vec::new() };
+        let speakers_share = if diarize { DIARIZING / (1.0 + DIARIZING) } else { 0.0 };
+        report(Progress::Done(speakers_share as f32));
         let pieces = cut_at(chunks(pcm, &regions, MAX_UNTIMED_CHUNK), &changes(&turns));
+        let mut said = Said::new(&pieces, speakers_share, 1.0 - speakers_share, report);
         let mut session = self
             .model(|l| &mut l.recogniser, &self.recogniser)
             .and_then(|m| Ok(m.session()?))
@@ -153,9 +171,10 @@ impl Local {
         let options = self.run_options();
         let mut heard = Vec::new();
         for piece in pieces {
-            let said = session.run(&pcm[piece.clone()], &options).context("transcribing")?;
+            let piece_heard = session.run(&pcm[piece.clone()], &options).context("transcribing")?;
+            said.done(&piece);
             let span = Word {
-                text: said.text.trim().to_owned(),
+                text: piece_heard.text.trim().to_owned(),
                 start_ms: samples_to_ms(piece.start),
                 end_ms: samples_to_ms(piece.end),
             };
@@ -198,20 +217,45 @@ impl Engine for Local {
         false
     }
 
+    fn effort(&self, seconds: f64, diarize: bool) -> f64 {
+        if diarize { seconds * (1.0 + DIARIZING) } else { seconds }
+    }
+
     /// Runs on a thread of its own at low priority: a long meeting keeps every core busy for
     /// minutes, and whatever you are doing meanwhile comes first.
-    fn transcribe_track(&self, audio: &Path, diarize: bool) -> Result<Vec<Utterance>> {
+    fn transcribe_track(&self, audio: &Path, diarize: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
         std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("runola-transcribe".into())
                 .spawn_scoped(scope, || {
                     lower_priority();
-                    self.transcribe_here(audio, diarize)
+                    self.transcribe_here(audio, diarize, report)
                 })
                 .context("starting the transcription thread")?
                 .join()
                 .map_err(|_| anyhow!("the transcription thread panicked"))?
         })
+    }
+}
+
+/// Says how far the recogniser has got through the speech it was given, as a share of the
+/// track's work: `before` is done already, and the speech is `share` of it.
+struct Said<'a> {
+    total: usize,
+    done: usize,
+    before: f64,
+    share: f64,
+    report: Report<'a>,
+}
+
+impl<'a> Said<'a> {
+    fn new(pieces: &[Range<usize>], before: f64, share: f64, report: Report<'a>) -> Self {
+        Self { total: pieces.iter().map(Range::len).sum::<usize>().max(1), done: 0, before, share, report }
+    }
+
+    fn done(&mut self, piece: &Range<usize>) {
+        self.done += piece.len();
+        (self.report)(Progress::Done((self.before + self.share * self.done as f64 / self.total as f64) as f32));
     }
 }
 
@@ -529,7 +573,7 @@ mod tests {
         let engine = local_engine(&models);
 
         let started = std::time::Instant::now();
-        let speech = engine.transcribe_track(&samples.join("jfk.ogg"), false).unwrap();
+        let speech = engine.transcribe_track(&samples.join("jfk.ogg"), false, &|_| {}).unwrap();
         let said: String = speech.iter().map(|u| u.text.to_lowercase()).collect::<Vec<_>>().join(" ");
         println!("jfk in {:.1}s: {speech:?}", started.elapsed().as_secs_f32());
         assert!(said.contains("ask not what your country can do for you"), "{said}");
@@ -540,7 +584,7 @@ mod tests {
         assert!(speech.iter().all(|u| u.speaker == "1"), "without diarization there is one speaker");
 
         let started = std::time::Instant::now();
-        let talk = engine.transcribe_track(&samples.join("multitalker-2spk-mix.ogg"), true).unwrap();
+        let talk = engine.transcribe_track(&samples.join("multitalker-2spk-mix.ogg"), true, &|_| {}).unwrap();
         println!("two speakers in {:.1}s:", started.elapsed().as_secs_f32());
         for u in &talk {
             println!("  [{:>6}-{:>6}] {}: {}", u.start_ms, u.end_ms, u.speaker, u.text);
@@ -597,7 +641,15 @@ mod tests {
         let diarize = std::env::var_os("RUNOLA_NO_DIARIZE").is_none();
         let engine = local_engine(&models);
         let started = std::time::Instant::now();
-        let heard = engine.transcribe_track(&track, diarize).unwrap();
+        // When the words were done, which is what the progress counts on to share out the time.
+        let words_done = Mutex::new(None);
+        let heard = engine
+            .transcribe_track(&track, diarize, &|progress| {
+                if progress == Progress::Done(if diarize { (1.0 / (1.0 + DIARIZING)) as f32 } else { 1.0 }) {
+                    words_done.lock().unwrap().get_or_insert(started.elapsed().as_secs_f32());
+                }
+            })
+            .unwrap();
         let mut speakers: Vec<&str> = heard.iter().map(|u| u.speaker.as_str()).collect();
         speakers.sort();
         speakers.dedup();
@@ -608,6 +660,7 @@ mod tests {
             heard.last().map_or(0, |u| u.end_ms / 1000),
             started.elapsed().as_secs_f32()
         );
+        println!("the words were done at {:.0} s", words_done.lock().unwrap().unwrap_or_default());
     }
 
     #[test]

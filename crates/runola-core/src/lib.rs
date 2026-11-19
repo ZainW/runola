@@ -20,4 +20,5 @@ pub mod search;
 pub mod speakers;
 pub mod store;
 pub mod stt;
+pub mod time_left;
 pub mod update;

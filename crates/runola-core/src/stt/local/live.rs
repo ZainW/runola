@@ -937,7 +937,7 @@ mod tests {
         let paths = models::ensure(&models, &models::PARAKEET, &mut |_, _| {}).unwrap();
         let recogniser = paths.recogniser.clone();
         let whole = crate::stt::local::Local::new(&models::PARAKEET, paths, None);
-        let whole = crate::stt::Engine::transcribe_track(&whole, &clip, false).unwrap();
+        let whole = crate::stt::Engine::transcribe_track(&whole, &clip, false, &|_| {}).unwrap();
         let reference = bare_words(&whole.iter().map(|u| u.text.as_str()).collect::<Vec<_>>().join(" "));
 
         quiet_the_library();
