@@ -23,6 +23,9 @@ use rune::{AppSpec, Chrome, TextEdit, Tx, Waker};
 
 use app::{App, Live, NotesTab, Stage};
 use engine::Engine;
+use runola_core::notes::Writing;
+use runola_core::pipeline::Step;
+use runola_core::stt::Progress;
 
 /// Set for headless runs (snapshots, trees, scripts), which use made-up meetings and record nothing.
 static HEADLESS: AtomicBool = AtomicBool::new(false);
@@ -47,6 +50,7 @@ fn setup(s: &mut App, waker: Waker) {
                 }
             }
             s.indexer = Some(overview::Indexer::start(waker.clone()));
+            s.speed = engine.speed();
             s.engine = Some(engine);
             s.transcribes_here = Engine::transcribes_here();
             // The first time, before anything else is asked of you: where meetings are kept and
@@ -208,7 +212,33 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
         s.apply(update);
     }
+    changed |= watch_the_banner(s, clock, tx);
     changed
+}
+
+/// Keeps the open meeting's write-up banner current: its time left counts down between the
+/// engine's reports, which can be a minute apart, so it is looked at every few seconds and drawn
+/// again when its words change. A screen reader is told of each new stage, not each percent.
+fn watch_the_banner(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    let Some(m) = s.open().filter(|m| m.working() && !m.rewriting) else {
+        s.banner = None;
+        return false;
+    };
+    let now = ui::meeting::writing_up_state(s, m);
+    let counting = m.time_left.left(clock).is_some();
+    let was = s.banner.replace((m.id.clone(), now.stage.clone(), now.title.clone()));
+    if counting && desktop::window_showing() {
+        tx.wake_after(Duration::from_secs(5));
+    }
+    match was {
+        Some((id, stage, title)) if Some(&id) == s.selected.as_ref() => {
+            if stage != now.stage {
+                tx.announce(now.stage, rune::LiveRegion::Polite);
+            }
+            title != now.title
+        }
+        _ => false,
+    }
 }
 
 /// Made-up meetings: stand-in levels, and a write-up that takes a few seconds.
@@ -231,7 +261,7 @@ fn poll_made_up(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // Pretend playback: the position moves with the clock and stops at the end.
     let length = s.playback.as_ref().and_then(|p| s.meeting(&p.id)).map_or(0.0, |m| m.seconds as f64);
     if let Some(playback) = s.playback.as_mut().filter(|p| p.playing) {
-        playback.position = (playback.position + (clock - s.played_at).clamp(0.0, 0.5)).min(length);
+        playback.position = (playback.position + (clock - s.played_at).clamp(0.0, 0.5) * s.speed).min(length);
         playback.playing = playback.position < length;
         tx.wake_after(Duration::from_millis(100));
         changed = true;
@@ -364,6 +394,19 @@ fn scene_playing(s: &mut App) {
     s.playback = Some(app::Playback { id: "roadmap".into(), position: 760.0, playing: true });
 }
 
+/// Playing, with the transcript scrolled away by hand, so it no longer follows.
+fn scene_playing_scrolled(s: &mut App) {
+    scene_playing(s);
+    s.playback = Some(app::Playback { id: "roadmap".into(), position: 1_910.0, playing: true });
+    s.following = false;
+}
+
+/// Playing at one and a half times the speed.
+fn scene_playing_fast(s: &mut App) {
+    scene_playing(s);
+    s.speed = 1.5;
+}
+
 /// A two-hour meeting of 2,000 turns, playing near the end.
 fn scene_long(s: &mut App) {
     scene_after(s);
@@ -469,6 +512,43 @@ fn scene_downloading(s: &mut App) {
     scene_working(s);
     s.transcribes_here = true;
     s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").downloading = Some(42);
+}
+
+/// Transcribing on this machine, 40% through after two minutes.
+fn scene_transcribing_here(s: &mut App) {
+    scene_working(s);
+    s.transcribes_here = true;
+    let now = s.now;
+    let m = s.meeting_mut("roadmap").expect("the roadmap meeting is in the library");
+    m.step = Some(Step::Transcribing(Progress::Done(0.4)));
+    m.time_left.observe(now - 120.0, 0.08);
+    m.time_left.observe(now, 0.4);
+}
+
+/// Soniox at each of its stages: `uploading`, `at-soniox`, `fetching`.
+fn scene_at_soniox(s: &mut App, progress: Progress) {
+    scene_working(s);
+    s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").step = Some(Step::Transcribing(progress));
+}
+
+fn scene_uploading(s: &mut App) {
+    scene_at_soniox(s, Progress::Uploading(0.63));
+}
+
+fn scene_soniox_transcribing(s: &mut App) {
+    scene_at_soniox(s, Progress::AtService);
+}
+
+fn scene_fetching(s: &mut App) {
+    scene_at_soniox(s, Progress::Fetching);
+}
+
+/// A long transcript written up in parts.
+fn scene_writing_parts(s: &mut App) {
+    scene_working(s);
+    let m = s.meeting_mut("roadmap").expect("the roadmap meeting is in the library");
+    m.stage = Stage::Writing;
+    m.step = Some(Step::Writing(Writing::Part { part: 2, parts: 4 }));
 }
 
 fn scene_settings_local(s: &mut App) {
@@ -637,6 +717,8 @@ const SCENES: &[Scene] = &[
     ("find", scene_find),
     ("search", scene_search),
     ("playing", scene_playing),
+    ("playing-scrolled", scene_playing_scrolled),
+    ("playing-fast", scene_playing_fast),
     ("long", scene_long),
     ("editing", scene_editing),
     ("renaming", scene_renaming),
@@ -662,6 +744,11 @@ const SCENES: &[Scene] = &[
     ("settings-notes-missing", scene_settings_notes_missing),
     ("settings-notes-custom", scene_settings_notes_custom),
     ("downloading", scene_downloading),
+    ("transcribing-here", scene_transcribing_here),
+    ("uploading", scene_uploading),
+    ("soniox-transcribing", scene_soniox_transcribing),
+    ("fetching", scene_fetching),
+    ("writing-parts", scene_writing_parts),
     ("settings-updates", scene_settings_updates),
     ("update-ready", scene_update_ready),
     ("action-items", scene_action_items),

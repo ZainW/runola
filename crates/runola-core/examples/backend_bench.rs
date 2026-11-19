@@ -441,7 +441,7 @@ fn upload(args: &[String]) {
     let before_kb = proc_status("VmRSS:");
     let watch = Watch::start();
     let started = Instant::now();
-    let outcome = engine.transcribe_track(&path, false);
+    let outcome = engine.transcribe_track(&path, false, &|_| {});
     let wall = started.elapsed().as_secs_f64() * 1000.0;
     let (_, peak_kb) = watch.finish();
     emit(
