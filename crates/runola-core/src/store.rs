@@ -147,6 +147,10 @@ pub struct Imported {
     pub file: String,
     /// What it was, as people call it: "M4A", "WebM".
     pub format: String,
+    /// When it was imported. Keeping recordings counts from here for it, not from when it was
+    /// recorded, so an old file isn't deleted the day it comes in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<jiff::Timestamp>,
 }
 
 /// When a meeting's audio was deleted, and how long recordings were kept then.

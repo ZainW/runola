@@ -77,10 +77,12 @@ pub fn cutoff(keep: KeepAudio, now: &Zoned) -> Option<Timestamp> {
     now.checked_sub(i64::from(days).days()).ok().map(|then| then.timestamp())
 }
 
-/// When a meeting's recording ended: its start plus how long it ran.
+/// When a meeting's recording ended: its start plus how long it ran. One imported from a file
+/// counts from when it came in, if that's later: it was only here from then.
 fn ended(meta: &Meta) -> Timestamp {
     let ran = SignedDuration::from_millis(i64::try_from(meta.duration_ms).unwrap_or(i64::MAX));
-    meta.started_at.timestamp().checked_add(ran).unwrap_or(Timestamp::MAX)
+    let ended = meta.started_at.timestamp().checked_add(ran).unwrap_or(Timestamp::MAX);
+    meta.imported.as_ref().and_then(|i| i.at).map_or(ended, |imported| ended.max(imported))
 }
 
 /// What is on disk beside `meeting.json` that the rules look at.
@@ -410,6 +412,23 @@ mod tests {
         for files in [Files { transcript: false, ..ALL_THERE }, Files { notes: false, ..ALL_THERE }] {
             assert_eq!(stays(&old(), files, KeepAudio::Days7, &now), Some(Stays::Unfinished), "{files:?}");
         }
+    }
+
+    #[test]
+    fn an_old_recording_imported_lately_is_aged_from_its_import() {
+        let now = at("2026-11-19T12:00:00[UTC]");
+        let mut imported = meta("2026-01-05T09:00:00[UTC]", 30);
+        imported.imported = Some(crate::store::Imported {
+            file: "zoom_0.mp4".into(),
+            format: "MP4".into(),
+            at: Some("2026-11-18T12:00:00Z".parse().unwrap()),
+        });
+        assert_eq!(stays(&imported, ALL_THERE, KeepAudio::Days7, &now), Some(Stays::Recent));
+        let later = at("2026-11-25T12:00:00[UTC]");
+        assert_eq!(stays(&imported, ALL_THERE, KeepAudio::Days7, &later), None, "a week after it came in");
+        // Imported by an older Runola, which didn't say when: aged from the recording.
+        imported.imported.as_mut().unwrap().at = None;
+        assert_eq!(stays(&imported, ALL_THERE, KeepAudio::Days7, &now), None);
     }
 
     #[test]

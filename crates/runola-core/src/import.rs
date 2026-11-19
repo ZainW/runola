@@ -231,7 +231,8 @@ fn import_unguarded(
     meta.system = decoded.stats;
     meta.problems = decoded.problems;
     meta.template = options.template.clone();
-    meta.imported = Some(Imported { file: name, format: format_name(file, container) });
+    meta.imported =
+        Some(Imported { file: name, format: format_name(file, container), at: Some(jiff::Timestamp::now()) });
     // Stopped just as it finished is stopped still.
     cancel.check()?;
     library.adopt(staged, meta)
