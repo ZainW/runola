@@ -5,6 +5,11 @@ use rune::text::Span;
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
 use rune_kit::{Kit, Spinner, TextInput};
 
+use runola_core::notes::Writing;
+use runola_core::pipeline::{Step, percent};
+use runola_core::stt::Progress;
+use runola_core::time_left;
+
 use crate::app::{App, Meeting, NotesTab, Renaming, Stage, Voice};
 use crate::doc::{Block, Doc};
 use crate::ui::actions;
@@ -581,8 +586,8 @@ fn own_notes(p: &Pal, notes: &str, alone: bool) -> El {
     c
 }
 
-/// A boxed status line with an explanation under it.
-fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String) -> El {
+/// A boxed status line with an explanation under it, and `under` that if there is one.
+fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String, under: Option<El>) -> El {
     row()
         .key(key.to_string())
         .role("status")
@@ -601,28 +606,58 @@ fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: String) -> El
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .child(text(title).font(ui(13.0, MEDIUM)).color(p.text).wrap())
-                .child(text(detail).font(ui(12.0, 400.0)).color(p.secondary).wrap()),
+                .child(text(title).font(ui(13.0, MEDIUM).features("'tnum' 1")).color(p.text).wrap())
+                .child(text(detail).font(ui(12.0, 400.0)).color(p.secondary).wrap())
+                .children(under.map(|under| el().pt(7.0).child(under))),
         )
 }
 
+/// What writing the meeting up is doing, as far as it can say: how much is done and roughly
+/// how long is left on this machine, which stage Soniox is at, which part of the notes.
 fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
-    let (doing, where_to) = match (m.stage, m.downloading) {
-        (Stage::Transcribing, Some(percent)) => (
+    let audio = length(m.minutes.max(1));
+    let at_soniox = "The audio is deleted at Soniox when the transcript is back.";
+    let sent = "Only your notes and the transcript are sent to the notes model.";
+    let (doing, where_to, done): (String, String, Option<f32>) = match (m.stage, m.downloading, m.step) {
+        (Stage::Transcribing, Some(percent), _) => (
             format!("Getting the transcription models… {percent}%"),
-            "About 880 MB, once. After this, transcription happens on this machine and nothing is uploaded.",
+            "About 880 MB, once. After this, transcription happens on this machine and nothing is uploaded.".into(),
+            Some(f32::from(percent) / 100.0),
         ),
-        (Stage::Transcribing, None) if s.transcribes_here => (
-            format!("Transcribing {} of audio on this machine…", length(m.minutes.max(1))),
-            "Nothing is uploaded. On a slow computer a long meeting takes a few minutes.",
+        (Stage::Transcribing, None, Some(Step::Transcribing(Progress::Done(done)))) => {
+            let mut doing = format!("Transcribing on this machine… {}%", percent(done));
+            if let Some(left) = m.time_left.left(s.now) {
+                doing = format!("{doing}, {}", time_left::words(left));
+            }
+            (doing, format!("{audio} of audio. Nothing is uploaded."), Some(done))
+        }
+        (Stage::Transcribing, None, Some(Step::Transcribing(Progress::Uploading(sent)))) => {
+            (format!("Uploading {audio} of audio to Soniox… {}%", percent(sent)), at_soniox.into(), Some(sent))
+        }
+        (Stage::Transcribing, None, Some(Step::Transcribing(Progress::AtService))) => (
+            format!("Soniox is transcribing {audio} of audio…"),
+            "Soniox doesn’t say how far along it is. The audio is deleted there when the transcript is back.".into(),
+            None,
         ),
-        (Stage::Transcribing, None) => (
-            format!("Transcribing {} of audio…", length(m.minutes.max(1))),
-            "The audio goes to Soniox and is deleted there when the transcript is back.",
+        (Stage::Transcribing, None, Some(Step::Transcribing(Progress::Fetching))) => {
+            ("Fetching the transcript from Soniox…".into(), at_soniox.into(), None)
+        }
+        (Stage::Transcribing, None, _) if s.transcribes_here => {
+            (format!("Transcribing {audio} of audio on this machine…"), "Nothing is uploaded.".into(), None)
+        }
+        (Stage::Transcribing, None, _) => (format!("Transcribing {audio} of audio…"), at_soniox.into(), None),
+        (_, _, Some(Step::Writing(Writing::Part { part, parts }))) => (
+            format!("Writing your notes, part {part} of {parts}…"),
+            format!("The transcript is too long to send in one go, so it goes a part at a time. {sent}"),
+            Some((part - 1) as f32 / parts.max(1) as f32),
         ),
-        _ => ("Writing your notes…".to_string(), "Only your notes and the transcript are sent to the notes model."),
+        (_, _, Some(Step::Writing(Writing::Joining))) => {
+            ("Putting the notes from each part together…".into(), sent.into(), None)
+        }
+        _ => ("Writing your notes…".into(), sent.into(), None),
     };
-    status_box(p, "writing-up", Spinner::new().size(16.0).build(k), doing, where_to.to_string())
+    let bar = done.map(|done| level_bar(p, "writing-up-done", done, 160.0));
+    status_box(p, "writing-up", Spinner::new().size(16.0).build(k), doing, where_to, bar)
 }
 
 /// Why there are no notes yet, and that nothing recorded has been lost.
@@ -639,7 +674,7 @@ fn unfinished(p: &Pal, m: &Meeting) -> El {
             ("This meeting hasn’t been written up yet.".to_string(), "The recording is on disk, waiting.".to_string())
         }
     };
-    let mut b = status_box(p, "unfinished", icon(&I::WARNING, 15.0).color(p.amber), title, detail);
+    let mut b = status_box(p, "unfinished", icon(&I::WARNING, 15.0).color(p.amber), title, detail, None);
     if m.problem.as_deref().is_some_and(|problem| problem.contains("Settings")) {
         b = b.child(
             action_button(p, "open-settings", Some(&I::GEAR), "Settings", false, true)

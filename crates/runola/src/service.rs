@@ -26,7 +26,7 @@ impl App {
                 .meetings
                 .iter()
                 .filter(|m| m.working())
-                .map(|m| Job { meeting: m.id.clone(), step: step(m) })
+                .map(|m| Job { meeting: m.id.clone(), step: self.step(m) })
                 .collect(),
             problems: self
                 .meetings
@@ -219,12 +219,17 @@ impl App {
     }
 }
 
-/// What a meeting being written up is doing, in words.
-fn step(m: &Meeting) -> String {
-    match (m.rewriting, m.stage, m.downloading) {
-        (true, _, _) => "writing the notes again".into(),
-        (_, _, Some(percent)) => format!("downloading the transcription models, {percent}%"),
-        (_, Stage::Transcribing, None) => "transcribing".into(),
-        _ => "writing the notes".into(),
+impl App {
+    /// What a meeting being written up is doing, in words: "transcribing, 40%, about 3 min left".
+    pub(crate) fn step(&self, m: &Meeting) -> String {
+        match (m.rewriting, m.step, m.stage) {
+            (true, _, _) => "writing the notes again".into(),
+            (_, Some(step), _) => match m.time_left.left(self.now).filter(|_| m.stage == Stage::Transcribing) {
+                Some(left) => format!("{}, {}", step.words(), runola_core::time_left::words(left)),
+                None => step.words(),
+            },
+            (_, None, Stage::Transcribing) => "transcribing".into(),
+            _ => "writing the notes".into(),
+        }
     }
 }

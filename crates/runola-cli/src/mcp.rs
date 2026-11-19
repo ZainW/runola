@@ -853,13 +853,33 @@ impl Progress<'_> {
     }
 
     fn step(&self, step: runola_core::pipeline::Step) {
+        use runola_core::notes::Writing;
         use runola_core::pipeline::Step;
+        use runola_core::stt::Progress;
+        let sentence = |words: &str| format!("{}{}", words[..1].to_uppercase(), &words[1..]);
         match step {
             Step::Downloading(percent) => {
                 self.say(1 + u64::from(percent) / 2, &format!("Downloading the transcription models, {percent}%"))
             }
-            Step::Transcribing => self.say(60, "Transcribing"),
-            Step::Writing => self.say(90, "Writing the notes"),
+            // Transcribing runs from 55 to 90, as far as the engine says how far it has got.
+            Step::Transcribing(progress) => {
+                let done = match progress {
+                    Progress::Started => 55.0,
+                    Progress::Done(done) => 55.0 + 35.0 * done,
+                    Progress::Uploading(sent) => 55.0 + 10.0 * sent,
+                    Progress::AtService => 70.0,
+                    Progress::Fetching => 85.0,
+                };
+                self.say(done as u64, &sentence(&step.words()))
+            }
+            Step::Writing(writing) => {
+                let done = match writing {
+                    Writing::Whole => 90,
+                    Writing::Part { part, parts } => 90 + (8 * part / parts.max(1)) as u64,
+                    Writing::Joining => 99,
+                };
+                self.say(done, &sentence(&step.words()))
+            }
         }
     }
 
