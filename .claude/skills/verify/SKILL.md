@@ -40,12 +40,12 @@ the system BLAS that breaks its link step on this machine.
 `rv up` makes `target/verify/sandbox/{home,config,state,data,cache,run,library}` and runs
 `crates/runola-cli/examples/seed.rs`, which writes three finished meetings: **Pricing call**
 (Mon 16 Nov 15:00), **Design crit** (Tue 17 Nov 10:30) and **Weekly sync** (Wed 18 Nov 09:00).
-Each has notes, a three-line transcript with speaker `s1` named Priya, and action items. It
+Each has notes, a short transcript (three lines in Pricing call, two in the others) with speaker `s1` named Priya, and action items. It
 prints `seeded 3 meetings in …`. That line, followed by `rv doctor` passing, means the sandbox
 is ready. Every sandboxed command runs under `env -i` with `HOME`, every `XDG_*` folder,
 `RUNOLA_LIBRARY` and `RUNOLA_KEYRING=off` pointed into the sandbox. It cannot read the user's
 meetings, settings or keyring, or reach their running Runola through the control socket
-(`$XDG_RUNTIME_DIR/runola.sock`). The fresh sandbox has **assistants off** and no API keys, just
+(`$XDG_RUNTIME_DIR/runola/runola.sock`). The fresh sandbox has **assistants off** and no API keys, just
 as a new user does.
 
 Headless scenes need no sandbox and no launch. Each `rv scene` is its own process, which draws,
@@ -133,14 +133,17 @@ This runs `runola-cli` in the sandbox, and each call and its output (with its ex
 to `session.log`. A meeting can be named as `last`, by its id, by its folder name, or by part of
 the folder name. Commands that need things the sandbox doesn't have, and what happens:
 
-- `record`, `start`, `toggle`, `microphones`, `setup`: no PipeWire in the sandbox, so they fail
-  with "connecting to PipeWire … Creation failed". Use the scenes, or `scripts/real-test.sh`.
+- `record`, `microphones`, `setup`: no PipeWire in the sandbox, so they fail with
+  "connecting to PipeWire … Creation failed". `start` and `toggle` try to start the app and fail
+  with "Runola couldn't start here … It needs a desktop session". Use the scenes, or
+  `scripts/real-test.sh`.
 - `ask`, `rewrite-notes`: these need the notes model, and the sandbox has no key ("The notes
   model needs an API key…"). Don't paste the user's real keys in.
-- `write-up`, `transcribe`: the seeded meetings have no audio ("both tracks are silent, so there
-  is nothing to transcribe"). `import` would download the ~880 MB local models into the
-  sandbox first; don't run it there. `scripts/real-test.sh` covers transcription and the
-  write-up against local stand-ins.
+- `transcribe`, `import`: **don't run them in the sandbox.** They first download the local
+  models (about 880 MB) into it, and only then fail, since the seeded meetings have no audio
+  ("both tracks are silent"). `write-up` on a seeded meeting has nothing left to do and prints
+  its notes. `scripts/real-test.sh` covers transcription and the write-up against local
+  stand-ins.
 - `stop` says "Runola isn't running". `open` tries to start the app, which can't open a window
   here ("It needs a desktop session").
 - `cli install`, `autostart`, `assistants connect`: these write into the sandbox's `HOME` and

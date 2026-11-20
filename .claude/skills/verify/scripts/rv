@@ -29,12 +29,13 @@ need_sandbox() {
     [ -d "$sandbox/library" ] || { echo "rv: no sandbox at $sandbox; run \`rv up\` first" >&2; exit 1; }
 }
 
-# Records a command and its output in the session log, as the proof of what was run.
+# Records a command and its output in the session log, as the proof of what was run. Its
+# stdout and stderr both go to the log but stay apart, so a caller can parse stdout.
 logged() {
     mkdir -p "$evidence"
     { printf '\n$ %s\n' "$*"; } >>"$log"
     local status=0
-    "$@" 2>&1 | tee -a "$log" || status=${PIPESTATUS[0]}
+    "$@" 2> >(tee -a "$log" >&2) | tee -a "$log" || status=${PIPESTATUS[0]}
     echo "[exit $status]" >>"$log"
     return "$status"
 }
@@ -66,16 +67,21 @@ doctor)
         if [ -x "$bin/$b" ]; then echo "ok    $b is built"; else echo "fix   $b isn't built: rv build"; ok=0; fi
     done
     if [ -x "$bin/runola" ]; then
-        newer=$(find "$repo/crates" -name '*.rs' -newer "$bin/runola" -print -quit)
-        if [ -n "$newer" ]; then echo "fix   the app is older than $newer: rv build"; ok=0; else echo "ok    the app is newer than every source file"; fi
+        # Only what the binaries are built from: tests, benches and examples don't relink them.
+        newer=$(find "$repo"/crates/*/src "$repo"/crates/*/build.rs "$repo"/crates/*/Cargo.toml "$repo/Cargo.lock" \
+            -newer "$bin/runola" -print -quit 2>/dev/null || true)
+        if [ -n "$newer" ]; then echo "fix   the app is older than $newer: rv build"; ok=0; else echo "ok    the app is newer than its sources"; fi
+        if [ -x "$bin/examples/seed" ] && [ "$repo/crates/runola-cli/examples/seed.rs" -nt "$bin/examples/seed" ]; then
+            echo "fix   the seed helper is older than seed.rs: rv build"; ok=0
+        fi
         want=$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo/Cargo.toml" | head -1)
         have=$("$bin/runola-cli" --version | awk '{print $2}')
         [ "$want" = "$have" ] && echo "ok    version $have" || { echo "fix   runola-cli says $have, Cargo.toml says $want: rv build"; ok=0; }
     fi
     if [ -d "$sandbox/library" ]; then
         echo "ok    sandbox at $sandbox"
-        if [ -S "$sandbox/run/runola.sock" ]; then echo "note  a Runola answers on the sandbox's socket; it's yours only if you started it"; fi
-        status=$(sandboxed "$bin/runola-cli" status)
+        if [ -S "$sandbox/run/runola/runola.sock" ]; then echo "note  a Runola answers on the sandbox's socket; it's yours only if you started it"; fi
+        status=$(sandboxed "$bin/runola-cli" status 2>&1) || { echo "fix   \`runola status\` failed in the sandbox:"; echo "$status"; ok=0; }
         if grep -q "Library     $sandbox/library" <<<"$status"; then
             echo "ok    the CLI reads the sandbox library: $(grep -o '[0-9]* meetings' <<<"$status")"
         else
@@ -108,8 +114,13 @@ mcp)
         ;;
     *) echo "rv mcp list | rv mcp call TOOL JSON" >&2; exit 2 ;;
     esac
-    printf '%s\n' "$init" "$ready" "$req" |
-        logged sandboxed timeout 20 "$bin/runola-cli" mcp "$@" | jq -r "select(.id==2) | $filter"
+    status=0
+    out=$(printf '%s\n' "$init" "$ready" "$req" | logged sandboxed timeout 20 "$bin/runola-cli" mcp "$@") || status=$?
+    reply=$(jq -cR 'fromjson? | select(.id == 2)' <<<"$out" | head -1)
+    [ -n "$reply" ] || { echo "rv: runola mcp gave no answer to the request (exit $status); see $log" >&2; exit 1; }
+    # A JSON-RPC error (no such tool, bad arguments) fails; a tool's own refusal (isError) is
+    # a result, printed with isError: true first.
+    jq -r "if .error then (\"error: \" + .error.message + \"\\n\") | halt_error(1) else $filter end" <<<"$reply"
     ;;
 
 scene)
@@ -118,19 +129,26 @@ scene)
     label=${2:?rv scene SCENE LABEL}
     shift 2
     mkdir -p "$evidence"
+    # A failed run must not leave an earlier capture under this label looking like its result.
+    rm -f "$evidence/$label.png" "$evidence/$label.tree"
     printf '\n$ runola --scene %s %s (snap %s.png, tree %s.tree)\n' "$scene" "$*" "$label" "$label" >>"$log"
     # The Vulkan loader complains about drivers this machine lacks; Rune's own lines (rune: …)
     # stay, since a scripted tap that does nothing often says why there.
+    set +e
     sandboxed "$bin/runola" --scene "$scene" --size 1240x820 --theme light \
         --snap "$evidence/$label.png" --tree "$evidence/$label.tree" "$@" 2>&1 |
-        grep -v -e 'Loader Message' -e 'loader_' -e 'objects: (type' -e 'libGLX_nvidia' | tee -a "$log" | grep -v ' frames at \|animating frames' || true
+        grep -v -e 'Loader Message' -e 'loader_' -e 'objects: (type' -e 'libGLX_nvidia' | tee -a "$log" | grep -v ' frames at \|animating frames'
+    status=${PIPESTATUS[0]}
+    set -e
+    echo "[exit $status]" >>"$log"
+    [ "$status" = 0 ] || { echo "rv: runola exited $status for scene $scene; nothing captured" >&2; exit "$status"; }
     [ -s "$evidence/$label.tree" ] || { echo "rv: no tree written for $scene" >&2; exit 1; }
     echo "$evidence/$label.png"
     ;;
 
 keys)
     # rv keys LABEL: the controls in a captured tree, with their roles and labels.
-    jq -r '.elements[] | select(.key and (.role | IN("button","textbox","switch","tab","checkbox","menuitem","link","slider")))
+    jq -r '.elements[] | select(.key and (.role | IN("button","textbox","switch","tab","checkbox","menuitem","link","slider","listitem")))
         | "\(.role)\t\(.key)\t\(.label // "")"' "$evidence/${1:?rv keys LABEL}.tree" | sort -u
     ;;
 

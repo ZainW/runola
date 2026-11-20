@@ -39,7 +39,8 @@ Preconditions:
 - **Open from the keyboard and pick.** Write
   `[{"t":0.3,"type":"key","name":"k","cmd":true},{"t":0.6,"type":"type","text":"hamburg"},{"t":1.4,"type":"key","name":"Enter"}]`
   to `s-pick.json` in the evidence folder, then run `rv scene home s-pick --script … --at 2.5`.
-  The palette is gone (`rv keys s-pick | grep -c palette` prints 0), and
+  The palette is gone (`rv text s-pick palette | wc -l` prints 0, where `s-button` gives about
+  twenty lines), and
   `rv field s-pick title` prints `Q1 roadmap review and pricing follow-up with Priya, Marcus and
   the Hamburg team`.
 - **Sidebar filter.** Write `[{"t":0.3,"key":"input"},{"t":0.6,"type":"type","text":"hamburg"}]`
