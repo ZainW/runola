@@ -349,11 +349,16 @@ pub fn notes() -> crate::app::NotesDraft {
     };
     let templates = runola_core::notes::templates::all(None).into_iter().map(|t| (t.id, t.name)).collect();
     crate::app::NotesDraft {
+        plan_model: String::new(),
         via: crate::app::NotesVia::OpenCode,
         auto: false,
         picked: false,
         opencode_model: String::new(),
-        found: Some(runola_core::notes::Found { opencode: Ok(("2.2.5".into(), catalog)), servers: vec![lm_studio] }),
+        found: Some(runola_core::notes::Found {
+            opencode: Ok(("2.2.5".into(), catalog)),
+            servers: vec![lm_studio],
+            plans: Vec::new(),
+        }),
         looking: None,
         template: runola_core::notes::templates::GENERAL.into(),
         templates,
@@ -410,4 +415,55 @@ pub fn answer(meeting: Option<&str>) -> (Vec<runola_core::notes::ask::Source>, S
                 .into(),
         ),
     }
+}
+
+/// What the walkthrough's notes step finds in its scenes: ChatGPT and Claude signed in, Copilot
+/// here, Cursor missing, and OpenCode running.
+pub fn walk_notes() -> runola_core::notes::Found {
+    use runola_core::notes::plans::{Found, Model, Plan};
+    let model = |id: &str, name: &str, about: &str| Model {
+        id: id.into(),
+        name: name.into(),
+        about: about.into(),
+        context: Some(272_000),
+    };
+    let app = |plan: Plan, program: &str, signed_in: Option<bool>, models: Vec<Model>| Found {
+        plan,
+        program: format!("/home/you/.local/bin/{program}").into(),
+        signed_in,
+        models,
+    };
+    let mut found = notes().found.expect("the Notes fixture has found things");
+    found.servers.clear();
+    found.plans = vec![
+        app(
+            Plan::ChatGpt,
+            "codex",
+            Some(true),
+            vec![
+                model("gpt-6.2-sol", "GPT-6.2-Sol", "Fast, go-to model for coding and everyday work."),
+                model(
+                    "gpt-6.2-astra",
+                    "GPT-6.2-Astra",
+                    "Our most capable model for complex coding and professional work.",
+                ),
+                model("gpt-6-luna", "GPT-6-Luna", "Fast and affordable model for easier tasks."),
+            ],
+        ),
+        app(
+            Plan::Claude,
+            "claude",
+            Some(true),
+            vec![
+                model("sonnet", "Sonnet", "Writes clear notes quickly, and goes easy on your plan’s limits."),
+                model(
+                    "opus",
+                    "Opus",
+                    "The most careful writer, for long or detailed meetings. Uses more of your plan.",
+                ),
+            ],
+        ),
+        app(Plan::Copilot, "copilot", None, vec![model("auto", "Auto", "Copilot picks a model for each write-up.")]),
+    ];
+    found
 }

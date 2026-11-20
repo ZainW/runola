@@ -1076,7 +1076,16 @@ fn engine(config: &Config) -> Value {
     // Asking whether OpenCode runs would reach out over loopback; an unset provider is described as it resolves.
     let opencode =
         config.notes.provider == Some(runola_core::config::NotesProvider::Opencode) || config.notes_unconfigured();
-    let notes_written_by = if opencode {
+    let plan = (config.notes.provider == Some(runola_core::config::NotesProvider::Plan))
+        .then(|| runola_core::notes::plans::Plan::from_id(&config.notes.plan))
+        .flatten();
+    let notes_written_by = if let Some(plan) = plan {
+        let model = match config.notes.plan_model.trim() {
+            "" => "its default model",
+            model => model,
+        };
+        format!("your {} plan through {}, with {model} (text is sent to that plan's provider)", plan.name(), plan.app())
+    } else if opencode {
         let model = match config.notes.opencode_model.trim() {
             "" => "its default model",
             model => model,

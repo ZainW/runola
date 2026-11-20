@@ -10,6 +10,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use runola_core::config::{COHERE_LANGUAGES, Config, LocalModel, NotesProvider, SttEngine};
 use runola_core::keys::{self, Secret, Source};
 use runola_core::notes::local::{self, Preset};
+use runola_core::notes::plans::{self, Plan};
 use runola_core::notes::{self, Found, templates};
 use runola_core::retention::KeepAudio;
 
@@ -33,10 +34,12 @@ pub struct SetupArgs {
     /// Where meetings go.
     #[arg(long)]
     library: Option<PathBuf>,
-    /// Who writes the notes: `opencode` (the one running here), `lm-studio`, `ollama`, `zen` or `go`.
+    /// Who writes the notes: a plan you pay for (`chatgpt`, `claude`, `cursor` or `copilot`, through
+    /// its own app), `opencode` (the one running here), `lm-studio`, `ollama`, `zen` or `go`.
     #[arg(long, value_enum)]
     notes: Option<NotesVia>,
-    /// The notes model. For OpenCode, `provider/model`; empty for its default.
+    /// The notes model. For OpenCode, `provider/model`; empty for its default. For a plan, one its
+    /// app offers; left out, the one recommended for notes.
     #[arg(long)]
     notes_model: Option<String>,
     /// The kind of meeting notes are written for: general, one-on-one, standup, interview,
@@ -102,6 +105,10 @@ fn going_line(keep: KeepAudio, going: &[runola_core::retention::Due]) -> String 
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum NotesVia {
+    Chatgpt,
+    Claude,
+    Cursor,
+    Copilot,
     Opencode,
     LmStudio,
     Ollama,
@@ -119,6 +126,18 @@ pub enum Engine {
 pub enum LocalModelArg {
     Parakeet,
     Cohere,
+}
+
+impl NotesVia {
+    fn plan(self) -> Option<Plan> {
+        match self {
+            NotesVia::Chatgpt => Some(Plan::ChatGpt),
+            NotesVia::Claude => Some(Plan::Claude),
+            NotesVia::Cursor => Some(Plan::Cursor),
+            NotesVia::Copilot => Some(Plan::Copilot),
+            _ => None,
+        }
+    }
 }
 
 impl From<LocalModelArg> for LocalModel {
@@ -379,6 +398,7 @@ fn check_notes(config: &Config, found: &Found) -> Vec<Check> {
     let mut checks = Vec::new();
     let chosen = config.notes.provider.is_some();
     match config.notes_provider() {
+        NotesProvider::Plan => checks.push(check_plan(config, found)),
         NotesProvider::Opencode => match &found.opencode {
             Err(why) => checks.push(Check::Bad(
                 capitalised(why),
@@ -444,10 +464,14 @@ fn check_notes(config: &Config, found: &Found) -> Vec<Check> {
                 (false, _) => {
                     checks.push(check_endpoint(config));
                     if config.notes_unconfigured() {
-                        checks.push(Check::Note(
+                        let ready: Vec<&str> =
+                            found.plans.iter().filter(|p| p.usable()).map(|p| p.plan.name()).collect();
+                        checks.push(Check::Note(if ready.is_empty() {
                             "or write notes on this computer: open OpenCode, LM Studio or Ollama, then `runola setup`"
-                                .into(),
-                        ));
+                                .into()
+                        } else {
+                            format!("or use your {} plan: `runola setup`", ready.join(" or "))
+                        }));
                     }
                 }
             }
@@ -465,6 +489,32 @@ fn check_notes(config: &Config, found: &Found) -> Vec<Check> {
         ),
     });
     checks
+}
+
+/// How a plan's app will write the notes, and what stops it.
+fn check_plan(config: &Config, found: &Found) -> Check {
+    let Some(plan) = Plan::from_id(&config.notes.plan) else {
+        return Check::Bad(
+            format!("\"{}\" isn't a plan Runola knows", config.notes.plan),
+            "choose one with `runola setup`".into(),
+        );
+    };
+    let Some(app) = found.plan(plan) else {
+        return Check::Bad(
+            format!("{} isn't installed, and it's how Runola uses your {} plan", plan.app(), plan.name()),
+            format!("install it (`{}`), then `{}`", plan.install(), plan.sign_in()),
+        );
+    };
+    if app.signed_in == Some(false) {
+        return Check::Bad(format!("{} isn't signed in", plan.app()), format!("run `{}`", plan.sign_in()));
+    }
+    let model = config.notes.plan_model.trim();
+    let shown = match app.model(model) {
+        Some(m) => m.name.clone(),
+        None if model.is_empty() => "its default model".into(),
+        None => model.to_string(),
+    };
+    Check::Good(format!("Notes: your {} plan, through {} ({}), {shown}", plan.name(), plan.app(), tilde(&app.program)))
 }
 
 pub fn doctor() -> Result<()> {
@@ -618,6 +668,17 @@ pub fn setup(args: SetupArgs) -> Result<()> {
             let model = args.notes_model.clone();
             let mut chosen = NotesChoice::of(&config);
             match via {
+                via if via.plan().is_some() => {
+                    let plan = via.plan().expect("matched");
+                    chosen.provider = Some(NotesProvider::Plan);
+                    chosen.plan = plan.id().to_string();
+                    chosen.plan_model = match model {
+                        Some(model) => model,
+                        None => plans::find(plan)
+                            .and_then(|found| found.recommended().map(|m| m.id.clone()))
+                            .unwrap_or_default(),
+                    };
+                }
                 NotesVia::Opencode => {
                     chosen.provider = Some(NotesProvider::Opencode);
                     chosen.opencode_model = model.unwrap_or_default();
@@ -644,6 +705,7 @@ pub fn setup(args: SetupArgs) -> Result<()> {
             match config.notes_provider() {
                 NotesProvider::Opencode => chosen.opencode_model = model,
                 NotesProvider::Endpoint => chosen.model = model,
+                NotesProvider::Plan => chosen.plan_model = model,
             }
             notes = Some(chosen);
         }
@@ -850,6 +912,8 @@ struct NotesChoice {
     base_url: String,
     model: String,
     opencode_model: String,
+    plan: String,
+    plan_model: String,
 }
 
 impl NotesChoice {
@@ -859,6 +923,8 @@ impl NotesChoice {
             base_url: config.notes.base_url.clone(),
             model: config.notes.model.clone(),
             opencode_model: config.notes.opencode_model.clone(),
+            plan: config.notes.plan.clone(),
+            plan_model: config.notes.plan_model.clone(),
         }
     }
 
@@ -867,6 +933,8 @@ impl NotesChoice {
         config.notes.base_url.clone_from(&self.base_url);
         config.notes.model.clone_from(&self.model);
         config.notes.opencode_model.clone_from(&self.opencode_model);
+        config.notes.plan.clone_from(&self.plan);
+        config.notes.plan_model.clone_from(&self.plan_model);
     }
 
     /// Saves this choice into the settings as they are now, and gives them back.
@@ -900,34 +968,82 @@ fn ask_notes(config: &mut Config, found: &Found, wanted: Option<NotesVia>) -> Re
         }
         Err(why) => format!("{why}; open it first"),
     };
-    let options: Vec<(String, String)> = vec![
+    // The plans whose apps are here come first: most people already pay for one.
+    let plans: Vec<&plans::Found> = found.plans.iter().collect();
+    let mut options: Vec<(String, String)> = plans
+        .iter()
+        .map(|app| {
+            let state = match app.signed_in {
+                Some(false) => {
+                    format!("{} is installed but not signed in; run `{}` first", app.plan.app(), app.plan.sign_in())
+                }
+                _ => format!("your plan, through {}", app.plan.app()),
+            };
+            (format!("{} plan", app.plan.name()), state)
+        })
+        .collect();
+    options.extend([
         ("OpenCode on this computer".into(), opencode),
         ("LM Studio".into(), running(Preset::LmStudio)),
         ("Ollama".into(), running(Preset::Ollama)),
         ("OpenCode Zen".into(), "pay as you go; needs a key".into()),
         ("OpenCode Go".into(), "the subscription; needs a key".into()),
         ("Another endpoint".into(), "any OpenAI-compatible URL".into()),
-    ];
+    ]);
+    let n = plans.len();
     let shown: Vec<(&str, &str)> = options.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let plan_at = |plan: Option<Plan>| plans.iter().position(|app| Some(app.plan) == plan);
     let current = match config.notes_provider() {
-        NotesProvider::Opencode => 0,
+        NotesProvider::Plan => plan_at(Plan::from_id(&config.notes.plan)).unwrap_or(0),
+        // Nothing set up yet: a plan that's ready is the likeliest choice.
+        _ if config.notes_unconfigured() && found.opencode.is_err() => {
+            plans.iter().position(|app| app.usable()).unwrap_or(n)
+        }
+        NotesProvider::Opencode => n,
         NotesProvider::Endpoint => match Preset::of(&config.notes.base_url) {
-            Preset::LmStudio => 1,
-            Preset::Ollama => 2,
-            Preset::Zen => 3,
-            Preset::Go => 4,
-            Preset::Custom => 5,
+            Preset::LmStudio => n + 1,
+            Preset::Ollama => n + 2,
+            Preset::Zen => n + 3,
+            Preset::Go => n + 4,
+            Preset::Custom => n + 5,
         },
     };
     let default = match wanted {
-        Some(NotesVia::Opencode) => 0,
-        Some(NotesVia::LmStudio) => 1,
-        Some(NotesVia::Ollama) => 2,
-        Some(NotesVia::Zen) => 3,
-        Some(NotesVia::Go) => 4,
-        None => current,
+        Some(via) if via.plan().is_some() => plan_at(via.plan()).unwrap_or(current),
+        Some(NotesVia::Opencode) => n,
+        Some(NotesVia::LmStudio) => n + 1,
+        Some(NotesVia::Ollama) => n + 2,
+        Some(NotesVia::Zen) => n + 3,
+        Some(NotesVia::Go) => n + 4,
+        _ => current,
     };
     let picked = term::choose("   Who should write them?", &shown, default)?;
+    if picked < n {
+        let app = plans[picked];
+        config.notes.provider = Some(NotesProvider::Plan);
+        config.notes.plan = app.plan.id().to_string();
+        let models: Vec<(String, String)> = app
+            .models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mut about = m.about.clone();
+                if i == 0 {
+                    about = if about.is_empty() { "recommended".into() } else { format!("recommended. {about}") };
+                }
+                (m.name.clone(), about)
+            })
+            .collect();
+        let shown: Vec<(&str, &str)> = models.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let current = app.models.iter().position(|m| m.id == config.notes.plan_model).unwrap_or(0);
+        let picked = term::choose("   Which model?", &shown, current)?;
+        config.notes.plan_model = app.models[picked].id.clone();
+        if app.signed_in == Some(false) {
+            println!("   Sign in before your next meeting ends: run `{}` in a terminal.", app.plan.sign_in());
+        }
+        return Ok(());
+    }
+    let picked = picked - n;
     if picked == 0 {
         config.notes.provider = Some(NotesProvider::Opencode);
         let Ok((_, catalog)) = &found.opencode else {
