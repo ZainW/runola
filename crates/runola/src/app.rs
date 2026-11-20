@@ -587,11 +587,19 @@ pub enum Page {
     Assistants,
     CommandLine,
     Updates,
+    Experimental,
 }
 
 impl Page {
-    pub const ALL: [Page; 6] =
-        [Page::Recording, Page::Transcription, Page::Notes, Page::Assistants, Page::CommandLine, Page::Updates];
+    pub const ALL: [Page; 7] = [
+        Page::Recording,
+        Page::Transcription,
+        Page::Notes,
+        Page::Assistants,
+        Page::CommandLine,
+        Page::Updates,
+        Page::Experimental,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -601,6 +609,7 @@ impl Page {
             Page::Assistants => "Assistants",
             Page::CommandLine => "Command line",
             Page::Updates => "Updates",
+            Page::Experimental => "Experimental",
         }
     }
 }
@@ -979,6 +988,9 @@ pub struct App {
     pub played_at: f64,
     /// Looking for, downloading and holding a new version.
     pub updater: crate::updates::Updater,
+    /// What is turned on in Settings, under Experimental: action items ticked off in the
+    /// notes and gathered on their page, and the People pages.
+    pub experimental: runola_core::config::Experimental,
     /// When, on the frame clock, to next delete recordings older than Settings keeps them.
     pub sweep_at: f64,
     /// The tray icon, where the desktop has a tray. It remembers what it last showed.
@@ -1058,6 +1070,7 @@ impl Default for App {
             now: 0.0,
             played_at: 0.0,
             updater: Default::default(),
+            experimental: Default::default(),
             sweep_at: 0.0,
             #[cfg(target_os = "linux")]
             tray: None,

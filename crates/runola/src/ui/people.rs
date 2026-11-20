@@ -100,7 +100,7 @@ fn person_row(s: &App, p: &Pal, person: &Person) -> El {
                         .truncate(),
                 ),
         );
-    if open > 0 {
+    if s.experimental.action_items && open > 0 {
         r = r.child(chip(p, None, &format!("{open} open"), p.secondary, None, false));
     }
     let key = person.key.clone();
@@ -145,20 +145,23 @@ pub fn page(s: &App, p: &Pal, k: &Kit, key: &str) -> El {
             page = page.child(same_as(s, p, person, &alike).pt(14.0));
         }
     }
-    page = page.child(section(p, "Open action items"));
-    // Ticked here since the page opened, an item stays until the page changes.
-    let items: Vec<_> = s
-        .overview
-        .items_of(person)
-        .into_iter()
-        .filter(|at| !s.overview.entries[at.entry].is_done(at.item) || s.lingers(*at))
-        .collect();
-    if items.is_empty() {
-        let first = person.name.split_whitespace().next().unwrap_or(&person.name);
-        page = page.child(text(format!("Nothing open for {first}.")).font(ui(13.0, 400.0)).color(p.secondary).pt(2.0));
-    }
-    for at in items {
-        page = page.child(item_row(s, p, at, true));
+    if s.experimental.action_items {
+        page = page.child(section(p, "Open action items"));
+        // Ticked here since the page opened, an item stays until the page changes.
+        let items: Vec<_> = s
+            .overview
+            .items_of(person)
+            .into_iter()
+            .filter(|at| !s.overview.entries[at.entry].is_done(at.item) || s.lingers(*at))
+            .collect();
+        if items.is_empty() {
+            let first = person.name.split_whitespace().next().unwrap_or(&person.name);
+            page =
+                page.child(text(format!("Nothing open for {first}.")).font(ui(13.0, 400.0)).color(p.secondary).pt(2.0));
+        }
+        for at in items {
+            page = page.child(item_row(s, p, at, true));
+        }
     }
     page = page.child(section(p, "Meetings"));
     for &e in &person.meetings {

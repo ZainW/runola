@@ -7,7 +7,7 @@ use rune_kit::{Kit, Spinner};
 use crate::app::{App, Meeting, SILENT, Stage, WRITTEN_ELSEWHERE};
 use crate::ui::components::{action_button, keys, rule};
 use crate::ui::icons as I;
-use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, serif, ui};
+use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, serif, shortcut, ui};
 
 /// How many waiting meetings the card lists; the sidebar has the rest.
 const LISTED: usize = 6;
@@ -74,7 +74,7 @@ fn start(s: &App, p: &Pal) -> El {
             .help(keys("Start recording  ⌘N"))
             .on_press_tx(crate::ui::actions::new_meeting),
     );
-    r = r.child(text(keys("⌘N")).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+    r = r.child(text(keys("⌘N")).font(shortcut(11.0)).color(p.tertiary).single_line());
     match &s.unavailable {
         Some(why) => {
             col().gap(10.0).child(r).child(text(why.clone()).font(ui(12.0, 400.0)).color(p.amber).wrap().max_w(460.0))

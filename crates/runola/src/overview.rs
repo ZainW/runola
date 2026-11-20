@@ -162,6 +162,19 @@ impl App {
         self.rescan(false);
     }
 
+    /// Puts away a page just turned off in Settings: shown, or the one a meeting was opened from
+    /// and offers to go back to.
+    pub fn leave_page(&mut self, off: impl Fn(&View) -> bool) {
+        if self.came_from.as_ref().is_some_and(|(view, _)| off(view)) {
+            self.came_from = None;
+        }
+        if off(&self.view) {
+            self.view = View::Meetings;
+            self.person_rename = None;
+            self.lingering.clear();
+        }
+    }
+
     /// Opens a meeting from one of the pages, which its page then offers to go back to, to the
     /// row it was opened from.
     pub fn open_from_page(&mut self, id: &str, row: String) {

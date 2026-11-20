@@ -137,9 +137,15 @@ pub const fn ui(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight)
 }
 
-/// Geist Mono, for times, durations and key hints.
+/// Geist Mono, for times and durations.
 pub const fn mono(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).mono()
+}
+
+/// Inter, for shortcut hints. Geist Mono has no ⌘, ⌥ or ⌃, and the Mac system font that stands
+/// in for them is taller, which drops the hint below the middle of its row.
+pub const fn shortcut(size: f32) -> TextStyle {
+    TextStyle::new(size, 400.0)
 }
 
 /// Charter, the reading face, for titles and notes.

@@ -87,17 +87,21 @@ fn draft(s: &mut App) -> Option<&mut SettingsDraft> {
 
 /// Changes the settings file as written, so keys from the environment stay out of it. Made-up
 /// libraries (headless scenes) change nothing on disk.
-pub(crate) fn change_settings(s: &mut App, change: impl FnOnce(&mut runola_core::config::Config)) {
+/// Saves a change to the settings file. False when it couldn't be saved, which the sheet then
+/// says; a preview, with no engine, saves nothing and counts as saved.
+pub(crate) fn change_settings(s: &mut App, change: impl FnOnce(&mut runola_core::config::Config)) -> bool {
     if s.engine.is_none() {
-        return;
+        return true;
     }
     let saved = runola_core::config::Config::load_file().and_then(|mut config| {
         change(&mut config);
         config.save()
     });
+    let ok = saved.is_ok();
     if let (Err(e), Some(draft)) = (saved, draft(s)) {
         draft.problem = Some(format!("Couldn’t save: {e:#}"));
     }
+    ok
 }
 
 pub fn toggle_assistants(s: &mut App) {

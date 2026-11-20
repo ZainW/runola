@@ -12,7 +12,7 @@ use crate::ui::actions;
 use crate::ui::components::{Chrome, ChromeButton, clock, keys, length, level_bar, message};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
-use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, ui};
+use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, shortcut, ui};
 
 pub fn sidebar(s: &App, p: &Pal, k: &Kit, dark: bool) -> El {
     let mut c = col().key("sidebar").w(s.sidebar_width).h_full().min_h(0.0).fill(p.chrome);
@@ -25,7 +25,9 @@ pub fn sidebar(s: &App, p: &Pal, k: &Kit, dark: bool) -> El {
         start = start.child(crate::ui::import::sidebar_row(s, p, import));
     }
     c = c.child(start);
-    c = c.child(pages(s, p));
+    if s.experimental.action_items || s.experimental.people {
+        c = c.child(pages(s, p));
+    }
     c = c.child(row().key("filter-row").pl(10.0).pr(10.0).pt(4.0).center_y().child(filter_box(s, p, k)));
     c = c.child(list(s, p));
     c.child(footer(s, p, dark))
@@ -49,7 +51,7 @@ fn new_meeting(p: &Pal) -> El {
         .child(el().size(20.0, 20.0).radius(10.0).fill(p.accent).center().child(icon(&I::PLUS, 11.0).color(p.paper)))
         .child(text("New meeting").font(ui(13.0, SEMIBOLD)).color(p.text).single_line())
         .child(el().grow(1.0))
-        .child(text(keys("⌘N")).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
+        .child(text(keys("⌘N")).font(shortcut(11.0)).color(p.tertiary).single_line())
         .on_press_tx(actions::new_meeting)
 }
 
@@ -72,21 +74,17 @@ fn import_recording(p: &Pal) -> El {
         .child(el().size(20.0, 20.0).center().child(icon(&I::IMPORT, 13.0).color(p.secondary).group_color(p.text)))
         .child(text("Import recording…").font(ui(12.5, MEDIUM)).color(p.secondary).group_color(p.text).single_line())
         .child(el().grow(1.0))
-        .child(text(keys("⌘O")).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
+        .child(text(keys("⌘O")).font(shortcut(11.0)).color(p.tertiary).single_line())
         .on_press_tx(actions::import_recording)
 }
 
 /// The pages across the whole library: what is to be done, and who you meet.
 fn pages(s: &App, p: &Pal) -> El {
-    let (open, _) = s.overview.open_count();
     let on_people = matches!(s.view, View::People | View::Person(_)) && s.selected.is_none();
-    col()
-        .key("pages")
-        .w_full()
-        .px(8.0)
-        .pb(4.0)
-        .gap(1.0)
-        .child(
+    let mut pages = col().key("pages").w_full().px(8.0).pb(4.0).gap(1.0);
+    if s.experimental.action_items {
+        let (open, _) = s.overview.open_count();
+        pages = pages.child(
             page_row(
                 p,
                 "nav-items",
@@ -99,13 +97,17 @@ fn pages(s: &App, p: &Pal) -> El {
                 tx.instant();
                 s.show_view(View::ActionItems);
             }),
-        )
-        .child(page_row(p, "nav-people", &I::PEOPLE, "People", s.people.len(), on_people).on_press_tx(
+        );
+    }
+    if s.experimental.people {
+        pages = pages.child(page_row(p, "nav-people", &I::PEOPLE, "People", s.people.len(), on_people).on_press_tx(
             |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.show_view(View::People);
             },
-        ))
+        ));
+    }
+    pages
 }
 
 fn page_row(p: &Pal, key: &str, glyph: &'static rune::Icon, title: &str, count: usize, on: bool) -> El {
