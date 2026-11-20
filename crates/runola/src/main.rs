@@ -39,8 +39,9 @@ fn setup(s: &mut App, waker: Waker) {
     if HEADLESS.load(Ordering::Relaxed) {
         return;
     }
-    let automatic = runola_core::config::Config::load_file().map_or(true, |config| config.updates.automatic);
-    s.updater.start(waker.clone(), automatic);
+    let config = runola_core::config::Config::load_file().ok();
+    s.updater.start(waker.clone(), config.as_ref().is_none_or(|config| config.updates.automatic));
+    s.experimental = config.map(|config| config.experimental).unwrap_or_default();
     match Engine::open(waker.clone()).and_then(|engine| Ok((engine.meetings()?, engine))) {
         Ok((meetings, engine)) => {
             s.meetings = meetings;
@@ -345,6 +346,7 @@ fn library(s: &mut App) {
 /// Some action items already ticked off, here and in a meeting's notes.
 fn ticked(s: &mut App) {
     library(s);
+    s.experimental = runola_core::config::Experimental { action_items: true, people: true };
     s.mark_item("roadmap", 1, Some("Marcus"), "dry-run the migration script on staging", true);
     s.mark_item("dana", 2, Some("Me"), "book a follow-up for December", true);
     s.mark_item("kickoff", 0, Some("Dana K."), "send the pilot agreement to legal", true);
@@ -907,6 +909,13 @@ fn scene_settings_updates(s: &mut App) {
     s.settings.as_mut().expect("the scene opened settings").page = app::Page::Updates;
 }
 
+/// Action items turned on, People still off.
+fn scene_settings_experimental(s: &mut App) {
+    scene_settings(s);
+    s.experimental.action_items = true;
+    s.settings.as_mut().expect("the scene opened settings").page = app::Page::Experimental;
+}
+
 /// A new version downloaded, waiting for a restart.
 fn scene_update_ready(s: &mut App) {
     scene_after(s);
@@ -1052,6 +1061,7 @@ const SCENES: &[Scene] = &[
     ("fetching", scene_fetching),
     ("writing-parts", scene_writing_parts),
     ("settings-updates", scene_settings_updates),
+    ("settings-experimental", scene_settings_experimental),
     ("settings-keep", scene_settings_keep),
     ("audio-removed", scene_audio_removed),
     ("update-ready", scene_update_ready),

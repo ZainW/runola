@@ -17,7 +17,7 @@ use crate::ui::components::{
 };
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
-use crate::ui::theme::{BOLD, MEDIUM, Pal, READING_WIDTH, SEMIBOLD, mono, serif, ui};
+use crate::ui::theme::{BOLD, MEDIUM, Pal, READING_WIDTH, SEMIBOLD, mono, serif, shortcut, ui};
 use crate::ui::{actions, transcript};
 
 pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
@@ -377,7 +377,7 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                     .on_press_tx(actions::stop),
             );
             if s.docked()[Panel::Transcript as usize] {
-                r = r.child(text(keys("⇧⌘R")).font(mono(11.0, 400.0)).color(p.tertiary).single_line().pl(4.0));
+                r = r.child(text(keys("⇧⌘R")).font(shortcut(11.0)).color(p.tertiary).single_line().pl(4.0));
             } else {
                 // With the panel hidden, the clock and levels move here so they are never out of sight.
                 let (mic, system) = s.live.as_ref().map_or((0.0, 0.0), |l| (l.mic, l.system));
@@ -632,7 +632,7 @@ fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
     let doc = &m.doc;
     let mut c = col().key("enhanced").w_full().max_w(READING_WIDTH);
     let mut notes = Notes { first: true, index: 0 };
-    let found = crate::overview::items_of(m);
+    let found = if s.experimental.action_items { crate::overview::items_of(m) } else { Default::default() };
     if found.items.is_empty() {
         c = notes.sections(c, s, p, m, doc);
     } else {

@@ -24,6 +24,26 @@ pub struct Config {
     pub onboarded: bool,
     pub updates: Updates,
     pub playback: PlaybackConfig,
+    /// Left out while all off, so an older Runola still reads the file.
+    #[serde(skip_serializing_if = "Experimental::is_off")]
+    pub experimental: Experimental,
+}
+
+/// Features still being worked out, each off until turned on in Settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Experimental {
+    /// Tick off action items in a meeting's notes, and see every open one on the Action items
+    /// page and each person's page.
+    pub action_items: bool,
+    /// The People pages: everyone named in your meetings, and each one's meetings.
+    pub people: bool,
+}
+
+impl Experimental {
+    fn is_off(&self) -> bool {
+        *self == Experimental::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

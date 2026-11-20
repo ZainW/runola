@@ -11,10 +11,10 @@ use runola_core::notes::local::{self, Preset};
 use runola_core::notes::templates;
 use runola_core::retention::{self, KeepAudio};
 
-use crate::app::{App, ModelFetch, NotesDraft, NotesVia, Page, SettingsDraft};
+use crate::app::{App, ModelFetch, NotesDraft, NotesVia, Page, SettingsDraft, View};
 use crate::ui::components::{Chrome, ChromeButton, action_button, destructive_button, rule};
 use crate::ui::icons as I;
-use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, serif, shade, ui};
+use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, serif, shade, shortcut, ui};
 
 /// The scrim and the sheet, as layers over the window.
 pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
@@ -221,6 +221,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         Page::Assistants => crate::ui::assistants::assistants_page(p, k, draft),
         Page::CommandLine => crate::ui::assistants::command_line_page(p, k, draft),
         Page::Updates => updates_page(s, p, k),
+        Page::Experimental => experimental_page(s, p, k),
     };
     let mut content = col()
         .key(format!("settings-page-{:?}", draft.page))
@@ -396,6 +397,65 @@ fn updates_page(s: &App, p: &Pal, k: &Kit) -> Vec<El> {
         ));
     }
     out
+}
+
+/// Features still being worked out, each off until turned on here, and saved as it is flipped.
+fn experimental_page(s: &App, p: &Pal, k: &Kit) -> Vec<El> {
+    vec![
+        crate::ui::assistants::heading(
+            p,
+            "Experimental",
+            "Features still being worked out. They may change, or go, in a later version.",
+        ),
+        crate::ui::assistants::rows(
+            p,
+            "experimental-rows",
+            vec![
+                crate::ui::assistants::switch_row(
+                    p,
+                    k,
+                    "experimental-action-items",
+                    "Action items",
+                    "Tick off what was agreed in each meeting’s notes, and see everything still open on one page.",
+                    s.experimental.action_items,
+                    toggle_action_items,
+                ),
+                crate::ui::assistants::switch_row(
+                    p,
+                    k,
+                    "experimental-people",
+                    "People",
+                    "A page for everyone named in your meetings, with the meetings they were in.",
+                    s.experimental.people,
+                    toggle_people,
+                ),
+            ],
+        ),
+    ]
+}
+
+/// Flips a page only once the change is saved, so the switch never shows what the next launch
+/// won't.
+fn toggle_action_items(s: &mut App) {
+    let on = !s.experimental.action_items;
+    if !crate::ui::assistants::change_settings(s, |config| config.experimental.action_items = on) {
+        return;
+    }
+    s.experimental.action_items = on;
+    if !on {
+        s.leave_page(|view| *view == View::ActionItems);
+    }
+}
+
+fn toggle_people(s: &mut App) {
+    let on = !s.experimental.people;
+    if !crate::ui::assistants::change_settings(s, |config| config.experimental.people = on) {
+        return;
+    }
+    s.experimental.people = on;
+    if !on {
+        s.leave_page(|view| matches!(view, View::People | View::Person(_)));
+    }
 }
 
 /// What the rough transcript switch says: that it is never kept, and how its download stands.
@@ -664,7 +724,7 @@ fn recording_page(p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             .gap(12.0)
             .center_y()
             .child(text(title.to_string()).font(ui(12.5, 400.0)).color(p.text).grow(1.0).shrink().min_w(0.0))
-            .child(text(crate::ui::components::keys(keys)).font(mono(11.5, 400.0)).color(p.secondary).single_line())
+            .child(text(crate::ui::components::keys(keys)).font(shortcut(11.5)).color(p.secondary).single_line())
     };
     let mut shortcuts = col().key("shortcuts").w_full().gap(8.0).child(labelled(
         p,
@@ -1232,6 +1292,23 @@ mod tests {
         assert!(s.offer.is_none());
         toggle_offers(&mut s);
         assert!(s.settings.as_ref().unwrap().recording.offer_to_record);
+    }
+
+    #[test]
+    fn turning_a_page_off_puts_it_away() {
+        let mut s = App::default();
+        crate::scene_action_items(&mut s);
+        s.open_from_page("kickoff", "m-kickoff-false".into());
+        toggle_action_items(&mut s);
+        assert!(!s.experimental.action_items);
+        assert_eq!((s.view.clone(), s.came_from.is_none()), (View::Meetings, true), "nothing to go back to");
+
+        crate::scene_person_rename(&mut s);
+        toggle_people(&mut s);
+        assert_eq!(s.view, View::Meetings);
+        assert!(s.person_rename.is_none(), "no rename left for Enter to confirm unseen");
+        toggle_people(&mut s);
+        assert!(s.experimental.people, "and on again");
     }
 
     fn ask(s: &mut App, keep: KeepAudio) {

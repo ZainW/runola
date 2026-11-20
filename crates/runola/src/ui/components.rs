@@ -3,7 +3,7 @@
 
 use rune::{Color, El, Icon, col, el, icon, row, text};
 
-use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, ui};
+use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, shortcut, ui};
 
 /// How a chrome button is drawn: a bare icon, a text label, or a field-like box.
 #[derive(Clone, Copy, PartialEq)]
@@ -125,7 +125,7 @@ impl ChromeButton {
                 if let Some(h) = &self.hint {
                     b = b
                         .child(el().grow(1.0).min_w(14.0))
-                        .child(text(h.clone()).font(mono(11.0, 400.0)).color(p.tertiary));
+                        .child(text(h.clone()).font(shortcut(11.0)).color(p.tertiary));
                 }
             }
         }

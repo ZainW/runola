@@ -12,7 +12,7 @@ use crate::palette::{self, Asking, Item, Palette};
 use crate::ui::components::{Chrome, ChromeButton, clock, keys, rule};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
-use crate::ui::theme::{HEADER_HEIGHT, MEDIUM, Pal, SEMIBOLD, mono, shade, ui};
+use crate::ui::theme::{HEADER_HEIGHT, MEDIUM, Pal, SEMIBOLD, mono, shade, shortcut, ui};
 
 const WIDTH: f32 = 640.0;
 /// The longest a cited meeting's title is shown inline, in characters.
@@ -110,7 +110,7 @@ fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
         .center_y()
         .child(icon(if palette.ask.is_some() { &I::ASK } else { &I::SEARCH }, 15.0).color(p.tertiary))
         .child(input.grow(1.0).shrink().min_w(0.0))
-        .child(text(keys("esc")).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
+        .child(text(keys("esc")).font(shortcut(11.0)).color(p.tertiary).single_line())
 }
 
 /// A row's heading, above the first row of its kind.
@@ -207,7 +207,7 @@ fn line(p: &Pal, glyph: &'static rune::Icon, main: El, under: Option<String>, hi
         .child(el().size(16.0, 16.0).center().child(icon(glyph, 13.0).color(p.secondary)))
         .child(words);
     if let Some(hint) = hint {
-        r = r.child(text(hint).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+        r = r.child(text(hint).font(shortcut(11.0)).color(p.tertiary).single_line());
     }
     r
 }
@@ -576,7 +576,7 @@ fn footer(p: &Pal, palette: &Palette) -> El {
         row()
             .gap(5.0)
             .center_y()
-            .child(text(keys(key)).font(mono(11.0, 400.0)).color(p.secondary).single_line())
+            .child(text(keys(key)).font(shortcut(11.0)).color(p.secondary).single_line())
             .child(text(what.to_string()).font(ui(11.5, 400.0)).color(p.tertiary).single_line())
     };
     let mut r = row().key("palette-footer").w_full().h(36.0).px(16.0).gap(14.0).center_y();
