@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# rv: drive Runola for verification, in a sandbox that never touches your real meetings,
+# settings, keyring or running Runola. Usage is in ../SKILL.md; `rv help` prints a summary.
+set -euo pipefail
+
+repo=$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse --show-toplevel)
+VERIFY_DIR=${VERIFY_DIR:-$repo/target/verify}
+sandbox=$VERIFY_DIR/sandbox
+evidence=$VERIFY_DIR/evidence
+bin=$repo/target/debug
+log=$evidence/session.log
+
+# Everything Runola reads its places from, pointed into the sandbox. env -i drops the rest,
+# so nothing reaches the real keyring, config, library or control socket.
+sandboxed() {
+    env -i PATH=/usr/bin:/bin \
+        HOME="$sandbox/home" \
+        XDG_CONFIG_HOME="$sandbox/config" \
+        XDG_STATE_HOME="$sandbox/state" \
+        XDG_DATA_HOME="$sandbox/data" \
+        XDG_CACHE_HOME="$sandbox/cache" \
+        XDG_RUNTIME_DIR="$sandbox/run" \
+        RUNOLA_LIBRARY="$sandbox/library" \
+        RUNOLA_KEYRING=off \
+        "$@"
+}
+
+need_sandbox() {
+    [ -d "$sandbox/library" ] || { echo "rv: no sandbox at $sandbox; run \`rv up\` first" >&2; exit 1; }
+}
+
+# Records a command and its output in the session log, as the proof of what was run. Its
+# stdout and stderr both go to the log but stay apart, so a caller can parse stdout.
+logged() {
+    mkdir -p "$evidence"
+    { printf '\n$ %s\n' "$*"; } >>"$log"
+    local status=0
+    "$@" 2> >(tee -a "$log" >&2) | tee -a "$log" || status=${PIPESTATUS[0]}
+    echo "[exit $status]" >>"$log"
+    return "$status"
+}
+
+cmd=${1:-help}
+shift || true
+case "$cmd" in
+build)
+    cd "$repo"
+    cargo build -p runola -p runola-cli
+    cargo build -p runola-cli --example seed
+    ;;
+
+up)
+    if [ -e "$sandbox" ]; then
+        echo "rv: a sandbox is already up at $sandbox. Another run may be using it: \`rv down\` only if it is yours, or set VERIFY_DIR for a second one." >&2
+        exit 1
+    fi
+    [ -x "$bin/examples/seed" ] || { echo "rv: not built; run \`rv build\`" >&2; exit 1; }
+    mkdir -p "$sandbox"/{home,config,state,data,cache,run,library} "$evidence"
+    chmod 700 "$sandbox/run"
+    sandboxed "$bin/examples/seed" "$sandbox/library"
+    echo "sandbox up at $sandbox; evidence goes to $evidence"
+    ;;
+
+doctor)
+    ok=1
+    for b in runola runola-cli examples/seed; do
+        if [ -x "$bin/$b" ]; then echo "ok    $b is built"; else echo "fix   $b isn't built: rv build"; ok=0; fi
+    done
+    if [ -x "$bin/runola" ]; then
+        # Only what the binaries are built from: tests, benches and examples don't relink them.
+        newer=$(find "$repo"/crates/*/src "$repo"/crates/*/build.rs "$repo"/crates/*/Cargo.toml "$repo/Cargo.lock" \
+            -newer "$bin/runola" -print -quit 2>/dev/null || true)
+        if [ -n "$newer" ]; then echo "fix   the app is older than $newer: rv build"; ok=0; else echo "ok    the app is newer than its sources"; fi
+        if [ -x "$bin/examples/seed" ] && [ "$repo/crates/runola-cli/examples/seed.rs" -nt "$bin/examples/seed" ]; then
+            echo "fix   the seed helper is older than seed.rs: rv build"; ok=0
+        fi
+        want=$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo/Cargo.toml" | head -1)
+        have=$("$bin/runola-cli" --version | awk '{print $2}')
+        [ "$want" = "$have" ] && echo "ok    version $have" || { echo "fix   runola-cli says $have, Cargo.toml says $want: rv build"; ok=0; }
+    fi
+    if [ -d "$sandbox/library" ]; then
+        echo "ok    sandbox at $sandbox"
+        if [ -S "$sandbox/run/runola/runola.sock" ]; then echo "note  a Runola answers on the sandbox's socket; it's yours only if you started it"; fi
+        status=$(sandboxed "$bin/runola-cli" status 2>&1) || { echo "fix   \`runola status\` failed in the sandbox:"; echo "$status"; ok=0; }
+        if grep -q "Library     $sandbox/library" <<<"$status"; then
+            echo "ok    the CLI reads the sandbox library: $(grep -o '[0-9]* meetings' <<<"$status")"
+        else
+            echo "fix   the CLI isn't reading the sandbox library:"; echo "$status"; ok=0
+        fi
+    else
+        echo "note  no sandbox (headless scenes don't need one; CLI and MCP do): rv up"
+    fi
+    [ "$ok" = 1 ]
+    ;;
+
+cli)
+    need_sandbox
+    logged sandboxed "$bin/runola-cli" "$@"
+    ;;
+
+mcp)
+    # rv mcp list | rv mcp call TOOL '{"arg":1}' [--access read,edit]
+    need_sandbox
+    sub=${1:-list}
+    shift || true
+    init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"verify","version":"0"}}}'
+    ready='{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    case "$sub" in
+    list) req='{"jsonrpc":"2.0","id":2,"method":"tools/list"}'; filter='.result.tools[] | "\(.name)\t\(.inputSchema.properties | keys | join(","))"' ;;
+    call)
+        tool=${1:?rv mcp call TOOL JSON}; argsjson=${2:-'{}'}; shift 2 || shift
+        req=$(jq -cn --arg t "$tool" --argjson a "$argsjson" '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:$t,arguments:$a}}')
+        filter='.result | (if .isError then "isError: true\n" else "" end) + ([.content[]?.text] | join("\n"))'
+        ;;
+    *) echo "rv mcp list | rv mcp call TOOL JSON" >&2; exit 2 ;;
+    esac
+    status=0
+    out=$(printf '%s\n' "$init" "$ready" "$req" | logged sandboxed timeout 20 "$bin/runola-cli" mcp "$@") || status=$?
+    reply=$(jq -cR 'fromjson? | select(.id == 2)' <<<"$out" | head -1)
+    [ -n "$reply" ] || { echo "rv: runola mcp gave no answer to the request (exit $status); see $log" >&2; exit 1; }
+    # A JSON-RPC error (no such tool, bad arguments) fails; a tool's own refusal (isError) is
+    # a result, printed with isError: true first.
+    jq -r "if .error then (\"error: \" + .error.message + \"\\n\") | halt_error(1) else $filter end" <<<"$reply"
+    ;;
+
+scene)
+    # rv scene SCENE LABEL [rune flags…]: LABEL.png and LABEL.tree land in the evidence folder.
+    scene=${1:?rv scene SCENE LABEL [--script f.json] [--at T] [--theme dark] …}
+    label=${2:?rv scene SCENE LABEL}
+    shift 2
+    mkdir -p "$evidence"
+    # A failed run must not leave an earlier capture under this label looking like its result.
+    rm -f "$evidence/$label.png" "$evidence/$label.tree"
+    printf '\n$ runola --scene %s %s (snap %s.png, tree %s.tree)\n' "$scene" "$*" "$label" "$label" >>"$log"
+    # The Vulkan loader complains about drivers this machine lacks; Rune's own lines (rune: …)
+    # stay, since a scripted tap that does nothing often says why there.
+    set +e
+    sandboxed "$bin/runola" --scene "$scene" --size 1240x820 --theme light \
+        --snap "$evidence/$label.png" --tree "$evidence/$label.tree" "$@" 2>&1 |
+        grep -v -e 'Loader Message' -e 'loader_' -e 'objects: (type' -e 'libGLX_nvidia' | tee -a "$log" | grep -v ' frames at \|animating frames'
+    status=${PIPESTATUS[0]}
+    set -e
+    echo "[exit $status]" >>"$log"
+    [ "$status" = 0 ] || { echo "rv: runola exited $status for scene $scene; nothing captured" >&2; exit "$status"; }
+    [ -s "$evidence/$label.tree" ] || { echo "rv: no tree written for $scene" >&2; exit 1; }
+    echo "$evidence/$label.png"
+    ;;
+
+keys)
+    # rv keys LABEL: the controls in a captured tree, with their roles and labels.
+    jq -r '.elements[] | select(.key and (.role | IN("button","textbox","switch","tab","checkbox","menuitem","link","slider","listitem")))
+        | "\(.role)\t\(.key)\t\(.label // "")"' "$evidence/${1:?rv keys LABEL}.tree" | sort -u
+    ;;
+
+text)
+    # rv text LABEL [PATH-REGEX]: the text drawn, optionally under paths matching the regex.
+    jq -r --arg p "${2:-.}" '.elements[] | select(.path | test($p)) | select(.text) | .text' "$evidence/${1:?rv text LABEL}.tree"
+    ;;
+
+field)
+    # rv field LABEL KEY: the text of the element with this key (a textbox's contents, say).
+    jq -r --arg k "${2:?rv field LABEL KEY}" '.elements[] | select(.key == $k) | .text // .label // ""' "$evidence/${1:?rv field LABEL KEY}.tree"
+    ;;
+
+down)
+    # Only the sandbox goes; the evidence stays.
+    rm -rf "$sandbox"
+    echo "sandbox removed; evidence kept in $evidence"
+    ;;
+
+help | *)
+    sed -n '2,3p' "$0"
+    cat <<EOF
+  rv build                          build the app, the CLI and the seed helper (debug)
+  rv up                             make the sandbox and seed three meetings
+  rv doctor                         is this build and sandbox worth driving?
+  rv cli ARGS…                      run \`runola ARGS…\` in the sandbox (logged)
+  rv mcp list | call TOOL JSON      talk to \`runola mcp\` in the sandbox (logged)
+  rv scene SCENE LABEL [flags…]     headless scene to LABEL.png + LABEL.tree (logged)
+  rv keys LABEL / rv text LABEL [RE] / rv field LABEL KEY   read a captured tree
+  rv down                           remove the sandbox, keep the evidence
+sandbox: $sandbox
+evidence: $evidence
+EOF
+    ;;
+esac
