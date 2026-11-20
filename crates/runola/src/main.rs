@@ -59,7 +59,7 @@ fn setup(s: &mut App, waker: Waker) {
             // where they are transcribed.
             match runola_core::config::Config::load_file() {
                 Ok(config) if !config.onboarded => {
-                    let walk = app::Onboarding::from(&config);
+                    let walk = app::Onboarding::from(&config).looking();
                     s.onboarding = Some(match &s.engine {
                         Some(engine) => walk.kept_in(engine.library_root()),
                         None => walk,
@@ -135,6 +135,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         tx.scroll_center_in(ui::transcript::TURNS, ui::transcript::turn_key(line));
     }
     changed |= ui::settings::poll(s, tx);
+    changed |= ui::onboarding::poll(s, tx);
     let (updated, say, check_at) = s.updater.poll(clock);
     changed |= updated;
     if let Some(line) = say {
@@ -846,6 +847,41 @@ fn scene_onboarding_folder(s: &mut App) {
 
 fn scene_onboarding_ready(s: &mut App) {
     onboarding(s, app::WalkStep::Ready);
+    let walk = s.onboarding.as_mut().expect("the scene opened the walkthrough");
+    walk.notes.land(fixtures::walk_notes());
+}
+
+/// The notes step, with ChatGPT, Claude and Copilot's apps here and OpenCode running.
+fn scene_onboarding_notes(s: &mut App) {
+    onboarding(s, app::WalkStep::Notes);
+    let walk = s.onboarding.as_mut().expect("the scene opened the walkthrough");
+    walk.notes.land(fixtures::walk_notes());
+}
+
+/// The notes step while it is still looking.
+fn scene_onboarding_notes_looking(s: &mut App) {
+    onboarding(s, app::WalkStep::Notes);
+}
+
+/// The notes step with nothing found but OpenCode: every plan's app is missing.
+fn scene_onboarding_notes_none(s: &mut App) {
+    onboarding(s, app::WalkStep::Notes);
+    let walk = s.onboarding.as_mut().expect("the scene opened the walkthrough");
+    let mut found = fixtures::walk_notes();
+    found.plans.clear();
+    found.opencode = Err("OpenCode isn't running on this computer".into());
+    walk.notes.land(found);
+}
+
+/// Settings → Notes writing with a ChatGPT plan.
+fn scene_settings_notes_plan(s: &mut App) {
+    scene_settings_notes(s);
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    draft.notes.via = app::NotesVia::Plan(runola_core::notes::plans::Plan::ChatGpt);
+    draft.notes.plan_model = "gpt-6.2-sol".into();
+    if let Some(found) = &mut draft.notes.found {
+        found.plans = fixtures::walk_notes().plans;
+    }
 }
 
 /// Recording a call an assistant started, which the window says.
@@ -1041,6 +1077,10 @@ const SCENES: &[Scene] = &[
     ("onboarding-cohere", scene_onboarding_cohere),
     ("onboarding-soniox", scene_onboarding_soniox),
     ("onboarding-ready", scene_onboarding_ready),
+    ("onboarding-notes", scene_onboarding_notes),
+    ("onboarding-notes-looking", scene_onboarding_notes_looking),
+    ("onboarding-notes-none", scene_onboarding_notes_none),
+    ("settings-notes-plan", scene_settings_notes_plan),
     ("settings-notes", scene_settings_notes),
     ("settings-notes-local", scene_settings_notes_local),
     ("settings-notes-missing", scene_settings_notes_missing),

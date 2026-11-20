@@ -820,6 +820,10 @@ pub fn notes_opening(config: &Config) -> NotesDraft {
     let auto = config.notes_unconfigured();
     let via = match config.notes.provider {
         Some(NotesProvider::Opencode) => NotesVia::OpenCode,
+        Some(NotesProvider::Plan) => match runola_core::notes::plans::Plan::from_id(&config.notes.plan) {
+            Some(plan) => NotesVia::Plan(plan),
+            None => NotesVia::Endpoint(Preset::of(&config.notes.base_url)),
+        },
         // Settled once the look finishes: OpenCode if it runs.
         None if auto => NotesVia::OpenCode,
         _ => NotesVia::Endpoint(Preset::of(&config.notes.base_url)),
@@ -829,6 +833,7 @@ pub fn notes_opening(config: &Config) -> NotesDraft {
         auto,
         picked: false,
         opencode_model: config.notes.opencode_model.clone(),
+        plan_model: config.notes.plan_model.clone(),
         found: None,
         looking: Some(rx),
         template: config.notes.template.clone(),
@@ -877,10 +882,11 @@ fn poll_notes(s: &mut App, tx: &mut Tx) -> bool {
 }
 
 /// What the Notes page calls who writes.
-pub fn via_name(via: NotesVia) -> &'static str {
+pub fn via_name(via: NotesVia) -> String {
     match via {
-        NotesVia::OpenCode => "OpenCode on this computer",
-        NotesVia::Endpoint(preset) => preset.name(),
+        NotesVia::OpenCode => "OpenCode on this computer".into(),
+        NotesVia::Endpoint(preset) => preset.name().into(),
+        NotesVia::Plan(plan) => format!("Your {} plan", plan.name()),
     }
 }
 
@@ -891,6 +897,14 @@ fn running(p: &Pal, notes: &NotesDraft, via: NotesVia) -> Option<(String, Color)
         NotesVia::OpenCode => found.opencode.is_ok(),
         NotesVia::Endpoint(preset) if preset.is_local() => found.server(preset).is_some(),
         NotesVia::Endpoint(_) => return None,
+        NotesVia::Plan(plan) => {
+            return Some(match found.plan(plan).map(|f| f.signed_in) {
+                None => ("Not installed".into(), p.amber),
+                Some(Some(false)) => ("Not signed in".into(), p.amber),
+                Some(None) => ("Installed".into(), p.green),
+                Some(Some(true)) => ("Ready".into(), p.green),
+            });
+        }
     };
     Some(if up { ("Running".into(), p.green) } else { ("Not running".into(), p.tertiary) })
 }
@@ -1050,14 +1064,7 @@ fn notes_page(p: &Pal, k: &Kit, draft: &SettingsDraft, from_env: Option<&'static
     let mut fields = vec![labelled(
         p,
         "Written by",
-        picker(
-            p,
-            "notes-via",
-            "Written by",
-            via_name(n.via).into(),
-            running(p, n, n.via),
-            crate::ui::actions::pick_notes_via,
-        ),
+        picker(p, "notes-via", "Written by", via_name(n.via), running(p, n, n.via), crate::ui::actions::pick_notes_via),
         None,
     )];
     let key_hint = n.no_keyring.then_some(NO_KEYRING);
@@ -1098,6 +1105,41 @@ fn notes_page(p: &Pal, k: &Kit, draft: &SettingsDraft, from_env: Option<&'static
             }
             "Written by the OpenCode running on this computer, with a model it is signed in to. Only your notes and the transcript are sent, never audio. Open OpenCode before a meeting ends."
                 .to_string()
+        }
+        NotesVia::Plan(plan) => {
+            match n.found.as_ref().map(|f| f.plan(plan)) {
+                Some(Some(app)) => {
+                    let value = app.label(&n.plan_model);
+                    let about = app.model(&n.plan_model).map(|m| m.about.clone()).filter(|a| !a.is_empty());
+                    fields.push(labelled(
+                        p,
+                        "Model",
+                        picker(p, "notes-model", "Model", value, None, crate::ui::actions::pick_notes_model),
+                        about.map(|a| (a, p.tertiary)),
+                    ));
+                    if app.signed_in == Some(false) {
+                        fields.push(remark(
+                            format!("{} isn’t signed in. Run `{}` in a terminal.", plan.app(), plan.sign_in()),
+                            p.amber,
+                        ));
+                    }
+                }
+                Some(None) => fields.push(remark(
+                    format!(
+                        "{} isn’t installed here. Install it in a terminal with `{}`, then sign in with `{}`.",
+                        plan.app(),
+                        plan.install(),
+                        plan.sign_in()
+                    ),
+                    p.amber,
+                )),
+                None => fields.push(remark(format!("Looking for {}…", plan.app()), p.tertiary)),
+            }
+            format!(
+                "Written with your {} plan through {}, the app you signed in to. It counts toward your plan’s usage. Only your notes and the transcript are sent, never audio.",
+                plan.name(),
+                plan.app()
+            )
         }
         NotesVia::Endpoint(preset) if preset.is_local() => {
             let server = n.found.as_ref().and_then(|f| f.server(preset));

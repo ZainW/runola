@@ -150,8 +150,15 @@ transcript made after the call replaces it, and the notes are written from that 
 ## Who writes the notes
 
 Notes are written from text only, your notes and the transcript, by one of these, chosen in
-Settings → Notes or with `runola setup`:
+the first-run walkthrough, in Settings → Notes, or with `runola setup`:
 
+- **A plan you already pay for**: ChatGPT, Claude, Cursor or GitHub Copilot, through that plan's
+  own app (Codex, Claude Code, Cursor's agent, Copilot CLI), signed in as you always sign in.
+  Runola runs the app with no tools, in an empty folder of its own, and reads the answer; it never
+  sees a password or token. The walkthrough finds the apps installed here, checks you're signed
+  in, recommends a model for notes (the plan's everyday model for ChatGPT, Sonnet for Claude,
+  Grok 4.7 at medium effort for Cursor, Auto for Copilot), and can try it. It counts toward your
+  plan's usage.
 - **OpenCode on this computer**: the OpenCode you already run, with any model it is signed in
   to. Runola never starts it; it finds the running one and asks it. With nothing else set up
   and OpenCode running, this is the default, and needs no key.
@@ -313,7 +320,9 @@ keep_audio = "30d"                     # or "forever" (the default), "90d", "7d"
 language_hints = ["en"]
 
 [notes]
-provider = "endpoint"                  # or "opencode": the OpenCode running here
+provider = "endpoint"                  # or "opencode": the OpenCode running here; or "plan",
+                                       # with plan = "chatgpt" | "claude" | "cursor" | "copilot"
+                                       # and plan_model = "sonnet", say
 base_url = "http://localhost:1234/v1"  # LM Studio; Ollama is http://localhost:11434/v1
 model = "qwen3-8b"
 template = "standup"

@@ -694,3 +694,38 @@ fn a_long_title_is_cut_at_a_word() {
     assert_eq!(clean_title("Title: Hiring plan"), "Hiring plan");
     assert_eq!(clean_title("# Standup"), "Standup");
 }
+
+/// Writes a short meeting's notes with each plan's app installed and signed in here. Spends a
+/// little of each plan: `cargo test -p runola-core real_plan_notes -- --ignored --nocapture`.
+#[test]
+#[ignore = "asks the plans' apps installed here, which spends a little of each plan"]
+fn real_plan_notes() {
+    let (_dir, meeting) = meeting_with(
+        "pricing — move to annual?\nPriya owns the deck",
+        vec![
+            segment(
+                "s1",
+                4_000,
+                "Okay so the main thing today is whether we move the starter tier to annual billing only.",
+            ),
+            segment(
+                "s2",
+                12_000,
+                "I'd push back. Half our starter signups churn in month two, annual only would scare them off.",
+            ),
+            segment("s1", 25_000, "Fair. What if annual is the default but monthly stays, at twenty percent more?"),
+            segment("s2", 33_000, "That I can live with. We should test it on the pricing page for two weeks first."),
+            segment("s1", 41_000, "Agreed. Priya, can you have the deck with the numbers by Thursday?"),
+            segment("s3", 47_000, "Yes, Thursday works. I'll pull churn by cohort too."),
+        ],
+    );
+    for found in plans::discover().into_iter().filter(|f| f.usable()) {
+        let model = found.recommended().map(|m| m.id.clone());
+        let writer = Writer::plan(&found, model.as_deref());
+        let started = std::time::Instant::now();
+        match writer.enhance(&meeting) {
+            Ok(notes) => println!("=== {} in {:.1}s\n{notes}", writer.model(), started.elapsed().as_secs_f32()),
+            Err(e) => println!("=== {} failed: {e:#}", writer.model()),
+        }
+    }
+}

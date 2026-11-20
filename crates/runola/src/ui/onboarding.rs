@@ -1,12 +1,14 @@
-//! The first-run walkthrough: what Runola does, where meetings are kept, then where they are
-//! transcribed and with what. It saves only when finished; skipping it keeps the defaults. Settings → Transcription
-//! opens it again.
+//! The first-run walkthrough: what Runola does, where meetings are kept, where they are
+//! transcribed and with what, then who writes the notes, a plan you already pay for first. It
+//! saves only when finished; skipping it keeps the defaults. Settings → Transcription opens it
+//! again.
 
 use rune::{El, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
-use runola_core::config::{COHERE_LANGUAGES, Config, LocalModel, SttEngine, language_name};
+use runola_core::config::{COHERE_LANGUAGES, Config, LocalModel, NotesProvider, SttEngine, language_name};
+use runola_core::notes::plans::{self, Plan};
 
-use crate::app::{App, Onboarding, WalkStep};
+use crate::app::{App, NotesPick, Onboarding, WalkNotes, WalkStep};
 use crate::ui::components::{Chrome, ChromeButton, action_button, keys};
 use crate::ui::icons as I;
 use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, serif, shade, ui};
@@ -122,6 +124,11 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
                 ],
             )
         }
+        WalkStep::Notes => (
+            "Who should write your notes?",
+            "After each call a language model turns your jottings and the transcript into notes. If you already pay for ChatGPT, Claude, Cursor or Copilot, Runola can use that plan. Only text is sent, never audio.".into(),
+            notes_step(p, &walk.notes),
+        ),
         WalkStep::Ready => {
             let soniox = !walk.local && !walk.soniox_key.text.trim().is_empty();
             let transcription = match (soniox, walk.model.needs_language()) {
@@ -141,11 +148,7 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
                 vec![
                     summary(p, "Meetings", &format!("Kept in {folder}.")),
                     summary(p, "Transcription", &transcription),
-                    summary(
-                        p,
-                        "Notes",
-                        "Written from the transcript by a language model: the OpenCode running on this computer if there is one. Choose another, including one on this computer, in Settings → Notes.",
-                    ),
+                    summary(p, "Notes", &notes_summary(&walk.notes)),
                     note(p, "You can walk through this again from Settings → Transcription."),
                 ],
             )
@@ -333,6 +336,370 @@ fn language(p: &Pal, code: &str) -> El {
         .child(note(p, "Cohere Transcribe has to be told the language, and transcribes only that one."))
 }
 
+// MARK: Notes
+
+/// The choices for who writes the notes: the plans whose apps are here, then what runs here,
+/// then later; the model for the one chosen; and how to add a plan whose app isn't here.
+fn notes_step(p: &Pal, notes: &WalkNotes) -> Vec<El> {
+    let Some(found) = &notes.found else {
+        return vec![
+            note(p, "Looking for the apps of ChatGPT, Claude, Cursor and Copilot on this computer…"),
+            later_card(p, notes),
+        ];
+    };
+    let mut body = Vec::new();
+    // The one chosen for you when nothing was, so it is the one recommended.
+    let best =
+        found.plans.iter().find(|f| f.signed_in == Some(true)).or_else(|| found.plans.iter().find(|f| f.usable()));
+    for app in &found.plans {
+        let plan = app.plan;
+        let chosen = notes.pick == NotesPick::Plan(plan);
+        let meta = match app.signed_in {
+            Some(true) => format!("Through {} · signed in", plan.app()),
+            Some(false) => format!("Through {} · not signed in yet", plan.app()),
+            None => format!("Through {}", plan.app()),
+        };
+        let about = match app.signed_in {
+            Some(false) => format!(
+                "{} is installed but not signed in. Run `{}` in a terminal, then Look again.",
+                plan.app(),
+                plan.sign_in()
+            ),
+            _ => format!(
+                "Writes with your {} plan, so there is nothing more to pay. It counts toward your plan’s usage.",
+                plan.name()
+            ),
+        };
+        let recommended = best.is_some_and(|b| b.plan == plan);
+        let first = app.recommended().map(|m| m.id.clone()).unwrap_or_default();
+        body.push(choice(
+            p,
+            &format!("onboard-notes-{}", plan.id()),
+            &format!("Your {} plan", plan.name()),
+            recommended.then_some("Recommended"),
+            &about,
+            Some(meta),
+            chosen,
+            move |w| {
+                if w.notes.pick != NotesPick::Plan(plan) {
+                    w.notes.model = first.clone();
+                }
+                w.notes.pick = NotesPick::Plan(plan);
+                w.notes.picked = true;
+            },
+        ));
+        if chosen {
+            body.push(plan_model(p, notes, app));
+        }
+    }
+    if let Ok((_, catalog)) = &found.opencode {
+        let model = catalog.default.as_ref().map(|m| format!("Its default model now: {}", m.name));
+        body.push(choice(
+            p,
+            "onboard-notes-opencode",
+            "OpenCode on this computer",
+            None,
+            "Writes with a model OpenCode is signed in to. Keep OpenCode open when a meeting ends.",
+            model,
+            notes.pick == NotesPick::OpenCode,
+            |w| {
+                w.notes.pick = NotesPick::OpenCode;
+                w.notes.picked = true;
+            },
+        ));
+    }
+    for server in found.servers.iter().filter(|s| !s.models.is_empty()) {
+        let preset = server.preset;
+        let first = server.models[0].id.clone();
+        let chosen = notes.pick == NotesPick::Server(preset);
+        body.push(choice(
+            p,
+            &format!("onboard-notes-{preset:?}"),
+            &format!("{}, on this computer", preset.name()),
+            None,
+            "Nothing leaves this computer. Notes are only as good as the model, and a long meeting takes a capable machine.",
+            Some(format!("{} models", server.models.len())),
+            chosen,
+            move |w| {
+                if w.notes.pick != NotesPick::Server(preset) {
+                    w.notes.model = first.clone();
+                }
+                w.notes.pick = NotesPick::Server(preset);
+                w.notes.picked = true;
+            },
+        ));
+        if chosen {
+            let value = notes.model.clone();
+            body.push(
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .pl(28.0)
+                    .child(text("Model").font(ui(12.0, MEDIUM)).color(p.text))
+                    .child(crate::ui::settings::picker(p, "onboard-notes-model", "Model", value, None, pick_model)),
+            );
+        }
+    }
+    body.push(later_card(p, notes));
+    let missing: Vec<Plan> = Plan::ALL.into_iter().filter(|plan| found.plan(*plan).is_none()).collect();
+    if !missing.is_empty() {
+        body.push(add_a_plan(p, &missing, notes.looking.is_some()));
+    } else if found.plans.iter().any(|f| f.signed_in == Some(false)) {
+        body.push(row().w_full().child(look_again(notes.looking.is_some()).build(p).on_press_tx(look)));
+    }
+    body
+}
+
+fn later_card(p: &Pal, notes: &WalkNotes) -> El {
+    choice(
+        p,
+        "onboard-notes-later",
+        "Decide later",
+        None,
+        "Choose in Settings → Notes, where an API key works too. Meetings are still recorded and transcribed until then.",
+        None,
+        notes.pick == NotesPick::Later,
+        |w| {
+            w.notes.pick = NotesPick::Later;
+            w.notes.picked = true;
+        },
+    )
+}
+
+/// The model for the chosen plan, the recommended one marked, and a way to try it.
+fn plan_model(p: &Pal, notes: &WalkNotes, app: &plans::Found) -> El {
+    let chosen = app.model(&notes.model);
+    let value = app.label(&notes.model);
+    let mut c = col()
+        .w_full()
+        .gap(5.0)
+        .pl(28.0)
+        .child(text("Model").font(ui(12.0, MEDIUM)).color(p.text))
+        .child(crate::ui::settings::picker(p, "onboard-notes-model", "Model", value, None, pick_model));
+    if let Some(about) = chosen.map(|m| m.about.as_str()).filter(|a| !a.is_empty()) {
+        c = c.child(note(p, about));
+    }
+    if app.plan == Plan::Copilot {
+        c = c
+            .child(note(p, "Copilot lists every model it knows; your plan may not offer them all. Try it to be sure."));
+    }
+    let status = match (&notes.trying, &notes.trial) {
+        (Some((pick, model, _)), _) if *pick == notes.pick && *model == notes.model => {
+            Some((format!("Asking {}…", app.plan.app()), p.tertiary))
+        }
+        (_, Some((pick, model, result))) if *pick == notes.pick && *model == notes.model => Some(match result {
+            Ok(()) => ("It works. Your notes will be written this way.".to_string(), p.green),
+            Err(why) => (why.clone(), p.red),
+        }),
+        _ => None,
+    };
+    let mut trial = row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .pt(2.0)
+        .child(ChromeButton::new("onboard-notes-try", "Try it").style(Chrome::Text).build(p).on_press_tx(try_it));
+    if let Some((words, color)) = status {
+        trial = trial.child(text(words).font(ui(12.0, 400.0)).color(color).wrap().grow(1.0).shrink().min_w(0.0));
+    }
+    c.child(trial)
+}
+
+/// How to use a plan whose app isn't here: install it, sign in, look again.
+fn add_a_plan(p: &Pal, missing: &[Plan], looking: bool) -> El {
+    let names: Vec<&str> = missing.iter().map(|plan| plan.name()).collect();
+    let mut c = col()
+        .key("onboard-notes-add")
+        .w_full()
+        .gap(8.0)
+        .padding(14.0)
+        .radius(10.0)
+        .border(1.0, p.line)
+        .child(text(format!("Have a {} plan?", or_list(&names))).font(ui(12.5, MEDIUM)).color(p.text))
+        .child(note(p, "Install its free app in a terminal and sign in with your plan, then Look again."));
+    for plan in missing {
+        c = c.child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .child(text(plan.name()).font(ui(12.0, MEDIUM)).color(p.secondary).w(96.0).single_line())
+                .child(
+                    text(format!("{}\n{}", plan.install(), plan.sign_in()))
+                        .font(mono(11.0, 400.0))
+                        .color(p.secondary)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .selectable(true),
+                ),
+        );
+    }
+    c.child(row().w_full().pt(2.0).child(look_again(looking).build(p).on_press_tx(look)))
+}
+
+fn look_again(looking: bool) -> ChromeButton {
+    ChromeButton::new("onboard-notes-look", if looking { "Looking…" } else { "Look again" }).style(Chrome::Text)
+}
+
+/// "A, B or C".
+fn or_list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+/// What the Ready step says about the notes.
+fn notes_summary(notes: &WalkNotes) -> String {
+    let found = notes.found.as_ref();
+    match notes.pick {
+        NotesPick::Plan(plan) => {
+            let model = found
+                .and_then(|f| f.plan(plan))
+                .and_then(|app| app.model(&notes.model))
+                .map_or_else(|| notes.model.clone(), |m| m.name.clone());
+            let with = if model.is_empty() { String::new() } else { format!(", with {model}") };
+            format!("Written with your {} plan through {}{with}.", plan.name(), plan.app())
+        }
+        NotesPick::OpenCode => "Written by the OpenCode on this computer, with its default model.".into(),
+        NotesPick::Server(preset) => format!("Written on this computer by {}, with {}.", preset.name(), notes.model),
+        NotesPick::Later => "Choose who writes them in Settings → Notes.".into(),
+    }
+}
+
+/// The models of the chosen plan or model server, the recommended one first and marked.
+fn pick_model(s: &mut App, tx: &mut Tx) {
+    let Some(walk) = &s.onboarding else { return };
+    let notes = &walk.notes;
+    let Some(found) = &notes.found else { return };
+    let items: Vec<PopupItem> = match notes.pick {
+        NotesPick::Plan(plan) => {
+            let Some(app) = found.plan(plan) else { return };
+            app.models
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let name = if m.id.is_empty() { format!("{}’s default", plan.app()) } else { m.name.clone() };
+                    let title = if i == 0 { format!("{name} (recommended)") } else { name };
+                    PopupItem::new(model_item(&m.id), title).checked(m.id == notes.model)
+                })
+                .collect()
+        }
+        NotesPick::Server(preset) => {
+            let Some(server) = found.server(preset) else { return };
+            server
+                .models
+                .iter()
+                .map(|m| PopupItem::new(model_item(&m.id), m.id.clone()).checked(m.id == notes.model))
+                .collect()
+        }
+        _ => return,
+    };
+    tx.popup_menu(PopupMenu::new().items(items), "onboard-notes-model", |s: &mut App, picked, _| {
+        if let (Some(picked), Some(walk)) = (picked, &mut s.onboarding) {
+            walk.notes.model = if picked == DEFAULT_MODEL { String::new() } else { picked.to_string() };
+            walk.notes.picked = true;
+        }
+    });
+}
+
+/// A menu item's id may not be empty: the app's own default has this one.
+const DEFAULT_MODEL: &str = "runola:default";
+
+fn model_item(id: &str) -> String {
+    if id.is_empty() { DEFAULT_MODEL.to_string() } else { id.to_string() }
+}
+
+/// Asks the chosen plan's app for a word, to see that it is signed in and offers the model.
+fn try_it(s: &mut App, tx: &mut Tx) {
+    let Some(walk) = &mut s.onboarding else { return };
+    let notes = &mut walk.notes;
+    let NotesPick::Plan(plan) = notes.pick else { return };
+    let Some(app) = notes.found.as_ref().and_then(|f| f.plan(plan)).cloned() else { return };
+    if notes.trying.is_some() {
+        return;
+    }
+    let model = notes.model.clone();
+    let (sender, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let model = (!model.is_empty()).then_some(model.as_str());
+        let _ = sender.send(plans::try_it(&app, model));
+    });
+    notes.trial = None;
+    notes.trying = Some((notes.pick, notes.model.clone(), rx));
+    tx.wake_after(std::time::Duration::from_millis(150));
+}
+
+/// Looks again for what can write notes, after an app was installed or signed in to.
+fn look(s: &mut App, tx: &mut Tx) {
+    let Some(walk) = &mut s.onboarding else { return };
+    if walk.notes.looking.is_some() || s.engine.is_none() {
+        return;
+    }
+    let (sender, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(runola_core::notes::discover());
+    });
+    walk.notes.looking = Some(rx);
+    tx.wake_after(std::time::Duration::from_millis(150));
+}
+
+/// Lands what was being looked for, or tried, in the background. Says whether anything changed.
+pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    use std::sync::mpsc::TryRecvError;
+    let Some(walk) = &mut s.onboarding else { return false };
+    let notes = &mut walk.notes;
+    let mut changed = false;
+    if let Some(looking) = &notes.looking {
+        match looking.try_recv() {
+            Ok(found) => {
+                notes.land(found);
+                changed = true;
+            }
+            Err(TryRecvError::Empty) => tx.wake_after(std::time::Duration::from_millis(150)),
+            Err(TryRecvError::Disconnected) => {
+                notes.looking = None;
+                changed = true;
+            }
+        }
+    }
+    if let Some((pick, model, trying)) = &notes.trying {
+        match trying.try_recv() {
+            Ok(result) => {
+                notes.trial = Some((*pick, model.clone(), result));
+                notes.trying = None;
+                changed = true;
+            }
+            Err(TryRecvError::Empty) => tx.wake_after(std::time::Duration::from_millis(150)),
+            Err(TryRecvError::Disconnected) => {
+                notes.trying = None;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Saves who writes the notes into `config`, as the walkthrough chose. Later leaves it alone.
+fn save_notes(notes: &WalkNotes, config: &mut Config) {
+    match notes.pick {
+        NotesPick::Plan(plan) => {
+            config.notes.provider = Some(NotesProvider::Plan);
+            config.notes.plan = plan.id().to_string();
+            config.notes.plan_model = notes.model.clone();
+        }
+        NotesPick::OpenCode => config.notes.provider = Some(NotesProvider::Opencode),
+        NotesPick::Server(preset) => {
+            config.notes.provider = Some(NotesProvider::Endpoint);
+            config.notes.base_url = preset.base_url().to_string();
+            config.notes.model = notes.model.clone();
+        }
+        NotesPick::Later => {}
+    }
+}
+
 fn summary(p: &Pal, label: &str, words: &str) -> El {
     row()
         .w_full()
@@ -401,6 +768,7 @@ fn finish(s: &mut App, _: &mut Tx) {
         if !walk.local {
             config.stt.soniox.api_key = walk.soniox_key.text.trim().to_string();
         }
+        save_notes(&walk.notes, &mut config);
         config.onboarded = true;
         if let Err(e) = config.save() {
             walk.problem = Some(format!("Couldn’t save: {e:#}"));
@@ -442,8 +810,72 @@ pub fn again(s: &mut App, tx: &mut Tx) {
         None => Config::default(),
     };
     let walk = Onboarding::from(&config);
+    let walk = if s.engine.is_some() { walk.looking() } else { walk };
     s.onboarding = Some(match &s.engine {
         Some(engine) => walk.kept_in(engine.library_root()),
         None => walk,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures;
+
+    fn walk(config: &Config) -> WalkNotes {
+        let mut walk = Onboarding::from(config);
+        walk.notes.land(fixtures::walk_notes());
+        walk.notes
+    }
+
+    #[test]
+    fn a_first_run_chooses_a_signed_in_plan_and_its_recommended_model() {
+        let notes = walk(&Config::default());
+        assert_eq!(notes.pick, NotesPick::Plan(Plan::ChatGpt));
+        assert_eq!(notes.model, "gpt-6.2-sol");
+        assert!(notes_summary(&notes).contains("ChatGPT plan through Codex, with GPT-6.2-Sol"));
+    }
+
+    #[test]
+    fn a_first_run_with_no_plan_falls_back_to_opencode_then_later() {
+        let mut found = fixtures::walk_notes();
+        found.plans.clear();
+        let mut notes = Onboarding::from(&Config::default()).notes;
+        notes.land(found.clone());
+        assert_eq!(notes.pick, NotesPick::OpenCode);
+        found.opencode = Err("not running".into());
+        let mut notes = Onboarding::from(&Config::default()).notes;
+        notes.land(found);
+        assert_eq!(notes.pick, NotesPick::Later);
+    }
+
+    #[test]
+    fn what_was_already_chosen_isnt_replaced_by_what_is_found() {
+        let mut config = Config::default();
+        config.notes.provider = Some(NotesProvider::Plan);
+        config.notes.plan = "claude".into();
+        config.notes.plan_model = "opus".into();
+        let notes = walk(&config);
+        assert_eq!((notes.pick, notes.model.as_str()), (NotesPick::Plan(Plan::Claude), "opus"));
+    }
+
+    #[test]
+    fn finishing_saves_the_plan_and_later_leaves_the_settings_alone() {
+        let mut notes = walk(&Config::default());
+        let mut config = Config::default();
+        save_notes(&notes, &mut config);
+        assert_eq!(config.notes.provider, Some(NotesProvider::Plan));
+        assert_eq!((config.notes.plan.as_str(), config.notes.plan_model.as_str()), ("chatgpt", "gpt-6.2-sol"));
+
+        notes.pick = NotesPick::Later;
+        let mut untouched = Config::default();
+        save_notes(&notes, &mut untouched);
+        assert_eq!(untouched.notes.provider, None);
+    }
+
+    #[test]
+    fn the_missing_plans_are_named_as_people_say_them() {
+        assert_eq!(or_list(&["Cursor"]), "Cursor");
+        assert_eq!(or_list(&["Claude", "Cursor", "Copilot"]), "Claude, Cursor or Copilot");
+    }
 }

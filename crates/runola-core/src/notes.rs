@@ -4,9 +4,12 @@
 //!
 //! Only text is sent: the notes, the transcript and the speaker names.
 
+mod acp;
 pub mod ask;
+mod claude;
 pub mod local;
 pub mod opencode;
+pub mod plans;
 pub mod templates;
 
 use std::fmt::Write as _;
@@ -100,15 +103,22 @@ pub struct Found {
     pub opencode: Result<(String, opencode::Catalog), String>,
     /// The model servers running here.
     pub servers: Vec<local::Server>,
+    /// The apps of plans you may pay for, installed here.
+    pub plans: Vec<plans::Found>,
 }
 
 impl Found {
     pub fn server(&self, preset: local::Preset) -> Option<&local::Server> {
         self.servers.iter().find(|s| s.preset == preset)
     }
+
+    pub fn plan(&self, plan: plans::Plan) -> Option<&plans::Found> {
+        self.plans.iter().find(|p| p.plan == plan)
+    }
 }
 
-/// Looks for OpenCode, LM Studio and Ollama, all at once. Takes a couple of seconds at most.
+/// Looks for OpenCode, LM Studio, Ollama and the apps of plans you may pay for, all at once.
+/// Takes a few seconds at most.
 pub fn discover() -> Found {
     let opencode = std::thread::spawn(|| {
         let service = opencode::find().map_err(|missing| missing.message().to_owned())?;
@@ -117,7 +127,9 @@ pub fn discover() -> Found {
     });
     let servers: Vec<_> =
         local::Preset::LOCAL.into_iter().map(|preset| std::thread::spawn(move || local::probe(preset))).collect();
+    let plans = std::thread::spawn(plans::discover);
     Found {
+        plans: plans.join().unwrap_or_default(),
         opencode: opencode.join().unwrap_or_else(|_| Err("looking for OpenCode failed".into())),
         servers: servers.into_iter().filter_map(|probe| probe.join().ok().flatten()).collect(),
     }
@@ -205,6 +217,8 @@ enum Backend {
     /// The OpenCode running on this computer. `model` is `(provider, id)`, or `None` for its
     /// own default.
     OpenCode { service: opencode::Service, model: Option<(String, String)> },
+    /// A plan you pay for, through its own app. `model` is `None` for the app's default.
+    Plan { plan: plans::Plan, program: PathBuf, model: Option<String> },
 }
 
 /// How often to try, and how long to wait between tries.
@@ -287,6 +301,20 @@ impl Writer {
         let context = named.and_then(|m| m.context);
         let model = model.map(|m| (m.provider.clone(), m.id.clone()));
         Self::with(Backend::OpenCode { service, model }, label).context(context)
+    }
+
+    /// A plan you pay for, through its app found on this computer, with `model` or the app's
+    /// own default when `None`.
+    pub fn plan(found: &plans::Found, model: Option<&str>) -> Self {
+        let model = model.map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
+        let named = model.as_deref().and_then(|id| found.model(id));
+        let label = match (&model, named) {
+            (_, Some(named)) => format!("{} · {}", found.plan.name(), named.name),
+            (Some(id), None) => format!("{} · {id}", found.plan.name()),
+            (None, None) => format!("{}’s default model", found.plan.app()),
+        };
+        let context = named.and_then(|m| m.context);
+        Self::with(Backend::Plan { plan: found.plan, program: found.program.clone(), model }, label).context(context)
     }
 
     fn with(backend: Backend, label: String) -> Self {
@@ -500,6 +528,9 @@ impl Writer {
             Backend::Chat { base_url, model, .. } => format!("chat {base_url} {model}"),
             Backend::OpenCode { model: Some((provider, id)), .. } => format!("opencode {provider}/{id}"),
             Backend::OpenCode { model: None, .. } => format!("opencode default {}", self.label),
+            Backend::Plan { plan, model, .. } => {
+                format!("plan {} {}", plan.id(), model.as_deref().unwrap_or("default"))
+            }
         }
     }
 
@@ -539,6 +570,9 @@ impl Writer {
                     &format!("{system}\n\n---\n\n{user}"),
                     model.as_ref().map(|(provider, id)| (provider.as_str(), id.as_str())),
                 ),
+                Backend::Plan { plan, program, model } => {
+                    plans::generate(*plan, program, model.as_deref(), system, user, &self.cancel)
+                }
             };
             match result {
                 Ok(text) => {

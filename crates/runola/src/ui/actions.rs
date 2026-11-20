@@ -3,6 +3,7 @@
 use rune::{Key, KeyEvent, PopupItem, PopupMenu, TextEdit, Tx};
 use runola_core::config::{Config, NotesProvider, SttEngine};
 use runola_core::notes::local::Preset;
+use runola_core::notes::plans::Plan;
 
 use crate::app::{App, NotesTab, NotesVia, Page, Panel, SettingsDraft, Stage};
 
@@ -395,7 +396,21 @@ pub fn pick_notes_via(s: &mut App, tx: &mut Tx) {
         None => "",
     };
     let found = notes.found.as_ref();
-    let mut menu = PopupMenu::new().item(
+    let mut menu = PopupMenu::new();
+    for plan in Plan::ALL {
+        let app = found.map(|f| f.plan(plan));
+        let state = match app {
+            None => "",
+            Some(None) => " (not installed)",
+            Some(Some(app)) if app.signed_in == Some(false) => " (not signed in)",
+            Some(Some(_)) => "",
+        };
+        menu = menu.item(
+            PopupItem::new(format!("plan:{}", plan.id()), format!("Your {} plan{state}", plan.name()))
+                .checked(notes.via == NotesVia::Plan(plan)),
+        );
+    }
+    menu = menu.separator().item(
         PopupItem::new("opencode", format!("OpenCode on this computer{}", state(found.map(|f| f.opencode.is_ok()))))
             .checked(notes.via == NotesVia::OpenCode),
     );
@@ -414,6 +429,15 @@ pub fn pick_notes_via(s: &mut App, tx: &mut Tx) {
         draft.notes.picked = true;
         if picked == "opencode" {
             draft.notes.via = NotesVia::OpenCode;
+            return;
+        }
+        if let Some(plan) = picked.strip_prefix("plan:").and_then(Plan::from_id) {
+            if draft.notes.via != NotesVia::Plan(plan) {
+                // The model recommended for notes stands in until one is chosen.
+                let app = draft.notes.found.as_ref().and_then(|f| f.plan(plan));
+                draft.notes.plan_model = app.and_then(|a| a.recommended()).map(|m| m.id.clone()).unwrap_or_default();
+            }
+            draft.notes.via = NotesVia::Plan(plan);
             return;
         }
         let Some(preset) = Preset::ALL.into_iter().find(|p| format!("{p:?}") == picked) else { return };
@@ -459,6 +483,15 @@ pub fn pick_notes_model(s: &mut App, tx: &mut Tx) {
             }
             menu
         }
+        NotesVia::Plan(plan) => {
+            let Some(app) = found.plan(plan) else { return };
+            PopupMenu::new().items(app.models.iter().enumerate().map(|(i, m)| {
+                let name = if m.id.is_empty() { format!("{}’s default", plan.app()) } else { m.name.clone() };
+                let title = if i == 0 { format!("{name} (recommended)") } else { name };
+                let id = if m.id.is_empty() { OPENCODE_DEFAULT.to_string() } else { m.id.clone() };
+                PopupItem::new(id, title).checked(m.id == notes.plan_model)
+            }))
+        }
         NotesVia::Endpoint(preset) => {
             let Some(server) = found.server(preset) else { return };
             let chosen = draft.notes_model.text.trim();
@@ -478,6 +511,8 @@ pub fn pick_notes_model(s: &mut App, tx: &mut Tx) {
             NotesVia::OpenCode if picked == OPENCODE_DEFAULT => draft.notes.opencode_model.clear(),
             NotesVia::OpenCode => draft.notes.opencode_model = picked.to_string(),
             NotesVia::Endpoint(_) => draft.notes_model = TextEdit::new(picked),
+            NotesVia::Plan(_) if picked == OPENCODE_DEFAULT => draft.notes.plan_model.clear(),
+            NotesVia::Plan(_) => draft.notes.plan_model = picked.to_string(),
         }
     });
 }
@@ -588,7 +623,12 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
             config.notes.provider = Some(match notes.via {
                 NotesVia::OpenCode => NotesProvider::Opencode,
                 NotesVia::Endpoint(_) => NotesProvider::Endpoint,
+                NotesVia::Plan(_) => NotesProvider::Plan,
             });
+        }
+        if let NotesVia::Plan(plan) = notes.via {
+            config.notes.plan = plan.id().to_string();
+            config.notes.plan_model = notes.plan_model.clone();
         }
         config.notes.opencode_model = notes.opencode_model.clone();
         config.notes.template = notes.template.clone();

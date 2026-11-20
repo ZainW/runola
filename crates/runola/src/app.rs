@@ -728,6 +728,8 @@ pub enum NotesVia {
     OpenCode,
     /// An OpenAI-compatible endpoint: a model server here, a cloud preset, or your own.
     Endpoint(runola_core::notes::local::Preset),
+    /// A plan you pay for, through its own app.
+    Plan(runola_core::notes::plans::Plan),
 }
 
 /// The Notes page, besides its text fields.
@@ -741,6 +743,8 @@ pub struct NotesDraft {
     pub picked: bool,
     /// The OpenCode model as `provider/model`; empty for its own default.
     pub opencode_model: String,
+    /// The model a plan's app is told to use; empty for its own default.
+    pub plan_model: String,
     /// What is running here; `None` while still looking.
     pub found: Option<runola_core::notes::Found>,
     pub looking: Option<std::sync::mpsc::Receiver<runola_core::notes::Found>>,
@@ -761,12 +765,14 @@ pub enum WalkStep {
     Where,
     /// The model and language, or the Soniox key.
     Details,
+    /// Who writes the notes: a plan you already pay for, something here, or later.
+    Notes,
     Ready,
 }
 
 impl WalkStep {
-    pub const ALL: [WalkStep; 5] =
-        [WalkStep::Welcome, WalkStep::Folder, WalkStep::Where, WalkStep::Details, WalkStep::Ready];
+    pub const ALL: [WalkStep; 6] =
+        [WalkStep::Welcome, WalkStep::Folder, WalkStep::Where, WalkStep::Details, WalkStep::Notes, WalkStep::Ready];
 
     pub fn index(self) -> usize {
         WalkStep::ALL.iter().position(|s| *s == self).unwrap_or(0)
@@ -787,8 +793,97 @@ pub struct Onboarding {
     pub model: runola_core::config::LocalModel,
     pub language: String,
     pub soniox_key: TextEdit,
+    /// Who writes the notes, and with which model.
+    pub notes: WalkNotes,
     /// Why saving failed, if it did.
     pub problem: Option<String>,
+}
+
+/// Who writes the notes, as the walkthrough offers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotesPick {
+    Plan(runola_core::notes::plans::Plan),
+    OpenCode,
+    /// A model server running here.
+    Server(runola_core::notes::local::Preset),
+    /// Leave the settings as they are, to choose in Settings → Notes.
+    Later,
+}
+
+/// What trying a plan came to: it answered, or why not.
+pub type Trial = Result<(), String>;
+
+/// The walkthrough's notes step.
+pub struct WalkNotes {
+    pub pick: NotesPick,
+    /// The model for a plan or a model server; empty for the app's own default.
+    pub model: String,
+    /// You chose, so what is found later doesn't choose for you.
+    pub picked: bool,
+    /// What can write notes here; `None` while still looking.
+    pub found: Option<runola_core::notes::Found>,
+    pub looking: Option<std::sync::mpsc::Receiver<runola_core::notes::Found>>,
+    /// How asking the chosen plan for a word went, for which pick and model; and the asking
+    /// under way.
+    pub trial: Option<(NotesPick, String, Trial)>,
+    /// What is being tried, and its answer to come.
+    pub trying: Option<(NotesPick, String, std::sync::mpsc::Receiver<Trial>)>,
+}
+
+impl WalkNotes {
+    fn from(config: &runola_core::config::Config) -> Self {
+        use runola_core::config::NotesProvider;
+        let notes = &config.notes;
+        let (pick, model) = match config.notes.provider {
+            Some(NotesProvider::Plan) => match runola_core::notes::plans::Plan::from_id(&notes.plan) {
+                Some(plan) => (NotesPick::Plan(plan), notes.plan_model.clone()),
+                None => (NotesPick::Later, String::new()),
+            },
+            Some(NotesProvider::Opencode) => (NotesPick::OpenCode, String::new()),
+            Some(NotesProvider::Endpoint) => {
+                let preset = runola_core::notes::local::Preset::of(&notes.base_url);
+                if preset.is_local() {
+                    (NotesPick::Server(preset), notes.model.clone())
+                } else {
+                    (NotesPick::Later, String::new())
+                }
+            }
+            None => (NotesPick::Later, String::new()),
+        };
+        WalkNotes {
+            pick,
+            model,
+            // Something already chosen stays chosen; a first run follows what is found.
+            picked: config.notes.provider.is_some() || !config.notes_unconfigured(),
+            found: None,
+            looking: None,
+            trial: None,
+            trying: None,
+        }
+    }
+
+    /// What was found has landed: unless you chose, the best of it is chosen for you, a plan
+    /// that's signed in first.
+    pub fn land(&mut self, found: runola_core::notes::Found) {
+        if !self.picked {
+            let plan = found
+                .plans
+                .iter()
+                .find(|p| p.signed_in == Some(true))
+                .or_else(|| found.plans.iter().find(|p| p.usable()));
+            if let Some(plan) = plan {
+                self.pick = NotesPick::Plan(plan.plan);
+                self.model = plan.recommended().map(|m| m.id.clone()).unwrap_or_default();
+            } else if found.opencode.is_ok() {
+                self.pick = NotesPick::OpenCode;
+            } else if let Some(server) = found.servers.iter().find(|s| !s.models.is_empty()) {
+                self.pick = NotesPick::Server(server.preset);
+                self.model = server.models[0].id.clone();
+            }
+        }
+        self.found = Some(found);
+        self.looking = None;
+    }
 }
 
 impl Onboarding {
@@ -802,8 +897,19 @@ impl Onboarding {
             model: config.stt.local.model,
             language: config.stt.local.language.clone(),
             soniox_key: TextEdit::new(config.stt.soniox.api_key.clone()),
+            notes: WalkNotes::from(config),
             problem: None,
         }
+    }
+
+    /// Starts looking for what can write notes here, which lands through the walkthrough's poll.
+    pub fn looking(mut self) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(runola_core::notes::discover());
+        });
+        self.notes.looking = Some(rx);
+        self
     }
 
     /// The walkthrough as opened with meetings in `dir`.

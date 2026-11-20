@@ -230,6 +230,9 @@ pub enum NotesProvider {
     Opencode,
     /// Any OpenAI-compatible endpoint: `base_url`, `model` and `api_key`.
     Endpoint,
+    /// A plan you pay for, such as ChatGPT or Cursor, through its own app: `plan` and
+    /// `plan_model`.
+    Plan,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,6 +252,12 @@ pub struct Notes {
     /// The OpenCode model, as `provider/model`. Empty means OpenCode's own default.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub opencode_model: String,
+    /// The plan whose app writes the notes: `chatgpt`, `claude`, `cursor` or `copilot`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub plan: String,
+    /// The model that plan's app is told to use. Empty means its own default.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub plan_model: String,
     /// The kind of meeting notes are written for unless a meeting chooses: `general`,
     /// `one-on-one`, `standup`, `interview`, `customer-call`, `lecture`, or one of yours.
     pub template: String,
@@ -262,6 +271,8 @@ impl Default for Notes {
             api_key: String::new(),
             model: notes::DEFAULT_MODEL.to_owned(),
             opencode_model: String::new(),
+            plan: String::new(),
+            plan_model: String::new(),
             template: notes::templates::GENERAL.to_owned(),
         }
     }
@@ -576,6 +587,7 @@ impl Config {
     pub fn notes_writer(&self) -> Result<Writer> {
         let writer = match self.notes_provider() {
             NotesProvider::Opencode => self.opencode_writer(opencode::find())?,
+            NotesProvider::Plan => self.plan_writer()?,
             NotesProvider::Endpoint => {
                 let config = &self.notes;
                 if config.api_key.is_empty() && !local::is_loopback(&config.base_url) {
@@ -588,6 +600,30 @@ impl Config {
             }
         };
         Ok(writer.template(&self.notes.template))
+    }
+
+    fn plan_writer(&self) -> Result<Writer> {
+        let plan = notes::plans::Plan::from_id(&self.notes.plan).with_context(|| {
+            format!("\"{}\" isn't a plan Runola knows. Choose one in Settings → Notes.", self.notes.plan)
+        })?;
+        let found = notes::plans::find(plan).with_context(|| {
+            format!(
+                "{} isn't installed, and it's how Runola uses your {} plan. Install it ({}), sign in, then write the notes again.",
+                plan.app(),
+                plan.name(),
+                plan.install()
+            )
+        })?;
+        if found.signed_in == Some(false) {
+            bail!(
+                "{} isn't signed in to your {} plan. Run `{}` in a terminal, then write the notes again.",
+                plan.app(),
+                plan.name(),
+                plan.sign_in()
+            );
+        }
+        let model = self.notes.plan_model.trim();
+        Ok(Writer::plan(&found, (!model.is_empty()).then_some(model)))
     }
 
     fn opencode_writer(&self, found: Result<opencode::Service, opencode::Missing>) -> Result<Writer> {
