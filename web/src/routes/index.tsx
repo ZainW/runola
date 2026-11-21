@@ -135,7 +135,10 @@ function Home() {
           While you type, Runola records two tracks. One is your microphone. The other is whatever the computer plays,
           so it works with whichever app the call is in, and your voice is never mixed up with anyone else’s.
         </p>
-        <p>Nothing is transcribed while you talk, and unless you choose Soniox, the recording never leaves your machine.</p>
+        <p>
+          Nothing is transcribed while you talk, unless you turn on a rough transcript in Settings. That one is heard on
+          your computer and never saved. Unless you choose Soniox, the recording never leaves your machine.
+        </p>
       </Chapter>
 
       <Chapter
@@ -147,6 +150,8 @@ function Home() {
           <>
             <p>Chips under the title name what transcribed the audio and which model wrote the notes.</p>
             <p>A meeting you didn’t name is titled from its notes.</p>
+            <p>Each point links to the moment in the recording it came from.</p>
+            <p>Action items from every meeting are collected on one page, to tick off.</p>
             <p>If a write-up goes wrong, the recording is still there and you can run it again.</p>
           </>
         }
@@ -167,7 +172,12 @@ function Home() {
         label="Any time after"
         title="Check any line against the recording"
         layout="beside"
-        note={<p>Find a word in one transcript, or search the notes and transcripts of every meeting from the sidebar.</p>}
+        note={
+          <>
+            <p>Find a word in one transcript, or search the notes and transcripts of every meeting from the sidebar.</p>
+            <p>⌘K, or Ctrl+K on Linux, finds meetings and asks the notes model about them.</p>
+          </>
+        }
         figure={
           <TranscriptShot alt="The transcript card: each turn has a speaker and a time, with a playback bar and a search field underneath." />
         }
@@ -204,8 +214,12 @@ function Home() {
 
       <Chapter id="files" title="Every meeting is a folder" layout="text" figure={<MeetingFolder />}>
         <p>
-          Runola keeps meetings in <Code>~/Documents/Runola</Code>, one folder each. The notes are Markdown, the
-          transcript is JSON and the audio is two Ogg files, so all of it opens without Runola.
+          Runola keeps meetings in <Code>~/Documents/Runola</Code>, or a folder you choose, one folder each. The notes
+          are Markdown, the transcript is JSON and the audio is two Ogg files, so all of it opens without Runola.
+        </p>
+        <p>
+          A recording made elsewhere, like a Zoom download or a voice memo, can be imported as a meeting. It keeps
+          one Ogg file and is written up the same way.
         </p>
         <p>There’s no account and nothing to export. To back up a meeting, copy its folder.</p>
       </Chapter>
