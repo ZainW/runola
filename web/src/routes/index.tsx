@@ -151,7 +151,10 @@ function Home() {
             <p>Chips under the title name what transcribed the audio and which model wrote the notes.</p>
             <p>A meeting you didn’t name is titled from its notes.</p>
             <p>Each point links to the moment in the recording it came from.</p>
-            <p>Action items from every meeting are collected on one page, to tick off.</p>
+            <p>
+              Action items from every meeting can be collected on one page, to tick off. It’s experimental, turned on
+              in Settings.
+            </p>
             <p>If a write-up goes wrong, the recording is still there and you can run it again.</p>
           </>
         }
@@ -198,9 +201,9 @@ function Home() {
         layout="text"
         note={
           <p>
-            The model that writes the notes never gets audio. It reads your notes and the transcript. It can be the
-            OpenCode already running on your computer, a model in LM Studio or Ollama, or any OpenAI-compatible
-            endpoint.
+            The model that writes the notes never gets audio. It reads your notes and the transcript. It can be a
+            ChatGPT, Claude, Cursor or Copilot plan you already pay for, through that plan’s own app, the OpenCode
+            already running on your computer, a model in LM Studio or Ollama, or any OpenAI-compatible endpoint.
           </p>
         }
         figure={<EngineTable />}

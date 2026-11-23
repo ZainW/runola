@@ -244,8 +244,10 @@ function Released({ release }: { release: Release }) {
             paste its key. Settings → Transcription runs the walkthrough again.
           </li>
           <li>
-            If OpenCode is running on your computer, it writes the notes and needs no key. Otherwise choose a model in
-            Settings → Notes: LM Studio, Ollama or any OpenAI-compatible endpoint.
+            Then it asks who writes the notes. It looks for the apps of a ChatGPT, Claude, Cursor or Copilot plan
+            (Codex, Claude Code, Cursor’s agent, Copilot CLI) and picks one you’re signed in to, with a model
+            recommended for notes. Without one, it picks the OpenCode running on your computer, or LM Studio or
+            Ollama. Or decide later in Settings → Notes, where any OpenAI-compatible endpoint works too.
           </li>
           <li>
             On a Mac, the first recording asks for the microphone and for system audio recording, and the first call
