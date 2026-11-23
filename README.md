@@ -156,7 +156,7 @@ the first-run walkthrough, in Settings → Notes, or with `runola setup`:
   own app (Codex, Claude Code, Cursor's agent, Copilot CLI), signed in as you always sign in.
   Runola runs the app with no tools, in an empty folder of its own, and reads the answer; it never
   sees a password or token. The walkthrough finds the apps installed here, checks you're signed
-  in, recommends a model for notes (the plan's everyday model for ChatGPT, Sonnet for Claude,
+  in, picks a plan you're signed in to ahead of OpenCode, recommends a model for notes (the plan's everyday model for ChatGPT, Sonnet for Claude,
   Grok 4.7 at medium effort for Cursor, Auto for Copilot), and can try it. It counts toward your
   plan's usage.
 - **OpenCode on this computer**: the OpenCode you already run, with any model it is signed in
@@ -178,8 +178,8 @@ added to the instructions. More in [docs/notes.md](docs/notes.md).
 cargo run -p runola        # your library, recording for real
 ```
 
-The first launch walks through choosing where meetings are kept and the transcription engine;
-choose who writes the notes in Settings (Ctrl+,), or use the environment variables below.
+The first launch walks through choosing where meetings are kept, the transcription engine and
+who writes the notes; change them in Settings (Ctrl+,), or use the environment variables below.
 A meeting that fails to write up keeps its recording and can be retried. ⌘K (Ctrl+K on Linux)
 finds meetings, runs commands and asks the notes model about them.
 
@@ -193,6 +193,10 @@ folder takes. The same page turns off the offer to record when a call starts
 (`runola setup --offer-to-record off`).
 
 ### Action items and people
+
+Both pages are experimental, and off until turned on in Settings → Experimental, one switch
+each. With action items off, a meeting's notes show their Action items section as plain notes,
+and People leaves out open items. `runola todo` works either way.
 
 Above the meetings in the sidebar, **Action items** collects the `## Action items` section of
 every meeting's notes, open ones first, newest meeting first, with a box to tick each off (the
