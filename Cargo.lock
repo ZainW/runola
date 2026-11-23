@@ -3898,7 +3898,7 @@ dependencies = [
 
 [[package]]
 name = "runola"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -3921,7 +3921,7 @@ dependencies = [
 
 [[package]]
 name = "runola-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3946,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "runola-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
