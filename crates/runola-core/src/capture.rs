@@ -149,7 +149,10 @@ impl Events {
         let _ = self.notes.send(Note::Problem(problem));
     }
 
-    #[cfg_attr(any(not(target_os = "linux"), feature = "cpal-backend"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", all(target_os = "linux", not(feature = "cpal-backend")))),
+        allow(dead_code)
+    )]
     pub(crate) fn fixed(&self, problem: String) {
         let _ = self.notes.send(Note::Fixed(problem));
     }

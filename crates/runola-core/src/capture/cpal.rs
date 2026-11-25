@@ -1,6 +1,7 @@
 //! Capture through cpal, which is Core Audio on macOS: the microphone as an ordinary input,
-//! and system audio by opening the default *output* as an input, which cpal turns into a
-//! loopback recording.
+//! and system audio from a tap on everything the Mac plays ([`tap`]). Elsewhere system audio
+//! comes from opening the default *output* as an input, which cpal turns into a loopback
+//! recording where it can.
 //!
 //! Devices deliver whatever rate, channel count and sample type they like; everything is
 //! brought to mono 48 kHz before it leaves this file.
@@ -26,6 +27,16 @@ use crate::audio::{Resampler, SAMPLE_RATE};
 const DRAIN_EVERY: Duration = Duration::from_millis(10);
 /// How much audio a ring buffer holds, enough for the capture thread to fall well behind.
 const BUFFERED: Duration = Duration::from_secs(2);
+/// A tap delivers audio, silent or not, from the moment it starts. One that has delivered none
+/// by now has been refused.
+#[cfg(target_os = "macos")]
+const TAP_STARTS_WITHIN: Duration = Duration::from_secs(5);
+#[cfg(target_os = "macos")]
+pub(crate) const NO_SYSTEM_AUDIO: &str = "macOS isn't letting Runola hear system audio, so only your side is being recorded. Turn Runola on under System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen Runola";
+
+#[cfg(target_os = "macos")]
+#[path = "tap.rs"]
+mod tap;
 
 struct Streams {
     stop: Sender<()>,
@@ -83,9 +94,23 @@ pub(super) fn start(events: Events, microphone: Option<&str>) -> Result<Box<dyn 
                 streams.push(stream);
                 drains.push(drain);
             }
+            #[cfg(target_os = "macos")]
+            let (started, mut refused) = (Instant::now(), false);
             // Hold the streams until told to stop, passing their audio on as it comes.
             while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(DRAIN_EVERY) {
                 drains.iter_mut().for_each(Drain::drain);
+                // Without the permission the tap runs but nothing ever arrives: no error, just
+                // a silent track. Say so while there is still a call to record.
+                #[cfg(target_os = "macos")]
+                if let Some(system) = drains.iter().find(|drain| drain.feed.track == Track::System) {
+                    if !refused && !system.heard && started.elapsed() >= TAP_STARTS_WITHIN {
+                        refused = true;
+                        events.problem(NO_SYSTEM_AUDIO.into());
+                    } else if refused && system.heard {
+                        refused = false;
+                        events.fixed(NO_SYSTEM_AUDIO.into());
+                    }
+                }
             }
             drop(streams);
             drains.iter_mut().for_each(Drain::drain);
@@ -95,7 +120,24 @@ pub(super) fn start(events: Events, microphone: Option<&str>) -> Result<Box<dyn 
     Ok(Box::new(Streams { stop, thread }))
 }
 
-fn open_microphone(host: &cpal::Host, wanted: Option<&str>, events: &Events) -> Result<(cpal::Stream, Drain)> {
+/// A stream and whatever has to outlive it. Fields drop in order: the stream stops first.
+struct Source {
+    _stream: cpal::Stream,
+    #[cfg(target_os = "macos")]
+    _tap: Option<tap::SystemTap>,
+}
+
+impl From<cpal::Stream> for Source {
+    fn from(stream: cpal::Stream) -> Self {
+        Source {
+            _stream: stream,
+            #[cfg(target_os = "macos")]
+            _tap: None,
+        }
+    }
+}
+
+fn open_microphone(host: &cpal::Host, wanted: Option<&str>, events: &Events) -> Result<(Source, Drain)> {
     let chosen = wanted.and_then(|id| {
         host.input_devices().ok()?.find(|device| device.id().is_ok_and(|found| found.to_string() == id))
     });
@@ -104,12 +146,28 @@ fn open_microphone(host: &cpal::Host, wanted: Option<&str>, events: &Events) -> 
     }
     let device = chosen.or_else(|| host.default_input_device()).context("no microphone was found")?;
     let config = device.default_input_config().context("asking the microphone for its format")?;
-    listen(&device, config, Track::Mic, events.clone())
+    let (stream, drain) = listen(&device, config, Track::Mic, events.clone())?;
+    Ok((stream.into(), drain))
+}
+
+/// Records what every app plays, through a tap made for this recording.
+#[cfg(target_os = "macos")]
+fn open_system(host: &cpal::Host, events: &Events) -> Result<(Source, Drain)> {
+    let tap = tap::SystemTap::new()?;
+    let device = host
+        .input_devices()
+        .context("listing audio devices")?
+        .find(|device| device.id().is_ok_and(|id| id.id() == tap.uid()))
+        .context("the device made to read system audio from didn't appear")?;
+    let config = device.default_input_config().context("asking the system audio tap for its format")?;
+    let (stream, drain) = listen(&device, config, Track::System, events.clone())?;
+    Ok((Source { _stream: stream, _tap: Some(tap) }, drain))
 }
 
 /// Opens the default output as an input. Where the system supports it, that records what the
 /// output plays.
-fn open_system(host: &cpal::Host, events: &Events) -> Result<(cpal::Stream, Drain)> {
+#[cfg(not(target_os = "macos"))]
+fn open_system(host: &cpal::Host, events: &Events) -> Result<(Source, Drain)> {
     let device = host.default_output_device().context("no audio output was found")?;
     // Opening an output as an input only means "record what it plays" when the device has no
     // input of its own. A headset or audio interface that is both would hand over its
@@ -121,7 +179,8 @@ fn open_system(host: &cpal::Host, events: &Events) -> Result<(cpal::Stream, Drai
         );
     }
     let config = device.default_output_config().context("asking the output for its format")?;
-    listen(&device, config, Track::System, events.clone()).context("this needs permission to record system audio")
+    let (stream, drain) = listen(&device, config, Track::System, events.clone())?;
+    Ok((stream.into(), drain))
 }
 
 fn listen(
@@ -197,7 +256,7 @@ where
             }
         }
     };
-    (on_audio, Drain { consumer, feed, overflowed })
+    (on_audio, Drain { consumer, feed, overflowed, heard: false })
 }
 
 /// Takes what a device's callback left in its ring buffer and passes it on.
@@ -205,6 +264,9 @@ struct Drain {
     consumer: rtrb::Consumer<f32>,
     feed: Feed,
     overflowed: Arc<AtomicBool>,
+    /// Whether the device has delivered anything at all, silence included.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    heard: bool,
 }
 
 impl Drain {
@@ -214,6 +276,7 @@ impl Drain {
             log::warn!("capture fell behind its device and dropped some audio");
         }
         let Ok(chunk) = self.consumer.read_chunk(self.consumer.slots()) else { return };
+        self.heard |= !chunk.is_empty();
         let (first, second) = chunk.as_slices();
         self.feed.push(first.iter().chain(second).copied());
         chunk.commit_all();
