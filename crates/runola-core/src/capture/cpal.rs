@@ -386,21 +386,20 @@ mod tests {
 
     /// System audio on the Mac comes from a tap on everything played, not from the default
     /// output: tapping the output records nothing through a Bluetooth headset, which is a
-    /// microphone as well as an output, or once a call moves to another output. Runs in CI.
-    /// There macOS hands the tap no audio, as it does any process not allowed system audio,
-    /// so this proves the tap is made, found, opened and taken down, not what it hears.
+    /// microphone as well as an output, or once a call moves to another output. Runs in CI,
+    /// which can make the tap but not open it: macOS asks there for permission nobody gives,
+    /// and gives up ten minutes later. Opening it is the next test's, on a real Mac.
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_system_audio_tap_is_made_opened_and_taken_down() {
+    fn the_system_audio_tap_and_its_device_are_made_and_taken_down() {
         let host = cpal::default_host();
         let listed = |uid: &str| host.devices().unwrap().any(|device| device.id().is_ok_and(|id| id.id() == uid));
-        let (events, _inbox) = super::super::handoff(1024);
-        let (source, mut drain) = open_system(&host, &events).expect("system audio opens");
-        let uid = source._tap.as_ref().expect("system audio comes from a tap").uid().to_owned();
-        assert!(listed(&uid), "the tap's device is there while recording");
-        std::thread::sleep(Duration::from_millis(500));
-        drain.drain();
-        drop(source);
+        let tap = tap::SystemTap::new().expect("the tap is made");
+        let uid = tap.uid().to_owned();
+        let device = appeared(&host, &uid).expect("its device appears");
+        let config = device.default_input_config().expect("and is an input");
+        assert!(config.channels() >= 1, "{config:?}");
+        drop(tap);
         // Core Audio updates the device list a moment later.
         let gone = (0..40).any(|_| {
             std::thread::sleep(Duration::from_millis(50));
@@ -408,8 +407,7 @@ mod tests {
         });
         assert!(gone, "and gone afterwards");
         // A second recording makes its own.
-        let (again, _) = open_system(&host, &events).expect("system audio opens again");
-        assert_ne!(again._tap.as_ref().unwrap().uid(), uid);
+        assert_ne!(tap::SystemTap::new().unwrap().uid(), uid);
     }
 
     /// The whole of recording on a Mac, as a meeting would: another app plays a tone and the

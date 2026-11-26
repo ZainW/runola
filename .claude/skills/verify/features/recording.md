@@ -54,9 +54,11 @@ recorded nothing through a Bluetooth headset or AirPods (a microphone as well as
 or once a call moved to another output. Keep it that way. Three checks cover it:
 
 - **CI, every pull request.** The `macos` job runs
-  `the_system_audio_tap_is_made_opened_and_taken_down`. It makes the tap, finds its device
-  through cpal, opens it, and checks the device is gone afterwards. macOS gives CI no system
-  audio, so this proves the plumbing, not the sound.
+  `the_system_audio_tap_and_its_device_are_made_and_taken_down`. It makes the tap, waits for
+  its device to be listed (Core Audio lists a new device a moment later), checks it is an input,
+  and checks it is gone afterwards. CI can't open it: macOS asks there for a permission nobody
+  gives, stalls ten minutes and fails with "Unknown property". So this proves the plumbing, not
+  the stream or the sound.
 - **Anywhere.** `system_audio_that_never_arrives_is_said_to_be_refused_until_it_comes` checks
   the "macOS isn't letting Runola hear system audio" notice: it appears 5 seconds into a
   recording whose tap has sent nothing, and goes once audio comes. On Linux, run it with

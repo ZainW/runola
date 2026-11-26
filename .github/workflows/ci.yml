@@ -6,7 +6,7 @@
 #             capture), and the local engine's own tests (transcribe.cpp is built from source;
 #             the tests that need real models and audio stay ignored)
 #   macos     the backend tests on Apple silicon, where capture is Core Audio through cpal; this
-#             is the cpal path's coverage, and makes, opens and takes down the system audio tap
+#             is the cpal path's coverage, and makes and takes down the system audio tap
 #
 # Tests never reach a real library, key, keyring or service: they use temporary folders,
 # loopback stand-ins and RUNOLA_KEYRING=off, with private runtime and state folders per job.
@@ -80,17 +80,5 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/state"
           echo "XDG_STATE_HOME=$RUNNER_TEMP/state" >>"$GITHUB_ENV"
-      # The runner's Mac has no audio output, and a tap on what the system plays needs one to
-      # follow. BlackHole is a virtual output; Core Audio loads it once coreaudiod restarts.
-      - name: An audio output for the system audio tap
-        run: |
-          system_profiler SPAudioDataType
-          brew install --cask blackhole-2ch
-          sudo killall coreaudiod || true
-          for _ in $(seq 30); do
-            system_profiler SPAudioDataType | grep -q BlackHole && break
-            sleep 1
-          done
-          system_profiler SPAudioDataType
       - name: Tests
         run: cargo test --locked -p runola-core -p runola-cli --no-default-features
