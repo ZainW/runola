@@ -29,10 +29,13 @@ const DRAIN_EVERY: Duration = Duration::from_millis(10);
 const BUFFERED: Duration = Duration::from_secs(2);
 /// A tap delivers audio, silent or not, from the moment it starts. One that has delivered none
 /// by now has been refused.
-#[cfg(target_os = "macos")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const TAP_STARTS_WITHIN: Duration = Duration::from_secs(5);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const NO_SYSTEM_AUDIO: &str = "macOS isn't letting Runola hear system audio, so only your side is being recorded. Turn Runola on under System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen Runola";
+
 #[cfg(target_os = "macos")]
-pub(crate) const NO_SYSTEM_AUDIO: &str = "macOS isn't letting Runola hear system audio, so only your side is being recorded. Turn Runola on under System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen Runola";
+const DEVICE_APPEARS_WITHIN: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "macos")]
 #[path = "tap.rs"]
@@ -95,21 +98,13 @@ pub(super) fn start(events: Events, microphone: Option<&str>) -> Result<Box<dyn 
                 drains.push(drain);
             }
             #[cfg(target_os = "macos")]
-            let (started, mut refused) = (Instant::now(), false);
+            let mut refusal = Refusal::new(Instant::now());
             // Hold the streams until told to stop, passing their audio on as it comes.
             while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(DRAIN_EVERY) {
                 drains.iter_mut().for_each(Drain::drain);
-                // Without the permission the tap runs but nothing ever arrives: no error, just
-                // a silent track. Say so while there is still a call to record.
                 #[cfg(target_os = "macos")]
                 if let Some(system) = drains.iter().find(|drain| drain.feed.track == Track::System) {
-                    if !refused && !system.heard && started.elapsed() >= TAP_STARTS_WITHIN {
-                        refused = true;
-                        events.problem(NO_SYSTEM_AUDIO.into());
-                    } else if refused && system.heard {
-                        refused = false;
-                        events.fixed(NO_SYSTEM_AUDIO.into());
-                    }
+                    refusal.check(system.heard, Instant::now(), &events);
                 }
             }
             drop(streams);
@@ -118,6 +113,33 @@ pub(super) fn start(events: Events, microphone: Option<&str>) -> Result<Box<dyn 
         .context("starting the capture thread")?;
     ready_rx.recv().map_err(|_| anyhow!("the capture thread ended before it was ready"))??;
     Ok(Box::new(Streams { stop, thread }))
+}
+
+/// Notices system audio that never arrives. Without the permission, macOS runs the tap but
+/// hands it nothing: no error, just a silent track. Saying so while the call is still on gives
+/// the user a chance to fix it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct Refusal {
+    started: Instant,
+    said: bool,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Refusal {
+    fn new(started: Instant) -> Self {
+        Refusal { started, said: false }
+    }
+
+    /// Says so once the tap is late, and takes it back if audio comes after all.
+    fn check(&mut self, heard: bool, now: Instant, events: &Events) {
+        if !self.said && !heard && now.saturating_duration_since(self.started) >= TAP_STARTS_WITHIN {
+            self.said = true;
+            events.problem(NO_SYSTEM_AUDIO.into());
+        } else if self.said && heard {
+            self.said = false;
+            events.fixed(NO_SYSTEM_AUDIO.into());
+        }
+    }
 }
 
 /// A stream and whatever has to outlive it. Fields drop in order: the stream stops first.
@@ -154,14 +176,27 @@ fn open_microphone(host: &cpal::Host, wanted: Option<&str>, events: &Events) -> 
 #[cfg(target_os = "macos")]
 fn open_system(host: &cpal::Host, events: &Events) -> Result<(Source, Drain)> {
     let tap = tap::SystemTap::new()?;
-    let device = host
-        .input_devices()
-        .context("listing audio devices")?
-        .find(|device| device.id().is_ok_and(|id| id.id() == tap.uid()))
-        .context("the device made to read system audio from didn't appear")?;
+    let device = appeared(host, tap.uid())?;
     let config = device.default_input_config().context("asking the system audio tap for its format")?;
     let (stream, drain) = listen(&device, config, Track::System, events.clone())?;
     Ok((Source { _stream: stream, _tap: Some(tap) }, drain))
+}
+
+/// The device with this unique id. Core Audio lists a device it has just made a moment later,
+/// longer on a busy or slow Mac.
+#[cfg(target_os = "macos")]
+fn appeared(host: &cpal::Host, uid: &str) -> Result<cpal::Device> {
+    let deadline = Instant::now() + DEVICE_APPEARS_WITHIN;
+    loop {
+        let mut devices = host.devices().context("listing audio devices")?;
+        if let Some(device) = devices.find(|device| device.id().is_ok_and(|id| id.id() == uid)) {
+            return Ok(device);
+        }
+        if Instant::now() >= deadline {
+            bail!("the device made to read system audio from didn't appear");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Opens the default output as an input. Where the system supports it, that records what the
@@ -309,6 +344,117 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a backend has said so far, problems and fixes in order.
+    fn notes(inbox: &super::super::Inbox) -> Vec<String> {
+        inbox
+            .notes
+            .try_iter()
+            .map(|note| match note {
+                super::super::Note::Problem(problem) => format!("problem: {problem}"),
+                super::super::Note::Fixed(problem) => format!("fixed: {problem}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn system_audio_that_never_arrives_is_said_to_be_refused_until_it_comes() {
+        let (events, inbox) = super::super::handoff(16);
+        let started = Instant::now();
+        let mut refusal = Refusal::new(started);
+        let at = |secs: f64| started + Duration::from_secs_f64(secs);
+        refusal.check(false, at(4.9), &events);
+        assert!(notes(&inbox).is_empty(), "a tap has a few seconds to start");
+        refusal.check(false, at(5.0), &events);
+        refusal.check(false, at(30.0), &events);
+        assert_eq!(notes(&inbox), [format!("problem: {NO_SYSTEM_AUDIO}")], "said once");
+        refusal.check(true, at(31.0), &events);
+        refusal.check(true, at(32.0), &events);
+        assert_eq!(notes(&inbox), [format!("fixed: {NO_SYSTEM_AUDIO}")], "and taken back once audio comes");
+    }
+
+    #[test]
+    fn a_tap_that_delivers_from_the_start_is_never_said_to_be_refused() {
+        let (events, inbox) = super::super::handoff(16);
+        let started = Instant::now();
+        let mut refusal = Refusal::new(started);
+        for secs in [0.1, 5.0, 60.0] {
+            refusal.check(true, started + Duration::from_secs_f64(secs), &events);
+        }
+        assert!(notes(&inbox).is_empty());
+    }
+
+    /// System audio on the Mac comes from a tap on everything played, not from the default
+    /// output: tapping the output records nothing through a Bluetooth headset, which is a
+    /// microphone as well as an output, or once a call moves to another output. Runs in CI,
+    /// which can make the tap but not open it: macOS asks there for permission nobody gives,
+    /// and gives up ten minutes later. Opening it is the next test's, on a real Mac.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_audio_tap_and_its_device_are_made_and_taken_down() {
+        let host = cpal::default_host();
+        let listed = |uid: &str| host.devices().unwrap().any(|device| device.id().is_ok_and(|id| id.id() == uid));
+        let tap = tap::SystemTap::new().expect("the tap is made");
+        let uid = tap.uid().to_owned();
+        let device = appeared(&host, &uid).expect("its device appears");
+        let config = device.default_input_config().expect("and is an input");
+        assert!(config.channels() >= 1, "{config:?}");
+        drop(tap);
+        // Core Audio updates the device list a moment later.
+        let gone = (0..40).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !listed(&uid)
+        });
+        assert!(gone, "and gone afterwards");
+        // A second recording makes its own.
+        assert_ne!(tap::SystemTap::new().unwrap().uid(), uid);
+    }
+
+    /// The whole of recording on a Mac, as a meeting would: another app plays a tone and the
+    /// system audio track hears it. Run it from Terminal on the Mac, which needs permission for
+    /// the microphone and System Audio Recording (over ssh macOS hands the tap nothing). It plays
+    /// a quiet tone out loud for three seconds:
+    ///
+    ///     cargo test -p runola-core --no-default-features --lib -- --ignored --nocapture the_mac_records_what_another_app_plays
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "plays a tone out loud and needs the System Audio Recording permission; run it from Terminal on a Mac"]
+    fn the_mac_records_what_another_app_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let tone = dir.path().join("tone.wav");
+        write_tone(&tone, Duration::from_secs(4));
+        let capture = super::super::Capture::start(dir.path(), None).unwrap();
+        // Another process: Runola leaves what it plays itself out of the recording.
+        let mut player = std::process::Command::new("afplay").arg(&tone).spawn().expect("afplay runs");
+        std::thread::sleep(Duration::from_secs(3));
+        let recording = capture.stop().unwrap();
+        let _ = player.kill();
+        let _ = player.wait();
+        println!("system peak {:.4}, problems: {:?}", recording.system.peak, recording.problems);
+        assert!(!recording.problems.iter().any(|p| p == NO_SYSTEM_AUDIO), "macOS let Runola hear system audio");
+        assert!(recording.system.has_audio(), "the system audio track heard the tone: {recording:?}");
+    }
+
+    /// A 440 Hz tone at a fifth of full scale, as 16-bit mono WAV.
+    #[cfg(target_os = "macos")]
+    fn write_tone(path: &std::path::Path, length: Duration) {
+        let rate = 48_000u32;
+        let samples: Vec<i16> = (0..(rate as f64 * length.as_secs_f64()) as u32)
+            .map(|i| ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.2 * i16::MAX as f32) as i16)
+            .collect();
+        let data = (samples.len() * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        for field in [16u32.to_le_bytes(), [1, 0, 1, 0], rate.to_le_bytes(), (rate * 2).to_le_bytes(), [2, 0, 16, 0]] {
+            wav.extend_from_slice(&field);
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data.to_le_bytes());
+        samples.iter().for_each(|sample| wav.extend_from_slice(&sample.to_le_bytes()));
+        std::fs::write(path, wav).unwrap();
+    }
 
     #[test]
     fn stereo_frames_become_mono_at_the_recording_rate() {
