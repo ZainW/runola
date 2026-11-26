@@ -88,9 +88,11 @@ impl SystemTap {
 
 impl Drop for SystemTap {
     fn drop(&mut self) {
-        unsafe {
-            AudioHardwareDestroyAggregateDevice(self.aggregate);
-            AudioHardwareDestroyProcessTap(self.tap);
+        let device = unsafe { AudioHardwareDestroyAggregateDevice(self.aggregate) };
+        let tap = unsafe { AudioHardwareDestroyProcessTap(self.tap) };
+        // Both go with the process anyway; a failure here only matters for a long-running one.
+        if let Err(e) = check(device, "taking down the system audio device").and(check(tap, "taking down the tap")) {
+            log::warn!("{e:#}");
         }
     }
 }

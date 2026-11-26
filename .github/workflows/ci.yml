@@ -6,7 +6,7 @@
 #             capture), and the local engine's own tests (transcribe.cpp is built from source;
 #             the tests that need real models and audio stay ignored)
 #   macos     the backend tests on Apple silicon, where capture is Core Audio through cpal; this
-#             is the cpal path's coverage
+#             is the cpal path's coverage, and makes, opens and takes down the system audio tap
 #
 # Tests never reach a real library, key, keyring or service: they use temporary folders,
 # loopback stand-ins and RUNOLA_KEYRING=off, with private runtime and state folders per job.

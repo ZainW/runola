@@ -46,6 +46,38 @@ Preconditions:
   sink, tests both capture backends and the playback, then writes up a real meeting against local
   stand-ins. Its exit code and output are the proof. Copy the output into the evidence folder.
 
+## System audio on the Mac
+
+macOS records system audio from a Core Audio tap on everything every app plays
+(`crates/runola-core/src/capture/tap.rs`), not from the default output. Tapping the output
+recorded nothing through a Bluetooth headset or AirPods (a microphone as well as an output),
+or once a call moved to another output. Keep it that way. Three checks cover it:
+
+- **CI, every pull request.** The `macos` job runs
+  `the_system_audio_tap_is_made_opened_and_taken_down`. It makes the tap, finds its device
+  through cpal, opens it, and checks the device is gone afterwards. macOS gives CI no system
+  audio, so this proves the plumbing, not the sound.
+- **Anywhere.** `system_audio_that_never_arrives_is_said_to_be_refused_until_it_comes` checks
+  the "macOS isn't letting Runola hear system audio" notice: it appears 5 seconds into a
+  recording whose tap has sent nothing, and goes once audio comes. On Linux, run it with
+  `cargo test -p runola-core --lib --no-default-features --features cpal-backend capture::platform`.
+- **The real thing, on the user's Mac.** Ask first: it plays a quiet tone out loud for three
+  seconds. From Terminal on the Mac (not over ssh, where macOS hands the tap nothing), in a
+  checkout with `mise install` done for CMake:
+
+  ```sh
+  cargo test -p runola-core --no-default-features --lib -- --ignored --nocapture the_mac_records_what_another_app_plays
+  ```
+
+  `afplay` plays the tone from another process, since Runola leaves its own playback out.
+  The test passes when the system audio track heard it. Terminal needs the microphone and
+  System Settings → Privacy & Security → Screen & System Audio Recording. Without the latter it
+  fails on the refusal notice, which is the notice working. To check a headset, run it with
+  AirPods connected as the output.
+
+Over ssh to the Mac, the plumbing test above runs and passes, but don't treat silence there as
+a bug.
+
 ## Gotchas
 
 - A scene's recording is made up. It proves the window's start/stop flow and the pad, not that
@@ -54,7 +86,8 @@ Preconditions:
   source: the stream falls back to the default sink and plays out loud. `scripts/real-test.sh`
   only plays into its null sink.
 - macOS capture (Core Audio, the system audio permission, the menu bar item) runs only on the
-  user's Mac. Type-check with `scripts/check-macos.sh` and ask the user to try it. Don't run
+  user's Mac. Type-check with `scripts/check-macos.sh`, and for system audio use the checks in
+  "System audio on the Mac" above. Don't run
   audio on the Mac over ssh: it plays out loud.
 - The real app is single-instance through its control socket. `runola --toggle` outside the
   sandbox would start or stop the **user's** recording. Only run hotkey commands with
