@@ -35,6 +35,9 @@ const TAP_STARTS_WITHIN: Duration = Duration::from_secs(5);
 const NO_SYSTEM_AUDIO: &str = "macOS isn't letting Runola hear system audio, so only your side is being recorded. Turn Runola on under System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen Runola";
 
 #[cfg(target_os = "macos")]
+const DEVICE_APPEARS_WITHIN: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "macos")]
 #[path = "tap.rs"]
 mod tap;
 
@@ -173,14 +176,27 @@ fn open_microphone(host: &cpal::Host, wanted: Option<&str>, events: &Events) -> 
 #[cfg(target_os = "macos")]
 fn open_system(host: &cpal::Host, events: &Events) -> Result<(Source, Drain)> {
     let tap = tap::SystemTap::new()?;
-    let device = host
-        .input_devices()
-        .context("listing audio devices")?
-        .find(|device| device.id().is_ok_and(|id| id.id() == tap.uid()))
-        .context("the device made to read system audio from didn't appear")?;
+    let device = appeared(host, tap.uid())?;
     let config = device.default_input_config().context("asking the system audio tap for its format")?;
     let (stream, drain) = listen(&device, config, Track::System, events.clone())?;
     Ok((Source { _stream: stream, _tap: Some(tap) }, drain))
+}
+
+/// The device with this unique id. Core Audio lists a device it has just made a moment later,
+/// longer on a busy or slow Mac.
+#[cfg(target_os = "macos")]
+fn appeared(host: &cpal::Host, uid: &str) -> Result<cpal::Device> {
+    let deadline = Instant::now() + DEVICE_APPEARS_WITHIN;
+    loop {
+        let mut devices = host.devices().context("listing audio devices")?;
+        if let Some(device) = devices.find(|device| device.id().is_ok_and(|id| id.id() == uid)) {
+            return Ok(device);
+        }
+        if Instant::now() >= deadline {
+            bail!("the device made to read system audio from didn't appear");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Opens the default output as an input. Where the system supports it, that records what the
