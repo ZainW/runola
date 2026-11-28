@@ -42,6 +42,9 @@ builds `Runola.app`, signs it ad hoc and puts it in `~/Applications`. macOS need
 
 On a Mac the first recording asks for the microphone and for system audio recording. Runola
 has to run as the app bundle for macOS to ask at all, so use the script rather than `cargo run`.
+If system audio isn't allowed, only your side is recorded, and after five seconds the recording
+says so and where to turn it on: System Settings → Privacy & Security → Screen & System Audio
+Recording, then quit and reopen Runola.
 The menu bar item has the same commands as the Linux tray, and Runola offers to record when a
 meeting app opens the microphone (the first offer asks to send notifications).
 

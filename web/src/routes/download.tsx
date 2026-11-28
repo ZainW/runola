@@ -251,7 +251,8 @@ function Released({ release }: { release: Release }) {
           </li>
           <li>
             On a Mac, the first recording asks for the microphone and for system audio recording, and the first call
-            Runola notices asks to send notifications.
+            Runola notices asks to send notifications. If system audio isn’t allowed, the recording says so and where
+            to turn it on.
           </li>
           <li>
             Start and stop recordings from the window, the menu bar or tray, or a key bound to{' '}
