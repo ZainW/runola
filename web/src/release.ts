@@ -13,10 +13,14 @@ export type Release = {
 // for scripts/get.sh. Its archives are served next to it.
 const RELEASES = `${SITE_URL}/releases/`
 
-function asset(raw: unknown): Asset | undefined {
+// Each platform's archive, as the mirror names it: runola-<key>.tar.gz, or .dmg for the Mac.
+const ARCHIVE: Record<AssetKey, string> = { 'macos-aarch64': 'dmg', 'linux-x86_64': 'tar.gz' }
+
+// An asset is taken only at the one link the mirror gives that platform's archive of that version.
+function asset(raw: unknown, version: string, key: AssetKey): Asset | undefined {
   if (typeof raw !== 'object' || raw === null) return undefined
   const { url, sha256 } = raw as Record<string, unknown>
-  if (typeof url !== 'string' || !url.startsWith(`${RELEASES}v`)) return undefined
+  if (url !== `${RELEASES}v${version}/runola-${key}.${ARCHIVE[key]}`) return undefined
   if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) return undefined
   return { url, sha256 }
 }
@@ -31,7 +35,10 @@ function parse(raw: unknown): Release | null {
   return {
     version,
     notesUrl: typeof notesUrl === 'string' && notesUrl.startsWith('https://') ? notesUrl : undefined,
-    assets: { 'macos-aarch64': asset(found['macos-aarch64']), 'linux-x86_64': asset(found['linux-x86_64']) },
+    assets: {
+      'macos-aarch64': asset(found['macos-aarch64'], version, 'macos-aarch64'),
+      'linux-x86_64': asset(found['linux-x86_64'], version, 'linux-x86_64'),
+    },
   }
 }
 
@@ -63,4 +70,4 @@ async function latestRelease(): Promise<Release | null> {
 }
 
 /** The latest mirrored release, or null while there isn't one. Runs on the server. */
-export const getRelease = createServerFn({ method: 'GET' }).handler(() => latestRelease())
+export const getRelease = createServerFn().handler(() => latestRelease())
