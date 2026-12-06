@@ -4,3 +4,6 @@ allowBuilds:
   workerd: true
 
 minimumReleaseAge: 1440
+
+minimumReleaseAgeExclude:
+  - '@tanstack/oracles'
