@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use rune::Waker;
 use runola_core::capture::Capture;
 use runola_core::config::Config;
@@ -317,7 +317,7 @@ impl Engine {
 
     /// Every meeting, newest first, without its notes or transcript.
     pub fn meetings(&self) -> Result<Vec<Meeting>> {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         Ok(self.library.meetings()?.iter().map(|m| summary(m, &now)).collect())
     }
 
@@ -351,7 +351,7 @@ impl Engine {
 
     /// A meeting as it now is on disk, read in full.
     pub fn reload(&self, id: &str) -> Result<Meeting> {
-        let mut m = summary(&self.find(id)?, &Zoned::now());
+        let mut m = summary(&self.find(id)?, &ZonedDateTime::now());
         self.load(&mut m);
         m.guess_names();
         Ok(m)
@@ -385,7 +385,7 @@ impl Engine {
 
     /// Creates a meeting and starts recording into it.
     pub fn start(&mut self) -> Result<Meeting> {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         let on_disk = self.library.create(DEFAULT_TITLE, now.clone())?;
         // Nothing was recorded, so the folder made a moment ago would only be clutter.
         let discard = |e: anyhow::Error| {
@@ -1044,7 +1044,7 @@ fn app_name(reported: &str) -> String {
     name.to_string()
 }
 
-fn summary(m: &store::Meeting, now: &Zoned) -> Meeting {
+fn summary(m: &store::Meeting, now: &ZonedDateTime) -> Meeting {
     let started = &m.meta.started_at;
     let days_ago = (now.date() - started.date()).get_days();
     let (day, when) = match days_ago {
@@ -1160,12 +1160,13 @@ fn sweep_in(
             || working.lock().unwrap_or_else(|e| e.into_inner()).contains(id);
         (!busy).then_some(held)
     };
-    retention::sweep(library, keep, &Zoned::now(), only, hold)
+    retention::sweep(library, keep, &ZonedDateTime::now(), only, hold)
 }
 
 /// Whether a file can be made in `dir`, checked with one that is new and gone again at once.
 fn writable(dir: &Path) -> Result<()> {
-    let probe = dir.join(format!(".runola-{}-{}", std::process::id(), Zoned::now().timestamp().as_nanosecond()));
+    let probe =
+        dir.join(format!(".runola-{}-{}", std::process::id(), ZonedDateTime::now().timestamp().as_nanosecond()));
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1180,7 +1181,7 @@ mod tests {
     use super::*;
     use runola_core::stt::Segment;
 
-    fn at(text: &str) -> Zoned {
+    fn at(text: &str) -> ZonedDateTime {
         text.parse().unwrap()
     }
 

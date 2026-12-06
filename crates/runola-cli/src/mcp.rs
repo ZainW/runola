@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use runola_core::api;
 use runola_core::assistants::{self as policy, Access, Policy};
 use runola_core::config::{Config, SttEngine};
@@ -462,7 +462,7 @@ impl Server {
 
     /// The meetings this assistant may see, newest first.
     fn visible(&self, config: &Config, policy: &Policy) -> Result<Vec<Meeting>> {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         Ok(self.library(config)?.meetings()?.into_iter().filter(|m| policy.shows(m, &now)).collect())
     }
 
@@ -503,7 +503,7 @@ impl Server {
                 Ok(structured(status))
             }
             "list_meetings" => {
-                let now = Zoned::now();
+                let now = ZonedDateTime::now();
                 let since = optional_str(args, "since")?.map(|s| crate::meetings::since(s, &now)).transpose()?;
                 let until = optional_str(args, "until")?.map(|s| crate::meetings::since(s, &now)).transpose()?;
                 let titled = optional_str(args, "title")?.map(str::to_lowercase);
@@ -539,7 +539,7 @@ impl Server {
                 if query.trim().chars().count() < 2 {
                     bail!("search for at least two characters");
                 }
-                let now = Zoned::now();
+                let now = ZonedDateTime::now();
                 let since = optional_str(args, "since")?.map(|s| crate::meetings::since(s, &now)).transpose()?;
                 let limit = number(args, "limit", 20)?.clamp(1, 50);
                 let meetings: Vec<Meeting> = self
@@ -720,7 +720,7 @@ impl Server {
                 // meeting goes back. Read again from its own folder: another could share its id.
                 m.reload()?;
                 let (_, now) = self.policy()?;
-                if !(now.allows(Access::WriteUp) && now.allows(Access::Read) && now.shows(&m, &Zoned::now())) {
+                if !(now.allows(Access::WriteUp) && now.allows(Access::Read) && now.shows(&m, &ZonedDateTime::now())) {
                     return Ok(text(
                         "Written up. Runola's settings changed meanwhile, so assistants can't see this meeting now."
                             .into(),
@@ -792,7 +792,7 @@ impl Server {
     fn shown(&self, config: &Config, policy: &Policy, folder: &str) -> bool {
         let Ok(library) = self.library(config) else { return false };
         // A folder name, so exactly that meeting is read; nothing else in the library is.
-        library.find(folder).is_ok_and(|m| m.id() == folder && policy.shows(&m, &Zoned::now()))
+        library.find(folder).is_ok_and(|m| m.id() == folder && policy.shows(&m, &ZonedDateTime::now()))
     }
 
     fn read_resource(&self, params: &Value) -> Result<Value> {

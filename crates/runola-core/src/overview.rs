@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 
 use crate::action_items::{self, Item, Mark};
 use crate::store::Meeting;
@@ -23,7 +23,7 @@ pub struct Entry {
     /// The meeting's folder name.
     pub id: String,
     pub title: String,
-    pub started_at: Zoned,
+    pub started_at: ZonedDateTime,
     pub duration_ms: u64,
     /// The names given to its voices, by speaker id.
     pub speakers: BTreeMap<String, String>,
@@ -39,7 +39,7 @@ impl Entry {
     pub fn new(
         id: &str,
         title: &str,
-        started_at: Zoned,
+        started_at: ZonedDateTime,
         duration_ms: u64,
         speakers: BTreeMap<String, String>,
         notes: &str,
@@ -242,7 +242,7 @@ impl Overview {
     }
 
     /// The open items at `found`, as a Markdown checklist under a heading per meeting.
-    pub fn checklist(&self, found: &[At], date: impl Fn(&Zoned) -> String) -> String {
+    pub fn checklist(&self, found: &[At], date: impl Fn(&ZonedDateTime) -> String) -> String {
         let mut out = String::new();
         let mut last = None;
         for at in found {
@@ -304,7 +304,7 @@ pub fn account_name() -> Option<String> {
 mod tests {
     use super::*;
 
-    fn at(text: &str) -> Zoned {
+    fn at(text: &str) -> ZonedDateTime {
         text.parse().unwrap()
     }
 

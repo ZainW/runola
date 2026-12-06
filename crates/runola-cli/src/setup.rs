@@ -88,7 +88,8 @@ fn save_recording_choices(keep_audio: Option<KeepAudio>, offer_to_record: Option
 fn due_now(config: &Config, keep: KeepAudio) -> Option<Vec<runola_core::retention::Due>> {
     let dir = config.library_dir().ok().filter(|dir| dir.is_dir())?;
     let library = runola_core::store::Library::open(dir).ok()?;
-    Some(runola_core::retention::due(&library.meetings().ok()?, keep, &jiff::Zoned::now())).filter(|d| !d.is_empty())
+    Some(runola_core::retention::due(&library.meetings().ok()?, keep, &jiff::ZonedDateTime::now()))
+        .filter(|d| !d.is_empty())
 }
 
 /// What setup says about the audio a shorter time will delete. A running Runola looks every few

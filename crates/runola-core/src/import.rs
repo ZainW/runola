@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
-use jiff::{Timestamp, Zoned, tz::TimeZone};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CodecParameters, DecoderOptions};
 use symphonia::core::errors::Error as DecodeError;
@@ -241,7 +241,7 @@ fn import_unguarded(
 /// `at`, moved on a nanosecond at a time until no meeting in the library has its id
 /// ([`crate::store::uid_for`]): a meeting's id is its start, to the nanosecond, and the same
 /// file imported twice starts at the same moment.
-fn unique(library: &Library, mut at: Zoned) -> Result<Zoned> {
+fn unique(library: &Library, mut at: ZonedDateTime) -> Result<ZonedDateTime> {
     let taken: std::collections::HashSet<String> = library.meetings()?.iter().map(Meeting::uid).collect();
     while taken.contains(&crate::store::uid_for(&at)) {
         at = at.checked_add(jiff::SignedDuration::from_nanos(1))?;
@@ -648,7 +648,7 @@ fn started_at(
     container: Container,
     tags: &[(String, String)],
     modified: Option<std::time::SystemTime>,
-) -> Zoned {
+) -> ZonedDateTime {
     let embedded = match container {
         Container::Mp4 => mp4_created(file),
         Container::Matroska => matroska_created(file),
@@ -665,7 +665,7 @@ fn started_at(
     // one. Nobody reads a start closer than the minute, so the nanoseconds are free to tell
     // them apart: they are this moment's, and [`unique`] makes sure.
     let when = Timestamp::new(when.as_second(), Timestamp::now().subsec_nanosecond()).unwrap_or(when);
-    when.to_zoned(TimeZone::system())
+    when.to_zoned_datetime(TimeZone::system())
 }
 
 /// A date a file was made could be: after digital recordings were common, and not ahead of now.
@@ -696,7 +696,7 @@ fn moment(value: &str) -> Option<Timestamp> {
         return Some(at).filter(plausible);
     }
     let civil = colon.parse::<jiff::civil::DateTime>().ok()?;
-    civil.to_zoned(TimeZone::system()).ok().map(|z| z.timestamp()).filter(plausible)
+    civil.to_zoned_datetime(TimeZone::system()).ok().map(|z| z.timestamp()).filter(plausible)
 }
 
 /// When an MP4 or MOV says it was made: `moov/mvhd`'s creation time, in seconds since 1904.

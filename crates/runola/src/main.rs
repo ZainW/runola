@@ -1157,7 +1157,7 @@ impl log::Log for StderrLog {
             && let Ok(mut file) = file.lock()
         {
             use std::io::Write as _;
-            let _ = writeln!(file, "{} {level}: {}", jiff::Zoned::now().strftime("%F %T"), record.args());
+            let _ = writeln!(file, "{} {level}: {}", jiff::ZonedDateTime::now().strftime("%F %T"), record.args());
         }
     }
 

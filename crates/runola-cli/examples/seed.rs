@@ -50,7 +50,7 @@ fn main() {
     assert!(library.meetings().expect("read the library").is_empty(), "{root} already has meetings");
     for Seed { title, at, lines, notes } in MEETINGS {
         let at: jiff::Timestamp = at.parse().unwrap();
-        let mut m = library.create(title, at.to_zoned(jiff::tz::TimeZone::UTC)).unwrap();
+        let mut m = library.create(title, at.to_zoned_datetime(jiff::tz::TimeZone::UTC)).unwrap();
         m.set_notes("- jotted during the call").unwrap();
         let segments = lines
             .iter()

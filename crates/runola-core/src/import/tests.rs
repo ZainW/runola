@@ -529,7 +529,7 @@ fn a_file_dated_when_no_recording_could_be_starts_now() {
     for modified in [epoch, epoch + std::time::Duration::from_secs(1_950_000_000)] {
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
         let meeting = run(&library, &file).unwrap();
-        let off = (meeting.meta.started_at.timestamp() - Timestamp::now()).get_seconds().abs();
+        let off = (meeting.meta.started_at.timestamp() - Timestamp::now()).as_secs().abs();
         assert!(off < 60, "{modified:?} became {}", meeting.meta.started_at);
     }
 }

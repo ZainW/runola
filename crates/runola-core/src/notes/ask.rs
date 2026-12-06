@@ -88,7 +88,7 @@ impl Writer {
     /// are: by what is known of it, and smaller each time the model says it was too long.
     pub fn ask(&self, scope: Scope, question: &str, on: &mut dyn FnMut(Event)) -> Result<Answer> {
         let question = question.trim();
-        let today = jiff::Zoned::now().strftime("%A, %B %-d, %Y").to_string();
+        let today = jiff::ZonedDateTime::now().strftime("%A, %B %-d, %Y").to_string();
         let fixed = tokens(ASK_PROMPT) + tokens(question) + ASIDE;
         let room = |context: u64| budget(context).saturating_sub(fixed);
         // One meeting whose context isn't known is sent whole, as notes are; all of them

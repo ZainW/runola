@@ -312,7 +312,7 @@ pub fn overview(meetings: &[Meeting]) -> runola_core::overview::Overview {
         .iter()
         .map(|m| {
             let at: jiff::civil::DateTime = started(&m.id).parse().expect("a made-up date");
-            let at = at.to_zoned(jiff::tz::TimeZone::UTC).expect("a made-up date in UTC");
+            let at = at.to_zoned_datetime(jiff::tz::TimeZone::UTC).expect("a made-up date in UTC");
             let speakers = m.speakers.clone();
             runola_core::overview::Entry::new(&m.id, &m.title, at, m.minutes as u64 * 60_000, speakers, &m.markdown)
         })

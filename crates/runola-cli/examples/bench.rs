@@ -98,7 +98,7 @@ fn make_library(root: &Path, meetings: usize, lines: usize) -> Library {
         let at = start.checked_add(jiff::SignedDuration::from_hours(i as i64 * 15)).unwrap();
         let title =
             format!("{} {}", ["Weekly sync", "Pricing call", "1:1", "Design crit", "Standup", "Retro"][i % 6], i);
-        let mut m = library.create(&title, at.to_zoned(jiff::tz::TimeZone::UTC)).unwrap();
+        let mut m = library.create(&title, at.to_zoned_datetime(jiff::tz::TimeZone::UTC)).unwrap();
         let notes: Vec<String> = (0..8).map(|_| format!("- {}", rng.sentence(6))).collect();
         m.set_notes(&notes.join("\n")).unwrap();
         let segments: Vec<Segment> = (0..lines)

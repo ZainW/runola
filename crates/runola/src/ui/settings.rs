@@ -834,7 +834,7 @@ fn pick_keep_audio(s: &mut App, tx: &mut Tx) {
         std::thread::spawn(move || {
             let counted = runola_core::store::Library::open(&root)
                 .and_then(|library| library.meetings())
-                .map(|meetings| retention::due(&meetings, keep, &jiff::Zoned::now()))
+                .map(|meetings| retention::due(&meetings, keep, &jiff::ZonedDateTime::now()))
                 .map_err(|e| format!("{e:#}"));
             let _ = sender.send(counted);
         });
