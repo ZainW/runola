@@ -35,7 +35,7 @@ env:
 
 jobs:
   linux:
-    runs-on: ubuntu-24.04
+    runs-on: boat-large
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
