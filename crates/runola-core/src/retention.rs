@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use jiff::{SignedDuration, Timestamp, ToSpan, Zoned};
+use jiff::{SignedDuration, Timestamp, ToSpan, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
 use crate::store::{Library, Meeting, Meta, Status};
@@ -72,7 +72,7 @@ impl KeepAudio {
 /// A meeting that ended at or before this moment has had its audio long enough; `None` means
 /// never. Days are calendar days where you are now, so across a change to or from summer time
 /// the cutoff stays at the same time of day rather than moving by an hour.
-pub fn cutoff(keep: KeepAudio, now: &Zoned) -> Option<Timestamp> {
+pub fn cutoff(keep: KeepAudio, now: &ZonedDateTime) -> Option<Timestamp> {
     let days = keep.days()?;
     now.checked_sub(i64::from(days).days()).ok().map(|then| then.timestamp())
 }
@@ -120,7 +120,7 @@ pub enum Stays {
 }
 
 /// Whether a meeting's audio may be deleted now under `keep`: `None` if it may, or why not.
-pub fn stays(meta: &Meta, files: Files, keep: KeepAudio, now: &Zoned) -> Option<Stays> {
+pub fn stays(meta: &Meta, files: Files, keep: KeepAudio, now: &ZonedDateTime) -> Option<Stays> {
     let Some(cutoff) = cutoff(keep, now) else { return Some(Stays::Forever) };
     if !files.audio {
         return Some(Stays::NoAudio);
@@ -150,7 +150,7 @@ pub struct Due {
 }
 
 /// The meetings among `meetings` whose audio `keep` would delete now.
-pub fn due(meetings: &[Meeting], keep: KeepAudio, now: &Zoned) -> Vec<Due> {
+pub fn due(meetings: &[Meeting], keep: KeepAudio, now: &ZonedDateTime) -> Vec<Due> {
     meetings
         .iter()
         .filter(|m| stays(&m.meta, Files::of(m), keep, now).is_none())
@@ -178,7 +178,7 @@ pub struct Swept {
 pub fn sweep<G>(
     library: &Library,
     keep: KeepAudio,
-    now: &Zoned,
+    now: &ZonedDateTime,
     only: Option<&[String]>,
     hold: impl Fn(&str) -> Option<G>,
 ) -> Result<Swept> {
@@ -292,7 +292,7 @@ mod tests {
     use super::*;
     use crate::stt::{Segment, Transcript};
 
-    fn at(text: &str) -> Zoned {
+    fn at(text: &str) -> ZonedDateTime {
         text.parse().unwrap()
     }
 

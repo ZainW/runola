@@ -10,7 +10,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 dirs = "7"
-jiff = { version = "0.2", features = ["serde"] }
+jiff = { version = "1.1", features = ["serde"] }
 ogg = "0.9"
 toml = "1"
 ureq = { version = "3", features = ["json"] }
@@ -19,11 +19,12 @@ libc = "0.2"
 memchr = "2"
 # API keys in the Secret Service on Linux and the Keychain on macOS.
 keyring = "4.2"
-sha2 = "0.10"
+sha2 = "0.11"
 # Checks the signature on a release's manifest before updating from it.
 ed25519-dalek = { version = "3", default-features = false }
 # Reads recordings made elsewhere, for importing: pure Rust, no ffmpeg. Opus it only unwraps;
 # libopus, already linked for recording, decodes it.
+# 0.5, as Rune's rune-media uses: 0.6 would link a second copy of every codec into the app.
 symphonia = { version = "0.5.5", default-features = false, features = ["aac", "adpcm", "aiff", "alac", "caf", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 
 [features]
@@ -56,11 +57,11 @@ transcribe-cpp = { version = "=0.4.1", default-features = false, optional = true
 # the `cpal-backend` feature swaps cpal in there too, which is how that code is tested.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 cpal = "0.18"
-rtrb = "0.3"
+rtrb = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", optional = true }
-rtrb = { version = "0.3", optional = true }
+rtrb = { version = "0.4", optional = true }
 pipewire = { version = "0.10", features = ["v0_3_49"] }
 
 [dev-dependencies]

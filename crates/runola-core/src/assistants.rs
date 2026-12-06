@@ -9,7 +9,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
 use crate::store::Meeting;
@@ -123,7 +123,7 @@ impl Policy {
     }
 
     /// Whether assistants may see this meeting at all.
-    pub fn shows(&self, meeting: &Meeting, now: &Zoned) -> bool {
+    pub fn shows(&self, meeting: &Meeting, now: &ZonedDateTime) -> bool {
         if meeting.meta.keep_from_assistants {
             return false;
         }
@@ -261,7 +261,7 @@ mod tests {
     fn kept_and_old_meetings_are_hidden() {
         let tmp = tempfile::tempdir().unwrap();
         let library = Library::open(tmp.path()).unwrap();
-        let now: Zoned = "2026-11-12T12:00:00[UTC]".parse().unwrap();
+        let now: ZonedDateTime = "2026-11-12T12:00:00[UTC]".parse().unwrap();
         let recent = library.create("Recent", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
         let old = library.create("Old", "2026-08-01T09:00:00[UTC]".parse().unwrap()).unwrap();
         let mut kept = library.create("Kept", "2026-11-11T09:00:00[UTC]".parse().unwrap()).unwrap();

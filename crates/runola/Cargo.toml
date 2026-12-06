@@ -6,11 +6,11 @@ license.workspace = true
 description = "Runola: a meeting notepad that records and writes up the call, drawn with Rune."
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "dbd9335bd59b479d5f894c36d49648a725c6213d", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "dbd9335bd59b479d5f894c36d49648a725c6213d" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
 runola-core = { path = "../runola-core", default-features = false }
 runola-cli = { path = "../runola-cli", default-features = false }
-jiff = "0.2"
+jiff = "1.1"
 anyhow.workspace = true
 log = "0.4"
 

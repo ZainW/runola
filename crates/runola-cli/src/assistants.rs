@@ -235,7 +235,7 @@ fn log(limit: usize) -> Result<()> {
     }
     let zone = jiff::tz::TimeZone::system();
     for entry in entries {
-        let at = entry.at.to_zoned(zone.clone()).strftime("%a %-d %b %H:%M").to_string();
+        let at = entry.at.to_zoned_datetime(zone.clone()).strftime("%a %-d %b %H:%M").to_string();
         let what = match entry.meetings.len() {
             0 => String::new(),
             1 => entry.meetings[0].clone(),

@@ -75,7 +75,7 @@ fn activity_line(entry: &runola_core::assistants::Entry) -> (String, String) {
         _ => String::new(),
     };
     let refused = if entry.ok { "" } else { ", which wasn’t allowed" };
-    let at = entry.at.to_zoned(jiff::tz::TimeZone::system()).strftime("%a %H:%M").to_string();
+    let at = entry.at.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%a %H:%M").to_string();
     (format!("{} {did}{meeting}{refused}", entry.client), at)
 }
 

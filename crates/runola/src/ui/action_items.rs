@@ -316,8 +316,8 @@ pub fn action_row(p: &Pal, id: &str, index: usize, item: &Item, look: Look, belo
 }
 
 /// "Tue 10 Nov", with the year when it isn't this one.
-pub fn date(at: &jiff::Zoned) -> String {
-    if at.year() == jiff::Zoned::now().year() {
+pub fn date(at: &jiff::ZonedDateTime) -> String {
+    if at.year() == jiff::ZonedDateTime::now().year() {
         at.strftime("%a %-d %b").to_string()
     } else {
         at.strftime("%-d %b %Y").to_string()

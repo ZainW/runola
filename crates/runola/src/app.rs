@@ -3080,7 +3080,7 @@ mod tests {
         assert_eq!(app.open().unwrap().voice_name(Voice::Other(0)), "Priya");
 
         // A meeting made outside the window since it last looked is found.
-        let made = library.create("Made elsewhere", jiff::Zoned::now()).unwrap();
+        let made = library.create("Made elsewhere", jiff::ZonedDateTime::now()).unwrap();
         assert!(app.service_show(&made.id()).ok && app.selected.as_deref() == Some(made.id().as_str()));
         assert!(!app.service_write_up("no meeting is called this", false).ok);
         assert!(!app.service_stop(None).ok, "nothing is recording");

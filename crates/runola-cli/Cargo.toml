@@ -22,13 +22,13 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 ctrlc = "3"
 dirs = "7"
-jiff = "0.2"
+jiff = "1.1"
 libc = "0.2"
 log = "0.4"
 runola-core = { path = "../runola-core", default-features = false }
 tempfile = "3"
 toml = "1"
-toml_edit = "0.23"
+toml_edit = "0.25"
 ureq = "3"
 
 # Starting at login goes through ServiceManagement on macOS.

@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use runola_core::api;
 use runola_core::capture::Capture;
 use runola_core::config::Config;
@@ -289,7 +289,7 @@ fn wait_for(folder: &str, interrupts: usize) -> Result<()> {
 /// Records in this process, for a machine with no desktop to run Runola on.
 fn record_here(title: &str, seconds: Option<u64>) -> Result<()> {
     let (config, library) = open_library()?;
-    let mut meeting = library.create(title, Zoned::now())?;
+    let mut meeting = library.create(title, ZonedDateTime::now())?;
     let claim = meeting.claim()?;
     let capture = match Capture::start(meeting.dir(), config.capture.microphone.as_deref()) {
         Ok(capture) => capture,
@@ -341,7 +341,7 @@ fn record_here(title: &str, seconds: Option<u64>) -> Result<()> {
 // MARK: Reading
 
 /// When a `--since` starts: `7d`, `2w`, `24h`, or a date.
-pub fn since(text: &str, now: &Zoned) -> Result<jiff::Timestamp> {
+pub fn since(text: &str, now: &ZonedDateTime) -> Result<jiff::Timestamp> {
     let text = text.trim();
     let number = |suffix: char| text.strip_suffix(suffix).and_then(|n| n.trim().parse::<i64>().ok());
     let span = if let Some(n) = number('h') {
@@ -357,12 +357,12 @@ pub fn since(text: &str, now: &Zoned) -> Result<jiff::Timestamp> {
     }
     let date: jiff::civil::Date =
         text.parse().with_context(|| format!("\"{text}\" isn't a time: use 7d, 2w, 24h or a date like 2026-11-01"))?;
-    Ok(date.to_zoned(now.time_zone().clone())?.timestamp())
+    Ok(date.to_zoned_datetime(now.time_zone().clone())?.timestamp())
 }
 
 pub fn list(since_text: Option<&str>, limit: usize, json: bool) -> Result<()> {
     let (_, library) = open_library()?;
-    let from = since_text.map(|text| since(text, &Zoned::now())).transpose()?;
+    let from = since_text.map(|text| since(text, &ZonedDateTime::now())).transpose()?;
     let meetings: Vec<Meeting> = library
         .meetings()?
         .into_iter()
@@ -1124,7 +1124,7 @@ mod tests {
 
     #[test]
     fn since_takes_spans_and_dates() {
-        let now: Zoned = "2026-11-12T12:00:00[UTC]".parse().unwrap();
+        let now: ZonedDateTime = "2026-11-12T12:00:00[UTC]".parse().unwrap();
         assert_eq!(since("7d", &now).unwrap(), "2026-11-05T12:00:00Z".parse().unwrap());
         assert_eq!(since("2w", &now).unwrap(), "2026-10-29T12:00:00Z".parse().unwrap());
         assert_eq!(since("24h", &now).unwrap(), "2026-11-11T12:00:00Z".parse().unwrap());

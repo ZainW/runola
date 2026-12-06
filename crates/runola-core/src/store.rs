@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::stt::{Partials, Track, Transcript, Utterance};
@@ -71,7 +71,7 @@ impl TrackStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {
     pub title: String,
-    pub started_at: Zoned,
+    pub started_at: ZonedDateTime,
     #[serde(default)]
     pub duration_ms: u64,
     pub status: Status,
@@ -117,7 +117,7 @@ pub struct Meta {
 
 impl Meta {
     /// A meeting about to be recorded: nothing in it yet.
-    pub fn new(title: String, started_at: Zoned) -> Meta {
+    pub fn new(title: String, started_at: ZonedDateTime) -> Meta {
         Meta {
             title,
             started_at,
@@ -185,7 +185,7 @@ impl Library {
         &self.root
     }
 
-    pub fn create(&self, title: &str, started_at: Zoned) -> Result<Meeting> {
+    pub fn create(&self, title: &str, started_at: ZonedDateTime) -> Result<Meeting> {
         let title = clean_title(title);
         let dir = free_dir(&self.root, &folder_name(&started_at, &title), None)?;
         fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -946,7 +946,7 @@ fn remove_if_there(path: &Path) -> Result<()> {
 }
 
 /// See [`Meeting::uid`].
-pub fn uid_for(started_at: &Zoned) -> String {
+pub fn uid_for(started_at: &ZonedDateTime) -> String {
     const DIGITS: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
     let mut n = started_at.timestamp().as_nanosecond().clamp(0, u64::MAX as i128) as u64;
     let mut digits = [b'0'; 13];
@@ -1041,7 +1041,7 @@ fn clean_title(title: &str) -> String {
     cleaned[..end].trim_end().to_owned()
 }
 
-fn folder_name(started_at: &Zoned, title: &str) -> String {
+fn folder_name(started_at: &ZonedDateTime, title: &str) -> String {
     format!("{} {title}", started_at.strftime("%Y-%m-%d %H.%M"))
 }
 
@@ -1075,7 +1075,7 @@ mod tests {
     use super::*;
     use crate::stt::{Segment, YOU};
 
-    fn at(text: &str) -> Zoned {
+    fn at(text: &str) -> ZonedDateTime {
         text.parse().unwrap()
     }
 
