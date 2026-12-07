@@ -117,18 +117,21 @@ pub enum LocalModel {
     /// NVIDIA Parakeet TDT 0.6b v3: fast, 25 European languages, found by itself.
     #[default]
     Parakeet,
-    /// Cohere Transcribe 03-2026: more accurate, several times slower, 14 languages, told
-    /// which one in `language`.
+    /// Cohere Transcribe 2: the most accurate, and the slowest. 14 languages. Until 0.4.0 this
+    /// was Cohere Transcribe 03-2026, so a config that chose that one now gets this.
     Cohere,
+    /// Cohere Transcribe 2 Nano: the same 14 languages, small and fast.
+    CohereNano,
 }
 
 impl LocalModel {
-    pub const ALL: [LocalModel; 2] = [LocalModel::Parakeet, LocalModel::Cohere];
+    pub const ALL: [LocalModel; 3] = [LocalModel::Parakeet, LocalModel::CohereNano, LocalModel::Cohere];
 
     pub fn name(self) -> &'static str {
         match self {
             LocalModel::Parakeet => "Parakeet",
-            LocalModel::Cohere => "Cohere Transcribe",
+            LocalModel::Cohere => "Cohere Transcribe 2",
+            LocalModel::CohereNano => "Cohere Transcribe 2 Nano",
         }
     }
 
@@ -136,7 +139,8 @@ impl LocalModel {
     pub fn download_size(self) -> &'static str {
         match self {
             LocalModel::Parakeet => "880 MB",
-            LocalModel::Cohere => "2.6 GB",
+            LocalModel::Cohere => "2.5 GB",
+            LocalModel::CohereNano => "670 MB",
         }
     }
 
@@ -147,16 +151,22 @@ impl LocalModel {
                 "Fast, even on an ordinary laptop. 25 European languages, recognised by itself, with each word timed."
             }
             LocalModel::Cohere => {
-                "More accurate, and several times slower: best with a recent Mac or a strong processor. 14 languages, including Arabic, Chinese, Japanese and Korean; you say which one meetings are in."
+                "The most accurate, and several times slower: best with a recent Mac or a strong processor. 14 languages, including Arabic, Chinese, Japanese and Korean."
+            }
+            LocalModel::CohereNano => {
+                "Small and fast, and nearly as accurate as Transcribe 2. The same 14 languages, including Arabic, Chinese, Japanese and Korean."
             }
         }
     }
 
-    /// Whether it needs to be told the language, and so shows a choice of one.
-    pub fn needs_language(self) -> bool {
-        self == LocalModel::Cohere
+    /// Whether it takes a language, and so shows a choice of one. Each also finds it by itself.
+    pub fn takes_language(self) -> bool {
+        self != LocalModel::Parakeet
     }
 }
+
+/// What `[stt.local] language` holds when the model is to find the language itself.
+pub const AUTO_LANGUAGE: &str = "auto";
 
 /// The languages Cohere Transcribe takes, as (ISO code, name).
 pub const COHERE_LANGUAGES: [(&str, &str); 14] = [
@@ -176,9 +186,14 @@ pub const COHERE_LANGUAGES: [(&str, &str); 14] = [
     ("vi", "Vietnamese"),
 ];
 
-/// The name of a language Cohere Transcribe takes, or the code itself.
+/// What the language can be set to, as (value, name): finding it, then each language.
+pub fn language_choices() -> impl Iterator<Item = (&'static str, &'static str)> {
+    std::iter::once((AUTO_LANGUAGE, "Detect automatically")).chain(COHERE_LANGUAGES)
+}
+
+/// The name of a language Cohere Transcribe takes, "Detect automatically", or the code itself.
 pub fn language_name(code: &str) -> &str {
-    COHERE_LANGUAGES.iter().find(|(c, _)| *c == code).map_or(code, |(_, name)| name)
+    language_choices().find(|(c, _)| *c == code).map_or(code, |(_, name)| name)
 }
 
 /// Where meetings go unless you say otherwise: `Runola` in the documents folder, or in the home
@@ -192,8 +207,8 @@ pub fn default_library_dir() -> Result<PathBuf> {
 #[serde(default, deny_unknown_fields)]
 pub struct LocalConfig {
     pub model: LocalModel,
-    /// What meetings are spoken in, as an ISO code, for a model that must be told. Parakeet
-    /// finds it by itself and ignores this.
+    /// What meetings are spoken in, as an ISO code, for a Cohere model; or `auto` for it to
+    /// find out. Parakeet always finds it by itself and ignores this.
     pub language: String,
     /// Show a rough transcript while the call is on, heard by Parakeet on this computer. It is
     /// only shown, never kept: the notes come from the full transcript after the call.
@@ -202,18 +217,16 @@ pub struct LocalConfig {
 
 impl Default for LocalConfig {
     fn default() -> Self {
-        Self { model: LocalModel::default(), language: "en".to_owned(), live: false }
+        Self { model: LocalModel::default(), language: AUTO_LANGUAGE.to_owned(), live: false }
     }
 }
 
 impl LocalConfig {
-    /// The language to tell the model, when it needs telling: the one chosen if the model takes
-    /// it, else English.
+    /// The language to tell the model: the one chosen, if the model takes it; otherwise `None`,
+    /// and the model finds it by itself.
     pub fn language_hint(&self) -> Option<&str> {
-        self.model.needs_language().then(|| {
-            let chosen = self.language.trim();
-            if COHERE_LANGUAGES.iter().any(|(code, _)| *code == chosen) { chosen } else { "en" }
-        })
+        let chosen = self.language.trim();
+        (self.model.takes_language() && COHERE_LANGUAGES.iter().any(|(code, _)| *code == chosen)).then_some(chosen)
     }
 }
 
@@ -724,12 +737,17 @@ mod tests {
     }
 
     #[test]
-    fn cohere_is_told_a_language_it_takes() {
+    fn cohere_is_told_a_language_it_takes_and_otherwise_finds_it() {
         let chosen = load(Some("[stt.local]\nmodel = \"cohere\"\nlanguage = \"ja\"\n"), &[]).unwrap();
-        assert_eq!(chosen.stt.local.model, LocalModel::Cohere);
+        assert_eq!(chosen.stt.local.model, LocalModel::Cohere, "who chose 03-2026 gets Transcribe 2");
         assert_eq!(chosen.stt.local.language_hint(), Some("ja"));
-        let unknown = load(Some("[stt.local]\nmodel = \"cohere\"\nlanguage = \"tlh\"\n"), &[]).unwrap();
-        assert_eq!(unknown.stt.local.language_hint(), Some("en"), "one it doesn't take falls back to English");
+        let nano = load(Some("[stt.local]\nmodel = \"cohere_nano\"\nlanguage = \"ko\"\n"), &[]).unwrap();
+        assert_eq!((nano.stt.local.model, nano.stt.local.language_hint()), (LocalModel::CohereNano, Some("ko")));
+        for found in ["[stt.local]\nmodel = \"cohere\"\n", "[stt.local]\nmodel = \"cohere\"\nlanguage = \"tlh\"\n"] {
+            assert_eq!(load(Some(found), &[]).unwrap().stt.local.language_hint(), None, "{found}");
+        }
+        let parakeet = load(Some("[stt.local]\nlanguage = \"ja\"\n"), &[]).unwrap();
+        assert_eq!(parakeet.stt.local.language_hint(), None, "Parakeet is never told");
     }
 
     #[test]

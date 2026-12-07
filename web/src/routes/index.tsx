@@ -210,7 +210,7 @@ function Home() {
       >
         <p>
           The first time Runola opens, it asks where meetings should be transcribed. The default is your own
-          computer, with Parakeet or Cohere Transcribe, and nothing is uploaded. Soniox, in the cloud, is faster and
+          computer, with Parakeet or one of Cohere’s Transcribe 2 models, and nothing is uploaded. Soniox, in the cloud, is faster and
           copes with a crowded call, but needs an account. You can switch in Settings at any time.
         </p>
       </Chapter>

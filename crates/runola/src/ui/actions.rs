@@ -6,6 +6,7 @@ use runola_core::notes::local::Preset;
 use runola_core::notes::plans::Plan;
 
 use crate::app::{App, NotesTab, NotesVia, Page, Panel, SettingsDraft, Stage};
+use crate::engine::Engine;
 
 pub fn toggle_sidebar(s: &mut App, tx: &mut Tx) {
     tx.instant();
@@ -330,6 +331,8 @@ pub fn open_settings_at(s: &mut App, _: &mut Tx, page: Page) {
         Some(_) => crate::ui::assistants::opening(&config),
         None => crate::fixtures::assistants(),
     };
+    // A look at the options is when models nothing uses any more are cleared out.
+    let freed = if s.engine.is_some() { Engine::remove_retired_models() } else { 0 };
     s.settings = Some(SettingsDraft {
         page,
         assistants: opening.assistants,
@@ -358,8 +361,17 @@ pub fn open_settings_at(s: &mut App, _: &mut Tx, page: Page) {
         live: config.stt.local.live,
         live_download: if s.engine.is_some() { crate::engine::Engine::rough_download() } else { 0 },
         live_fetch: s.engine.as_ref().map(crate::engine::Engine::rough_fetch).unwrap_or_default(),
+        model_download: if s.engine.is_some() { Engine::model_download(config.stt.local.model) } else { 0 },
+        model_fetch: s.engine.as_ref().map(|e| e.model_fetch(config.stt.local.model)).unwrap_or_default(),
+        freed,
         problem,
     });
+    if freed > 0 {
+        s.say(format!(
+            "Removed Cohere Transcribe 03-2026, which Transcribe 2 replaces, and freed {}.",
+            runola_core::retention::size(freed)
+        ));
+    }
     crate::ui::settings::measure(s);
 }
 
@@ -708,6 +720,14 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // The walkthrough is modal: shortcuts wait until it is done; its key field still types.
     if s.onboarding.is_some() {
+        return false;
+    }
+    // So is What's new, which Escape puts away.
+    if s.whats_new {
+        if ev.key == Key::Escape {
+            crate::ui::whats_new::close(s, tx);
+            return true;
+        }
         return false;
     }
     // A question asked inside the sheet goes first.

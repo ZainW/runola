@@ -24,6 +24,14 @@ export const color = stylex.defineVars({
   green: { default: 'oklch(0.535 0.098 149.9)', '@media (prefers-color-scheme: dark)': 'oklch(0.758 0.108 151)' },
 })
 
+// Marks in the 0.4.0 error chart beside the clay: the removed model in grey, Nano in ink. Checked with the
+// dataviz palette validator against paper in both themes: with the clay, every pair stays apart under
+// protanopia and deuteranopia (ΔE ≥ 11), and every mark reaches 3:1.
+export const chart = stylex.defineVars({
+  old: { default: 'oklch(0.66 0.014 84.6)', '@media (prefers-color-scheme: dark)': 'oklch(0.57 0 0)' },
+  nano: { default: 'oklch(0.36 0.01 78.2)', '@media (prefers-color-scheme: dark)': 'oklch(0.9 0 0)' },
+})
+
 // The breakpoints are where the content breaks: 700px is where two columns fit side by side,
 // 1061px is where a chapter has room for its margin note.
 export const media = stylex.defineConsts({

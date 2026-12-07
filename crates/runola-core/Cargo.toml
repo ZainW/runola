@@ -38,7 +38,7 @@ cpal-backend = ["dep:cpal", "dep:rtrb"]
 # has to be installed first, and runs the on-device engine on the GPU through Metal.
 [target.'cfg(target_os = "macos")'.dependencies]
 opusic-sys = { version = "0.7", default-features = false, features = ["bundled"] }
-transcribe-cpp = { version = "=0.4.1", default-features = false, features = ["metal"], optional = true }
+transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["metal"], optional = true }
 # Which processes are recording, for call detection.
 # And for system audio, a tap on what every app plays.
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware", "block2", "dispatch2", "objc2", "objc2-foundation"] }
@@ -51,7 +51,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # Elsewhere libopus comes from the system, and the on-device engine runs on the processor.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 opusic-sys = { version = "0.7", default-features = false }
-transcribe-cpp = { version = "=0.4.1", default-features = false, optional = true }
+transcribe-cpp = { version = "=0.6.0", default-features = false, optional = true }
 
 # Everywhere but Linux, audio goes through cpal (Core Audio on macOS). On Linux it is PipeWire;
 # the `cpal-backend` feature swaps cpal in there too, which is how that code is tested.

@@ -5,7 +5,7 @@
 
 use rune::{El, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
-use runola_core::config::{COHERE_LANGUAGES, Config, LocalModel, NotesProvider, SttEngine, language_name};
+use runola_core::config::{Config, LocalModel, NotesProvider, SttEngine, language_choices, language_name};
 use runola_core::notes::plans::{self, Plan};
 
 use crate::app::{App, NotesPick, Onboarding, WalkNotes, WalkStep};
@@ -94,12 +94,12 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
                     )
                 })
                 .collect();
-            if walk.model.needs_language() {
+            if walk.model.takes_language() {
                 body.push(language(p, &walk.language));
             }
             (
                 "Which model?",
-                "Both run on this computer, and you can switch between them in Settings whenever you like.".into(),
+                "All three run on this computer, and you can switch between them in Settings whenever you like.".into(),
                 body,
             )
         }
@@ -131,9 +131,12 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
         ),
         WalkStep::Ready => {
             let soniox = !walk.local && !walk.soniox_key.text.trim().is_empty();
-            let transcription = match (soniox, walk.model.needs_language()) {
+            let told = walk.model.takes_language() && walk.language != runola_core::config::AUTO_LANGUAGE;
+            let transcription = match (soniox, told) {
                 (true, _) => "In the cloud, with Soniox.".to_string(),
-                (false, true) => format!("On this computer, with Cohere Transcribe, in {}.", language_name(&walk.language)),
+                (false, true) => {
+                    format!("On this computer, with {}, in {}.", walk.model.name(), language_name(&walk.language))
+                }
                 (false, false) => format!("On this computer, with {}.", walk.model.name()),
             };
             let size = if soniox { None } else { Some(walk.model.download_size()) };
@@ -324,16 +327,16 @@ fn language(p: &Pal, code: &str) -> El {
         .w_full()
         .gap(5.0)
         .pt(4.0)
-        .child(text("Meetings are spoken in").font(ui(12.0, MEDIUM)).color(p.text))
+        .child(text("Language").font(ui(12.0, MEDIUM)).color(p.text))
         .child(crate::ui::settings::picker(
             p,
             "onboard-language",
-            "Meetings are spoken in",
+            "Language",
             language_name(code).to_string(),
             None,
             pick_language,
         ))
-        .child(note(p, "Cohere Transcribe has to be told the language, and transcribes only that one."))
+        .child(note(p, LANGUAGE_NOTE))
 }
 
 // MARK: Notes
@@ -715,10 +718,13 @@ fn note(p: &Pal, words: &str) -> El {
     text(words.to_string()).font(ui(11.5, 400.0)).color(p.tertiary).wrap()
 }
 
-/// Offers the languages Cohere Transcribe takes. Used by Settings too, through `apply`.
+/// What the language picker says under it, here and in Settings.
+pub const LANGUAGE_NOTE: &str = "Cohere Transcribe finds the language by itself. Name it if every meeting is in one: that helps with short or noisy recordings.";
+
+/// Offers finding the language, then the languages Cohere Transcribe takes. Used by Settings
+/// too.
 pub fn language_menu(chosen: &str) -> PopupMenu {
-    PopupMenu::new()
-        .items(COHERE_LANGUAGES.iter().map(|(code, name)| PopupItem::new(*code, *name).checked(*code == chosen)))
+    PopupMenu::new().items(language_choices().map(|(code, name)| PopupItem::new(code, name).checked(code == chosen)))
 }
 
 fn pick_language(s: &mut App, tx: &mut Tx) {

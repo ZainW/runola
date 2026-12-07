@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use jiff::ZonedDateTime;
 use rune::Waker;
 use runola_core::capture::Capture;
-use runola_core::config::Config;
+use runola_core::config::{Config, LocalModel};
 use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
 use runola_core::import;
 use runola_core::jobs::{Cancel, Cancelled};
@@ -31,6 +31,7 @@ mod live {
 
     use rune::Waker;
     use runola_core::capture::{Hearing, Listener};
+    use runola_core::config::LocalModel;
     use runola_core::stt::local::live::{Kind, State};
     use runola_core::stt::local::models;
 
@@ -80,13 +81,25 @@ mod live {
         })
     }
 
-    pub fn missing() -> u64 {
-        models::dir().map_or(0, |dir| models::missing(&dir, &models::PARAKEET))
+    /// How much of what `model` needs is still to be downloaded, in bytes.
+    pub fn missing(model: LocalModel) -> u64 {
+        models::dir().map_or(0, |dir| models::missing(&dir, models::recogniser(model)))
     }
 
-    /// Downloads the models, saying how far it has got in `state` and waking the window
-    /// whenever that changes.
-    pub fn fetch(state: Arc<Mutex<ModelFetch>>, waker: Waker) {
+    /// Deletes the models nothing uses any more, saying how many bytes that freed.
+    pub fn remove_retired() -> u64 {
+        match models::dir().and_then(|dir| models::remove_retired(&dir)) {
+            Ok(freed) => freed,
+            Err(e) => {
+                log::warn!("couldn't remove a model nothing uses any more: {e:#}");
+                0
+            }
+        }
+    }
+
+    /// Downloads what `model` needs, saying how far it has got in `state` and waking the
+    /// window whenever that changes.
+    pub fn fetch(model: LocalModel, state: Arc<Mutex<ModelFetch>>, waker: Waker) {
         let set = move |now: ModelFetch| {
             *state.lock().unwrap_or_else(|e| e.into_inner()) = now;
             waker();
@@ -94,7 +107,7 @@ mod live {
         std::thread::spawn(move || {
             let mut shown = None;
             let fetched = models::dir().and_then(|dir| {
-                models::ensure(&dir, &models::PARAKEET, &mut |got, of| {
+                models::ensure(&dir, models::recogniser(model), &mut |got, of| {
                     let percent = (got * 100 / of.max(1)).min(100) as u8;
                     if shown != Some(percent) {
                         shown = Some(percent);
@@ -105,7 +118,7 @@ mod live {
             match fetched {
                 Ok(_) => set(ModelFetch::Done),
                 Err(e) => {
-                    log::warn!("couldn't download the models for the rough transcript: {e:#}");
+                    log::warn!("couldn't download the models for {}: {e:#}", model.name());
                     set(ModelFetch::Failed(format!("{e:#}")));
                 }
             }
@@ -120,6 +133,7 @@ mod live {
 
     use rune::Waker;
     use runola_core::capture::{Hearing, Listener};
+    use runola_core::config::LocalModel;
 
     use crate::app::{ModelFetch, Rough};
 
@@ -137,11 +151,15 @@ mod live {
         match *transcript {}
     }
 
-    pub fn missing() -> u64 {
+    pub fn missing(_: LocalModel) -> u64 {
         0
     }
 
-    pub fn fetch(state: Arc<Mutex<ModelFetch>>, waker: Waker) {
+    pub fn remove_retired() -> u64 {
+        0
+    }
+
+    pub fn fetch(_: LocalModel, state: Arc<Mutex<ModelFetch>>, waker: Waker) {
         *state.lock().unwrap_or_else(|e| e.into_inner()) =
             ModelFetch::Failed("this copy of Runola can't transcribe on this computer".into());
         waker();
@@ -216,6 +234,9 @@ pub struct Engine {
     live: Option<live::Transcript>,
     /// Downloading the rough transcript's models, when Settings asked for it.
     fetch: Arc<Mutex<ModelFetch>>,
+    /// Downloading a model ahead of the next meeting, when Settings asked for it, and which.
+    fetch_chosen: Arc<Mutex<ModelFetch>>,
+    fetching: Mutex<Option<LocalModel>>,
     /// The meeting being played back.
     player: Option<(String, Player)>,
     /// The meeting in the player, shared with sweeps, which never delete its audio.
@@ -264,6 +285,8 @@ impl Engine {
             claim: None,
             live: None,
             fetch: Arc::default(),
+            fetch_chosen: Arc::default(),
+            fetching: Mutex::default(),
             player: None,
             playing: Arc::default(),
             speed: 1.0,
@@ -433,7 +456,7 @@ impl Engine {
 
     /// How much the rough transcript has to download before it can start, in bytes.
     pub fn rough_download() -> u64 {
-        live::missing()
+        live::missing(LocalModel::Parakeet)
     }
 
     /// Downloads what the rough transcript needs, in the background, unless that is under way.
@@ -444,11 +467,47 @@ impl Engine {
             return;
         }
         *fetch = ModelFetch::Fetching(None);
-        live::fetch(self.fetch.clone(), self.waker.clone());
+        drop(fetch);
+        live::fetch(LocalModel::Parakeet, self.fetch.clone(), self.waker.clone());
     }
 
     pub fn rough_fetch(&self) -> ModelFetch {
         self.fetch.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// How much `model` has to download before a meeting can be transcribed with it, in bytes.
+    pub fn model_download(model: LocalModel) -> u64 {
+        live::missing(model)
+    }
+
+    /// Downloads what `model` needs now, rather than with the next meeting, unless a model is
+    /// downloading already, saying whether it started. [`Engine::model_fetch`] says how it is
+    /// going.
+    pub fn fetch_model(&self, model: LocalModel) -> bool {
+        let mut fetching = self.fetching.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.fetch_chosen.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, ModelFetch::Fetching(_)) {
+            return false;
+        }
+        (*fetching, *state) = (Some(model), ModelFetch::Fetching(None));
+        // Unlocked first: without the local engine, fetching fails at once, on this thread.
+        drop((state, fetching));
+        live::fetch(model, self.fetch_chosen.clone(), self.waker.clone());
+        true
+    }
+
+    /// How downloading `model` ahead of time is going: idle if it isn't the one asked for.
+    pub fn model_fetch(&self, model: LocalModel) -> ModelFetch {
+        if *self.fetching.lock().unwrap_or_else(|e| e.into_inner()) != Some(model) {
+            return ModelFetch::Idle;
+        }
+        self.fetch_chosen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Deletes the models an earlier Runola downloaded that nothing uses any more, saying how
+    /// many bytes that freed.
+    pub fn remove_retired_models() -> u64 {
+        live::remove_retired()
     }
 
     /// Stops the rough transcript of the recording in progress, as when it is turned off in

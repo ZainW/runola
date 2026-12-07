@@ -13,6 +13,7 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as AssistantsRouteImport } from './routes/assistants'
 import { Route as AssistantsDotmdRouteImport } from './routes/assistants[.]md'
 import { Route as DownloadRouteImport } from './routes/download'
+import { Route as WhatsNewRouteImport } from './routes/whats-new'
 import { Route as ReleasesSplatRouteImport } from './routes/releases/$'
 
 const IndexRoute = IndexRouteImport.update({
@@ -35,6 +36,11 @@ const DownloadRoute = DownloadRouteImport.update({
   path: '/download',
   getParentRoute: () => rootRouteImport,
 } as any)
+const WhatsNewRoute = WhatsNewRouteImport.update({
+  id: '/whats-new',
+  path: '/whats-new',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ReleasesSplatRoute = ReleasesSplatRouteImport.update({
   id: '/releases/$',
   path: '/releases/$',
@@ -46,6 +52,7 @@ export interface FileRoutesByFullPath {
   '/assistants': typeof AssistantsRoute
   '/assistants.md': typeof AssistantsDotmdRoute
   '/download': typeof DownloadRoute
+  '/whats-new': typeof WhatsNewRoute
   '/releases/$': typeof ReleasesSplatRoute
 }
 export interface FileRoutesByTo {
@@ -53,6 +60,7 @@ export interface FileRoutesByTo {
   '/assistants': typeof AssistantsRoute
   '/assistants.md': typeof AssistantsDotmdRoute
   '/download': typeof DownloadRoute
+  '/whats-new': typeof WhatsNewRoute
   '/releases/$': typeof ReleasesSplatRoute
 }
 export interface FileRoutesById {
@@ -61,20 +69,33 @@ export interface FileRoutesById {
   '/assistants': typeof AssistantsRoute
   '/assistants.md': typeof AssistantsDotmdRoute
   '/download': typeof DownloadRoute
+  '/whats-new': typeof WhatsNewRoute
   '/releases/$': typeof ReleasesSplatRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
-    '/' | '/assistants' | '/assistants.md' | '/download' | '/releases/$'
+    | '/'
+    | '/assistants'
+    | '/assistants.md'
+    | '/download'
+    | '/whats-new'
+    | '/releases/$'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/assistants' | '/assistants.md' | '/download' | '/releases/$'
+  to:
+    | '/'
+    | '/assistants'
+    | '/assistants.md'
+    | '/download'
+    | '/whats-new'
+    | '/releases/$'
   id:
     | '__root__'
     | '/'
     | '/assistants'
     | '/assistants.md'
     | '/download'
+    | '/whats-new'
     | '/releases/$'
   fileRoutesById: FileRoutesById
 }
@@ -83,6 +104,7 @@ export interface RootRouteChildren {
   AssistantsRoute: typeof AssistantsRoute
   AssistantsDotmdRoute: typeof AssistantsDotmdRoute
   DownloadRoute: typeof DownloadRoute
+  WhatsNewRoute: typeof WhatsNewRoute
   ReleasesSplatRoute: typeof ReleasesSplatRoute
 }
 
@@ -116,6 +138,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DownloadRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/whats-new': {
+      id: '/whats-new'
+      path: '/whats-new'
+      fullPath: '/whats-new'
+      preLoaderRoute: typeof WhatsNewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/releases/$': {
       id: '/releases/$'
       path: '/releases/$'
@@ -131,6 +160,7 @@ const rootRouteChildren: RootRouteChildren = {
   AssistantsRoute: AssistantsRoute,
   AssistantsDotmdRoute: AssistantsDotmdRoute,
   DownloadRoute: DownloadRoute,
+  WhatsNewRoute: WhatsNewRoute,
   ReleasesSplatRoute: ReleasesSplatRoute,
 }
 export const routeTree = rootRouteImport

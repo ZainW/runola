@@ -1,6 +1,7 @@
 import * as stylex from '@stylexjs/stylex'
 import { Link, useRouterState } from '@tanstack/react-router'
 import { color, font, media, radius } from '../tokens.stylex'
+import { REPO_URL } from '../site'
 import { ButtonLink } from './ui'
 
 const styles = stylex.create({
@@ -61,11 +62,14 @@ const styles = stylex.create({
     paddingInline: 10,
     color: { default: color.text2, ':hover': { default: null, [media.hover]: color.text }, ':active': color.text },
     fontSize: 14,
+    whiteSpace: 'nowrap',
     transitionProperty: 'color',
     transitionDuration: '150ms',
     transitionTimingFunction: 'ease',
   },
   navCurrent: { color: color.text },
+  // Below this width the header has no room for it; the footer links it at every width.
+  navRoomier: { display: { default: 'none', '@media (min-width: 860px)': 'inline-flex' } },
   headerAction: { marginInlineStart: { default: 'auto', [media.roomy]: 0 } },
   footer: {
     display: 'grid',
@@ -82,6 +86,7 @@ const styles = stylex.create({
     fontSize: 14,
     textAlign: 'center',
   },
+  footerNav: { display: 'flex', flexWrap: 'wrap', justifyContent: 'center', columnGap: 4 },
 })
 
 export function SkipLink() {
@@ -125,6 +130,12 @@ export function SiteHeader() {
         <Link to="/assistants" {...stylex.props(styles.navLink, path === '/assistants' && styles.navCurrent)}>
           Assistants
         </Link>
+        <Link
+          to="/whats-new"
+          {...stylex.props(styles.navLink, styles.navRoomier, path === '/whats-new' && styles.navCurrent)}
+        >
+          What’s new
+        </Link>
       </nav>
       <span {...stylex.props(styles.headerAction)}>
         <ButtonLink to="/download" size="sm">
@@ -139,6 +150,20 @@ export function SiteFooter() {
   return (
     <footer {...stylex.props(styles.footer)}>
       <Wordmark />
+      <nav aria-label="Pages" {...stylex.props(styles.footerNav)}>
+        <Link to="/download" {...stylex.props(styles.navLink)}>
+          Download
+        </Link>
+        <Link to="/assistants" {...stylex.props(styles.navLink)}>
+          Assistants
+        </Link>
+        <Link to="/whats-new" {...stylex.props(styles.navLink)}>
+          What’s new
+        </Link>
+        <a href={REPO_URL} {...stylex.props(styles.navLink)}>
+          Source
+        </a>
+      </nav>
       <p>Everyone in the screenshots is made up.</p>
     </footer>
   )

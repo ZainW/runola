@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use runola_core::config::{COHERE_LANGUAGES, Config, LocalModel, NotesProvider, SttEngine};
+use runola_core::config::{Config, LocalModel, NotesProvider, SttEngine, language_choices};
 use runola_core::keys::{self, Secret, Source};
 use runola_core::notes::local::{self, Preset};
 use runola_core::notes::plans::{self, Plan};
@@ -25,10 +25,12 @@ pub struct SetupArgs {
     /// How to transcribe: `local` (on this machine) or `soniox`.
     #[arg(long, value_enum)]
     engine: Option<Engine>,
-    /// The model for transcribing on this machine: `parakeet` (the default) or `cohere`.
+    /// The model for transcribing on this machine: `parakeet` (the default), `cohere-nano` or
+    /// `cohere` (Cohere Transcribe 2 and its Nano).
     #[arg(long, value_enum)]
     local_model: Option<LocalModelArg>,
-    /// What meetings are spoken in, as an ISO code, for Cohere Transcribe (which must be told).
+    /// What meetings are spoken in, as an ISO code or `auto`, for Cohere Transcribe (which finds
+    /// it by itself, though being told helps with short or mixed recordings).
     #[arg(long)]
     language: Option<String>,
     /// Where meetings go.
@@ -126,6 +128,7 @@ pub enum Engine {
 #[derive(Clone, Copy, ValueEnum)]
 pub enum LocalModelArg {
     Parakeet,
+    CohereNano,
     Cohere,
 }
 
@@ -145,19 +148,19 @@ impl From<LocalModelArg> for LocalModel {
     fn from(arg: LocalModelArg) -> Self {
         match arg {
             LocalModelArg::Parakeet => LocalModel::Parakeet,
+            LocalModelArg::CohereNano => LocalModel::CohereNano,
             LocalModelArg::Cohere => LocalModel::Cohere,
         }
     }
 }
 
-/// A language Cohere Transcribe takes, by code or name.
+/// A language Cohere Transcribe takes, by code or name, or `auto`.
 fn cohere_language(wanted: &str) -> Result<&'static str> {
-    COHERE_LANGUAGES
-        .iter()
+    language_choices()
         .find(|(code, name)| code.eq_ignore_ascii_case(wanted) || name.eq_ignore_ascii_case(wanted))
-        .map(|(code, _)| *code)
+        .map(|(code, _)| code)
         .with_context(|| {
-            let all: Vec<&str> = COHERE_LANGUAGES.iter().map(|(code, _)| *code).collect();
+            let all: Vec<&str> = language_choices().map(|(code, _)| code).collect();
             format!("Cohere Transcribe doesn't take \"{wanted}\"; it takes {}", all.join(", "))
         })
 }
@@ -813,12 +816,13 @@ pub fn setup(args: SetupArgs) -> Result<()> {
             .unwrap_or(current);
         let model = LocalModel::ALL[term::choose("   Which model? (Parakeet suits most people.)", &shown, default)?];
         let mut language = None;
-        if model.needs_language() {
-            let shown: Vec<(&str, &str)> = COHERE_LANGUAGES.iter().map(|(code, name)| (*name, *code)).collect();
+        if model.takes_language() {
+            let choices: Vec<(&str, &str)> = language_choices().collect();
+            let shown: Vec<(&str, &str)> = choices.iter().map(|(code, name)| (*name, *code)).collect();
             let wanted = args.language.as_deref().and_then(|w| cohere_language(w).ok());
             let current = wanted.unwrap_or(config.stt.local.language.as_str());
-            let default = COHERE_LANGUAGES.iter().position(|(code, _)| *code == current).unwrap_or(0);
-            language = Some(COHERE_LANGUAGES[term::choose("   What are your meetings spoken in?", &shown, default)?].0);
+            let default = choices.iter().position(|(code, _)| *code == current).unwrap_or(0);
+            language = Some(choices[term::choose("   What are your meetings spoken in?", &shown, default)?].0);
         }
         config = Config::update(|config| {
             config.stt.local.model = model;

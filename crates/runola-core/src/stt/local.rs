@@ -1,4 +1,4 @@
-//! Transcription on this machine, through transcribe.cpp: Parakeet or Cohere Transcribe for
+//! Transcription on this machine, through transcribe.cpp: Parakeet or Cohere Transcribe 2 for
 //! the words, Sortformer for who said them. Nothing leaves the computer; the cost is a model download the first
 //! time and minutes of processor time per meeting.
 
@@ -19,23 +19,17 @@ use crate::audio::{SAMPLE_RATE, SPEECH_RATE, TrackReader, to_speech_rate};
 const FRAME: usize = SPEECH_RATE as usize * 30 / 1000;
 /// The longest stretch handed to the recogniser at once.
 const MAX_CHUNK: usize = SPEECH_RATE as usize * 45;
-/// The same for a model without word timings: each piece's text is placed at the piece's
-/// start, so shorter pieces keep the transcript's times closer to what was said.
-const MAX_UNTIMED_CHUNK: usize = SPEECH_RATE as usize * 20;
-/// A piece shorter than this (400 ms) between two changes of speaker is joined to the one
-/// before: alone it is a fragment of a word, which a model without timings makes things up from.
-const SHORTEST_PIECE: usize = SPEECH_RATE as usize * 2 / 5;
 /// How long telling the speakers apart takes, next to transcribing the same length of audio,
 /// for sharing out the progress. With Parakeet, five minutes of talk (`a_long_track`) took 10 s
-/// for the words and 4 to 5 s more for the speakers. Cohere Transcribe is slower at the words,
-/// so with it the speakers are less of the work than this says.
+/// for the words and 4 to 5 s more for the speakers. Cohere Transcribe 2 is slower at the words,
+/// so with it the speakers are less of the work than this says; Nano is about Parakeet's pace.
 const DIARIZING: f64 = 0.4;
 
 /// Transcribes on this machine. One is made per meeting: the models it loads stay loaded for
 /// both tracks and go when it does, so they don't hold on to memory between meetings.
 pub struct Local {
     model: &'static models::ModelFile,
-    /// The language to tell a model that must be told it.
+    /// The language to tell the model, or `None` for it to find out.
     language: Option<String>,
     recogniser: PathBuf,
     diarizer: PathBuf,
@@ -101,16 +95,12 @@ impl Local {
     fn transcribe_here(&self, audio: &Path, diarize: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
         report(Progress::Done(0.0));
         let pcm = speech_audio(audio)?;
-        let heard = if self.model.word_timings {
-            self.timed(&pcm, diarize, report)
-        } else {
-            self.untimed(&pcm, diarize, report)
-        };
+        let heard = self.timed(&pcm, diarize, report);
         report(Progress::Done(1.0));
         heard
     }
 
-    /// A model that times each word: the words first, then each goes to whoever was speaking.
+    /// The words first, each timed, then each goes to whoever was speaking.
     fn timed(&self, pcm: &[f32], diarize: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
         let chunks = chunks(pcm, &speech_regions(pcm), MAX_CHUNK);
         if chunks.is_empty() {
@@ -150,44 +140,6 @@ impl Local {
             start_ms: w.start_ms,
             end_ms: w.end_ms,
         })))
-    }
-
-    /// A model that says only what was said in a piece, not when: who speaks when comes first,
-    /// and the speech is cut wherever the speaker changes, so each piece is one voice.
-    fn untimed(&self, pcm: &[f32], diarize: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
-        let regions = speech_regions(pcm);
-        if regions.is_empty() {
-            return Ok(Vec::new());
-        }
-        let turns = if diarize { self.turns(pcm)? } else { Vec::new() };
-        let speakers_share = if diarize { DIARIZING / (1.0 + DIARIZING) } else { 0.0 };
-        report(Progress::Done(speakers_share as f32));
-        let pieces = cut_at(chunks(pcm, &regions, MAX_UNTIMED_CHUNK), &changes(&turns));
-        let mut said = Said::new(&pieces, speakers_share, 1.0 - speakers_share, report);
-        let mut session = self
-            .model(|l| &mut l.recogniser, &self.recogniser)
-            .and_then(|m| Ok(m.session()?))
-            .context("loading the transcription model")?;
-        let options = self.run_options();
-        let mut heard = Vec::new();
-        for piece in pieces {
-            let piece_heard = session.run(&pcm[piece.clone()], &options).context("transcribing")?;
-            said.done(&piece);
-            let span = Word {
-                text: piece_heard.text.trim().to_owned(),
-                start_ms: samples_to_ms(piece.start),
-                end_ms: samples_to_ms(piece.end),
-            };
-            if !span.text.is_empty() {
-                heard.push(Piece {
-                    speaker: speaker_of(&span, &turns),
-                    text: format!(" {}", span.text),
-                    start_ms: span.start_ms,
-                    end_ms: span.end_ms,
-                });
-            }
-        }
-        Ok(group(heard))
     }
 }
 
@@ -399,45 +351,6 @@ fn speech_regions(pcm: &[f32]) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// Where the speaker changes, as sample offsets: halfway across the gap (or overlap) between one
-/// voice's turn and the next voice's.
-fn changes(turns: &[SpeakerSegment]) -> Vec<usize> {
-    let mut sorted: Vec<&SpeakerSegment> = turns.iter().collect();
-    sorted.sort_by_key(|turn| turn.t0_ms);
-    sorted
-        .windows(2)
-        .filter(|pair| pair[0].speaker_id != pair[1].speaker_id)
-        .map(|pair| {
-            let at_ms = (pair[0].t1_ms + pair[1].t0_ms).max(0) as u64 / 2;
-            (at_ms * SPEECH_RATE as u64 / 1000) as usize
-        })
-        .collect()
-}
-
-/// Cuts each chunk at every change of speaker inside it. A piece too short to hold a word is
-/// joined to the one before it in the same chunk.
-fn cut_at(chunks: Vec<Range<usize>>, changes: &[usize]) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    for chunk in chunks {
-        let mut pieces: Vec<Range<usize>> = Vec::new();
-        let mut start = chunk.start;
-        for &at in changes.iter().filter(|at| chunk.start < **at && **at < chunk.end) {
-            pieces.push(start..at);
-            start = at;
-        }
-        pieces.push(start..chunk.end);
-        let mut joined: Vec<Range<usize>> = Vec::new();
-        for piece in pieces {
-            match joined.last_mut() {
-                Some(last) if piece.len() < SHORTEST_PIECE || last.len() < SHORTEST_PIECE => last.end = piece.end,
-                _ => joined.push(piece),
-            }
-        }
-        out.extend(joined);
-    }
-    out
-}
-
 /// Packs speech regions into pieces no longer than `max` samples. A region longer than that is
 /// cut where it is quietest, never mid-word if that can be helped.
 fn chunks(pcm: &[f32], regions: &[Range<usize>], max: usize) -> Vec<Range<usize>> {
@@ -537,30 +450,15 @@ mod tests {
         assert_eq!(chunks(&pcm, &[a.clone(), b.clone(), c.clone()], MAX_CHUNK), [0..9 * SECOND, c]);
     }
 
-    /// The engine the real-model tests use: Parakeet, or Cohere Transcribe in English with
-    /// `RUNOLA_LOCAL_MODEL=cohere`.
+    /// The engine the real-model tests use: Parakeet, or with `RUNOLA_LOCAL_MODEL=cohere` or
+    /// `cohere_nano`, Cohere Transcribe 2 finding the language itself.
     fn local_engine(dir: &Path) -> Local {
-        let cohere = std::env::var("RUNOLA_LOCAL_MODEL").is_ok_and(|m| m == "cohere");
-        let model = if cohere { &models::COHERE } else { &models::PARAKEET };
-        Local::new(model, models::ensure(dir, model, &mut |_, _| {}).unwrap(), cohere.then_some("en"))
-    }
-
-    #[test]
-    fn speech_is_cut_where_the_speaker_changes() {
-        let turn = |speaker_id, t0_ms, t1_ms| SpeakerSegment { t0_ms, t1_ms, speaker_id, p: 1.0 };
-        let turns = [turn(0, 0, 3000), turn(0, 3200, 5000), turn(1, 5400, 9000), turn(0, 8800, 12_000)];
-        let at = changes(&turns);
-        assert_eq!(at, [5200 * SECOND / 1000, 8900 * SECOND / 1000], "only between different voices");
-        let pieces = cut_at(vec![0..12 * SECOND, 20 * SECOND..25 * SECOND], &at);
-        assert_eq!(pieces, [0..at[0], at[0]..at[1], at[1]..12 * SECOND, 20 * SECOND..25 * SECOND]);
-        // A change a moment after another leaves a sliver, which joins its neighbour.
-        let sliver = cut_at(std::iter::once(0..10 * SECOND).collect(), &[4 * SECOND, 4 * SECOND + SECOND / 10]);
-        assert_eq!(sliver, [0..4 * SECOND + SECOND / 10, 4 * SECOND + SECOND / 10..10 * SECOND]);
-        assert_eq!(
-            cut_at(std::iter::once(0..SECOND).collect(), &[]),
-            Vec::from_iter(std::iter::once(0..SECOND)),
-            "one voice: nothing to cut"
-        );
+        let model = match std::env::var("RUNOLA_LOCAL_MODEL").as_deref() {
+            Ok("cohere") => &models::COHERE,
+            Ok("cohere_nano") => &models::COHERE_NANO,
+            _ => &models::PARAKEET,
+        };
+        Local::new(model, models::ensure(dir, model, &mut |_, _| {}).unwrap(), None)
     }
 
     /// The real models on real speech. `scripts/real-test.sh` points at both.

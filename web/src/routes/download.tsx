@@ -199,10 +199,11 @@ function Released({ release }: { release: Release }) {
     <>
       <h1 {...stylex.props(styles.title)}>Download Runola</h1>
       <p {...stylex.props(styles.lede)}>
-        Version {release.version}, for Apple silicon Macs and x86_64 Linux.
+        Version {release.version}, for Apple silicon Macs and x86_64 Linux.{' '}
+        <TextLink to="/whats-new">What’s new</TextLink>
         {release.notesUrl && (
           <>
-            {' '}
+            {' · '}
             <TextLink href={release.notesUrl}>Release notes</TextLink>
           </>
         )}
@@ -240,7 +241,8 @@ function Released({ release }: { release: Release }) {
           <li>
             A short walkthrough asks where meetings should be kept (<Code>~/Documents/Runola</Code> unless you pick
             another folder), then where they should be transcribed. On this computer is the default: pick
-            Parakeet or Cohere Transcribe, and the model downloads with the first meeting. To use Soniox instead,
+            Parakeet, Cohere Transcribe 2 or the smaller Transcribe 2 Nano, and the model downloads with the first
+            meeting. To use Soniox instead,
             paste its key. Settings → Transcription runs the walkthrough again.
           </li>
           <li>

@@ -180,3 +180,23 @@ icon!(
     "chevron-right",
     r#"<path d="M6.2 3.8L10.4 8l-4.2 4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
 );
+icon!(
+    WAVE,
+    "wave",
+    r#"<path d="M2 8h.01M4.5 6v4M7 3.5v9M9.5 5.5v5M12 7v2M14 8h.01" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none"/>"#
+);
+icon!(
+    GLOBE,
+    "globe",
+    r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M2.2 8h11.6M8 2c1.7 1.7 2.5 3.7 2.5 6S9.7 12.3 8 14C6.3 12.3 5.5 10.3 5.5 8S6.3 3.7 8 2z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#
+);
+icon!(
+    BOLT,
+    "bolt",
+    r#"<path d="M9 1.8L3.6 9h4l-.6 5.2L12.4 7h-4z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#
+);
+icon!(
+    DOWNLOAD,
+    "download",
+    r#"<path d="M8 2.5v7.5M5 7.2L8 10.2l3-3M3 12.5h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);

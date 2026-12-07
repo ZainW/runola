@@ -65,8 +65,11 @@ fn setup(s: &mut App, waker: Waker) {
                         Some(engine) => walk.kept_in(engine.library_root()),
                         None => walk,
                     });
+                    // Everything is new to someone just starting.
+                    ui::whats_new::seen();
                 }
-                _ => {}
+                // After an update with something worth stopping for, once.
+                _ => s.whats_new = ui::whats_new::due(),
             }
             #[cfg(target_os = "linux")]
             {
@@ -810,6 +813,28 @@ fn scene_settings_cohere(s: &mut App) {
     scene_settings_local(s);
     let draft = s.settings.as_mut().expect("the scene opened settings");
     (draft.local_model, draft.language) = (runola_core::config::LocalModel::Cohere, "ja".into());
+    draft.model_download = 2_352_361_856;
+}
+
+/// Opening Settings just removed Cohere Transcribe 03-2026, for someone on Parakeet.
+fn scene_settings_upgraded(s: &mut App) {
+    scene_settings_local(s);
+    s.settings.as_mut().expect("the scene opened settings").freed = 2_410_655_232;
+}
+
+/// The same, for someone who had chosen Cohere, downloading Transcribe 2 ahead of time.
+fn scene_settings_upgrading(s: &mut App) {
+    scene_settings_local(s);
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    (draft.local_model, draft.language) = (runola_core::config::LocalModel::Cohere, "auto".into());
+    (draft.freed, draft.model_download) = (2_410_655_232, 2_352_361_856);
+    draft.model_fetch = app::ModelFetch::Fetching(Some(42));
+}
+
+/// What's new, shown once after updating.
+fn scene_whats_new(s: &mut App) {
+    scene_after(s);
+    s.whats_new = true;
 }
 
 /// The first-run walkthrough at `step`, over an empty library.
@@ -1007,6 +1032,9 @@ fn scene_settings(s: &mut App) {
         live: false,
         live_download: 0,
         live_fetch: app::ModelFetch::Idle,
+        model_download: 0,
+        model_fetch: Default::default(),
+        freed: 0,
         problem: None,
     });
 }
@@ -1077,6 +1105,9 @@ const SCENES: &[Scene] = &[
     ("settings", scene_settings),
     ("settings-local", scene_settings_local),
     ("settings-cohere", scene_settings_cohere),
+    ("settings-upgraded", scene_settings_upgraded),
+    ("settings-upgrading", scene_settings_upgrading),
+    ("whats-new", scene_whats_new),
     ("settings-live", scene_settings_live),
     ("settings-live-failed", scene_settings_live_failed),
     ("onboarding", scene_onboarding),

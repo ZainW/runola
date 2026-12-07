@@ -136,11 +136,13 @@ Transcription has two engines. A walkthrough on first launch asks which (Setting
 Transcription runs it again):
 
 - **On this computer** (the default): Sortformer for the speakers and, for the words, Parakeet
-  (25 European languages) or Cohere Transcribe (14 languages, one picked ahead, more accurate and
-  several times slower), through transcribe.cpp. Nothing is uploaded. The first meeting downloads
-  the models into your data folder (`~/.local/share/runola/models`, or
-  `~/Library/Application Support/runola/models` on macOS): about 880 MB with Parakeet, 2.6 GB
-  with Cohere. It tells at most four voices apart.
+  (25 European languages), Cohere Transcribe 2 (14 languages, the fewest mistakes, about three
+  times slower than Parakeet) or Cohere Transcribe 2 Nano (the same 14 languages, the smallest and
+  fastest), through transcribe.cpp. All three find the language by themselves; with the Cohere
+  models you can also pick it. Nothing is uploaded. The first meeting downloads the models into
+  your data folder (`~/.local/share/runola/models`, or
+  `~/Library/Application Support/runola/models` on macOS): about 880 MB with Parakeet, 670 MB
+  with Nano, 2.5 GB with Transcribe 2. It tells at most four voices apart.
 - **Soniox**: each recording is uploaded when the call ends, transcribed, and deleted there.
   Fast, and it tells many speakers apart. It is used only once chosen and given a key.
 
