@@ -18,9 +18,6 @@ pub struct ModelFile {
     pub bytes: u64,
     /// What it must hash to. transcribe.cpp parses these files, so nothing else is loaded.
     pub sha256: &'static str,
-    /// Whether it says when each word was spoken. One that doesn't is given each speaker's
-    /// turn on its own, so its words can still be put in the right mouth.
-    pub word_timings: bool,
 }
 
 /// NVIDIA Parakeet TDT 0.6b v3: 25 European languages, with word timings. 740 MB. Q8_0 is
@@ -31,18 +28,26 @@ pub const PARAKEET: ModelFile = ModelFile {
     url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/d8d8c32cb2017c57e5307767343e97870f8a7f53/parakeet-tdt-0.6b-v3-Q8_0.gguf",
     bytes: 739_508_576,
     sha256: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
-    word_timings: true,
 };
 
-/// Cohere Transcribe 03-2026: 2B parameters, 14 languages, more accurate than Parakeet and
-/// several times slower. No timings, and it must be told the language. 2.4 GB, Q8_0 as above.
+/// Cohere Transcribe 2: 2B parameters, 14 languages, found by itself or told, with every word
+/// timed. The most accurate here, and the slowest. 2.35 GB, Q8_0 as above.
 pub const COHERE: ModelFile = ModelFile {
-    name: "cohere-transcribe-03-2026",
-    file: "cohere-transcribe-03-2026-Q8_0.gguf",
-    url: "https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf/resolve/7353b6040bdc1be9e5a3823d99d5fe12afe88264/cohere-transcribe-03-2026-Q8_0.gguf",
-    bytes: 2_410_655_232,
-    sha256: "931916663432fd895423a4291a8400221802b288967ca2d435fc5e3141c9e71e",
-    word_timings: false,
+    name: "cohere-transcribe-2.0",
+    file: "cohere-transcribe-2.0-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q8_0.gguf",
+    bytes: 2_352_361_856,
+    sha256: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
+};
+
+/// Cohere Transcribe 2 Nano: the same 14 languages and timings from 450M parameters, faster
+/// than Parakeet and a little less accurate than its big sibling. 528 MB, Q8_0 as above.
+pub const COHERE_NANO: ModelFile = ModelFile {
+    name: "cohere-transcribe-2.0-nano",
+    file: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf",
+    bytes: 527_797_280,
+    sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
 };
 
 /// The recogniser file for a model chosen in the settings.
@@ -50,7 +55,39 @@ pub fn recogniser(model: LocalModel) -> &'static ModelFile {
     match model {
         LocalModel::Parakeet => &PARAKEET,
         LocalModel::Cohere => &COHERE,
+        LocalModel::CohereNano => &COHERE_NANO,
     }
+}
+
+/// Models an earlier Runola downloaded that nothing uses any more, by file name: Cohere
+/// Transcribe 03-2026, which Transcribe 2 replaced in 0.4.0.
+const RETIRED: [&str; 1] = ["cohere-transcribe-03-2026-Q8_0.gguf"];
+
+/// How many bytes retired models take in `dir`.
+pub fn retired(dir: &Path) -> u64 {
+    RETIRED.iter().filter_map(|file| std::fs::metadata(dir.join(file)).ok()).map(|meta| meta.len()).sum()
+}
+
+/// Deletes retired models from `dir`, with their notes, locks and half-finished downloads, and
+/// says how many bytes that freed. A Runola from before the change that is still transcribing
+/// with one keeps reading it: the file goes when it lets go.
+pub fn remove_retired(dir: &Path) -> Result<u64> {
+    let mut freed = 0;
+    for file in RETIRED {
+        let path = dir.join(file);
+        if let Ok(meta) = std::fs::metadata(&path) {
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            freed += meta.len();
+        }
+        let leftovers = format!(".{file}.");
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&leftovers) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let _ = std::fs::remove_file(path.with_extension("part"));
+    }
+    Ok(freed)
 }
 
 /// NVIDIA Streaming Sortformer: tells up to four speakers apart. 139 MB.
@@ -60,7 +97,6 @@ pub const DIARIZER: ModelFile = ModelFile {
     url: "https://huggingface.co/handy-computer/diar_streaming_sortformer_4spk-v2.1-gguf/resolve/60ebab3ef7cae9869be0abcde13360347e96ba03/diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf",
     bytes: 139_310_336,
     sha256: "a5dacdc650790266c7a362e54e6bf51952015487edaa606c4e11632bc32442a9",
-    word_timings: false,
 };
 
 pub struct Paths {
@@ -370,10 +406,31 @@ mod tests {
 
     #[test]
     fn the_models_are_pinned() {
-        for model in [PARAKEET, COHERE, DIARIZER] {
+        for model in [PARAKEET, COHERE, COHERE_NANO, DIARIZER] {
             assert!(!model.url.contains("/resolve/main/"), "{} follows a branch", model.name);
             assert_eq!(model.sha256.len(), 64);
         }
+    }
+
+    #[test]
+    fn retired_models_and_what_they_left_are_removed_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = RETIRED[0];
+        std::fs::write(dir.path().join(old), vec![0; 1000]).unwrap();
+        std::fs::write(dir.path().join(format!(".{old}.verified")), b"x").unwrap();
+        std::fs::write(dir.path().join(format!(".{old}.lock")), b"").unwrap();
+        std::fs::write(dir.path().join(format!(".{old}.123-0-0{}", crate::fsx::TEMP_SUFFIX)), b"x").unwrap();
+        std::fs::write(dir.path().join(COHERE.file), b"kept").unwrap();
+        std::fs::write(dir.path().join(format!(".{}.verified", COHERE.file)), b"kept").unwrap();
+        assert_eq!(retired(dir.path()), 1000);
+        assert_eq!(remove_retired(dir.path()).unwrap(), 1000);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [format!(".{}.verified", COHERE.file), COHERE.file.to_string()]);
+        assert_eq!((retired(dir.path()), remove_retired(dir.path()).unwrap()), (0, 0), "nothing more to do");
     }
 
     fn sha256(bytes: &[u8]) -> String {
@@ -389,7 +446,6 @@ mod tests {
             url: Box::leak(url.to_owned().into_boxed_str()),
             bytes: body.len() as u64,
             sha256: Box::leak(sha256(body).into_boxed_str()),
-            word_timings: true,
         }
     }
 

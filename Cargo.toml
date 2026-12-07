@@ -30,6 +30,7 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "f7c0022e
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
-# The local engine builds transcribe.cpp from Anomaly's fork, at the revision Hex ships with.
-transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "762cd9f9df42975a91a2690012fa12c3f34d2528" }
-transcribe-cpp-sys = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "762cd9f9df42975a91a2690012fa12c3f34d2528" }
+# The local engine builds transcribe.cpp 0.6.0 (Cohere Transcribe 2) from Anomaly's fork, with
+# Hex's Parakeet vocabulary work on top (branch hex/0.6.0-cohere-v2).
+transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "5c01a045f55ba0068b61f1a82a2628aa7bf8919f" }
+transcribe-cpp-sys = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "5c01a045f55ba0068b61f1a82a2628aa7bf8919f" }

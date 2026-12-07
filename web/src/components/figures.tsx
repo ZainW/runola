@@ -147,12 +147,12 @@ export function NotesPair() {
 }
 
 const ENGINE_ROWS = [
-  ['Runs on', 'Your processor: Parakeet or Cohere Transcribe for the words, Sortformer for the voices', 'Soniox’s servers'],
+  ['Runs on', 'Your processor: Parakeet, Cohere Transcribe 2 or its Nano for the words, Sortformer for the voices', 'Soniox’s servers'],
   ['Your audio', 'Never leaves the computer', 'Uploaded when the call ends, then deleted once it’s transcribed'],
   ['Speakers', 'Up to four voices', 'Tells many voices apart'],
-  ['Languages', '25 European languages with Parakeet, or one of 14 you pick with Cohere', 'Many more'],
+  ['Languages', '25 European languages with Parakeet, 14 with Cohere’s models', 'Many more'],
   ['Speed', 'A long meeting takes a few minutes', 'Faster'],
-  ['Setup', 'About 880 MB of models, downloaded once (2.6 GB for Cohere)', 'A Soniox API key, billed by the hour of audio'],
+  ['Setup', 'About 880 MB of models, downloaded once (670 MB for Nano, 2.5 GB for Transcribe 2)', 'A Soniox API key, billed by the hour of audio'],
 ] as const
 
 /** The two transcription engines, side by side. */

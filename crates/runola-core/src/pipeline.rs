@@ -314,13 +314,18 @@ fn transcribe_here(
     use stt::local::{Local, models};
     let mut last = None;
     let recogniser = models::recogniser(local.model);
-    let models = models::ensure(&models::dir()?, recogniser, &mut |received, total| {
+    let dir = models::dir()?;
+    let models = models::ensure(&dir, recogniser, &mut |received, total| {
         let percent = (received * 100 / total.max(1)).min(100) as u8;
         if last != Some(percent) {
             last = Some(percent);
             on_step(Step::Downloading(percent));
         }
     })?;
+    // Settings clears out models nothing uses any more; this is for whoever never opens it.
+    if let Err(e) = models::remove_retired(&dir) {
+        log::warn!("couldn't remove a model nothing uses any more: {e:#}");
+    }
     on_step(Step::Transcribing(Progress::Started));
     // One local job at a time, across every Runola: each wants gigabytes and every core.
     let _slot = jobs::admit(Kind::Local, cancel)?;

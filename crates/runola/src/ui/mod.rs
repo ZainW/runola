@@ -16,6 +16,7 @@ pub mod settings;
 pub mod sidebar;
 pub mod theme;
 pub mod transcript;
+pub mod whats_new;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -124,6 +125,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         for layer in onboarding::sheet(p, k, walk) {
             root = root.child(layer);
         }
+    }
+    if s.whats_new && s.onboarding.is_none() {
+        root = root.children(whats_new::sheet(p));
     }
     if let Some(palette) = &s.palette {
         for layer in palette::layers(s, p, k, palette) {

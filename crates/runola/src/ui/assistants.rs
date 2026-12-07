@@ -590,6 +590,9 @@ mod tests {
             live: false,
             live_download: 0,
             live_fetch: Default::default(),
+            model_download: 0,
+            model_fetch: Default::default(),
+            freed: 0,
             problem: None,
         };
         App { settings: Some(draft), ..App::default() }

@@ -684,6 +684,12 @@ pub struct SettingsDraft {
     /// of when the sheet opened; and how downloading it is going.
     pub live_download: u64,
     pub live_fetch: ModelFetch,
+    /// How much the chosen model still has to download, in bytes, and downloading it now
+    /// rather than with the next meeting.
+    pub model_download: u64,
+    pub model_fetch: ModelFetch,
+    /// What removing models nothing uses any more freed when the sheet opened, in bytes.
+    pub freed: u64,
     /// Why saving failed, if it did.
     pub problem: Option<String>,
 }
@@ -1082,6 +1088,8 @@ pub struct App {
     pub settings: Option<SettingsDraft>,
     /// The first-run walkthrough, while it shows.
     pub onboarding: Option<Onboarding>,
+    /// What's new in this release, while it shows.
+    pub whats_new: bool,
     /// The ⌘K palette, while it is open.
     pub palette: Option<crate::palette::Palette>,
     /// The line to scroll to once the transcript is on screen, after a search jumped to it
@@ -1170,6 +1178,7 @@ impl Default for App {
             restoring: None,
             settings: None,
             onboarding: None,
+            whats_new: false,
             palette: None,
             scroll_to_line: None,
             dark: None,

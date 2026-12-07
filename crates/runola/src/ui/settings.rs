@@ -100,34 +100,31 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
     );
     let transcription = if draft.local {
         let model = draft.local_model;
-        let mut fields = vec![
-            choice,
-            labelled(
-                p,
-                "Model",
-                self::picker(p, "local-model", "Model", model.name().to_string(), None, pick_local_model),
-                Some((
-                    format!("{} Downloads about {} the first time.", model.about(), model.download_size()),
-                    p.tertiary,
-                )),
-            ),
-        ];
-        if model.needs_language() {
+        let mut fields = Vec::new();
+        if draft.freed > 0 {
+            fields.push(upgraded(p, draft));
+        }
+        fields.push(choice);
+        fields.push(labelled(
+            p,
+            "Model",
+            self::picker(p, "local-model", "Model", model.name().to_string(), None, pick_local_model),
+            Some((model.about().to_string(), p.tertiary)),
+        ));
+        fields.extend(model_download(p, draft));
+        if model.takes_language() {
             fields.push(labelled(
                 p,
-                "Meetings are spoken in",
+                "Language",
                 self::picker(
                     p,
                     "local-language",
-                    "Meetings are spoken in",
+                    "Language",
                     runola_core::config::language_name(&draft.language).to_string(),
                     None,
                     pick_local_language,
                 ),
-                Some((
-                    "Cohere Transcribe has to be told the language, and transcribes only that one.".into(),
-                    p.tertiary,
-                )),
+                Some((crate::ui::onboarding::LANGUAGE_NOTE.into(), p.tertiary)),
             ));
         }
         let next_call = starts_next_call(s);
@@ -370,7 +367,23 @@ fn updates_page(s: &App, p: &Pal, k: &Kit) -> Vec<El> {
         action_button(p, "check-updates", None, "Check Now", false, update::ENABLED && !u.busy())
             .on_press_tx(crate::ui::actions::check_for_updates)
     };
-    let version = row().key("version").w_full().px(12.0).py(10.0).gap(12.0).center_y().child(about).child(button);
+    let whats_new = ChromeButton::new("whats-new-again", "What’s New").style(Chrome::Text).build(p).on_press_tx(
+        |s: &mut App, tx: &mut Tx| {
+            crate::ui::actions::close_settings(s, tx);
+            // Unless saving failed, which the sheet says.
+            s.whats_new = s.settings.is_none();
+        },
+    );
+    let version = row()
+        .key("version")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(12.0)
+        .center_y()
+        .child(about)
+        .child(whats_new)
+        .child(button);
     let mut out = vec![crate::ui::assistants::heading(
         p,
         "Updates",
@@ -463,7 +476,7 @@ fn toggle_people(s: &mut App) {
 fn live_about(draft: &SettingsDraft, next_call: bool) -> String {
     let mut about = String::from("Only shown, never saved. Notes still come from the full transcript after the call.");
     if draft.local_model != LocalModel::Parakeet {
-        about.push_str(" Uses Parakeet, even with Cohere chosen.");
+        about.push_str(" Uses Parakeet, whichever model writes the full transcript.");
     }
     match draft.live_fetch {
         ModelFetch::Fetching(Some(percent)) => about.push_str(&format!(" Downloading the models: {percent}%.")),
@@ -920,6 +933,17 @@ fn poll_notes(s: &mut App, tx: &mut Tx) -> bool {
         draft.live_fetch = fetch;
         changed = true;
     }
+    // And the chosen model's, once asked for, which also changes what is left to download.
+    if let Some(fetch) = s.engine.as_ref().map(|e| e.model_fetch(draft.local_model))
+        && fetch != ModelFetch::Idle
+        && fetch != draft.model_fetch
+    {
+        if fetch == ModelFetch::Done {
+            draft.model_download = crate::engine::Engine::model_download(draft.local_model);
+        }
+        draft.model_fetch = fetch;
+        changed = true;
+    }
     let Some(looking) = &draft.notes.looking else { return changed };
     let found = match looking.try_recv() {
         Ok(found) => found,
@@ -1077,11 +1101,107 @@ fn pick_local_model(s: &mut App, tx: &mut Tx) {
         rune::PopupItem::new(format!("{m:?}"), format!("{} · {}", m.name(), m.download_size())).checked(*m == chosen)
     }));
     tx.popup_menu(menu, "local-model", |s: &mut App, picked, _| {
-        let (Some(picked), Some(draft)) = (picked, &mut s.settings) else { return };
-        if let Some(model) = LocalModel::ALL.into_iter().find(|m| format!("{m:?}") == picked) {
-            draft.local_model = model;
+        if let Some(model) = picked.and_then(|picked| LocalModel::ALL.into_iter().find(|m| format!("{m:?}") == picked))
+        {
+            choose_local_model(s, model);
         }
     });
+}
+
+/// Chooses `model` in the sheet, saying what it still has to download.
+fn choose_local_model(s: &mut App, model: LocalModel) {
+    let download = if s.engine.is_some() { crate::engine::Engine::model_download(model) } else { 0 };
+    let fetch = s.engine.as_ref().map(|e| e.model_fetch(model)).unwrap_or_default();
+    if let Some(draft) = &mut s.settings {
+        (draft.local, draft.local_model, draft.model_download, draft.model_fetch) = (true, model, download, fetch);
+    }
+}
+
+/// The note that Cohere Transcribe 2 took 03-2026's place, shown when opening the sheet just
+/// removed the old model. Offers to switch to it, for anyone using something else.
+fn upgraded(p: &Pal, draft: &SettingsDraft) -> El {
+    let mut words = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(text("Cohere Transcribe 2 replaces 03-2026").font(ui(13.0, SEMIBOLD)).color(p.text).wrap())
+        .child(
+            text(format!(
+                "A third fewer mistakes, every word timed so it goes to the right speaker, and the language found by itself. The old model is gone from this computer, which freed {}.",
+                retention::size(draft.freed)
+            ))
+            .font(ui(12.0, 400.0))
+            .color(p.secondary)
+            .wrap(),
+        );
+    if draft.local_model == LocalModel::Parakeet {
+        words = words.child(
+            row().pt(6.0).gap(8.0).child(
+                action_button(p, "upgraded-try", None, "Use Cohere Transcribe 2", false, true)
+                    .on_press(|s: &mut App| choose_local_model(s, LocalModel::Cohere)),
+            ),
+        );
+    }
+    row()
+        .key("upgraded")
+        .role("status")
+        .w_full()
+        .padding(14.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(p.accent.alpha(0.06))
+        .border(1.0, p.accent.alpha(0.3))
+        .child(
+            el().size(28.0, 28.0)
+                .radius(7.0)
+                .fill(p.accent.alpha(0.12))
+                .center()
+                .child(icon(&I::WAVE, 14.0).color(p.accent)),
+        )
+        .child(words)
+}
+
+/// Under the model, while there is something to say: that it isn't here yet, with a way to
+/// download it before the next meeting needs it, or how that is going.
+fn model_download(p: &Pal, draft: &SettingsDraft) -> Option<El> {
+    let size = retention::size(draft.model_download);
+    let (say, color, button): (String, Color, Option<(&str, &str)>) = match &draft.model_fetch {
+        ModelFetch::Fetching(Some(percent)) => (format!("Downloading: {percent}%"), p.secondary, None),
+        ModelFetch::Fetching(None) => ("Downloading…".into(), p.secondary, None),
+        ModelFetch::Failed(why) => {
+            (format!("Couldn’t download it: {why}"), p.red, Some(("model-fetch-again", "Try Again")))
+        }
+        ModelFetch::Done => ("Downloaded, and ready for your next meeting.".into(), p.tertiary, None),
+        ModelFetch::Idle if draft.model_download == 0 => return None,
+        ModelFetch::Idle => (
+            format!("Not downloaded yet ({size}). It downloads with your next meeting, or now."),
+            p.tertiary,
+            Some(("model-fetch", "Download Now")),
+        ),
+    };
+    let mut line = row()
+        .key("model-download")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(icon(&I::DOWNLOAD, 13.0).color(p.tertiary))
+        .child(text(say).font(ui(11.5, 400.0)).color(color).wrap().grow(1.0).shrink().min_w(0.0));
+    if let Some((key, title)) = button {
+        line = line.child(action_button(p, key, None, title, false, true).on_press(|s: &mut App| {
+            let Some(model) = s.settings.as_ref().map(|d| d.local_model) else { return };
+            // Only one model downloads at a time: the one already going has to finish first.
+            let fetch = match &s.engine {
+                Some(engine) if engine.fetch_model(model) => ModelFetch::Fetching(None),
+                Some(_) => ModelFetch::Failed("another model is still downloading. Try again once it’s done".into()),
+                None => return,
+            };
+            if let Some(draft) = &mut s.settings {
+                draft.model_fetch = fetch;
+            }
+        }));
+    }
+    Some(line)
 }
 
 fn pick_local_language(s: &mut App, tx: &mut Tx) {
@@ -1480,7 +1600,7 @@ mod tests {
         let about = live_about(draft, true);
         assert_eq!(
             about,
-            "Only shown, never saved. Notes still come from the full transcript after the call. Uses Parakeet, even with Cohere chosen. Starts with your next call."
+            "Only shown, never saved. Notes still come from the full transcript after the call. Uses Parakeet, whichever model writes the full transcript. Starts with your next call."
         );
     }
 
