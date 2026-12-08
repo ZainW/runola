@@ -16,6 +16,9 @@ use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{BOLD, MEDIUM, Pal, READING_WIDTH, mono, serif, ui};
 
+/// The margin either side of a page's reading column.
+const PAGE_INSET: f32 = 36.0;
+
 fn scroll(key: &str, page: El) -> El {
     col().key(key.to_string()).w_full().h_full().min_h(0.0).child(page).scroll(ScrollSpec { stick_bottom: false })
 }
@@ -40,8 +43,15 @@ pub fn list(s: &App, p: &Pal) -> El {
         .pb(18.0)
         .child(text("People").font(serif(27.0, BOLD).lines(1.3)).color(p.text))
         .child(text(summary).font(ui(13.0, 400.0)).color(p.secondary).single_line());
-    let mut page =
-        col().key("people-page").w_full().max_w(READING_WIDTH).px(36.0).pt(30.0).pb(48.0).child(head).child(rule(p));
+    let mut page = col()
+        .key("people-page")
+        .w_full()
+        .max_w(READING_WIDTH + 2.0 * PAGE_INSET)
+        .px(PAGE_INSET)
+        .pt(30.0)
+        .pb(48.0)
+        .child(head)
+        .child(rule(p));
     if s.people.is_empty() {
         let line = if s.indexed || s.engine.is_none() {
             "When you name the voices in a meeting, the people show up here with their meetings and what they’re doing."
@@ -76,6 +86,8 @@ fn person_row(s: &App, p: &Pal, person: &Person) -> El {
         .key(format!("person-{}", person.key))
         .role("button")
         .label(person.name.clone())
+        .focusable(true)
+        .keyboard_focus_only()
         .w_full()
         .h(52.0)
         .px(8.0)
@@ -95,7 +107,7 @@ fn person_row(s: &App, p: &Pal, person: &Person) -> El {
                 .child(
                     text(format!("{} · last {last}", plural(person.meetings.len(), "meeting")))
                         .font(ui(12.0, 400.0))
-                        .color(p.tertiary)
+                        .color(p.secondary)
                         .single_line()
                         .truncate(),
                 ),
@@ -123,8 +135,8 @@ pub fn page(s: &App, p: &Pal, k: &Kit, key: &str) -> El {
     let mut page = col()
         .key("person-page")
         .w_full()
-        .max_w(READING_WIDTH)
-        .px(36.0)
+        .max_w(READING_WIDTH + 2.0 * PAGE_INSET)
+        .px(PAGE_INSET)
         .pt(22.0)
         .pb(48.0)
         .child(el().ml(-10.0).pb(12.0).child(back));
@@ -274,6 +286,8 @@ fn same_as(s: &App, p: &Pal, person: &Person, alike: &[usize]) -> El {
                 .key(format!("same-{}", other.key))
                 .role("button")
                 .label(format!("{} is {}", person.name, other.name))
+                .focusable(true)
+                .keyboard_focus_only()
                 .h(24.0)
                 .px(9.0)
                 .center_y()
@@ -331,7 +345,7 @@ fn confirmation(s: &App, p: &Pal, person: &Person, rename: &PersonRename) -> El 
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(text(date(&e.started_at)).font(mono(11.0, 400.0)).color(p.tertiary).single_line().w(84.0))
+                    .child(text(date(&e.started_at)).font(mono(11.0, 400.0)).color(p.secondary).single_line().w(84.0))
                     .child(
                         text(e.title.clone())
                             .font(ui(12.0, 400.0))
@@ -346,7 +360,7 @@ fn confirmation(s: &App, p: &Pal, person: &Person, rename: &PersonRename) -> El 
     }
     if ids.len() > 4 {
         listed =
-            listed.child(text(format!("and {} more", ids.len() - 4)).font(ui(12.0, 400.0)).color(p.tertiary).pl(92.0));
+            listed.child(text(format!("and {} more", ids.len() - 4)).font(ui(12.0, 400.0)).color(p.secondary).pl(92.0));
     }
     let buttons = row()
         .gap(8.0)
@@ -357,7 +371,10 @@ fn confirmation(s: &App, p: &Pal, person: &Person, rename: &PersonRename) -> El 
                 p,
                 "confirm-rename",
                 Some(&I::CHECK),
-                &format!("Rename in {}", plural(ids.len(), "meeting")),
+                &match joins {
+                    Some(_) => format!("Merge into {to}"),
+                    None => format!("Rename in {}", plural(ids.len(), "meeting")),
+                },
                 true,
                 !ids.is_empty(),
             )
@@ -398,6 +415,8 @@ fn meeting_row(s: &App, p: &Pal, e: usize) -> El {
         .key(format!("met-{}", entry.id))
         .role("button")
         .label(format!("Open {}", entry.title))
+        .focusable(true)
+        .keyboard_focus_only()
         .w_full()
         .h(36.0)
         .px(8.0)
@@ -407,7 +426,7 @@ fn meeting_row(s: &App, p: &Pal, e: usize) -> El {
         .radius(7.0)
         .hover(p.hover)
         .press(p.selected)
-        .child(text(date(&entry.started_at)).font(mono(11.5, 400.0)).color(p.tertiary).single_line().w(96.0))
+        .child(text(date(&entry.started_at)).font(mono(11.5, 400.0)).color(p.secondary).single_line().w(96.0))
         .child(
             text(entry.title.clone())
                 .font(ui(13.0, MEDIUM))
@@ -419,7 +438,7 @@ fn meeting_row(s: &App, p: &Pal, e: usize) -> El {
                 .min_w(0.0),
         )
         .child(
-            text(length((entry.duration_ms / 60_000) as u32)).font(mono(11.0, 400.0)).color(p.tertiary).single_line(),
+            text(length((entry.duration_ms / 60_000) as u32)).font(mono(11.0, 400.0)).color(p.secondary).single_line(),
         )
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             tx.instant();

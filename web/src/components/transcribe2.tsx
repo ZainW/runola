@@ -111,7 +111,7 @@ const styles = stylex.create({
     display: 'grid',
     gridTemplateColumns: { default: '88px minmax(0, 1fr)', [media.roomy]: '132px minmax(0, 1fr)' },
     alignItems: 'center',
-    height: 30,
+    height: { default: 30, [media.coarse]: 44 },
     marginInline: -8,
     paddingInline: 8,
     borderRadius: 6,
@@ -120,7 +120,7 @@ const styles = stylex.create({
     outlineOffset: 0,
   },
   rowActive: { backgroundColor: color.hover },
-  rowAverage: { height: 36, marginBottom: 8 },
+  rowAverage: { height: { default: 36, [media.coarse]: 44 }, marginBottom: 8 },
   rowLabel: { color: color.text2, fontSize: 14, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
   rowLabelAverage: { color: color.text, fontWeight: 600 },
   // Gridlines every 2 points on a wide screen, every 4 on a phone.
@@ -175,6 +175,7 @@ const styles = stylex.create({
     gap: 8,
     minHeight: 44,
     paddingInline: { default: 16, [media.roomy]: 24 },
+    backgroundColor: { default: null, ':active': color.hover },
     color: color.text2,
     fontSize: 14,
     cursor: 'pointer',
@@ -182,26 +183,36 @@ const styles = stylex.create({
     userSelect: 'none',
     '::-webkit-details-marker': { display: 'none' },
   },
-  table: { width: '100%', borderCollapse: 'collapse', fontSize: 14, fontVariantNumeric: 'tabular-nums' },
+  tableScroll: { overflowX: 'auto' },
+  table: {
+    width: '100%',
+    borderCollapse: 'collapse',
+    fontSize: { default: 13, [media.roomy]: 14 },
+    fontVariantNumeric: 'tabular-nums',
+  },
   th: {
-    paddingInline: { default: 12, [media.roomy]: 24 },
+    paddingInline: { default: 4, [media.roomy]: 24 },
     paddingBlock: 8,
     color: color.text2,
     fontWeight: 500,
     textAlign: 'end',
+    whiteSpace: 'normal',
+    verticalAlign: 'bottom',
+    lineHeight: 1.3,
     borderTopWidth: 1,
     borderTopStyle: 'solid',
     borderTopColor: color.line,
   },
   td: {
-    paddingInline: { default: 12, [media.roomy]: 24 },
+    paddingInline: { default: 4, [media.roomy]: 24 },
     paddingBlock: 7,
     textAlign: 'end',
     borderTopWidth: 1,
     borderTopStyle: 'solid',
     borderTopColor: color.line,
   },
-  start: { textAlign: 'start', fontWeight: 400 },
+  start: { textAlign: 'start', fontWeight: 400, paddingInlineStart: { default: 12, [media.roomy]: 24 } },
+  end: { paddingInlineEnd: { default: 12, [media.roomy]: 24 } },
 
   // Words and speakers.
   timing: { paddingInline: { default: 16, [media.roomy]: 24 }, paddingTop: 22, paddingBottom: 20 },
@@ -397,13 +408,15 @@ function Row({
   average = false,
   active,
   current,
-  onShow,
+  onHover,
+  onFocusRow,
 }: {
   language: Language
   average?: boolean
   active: boolean
   current: boolean
-  onShow: (language: Language | null) => void
+  onHover: (language: Language | null) => void
+  onFocusRow: (language: Language | null) => void
 }) {
   const low = Math.min(language.old, language.now, language.nano)
   const high = Math.max(language.old, language.now, language.nano)
@@ -415,10 +428,10 @@ function Row({
       data-row
       aria-label={describe(language)}
       // A finger lifting fires pointerleave at once; on touch the row's focus drives the readout instead.
-      onPointerEnter={(event) => event.pointerType === 'mouse' && onShow(language)}
-      onPointerLeave={(event) => event.pointerType === 'mouse' && onShow(null)}
-      onFocus={() => onShow(language)}
-      onBlur={() => onShow(null)}
+      onPointerEnter={(event) => event.pointerType === 'mouse' && onHover(language)}
+      onPointerLeave={(event) => event.pointerType === 'mouse' && onHover(null)}
+      onFocus={() => onFocusRow(language)}
+      onBlur={() => onFocusRow(null)}
       {...stylex.props(styles.row, average && styles.rowAverage, active && styles.rowActive)}
     >
       <span {...stylex.props(styles.rowLabel, average && styles.rowLabelAverage)} aria-hidden="true">
@@ -440,8 +453,10 @@ const TICKS = [0, 2, 4, 6, 8, 10, 12, 14, 16]
 /** Errors per language for the removed model, Transcribe 2 and Nano, with the average on top. */
 export function ErrorChart() {
   const [hovered, setHovered] = useState<Language | null>(null)
+  const [focused, setFocused] = useState<Language | null>(null)
   const [current, setCurrent] = useState(0)
-  const shownLanguage = hovered ?? AVERAGE
+  const shownRow = hovered ?? focused
+  const shownLanguage = shownRow ?? AVERAGE
   const rows = [AVERAGE, ...LANGUAGES]
   // The list is one Tab stop: up and down, Home and End move through the rows.
   const onKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
@@ -453,6 +468,7 @@ export function ErrorChart() {
     }[event.key]
     if (next === undefined) return
     event.preventDefault()
+    setHovered(null)
     setCurrent(next)
     event.currentTarget.querySelectorAll<HTMLElement>('[data-row]')[next]?.focus()
   }
@@ -460,9 +476,11 @@ export function ErrorChart() {
     <figure>
       <div {...stylex.props(styles.card)} data-export="errors">
         <div {...stylex.props(styles.chartBody)}>
-          <p {...stylex.props(styles.chartTitle)}>Words transcribed wrong, lower is better</p>
+          <p {...stylex.props(styles.chartTitle)}>Error rate, lower is better</p>
           <p {...stylex.props(styles.readoutTitle)}>
-            {hovered ? `${hovered.name}${hovered.byCharacter ? ', by character' : ''}` : 'Average of the 14 languages'}
+            {shownRow
+              ? `${shownRow.name}${shownRow.byCharacter ? ', by character' : ''}`
+              : 'Average of the 14 languages'}
           </p>
           <dl {...stylex.props(styles.readout)}>
             <div {...stylex.props(styles.stat)}>
@@ -494,11 +512,12 @@ export function ErrorChart() {
                 key={language.name}
                 language={language}
                 average={index === 0}
-                active={hovered === language}
+                active={shownRow === language}
                 current={index === current}
-                onShow={(shown) => {
-                  if (shown) setCurrent(index)
-                  setHovered(shown)
+                onHover={setHovered}
+                onFocusRow={(focused) => {
+                  if (focused) setCurrent(index)
+                  setFocused(focused)
                 }}
               />
             ))}
@@ -531,38 +550,40 @@ export function ErrorChart() {
             </span>
             Every number as a table
           </summary>
-          <table {...stylex.props(styles.table)}>
-            <caption {...stylex.props(a11y.srOnly)}>Error rate by language on FLEURS, lower is better</caption>
-            <thead>
-              <tr>
-                <th scope="col" {...stylex.props(styles.th, styles.start)}>
-                  Language
-                </th>
-                <th scope="col" {...stylex.props(styles.th)}>
-                  Transcribe 2
-                </th>
-                <th scope="col" {...stylex.props(styles.th)}>
-                  Nano
-                </th>
-                <th scope="col" {...stylex.props(styles.th)}>
-                  03-2026
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {[AVERAGE, ...LANGUAGES].map((language) => (
-                <tr key={language.name}>
-                  <th scope="row" {...stylex.props(styles.td, styles.start)}>
-                    {language.name}
-                    {language.byCharacter && '*'}
+          <div {...stylex.props(styles.tableScroll)}>
+            <table {...stylex.props(styles.table)}>
+              <caption {...stylex.props(a11y.srOnly)}>Error rate by language on FLEURS, lower is better</caption>
+              <thead>
+                <tr>
+                  <th scope="col" {...stylex.props(styles.th, styles.start)}>
+                    Language
                   </th>
-                  <td {...stylex.props(styles.td)}>{shown(language.now)}</td>
-                  <td {...stylex.props(styles.td)}>{shown(language.nano)}</td>
-                  <td {...stylex.props(styles.td)}>{shown(language.old)}</td>
+                  <th scope="col" {...stylex.props(styles.th)}>
+                    Transcribe 2
+                  </th>
+                  <th scope="col" {...stylex.props(styles.th)}>
+                    Nano
+                  </th>
+                  <th scope="col" {...stylex.props(styles.th, styles.end)}>
+                    03-2026
+                  </th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {[AVERAGE, ...LANGUAGES].map((language) => (
+                  <tr key={language.name}>
+                    <th scope="row" {...stylex.props(styles.td, styles.start)}>
+                      {language.name}
+                      {language.byCharacter && '*'}
+                    </th>
+                    <td {...stylex.props(styles.td)}>{shown(language.now)}</td>
+                    <td {...stylex.props(styles.td)}>{shown(language.nano)}</td>
+                    <td {...stylex.props(styles.td, styles.end)}>{shown(language.old)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </details>
       </div>
       <figcaption {...stylex.props(styles.caption)}>

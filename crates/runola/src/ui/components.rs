@@ -125,7 +125,7 @@ impl ChromeButton {
                 if let Some(h) = &self.hint {
                     b = b
                         .child(el().grow(1.0).min_w(14.0))
-                        .child(text(h.clone()).font(shortcut(11.0)).color(p.tertiary));
+                        .child(text(h.clone()).font(shortcut(11.0)).color(p.secondary));
                 }
             }
         }
@@ -145,7 +145,11 @@ impl ChromeButton {
             None => self.title,
         };
         b = b.help(tip);
-        if self.enabled { b.hover(if field { p.selected } else { p.hover }).press(p.hover) } else { b.disabled(true) }
+        if self.enabled {
+            b.focusable(true).keyboard_focus_only().hover(if field { p.selected } else { p.hover }).press(p.hover)
+        } else {
+            b.disabled(true)
+        }
     }
 }
 
@@ -219,7 +223,7 @@ pub fn action_button(
         .gap(6.0)
         .center_y()
         .radius(8.0)
-        .fill(if prominent { p.accent } else { p.elevated });
+        .fill(if prominent { p.accent_fill } else { p.elevated });
     if !prominent {
         b = b.border(1.0, p.line);
     }
@@ -228,8 +232,13 @@ pub fn action_button(
     }
     b = b.child(text(title.to_string()).font(ui(12.5, SEMIBOLD)).color(ink).single_line());
     if enabled {
-        let over = if prominent { p.paper.alpha(0.12) } else { p.hover };
-        b.hover(over).press(over).press_scale(0.98)
+        let b = b.focusable(true).keyboard_focus_only();
+        let b = if prominent {
+            b.hover_fill(p.accent_fill_over).press_fill(p.accent_fill_over)
+        } else {
+            b.hover(p.hover).press(p.hover)
+        };
+        b.press_scale(0.98)
     } else {
         b.disabled(true)
     }
@@ -248,6 +257,8 @@ pub fn destructive_button(p: &Pal, key: impl Into<String>, title: &str) -> El {
         .radius(8.0)
         .fill(p.elevated)
         .border(1.0, p.line)
+        .focusable(true)
+        .keyboard_focus_only()
         .child(text(title.to_string()).font(ui(12.5, SEMIBOLD)).color(p.red).single_line())
         .hover(p.hover)
         .press(p.hover)
@@ -282,11 +293,13 @@ pub fn checkbox(p: &Pal, key: impl Into<String>, label: &str, done: bool) -> El 
     tick = if done {
         tick.fill(p.accent).child(icon(&crate::ui::icons::CHECK, 11.0).color(p.paper))
     } else {
-        tick.border(1.3, p.strong_line).fill(p.elevated)
+        tick.border(1.3, p.control_edge).fill(p.elevated)
     };
     el().key(key.into())
         .role("checkbox")
         .label(label.to_string())
+        .focusable(true)
+        .keyboard_focus_only()
         .checked(done)
         .size(24.0, 24.0)
         .radius(6.0)

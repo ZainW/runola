@@ -136,7 +136,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     changed |= palette::poll(s, tx);
     if let Some(line) = s.scroll_to_line.take() {
-        tx.scroll_center_in(ui::transcript::TURNS, ui::transcript::turn_key(line));
+        tx.scroll_center_in(ui::transcript::PANEL, ui::transcript::turn_key(line));
     }
     changed |= ui::settings::poll(s, tx);
     changed |= ui::onboarding::poll(s, tx);

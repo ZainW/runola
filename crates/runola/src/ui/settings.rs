@@ -44,6 +44,8 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         .gap(8.0)
         .center_y()
         .radius(7.0)
+        .focusable(true)
+        .keyboard_focus_only()
         .fill(p.paper)
         .border(1.0, p.line)
         .hover(p.hover)
@@ -59,7 +61,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
     };
     // What the folder takes, beside its name: only for the folder measured, the one in use.
     let used = (draft.library == draft.library_was).then(|| {
-        text(room_taken(draft.recording.footprint.as_ref())).font(ui(11.5, 400.0)).color(p.tertiary).single_line()
+        text(room_taken(draft.recording.footprint.as_ref())).font(ui(11.5, 400.0)).color(p.secondary).single_line()
     });
     let folder = labelled_beside(
         p,
@@ -67,7 +69,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         used,
         folder_picker(p, "library", &draft.library, |s, tx| choose_library(s, tx, draft_folder)),
         Some(if draft.library == draft.library_was {
-            ("Each meeting is a folder of plain files in here.".into(), p.tertiary)
+            ("Each meeting is a folder of plain files in here.".into(), p.secondary)
         } else {
             (
                 "Meetings already recorded stay in the old folder. Move their folders here to keep them in the list."
@@ -109,7 +111,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             p,
             "Model",
             self::picker(p, "local-model", "Model", model.name().to_string(), None, pick_local_model),
-            Some((model.about().to_string(), p.tertiary)),
+            Some((model.about().to_string(), p.secondary)),
         ));
         fields.extend(model_download(p, draft));
         if model.takes_language() {
@@ -124,7 +126,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
                     None,
                     pick_local_language,
                 ),
-                Some((crate::ui::onboarding::LANGUAGE_NOTE.into(), p.tertiary)),
+                Some((crate::ui::onboarding::LANGUAGE_NOTE.into(), p.secondary)),
             ));
         }
         let next_call = starts_next_call(s);
@@ -156,7 +158,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
                             .min_w(0.0),
                     )
                     .child(
-                        action_button(p, "live-fetch-again", None, "Try Again", false, true)
+                        action_button(p, "live-fetch-again", None, "Try again", false, true)
                             .on_press(|s: &mut App| fetch_models(s)),
                     ),
             );
@@ -198,15 +200,15 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         )
     };
     let notes = notes_page(p, k, draft, notes_env.then_some(from_env));
-    let mut footer = row().w_full().pt(18.0).gap(12.0).center_y();
-    footer =
-        match (&draft.problem, &s.engine) {
-            (Some(problem), _) => footer
-                .child(text(problem.clone()).font(ui(12.0, 400.0)).color(p.red).wrap().grow(1.0).shrink().min_w(0.0)),
-            (None, None) => footer
-                .child(text("This is a preview: nothing is saved.").font(ui(12.0, 400.0)).color(p.tertiary).grow(1.0)),
-            (None, Some(_)) => footer.child(el().grow(1.0)),
-        };
+    let mut footer = row().w_full().px(24.0).pt(12.0).pb(12.0).gap(12.0).center_y();
+    footer = match (&draft.problem, &s.engine) {
+        (Some(problem), _) => {
+            footer.child(text(problem.clone()).font(ui(12.0, 400.0)).color(p.red).wrap().grow(1.0).shrink().min_w(0.0))
+        }
+        (None, None) => footer
+            .child(text("This is a preview: nothing is saved.").font(ui(12.0, 400.0)).color(p.secondary).grow(1.0)),
+        (None, Some(_)) => footer.child(el().grow(1.0)),
+    };
     footer = footer.child(
         action_button(p, "settings-done", None, "Done", true, true).on_press_tx(crate::ui::actions::close_settings),
     );
@@ -248,6 +250,8 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             .gap(8.0)
             .center_y()
             .radius(7.0)
+            .focusable(true)
+            .keyboard_focus_only()
             .child(
                 text(each.title().to_string())
                     // One weight, so choosing a page never shifts its name; colour says which.
@@ -256,9 +260,9 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
                     .grow(1.0),
             );
         if each == Page::Assistants && draft.assistants && connected > 0 {
-            item = item.child(text(connected.to_string()).font(mono(11.0, 400.0)).color(p.tertiary));
+            item = item.child(text(connected.to_string()).font(mono(11.0, 400.0)).color(p.secondary));
         }
-        item = if current { item.fill(p.selected) } else { item.hover(p.hover).press(p.hover) };
+        item = if current { item.fill(p.selected).autofocus() } else { item.hover(p.hover).press(p.hover) };
         nav = nav.child(item.on_press_tx(move |s: &mut App, tx: &mut Tx| {
             // Pages swap at once; a crossfade would show two pages of text together.
             tx.instant();
@@ -268,19 +272,11 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         }));
     }
 
-    let body = col()
-        .key("settings")
-        .role("dialog")
-        .label("Settings")
-        .w(760.0)
-        .h(620.0)
-        // Shrinks to fit the window; each page scrolls inside.
-        .shrink()
+    let inner = col()
+        .w_full()
+        .grow(1.0)
         .min_h(0.0)
         .radius(12.0)
-        .fill(p.elevated)
-        .border(1.0, p.line)
-        .shadow(12.0, 40.0, shade(if p.dark { 0.5 } else { 0.18 }))
         .clip_rounded(12.0)
         .child(
             row()
@@ -307,9 +303,25 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
                     .min_w(0.0)
                     .h_full()
                     .child(content.scroll(ScrollSpec { stick_bottom: false }))
-                    .child(footer.px(24.0).pt(0.0).pb(20.0)),
+                    .child(rule(p))
+                    .child(footer),
             ),
-        )
+        );
+    let body = col()
+        .key("settings")
+        .role("dialog")
+        .label("Settings")
+        .w_full()
+        .max_w(760.0)
+        .h(620.0)
+        // Shrinks to fit the window; each page scrolls inside.
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(p.elevated)
+        .border(1.0, p.line)
+        .shadow(12.0, 40.0, shade(if p.dark { 0.5 } else { 0.18 }))
+        .child(inner)
         // Escape or a click outside puts away a question the sheet is asking before the sheet.
         .modal_tx(true, |s: &mut App, tx: &mut Tx| {
             if !dismiss_question(s) {
@@ -361,13 +373,13 @@ fn updates_page(s: &App, p: &Pal, k: &Kit) -> Vec<El> {
         about = about.child(text(status).font(ui(11.5, 400.0)).color(if failed { p.red } else { p.secondary }).wrap());
     }
     let button = if u.ready().is_some() {
-        action_button(p, "restart-update-settings", None, "Restart to Update", true, s.live.is_none())
+        action_button(p, "restart-update-settings", None, "Restart to update", true, s.live.is_none())
             .on_press_tx(crate::ui::actions::restart_to_update)
     } else {
-        action_button(p, "check-updates", None, "Check Now", false, update::ENABLED && !u.busy())
+        action_button(p, "check-updates", None, "Check now", false, update::ENABLED && !u.busy())
             .on_press_tx(crate::ui::actions::check_for_updates)
     };
-    let whats_new = ChromeButton::new("whats-new-again", "What’s New").style(Chrome::Text).build(p).on_press_tx(
+    let whats_new = ChromeButton::new("whats-new-again", "What’s new").style(Chrome::Text).build(p).on_press_tx(
         |s: &mut App, tx: &mut Tx| {
             crate::ui::actions::close_settings(s, tx);
             // Unless saving failed, which the sheet says.
@@ -568,7 +580,7 @@ fn field(
     if let Some(note) = f.note {
         c = c.child(text(note.to_string()).font(ui(11.5, 400.0)).color(p.amber).wrap());
     } else if let Some(hint) = f.hint {
-        c = c.child(text(hint.to_string()).font(ui(11.5, 400.0)).color(p.tertiary).wrap());
+        c = c.child(text(hint.to_string()).font(ui(11.5, 400.0)).color(p.secondary).wrap());
     }
     c
 }
@@ -706,7 +718,7 @@ fn recording_page(p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         p,
         "Keep recordings",
         picker(p, "keep-audio", "Keep recordings", shown.name().to_string(), None, pick_keep_audio),
-        Some((about, p.tertiary)),
+        Some((about, p.secondary)),
     ));
     if let Some(asked) = &r.asked {
         kept = kept.child(confirm_keep(p, asked));
@@ -755,7 +767,7 @@ fn recording_page(p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             } else {
                 "While Runola is in front. To record from anywhere, bind a key in your desktop to this command, which starts recording or stops and writes up:".into()
             },
-            p.tertiary,
+            p.secondary,
         )),
     ));
     if !cfg!(target_os = "macos") {
@@ -859,10 +871,16 @@ fn pick_keep_audio(s: &mut App, tx: &mut Tx) {
 /// Keeps recordings for `keep` from now on, and deletes the audio of the meetings in `due` at
 /// once: those counted and shown, and no others.
 fn set_keep_audio(s: &mut App, keep: KeepAudio, due: Vec<String>) {
+    if s.settings.is_none() {
+        return;
+    }
+    // Audio is only removed under a setting that is already on disk.
+    if !crate::ui::assistants::change_settings(s, |config| config.capture.keep_audio = keep) {
+        return;
+    }
     let Some(draft) = &mut s.settings else { return };
     draft.recording.keep_audio = keep;
     draft.recording.asked = None;
-    crate::ui::assistants::change_settings(s, |config| config.capture.keep_audio = keep);
     if let (Some(engine), false) = (&s.engine, due.is_empty()) {
         engine.sweep_audio(Some(due));
     }
@@ -990,7 +1008,7 @@ fn running(p: &Pal, notes: &NotesDraft, via: NotesVia) -> Option<(String, Color)
             });
         }
     };
-    Some(if up { ("Running".into(), p.green) } else { ("Not running".into(), p.tertiary) })
+    Some(if up { ("Running".into(), p.green) } else { ("Not running".into(), p.secondary) })
 }
 
 /// A button that opens a menu of choices, showing the current one.
@@ -1012,6 +1030,8 @@ pub(crate) fn picker(
         .gap(8.0)
         .center_y()
         .radius(7.0)
+        .focusable(true)
+        .keyboard_focus_only()
         .fill(p.paper)
         .border(1.0, p.line)
         .hover(p.hover)
@@ -1036,6 +1056,8 @@ pub(crate) fn folder_picker(p: &Pal, key: &str, dir: &Path, press: impl Fn(&mut 
         .gap(8.0)
         .center_y()
         .radius(7.0)
+        .focusable(true)
+        .keyboard_focus_only()
         .fill(p.paper)
         .border(1.0, p.line)
         .hover(p.hover)
@@ -1170,14 +1192,14 @@ fn model_download(p: &Pal, draft: &SettingsDraft) -> Option<El> {
         ModelFetch::Fetching(Some(percent)) => (format!("Downloading: {percent}%"), p.secondary, None),
         ModelFetch::Fetching(None) => ("Downloading…".into(), p.secondary, None),
         ModelFetch::Failed(why) => {
-            (format!("Couldn’t download it: {why}"), p.red, Some(("model-fetch-again", "Try Again")))
+            (format!("Couldn’t download it: {why}"), p.red, Some(("model-fetch-again", "Try again")))
         }
-        ModelFetch::Done => ("Downloaded, and ready for your next meeting.".into(), p.tertiary, None),
+        ModelFetch::Done => ("Downloaded, and ready for your next meeting.".into(), p.secondary, None),
         ModelFetch::Idle if draft.model_download == 0 => return None,
         ModelFetch::Idle => (
             format!("Not downloaded yet ({size}). It downloads with your next meeting, or now."),
-            p.tertiary,
-            Some(("model-fetch", "Download Now")),
+            p.secondary,
+            Some(("model-fetch", "Download now")),
         ),
     };
     let mut line = row()
@@ -1281,7 +1303,7 @@ fn notes_page(p: &Pal, k: &Kit, draft: &SettingsDraft, from_env: Option<&'static
                     ),
                     p.amber,
                 )),
-                None => fields.push(remark("Looking for OpenCode…".into(), p.tertiary)),
+                None => fields.push(remark("Looking for OpenCode…".into(), p.secondary)),
             }
             "Written by the OpenCode running on this computer, with a model it is signed in to. Only your notes and the transcript are sent, never audio. Open OpenCode before a meeting ends."
                 .to_string()
@@ -1295,7 +1317,7 @@ fn notes_page(p: &Pal, k: &Kit, draft: &SettingsDraft, from_env: Option<&'static
                         p,
                         "Model",
                         picker(p, "notes-model", "Model", value, None, crate::ui::actions::pick_notes_model),
-                        about.map(|a| (a, p.tertiary)),
+                        about.map(|a| (a, p.secondary)),
                     ));
                     if app.signed_in == Some(false) {
                         fields.push(remark(
@@ -1313,7 +1335,7 @@ fn notes_page(p: &Pal, k: &Kit, draft: &SettingsDraft, from_env: Option<&'static
                     ),
                     p.amber,
                 )),
-                None => fields.push(remark(format!("Looking for {}…", plan.app()), p.tertiary)),
+                None => fields.push(remark(format!("Looking for {}…", plan.app()), p.secondary)),
             }
             format!(
                 "Written with your {} plan through {}, the app you signed in to. It counts toward your plan’s usage. Only your notes and the transcript are sent, never audio.",
@@ -1362,7 +1384,7 @@ fn notes_page(p: &Pal, k: &Kit, draft: &SettingsDraft, from_env: Option<&'static
                     ));
                     fields.push(model_field("notes-model-typed"));
                 }
-                None => fields.push(remark(format!("Looking for {}…", preset.name()), p.tertiary)),
+                None => fields.push(remark(format!("Looking for {}…", preset.name()), p.secondary)),
             }
             format!("Written on this computer by {}. Nothing leaves it.", preset.name())
         }
@@ -1410,7 +1432,7 @@ fn notes_page(p: &Pal, k: &Kit, draft: &SettingsDraft, from_env: Option<&'static
         picker(p, "notes-template", "Written for", template, None, crate::ui::actions::pick_template),
         Some((
             format!("The kind of meeting, unless one chooses its own from its More menu. Add your own kinds as Markdown files in {folder}."),
-            p.tertiary,
+            p.secondary,
         )),
     ));
     section(p, "Notes", &about, fields)

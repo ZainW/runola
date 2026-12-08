@@ -57,6 +57,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = s.dark.unwrap_or_else(|| cx.system_dark());
     let look = look(dark);
     let (p, k) = (&look.p, &*look.k);
+    // Full keyboard access: Return presses whatever has focus, and one neutral ring marks it.
+    cx.press_on_return();
+    cx.focus_ring(2.0, 2.0, p.focus_ring);
+    cx.help_look(rune::HelpLook::system(dark).skip_delay(0.3));
     if let Some(width) = cx.layout_with("root", |[_, _, w, _]| w.round()) {
         s.laid_out_at(width);
     }
@@ -205,6 +209,7 @@ fn offer(p: &Pal, app: &str) -> El {
                 .child(text(format!("{app} is on a call")).font(ui(12.5, MEDIUM)).color(p.text).single_line())
                 .child(
                     components::action_button(p, "offer-record", None, "Record", true, true)
+                        .radius(15.0)
                         .on_press_tx(actions::record_offer),
                 )
                 .child(
@@ -240,6 +245,7 @@ fn call_ended(p: &Pal) -> El {
                 .child(text("The call has ended").font(ui(12.5, MEDIUM)).color(p.text).single_line())
                 .child(
                     components::action_button(p, "ended-stop", Some(&I::STOP), "Stop and write notes", true, true)
+                        .radius(15.0)
                         .on_press_tx(actions::stop),
                 )
                 .child(ChromeButton::new("ended-dismiss", "Keep Recording").icon(&I::CLOSE, 12.0).build(p).on_press(
@@ -279,6 +285,7 @@ fn toast(s: &App, p: &Pal, message: &str) -> El {
                     .on(true)
                     .build(p)
                     .h(24.0)
+                    .radius(12.0)
                     .on_press_tx(|s: &mut App, tx: &mut Tx| {
                         tx.instant();
                         s.undo();
@@ -375,6 +382,7 @@ fn sidebar_handle() -> El {
     el().key("sidebar-resize").w(8.0).h_full().absolute(-4.0, 0.0).cursor(Cursor::ResizeColumn).on_drag(
         |s: &mut App, d: &mut Drag, _: &mut Tx| match d.phase {
             Phase::Down => s.drag_from = s.sidebar_width,
+            Phase::Move if d.dx.abs() < 2.0 && s.sidebar_width == s.drag_from => {}
             Phase::Move => {
                 // Not so wide that the card, or the transcript beside it, would have to give way.
                 let transcript = if s.docked()[1] { s.transcript_width + GUTTER } else { 0.0 };
@@ -386,7 +394,12 @@ fn sidebar_handle() -> El {
                 };
                 s.sidebar_width = (s.drag_from + d.dx).clamp(240.0, widest);
             }
-            Phase::Up => {}
+            Phase::Up => {
+                // Escape, or the window losing the pointer, puts the width back.
+                if d.cancelled() {
+                    s.sidebar_width = s.drag_from;
+                }
+            }
         },
     )
 }

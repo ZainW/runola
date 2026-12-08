@@ -4,6 +4,7 @@
 //! again.
 
 use rune::{El, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::ScrollBar as _;
 use rune_kit::{Kit, TextInput};
 use runola_core::config::{Config, LocalModel, NotesProvider, SttEngine, language_choices, language_name};
 use runola_core::notes::plans::{self, Plan};
@@ -12,6 +13,11 @@ use crate::app::{App, NotesPick, Onboarding, WalkNotes, WalkStep};
 use crate::ui::components::{Chrome, ChromeButton, action_button, keys};
 use crate::ui::icons as I;
 use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, serif, shade, ui};
+
+/// How tall the walkthrough's sheet stands on its shorter steps.
+const SHEET_HEIGHT: f32 = 588.0;
+const SHEET_PADDING: f32 = 28.0;
+const SHEET_GAP: f32 = 24.0;
 
 /// The scrim and the walkthrough, as layers over the window.
 pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
@@ -167,7 +173,7 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
         .gap(10.0)
         .center_y()
         .child(dots)
-        .child(text(format!("{} of {}", at + 1, WalkStep::ALL.len())).font(mono(11.0, 400.0)).color(p.tertiary));
+        .child(text(format!("{} of {}", at + 1, WalkStep::ALL.len())).font(mono(11.0, 400.0)).color(p.secondary));
 
     let mut content = col().key(format!("onboard-step-{:?}", walk.step)).w_full().gap(16.0).child(
         col()
@@ -182,7 +188,7 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
     }
     content = content.child(list);
     // In a short window the step scrolls and the buttons stay put.
-    let content = content.shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
+    let content = content.shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k);
 
     let mut footer = row().w_full().gap(8.0).center_y();
     footer = match walk.step {
@@ -205,23 +211,32 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
         _ => footer.child(action_button(p, "onboard-next", None, "Continue", true, true).on_press_tx(next)),
     };
 
-    let body = col()
+    // The step keeps its own height, so a tall one grows the sheet; what is left over goes above
+    // the buttons.
+    let step = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(progress.mb(SHEET_GAP))
+        .child(content)
+        .child(el().grow(1.0))
+        .child(footer.mt(SHEET_GAP));
+    let body = row()
         .key("onboarding")
         .role("dialog")
         .label("Set up Runola")
         .w(560.0)
         .shrink()
         .min_h(0.0)
-        .padding(28.0)
-        .gap(24.0)
+        .padding(SHEET_PADDING)
         .radius(12.0)
         .fill(p.elevated)
         .border(1.0, p.line)
         .shadow(12.0, 40.0, shade(if p.dark { 0.5 } else { 0.18 }))
-        .clip_rounded(12.0)
-        .child(progress)
-        .child(content)
-        .child(footer)
+        // Holds a short step's sheet open to the usual height, so Continue keeps its place; a step
+        // with more to show grows past it, and a short window can still squeeze it.
+        .child(el().h(SHEET_HEIGHT - 2.0 * SHEET_PADDING).shrink().min_h(0.0))
+        .child(step)
         // A stray click outside shouldn't end the walkthrough for good; Escape and Skip still do.
         .modal_tx(false, |s: &mut App, tx: &mut Tx| skip(s, tx));
     vec![
@@ -281,7 +296,7 @@ fn choice(
                 .radius(5.0)
                 .fill(p.accent.alpha(0.12))
                 .center()
-                .child(text(badge.to_string()).font(ui(11.0, MEDIUM)).color(p.accent).single_line()),
+                .child(text(badge.to_string()).font(ui(11.0, MEDIUM)).color(p.accent_ink).single_line()),
         );
     }
     let mut words = col()
@@ -292,12 +307,14 @@ fn choice(
         .child(heading)
         .child(text(about.to_string()).font(ui(12.5, 400.0)).color(p.secondary).wrap());
     if let Some(meta) = meta {
-        words = words.child(text(meta).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+        words = words.child(text(meta).font(mono(11.0, 400.0)).color(p.secondary).single_line());
     }
     let card = row()
         .key(key.to_string())
         .role("radio")
         .label(title.to_string())
+        .focusable(true)
+        .keyboard_focus_only()
         .checked(chosen)
         .w_full()
         .padding(14.0)
@@ -488,7 +505,7 @@ fn plan_model(p: &Pal, notes: &WalkNotes, app: &plans::Found) -> El {
     }
     let status = match (&notes.trying, &notes.trial) {
         (Some((pick, model, _)), _) if *pick == notes.pick && *model == notes.model => {
-            Some((format!("Asking {}…", app.plan.app()), p.tertiary))
+            Some((format!("Asking {}…", app.plan.app()), p.secondary))
         }
         (_, Some((pick, model, result))) if *pick == notes.pick && *model == notes.model => Some(match result {
             Ok(()) => ("It works. Your notes will be written this way.".to_string(), p.green),
@@ -715,7 +732,7 @@ fn summary(p: &Pal, label: &str, words: &str) -> El {
 }
 
 fn note(p: &Pal, words: &str) -> El {
-    text(words.to_string()).font(ui(11.5, 400.0)).color(p.tertiary).wrap()
+    text(words.to_string()).font(ui(11.5, 400.0)).color(p.secondary).wrap()
 }
 
 /// What the language picker says under it, here and in Settings.

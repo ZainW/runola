@@ -50,7 +50,7 @@ const styles = stylex.create({
 
   table: { width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed', textAlign: 'start' },
   cell: {
-    paddingInline: { default: 12, [media.roomy]: 20 },
+    paddingInline: { default: 8, [media.roomy]: 20 },
     paddingBlock: { default: 12, [media.roomy]: 14 },
     verticalAlign: 'top',
     textAlign: 'start',
@@ -59,10 +59,10 @@ const styles = stylex.create({
     lineHeight: 1.45,
   },
   ruled: { borderTopWidth: 1, borderTopStyle: 'solid', borderTopColor: color.line },
-  corner: { width: { default: '24%', [media.roomy]: '20%' } },
+  corner: { width: { default: '6rem', [media.roomy]: '20%' } },
   engine: { fontWeight: 600 },
   engineNote: { display: 'block', color: color.text2, fontSize: 13, fontWeight: 400 },
-  rowHead: { color: color.text2 },
+  rowHead: { color: color.text2, overflowWrap: 'normal' },
 
   path: {
     paddingInline: { default: 16, [media.roomy]: 20 },

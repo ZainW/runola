@@ -336,7 +336,7 @@ pub fn move_by(s: &mut App, tx: &mut Tx, by: isize) {
     };
     palette.selected = Some(next);
     tx.instant();
-    tx.scroll_into_view_in("palette-results", row_key(next));
+    tx.scroll_into_view_in("palette-scroll", row_key(next));
 }
 
 pub fn row_key(at: usize) -> String {

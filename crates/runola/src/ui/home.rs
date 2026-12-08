@@ -7,7 +7,7 @@ use rune_kit::{Kit, Spinner};
 use crate::app::{App, Meeting, SILENT, Stage, WRITTEN_ELSEWHERE};
 use crate::ui::components::{action_button, keys, rule};
 use crate::ui::icons as I;
-use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, serif, shortcut, ui};
+use crate::ui::theme::{LineHeight as _, MEDIUM, Pal, SEMIBOLD, mono, serif, shortcut, ui};
 
 /// How many waiting meetings the card lists; the sidebar has the rest.
 const LISTED: usize = 6;
@@ -23,7 +23,7 @@ pub fn home(s: &App, p: &Pal, k: &Kit) -> El {
     let waiting: Vec<&Meeting> = s.meetings.iter().filter(|m| waits(m)).collect();
     if !waiting.is_empty() {
         c = c.child(
-            text("Waiting for notes").font(ui(11.5, MEDIUM)).color(p.tertiary).single_line().pt(40.0).pb(8.0).px(2.0),
+            text("Waiting for notes").font(ui(11.5, MEDIUM)).color(p.secondary).single_line().pt(40.0).pb(8.0).px(2.0),
         );
         let mut list = col().key("waiting-list").w_full().radius(10.0).border(1.0, p.line).clip_rounded(10.0);
         for (i, m) in waiting.iter().take(LISTED).enumerate() {
@@ -37,7 +37,7 @@ pub fn home(s: &App, p: &Pal, k: &Kit) -> El {
             c = c.child(
                 text(format!("And {} more in the sidebar.", waiting.len() - LISTED))
                     .font(ui(12.0, 400.0))
-                    .color(p.tertiary)
+                    .color(p.secondary)
                     .pt(10.0)
                     .px(2.0),
             );
@@ -74,7 +74,7 @@ fn start(s: &App, p: &Pal) -> El {
             .help(keys("Start recording  ⌘N"))
             .on_press_tx(crate::ui::actions::new_meeting),
     );
-    r = r.child(text(keys("⌘N")).font(shortcut(11.0)).color(p.tertiary).single_line());
+    r = r.child(text(keys("⌘N")).font(shortcut(11.0)).color(p.secondary).single_line());
     match &s.unavailable {
         Some(why) => {
             col().gap(10.0).child(r).child(text(why.clone()).font(ui(12.0, 400.0)).color(p.amber).wrap().max_w(460.0))
@@ -123,19 +123,15 @@ fn waiting_row(p: &Pal, k: &Kit, m: &Meeting) -> El {
         .shrink()
         .min_w(0.0)
         .child(text(m.title.clone()).font(ui(13.0, MEDIUM)).color(p.text).single_line().truncate())
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(text(m.date.clone()).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
-                .child(text("·").font(ui(11.5, 400.0)).color(p.tertiary))
-                .child(text(why).font(ui(12.0, 400.0)).color(tint).single_line().truncate().shrink().min_w(0.0)),
-        );
+        .child(text(m.date.clone()).font(mono(11.0, 400.0)).color(p.secondary).single_line())
+        .child(text(why).font(ui(12.0, 400.0).lines(1.45)).color(tint).wrap());
     let id = m.id.clone();
     let mut r = row()
         .key(format!("waiting-{}", m.id))
         .role("button")
         .label(format!("Open {}", m.title))
+        .focusable(true)
+        .keyboard_focus_only()
         .w_full()
         .gap(10.0)
         .pl(12.0)

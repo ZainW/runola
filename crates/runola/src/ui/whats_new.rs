@@ -6,7 +6,7 @@ use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
 use crate::app::{App, Page};
 use crate::ui::components::{Chrome, ChromeButton, action_button};
 use crate::ui::icons as I;
-use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, serif, shade, ui};
+use crate::ui::theme::{LineHeight as _, MEDIUM, Pal, SEMIBOLD, mono, serif, shade, ui};
 
 /// The release the sheet is about. When a later release has news worth a sheet, change the
 /// sheet and this, and everyone sees it once more.
@@ -56,14 +56,14 @@ pub fn sheet(p: &Pal) -> Vec<El> {
         .child(text("Cohere Transcribe 2 is here").font(serif(26.0, SEMIBOLD)).color(p.text).wrap())
         .child(
             text("Cohere’s new speech model came out on 7 December, and it now transcribes your meetings on this computer, with nothing uploaded. It replaces Cohere Transcribe 03-2026, and brings a small, fast sibling.")
-                .font(ui(13.0, 400.0))
+                .font(ui(13.0, 400.0).lines(1.5))
                 .color(p.secondary)
                 .wrap(),
         );
 
     let points = col()
         .w_full()
-        .gap(14.0)
+        .gap(10.0)
         .child(point(
             p,
             &I::DOWNLOAD,
@@ -86,7 +86,7 @@ pub fn sheet(p: &Pal) -> Vec<El> {
     let content = col()
         .key("whats-new-content")
         .w_full()
-        .gap(22.0)
+        .gap(14.0)
         .child(head)
         .child(accuracy(p))
         .child(points)
@@ -101,13 +101,13 @@ pub fn sheet(p: &Pal) -> Vec<El> {
         .gap(8.0)
         .center_y()
         .child(
-            ChromeButton::new("whats-new-settings", "Choose a Model…")
+            ChromeButton::new("whats-new-settings", "Choose a model…")
                 .style(Chrome::Text)
                 .build(p)
                 .on_press_tx(to_settings),
         )
         .child(el().grow(1.0))
-        .child(action_button(p, "whats-new-done", None, "Got It", true, true).autofocus().on_press_tx(close));
+        .child(action_button(p, "whats-new-done", None, "Got it", true, true).autofocus().on_press_tx(close));
 
     let body = col()
         .key("whats-new")
@@ -117,12 +117,11 @@ pub fn sheet(p: &Pal) -> Vec<El> {
         .shrink()
         .min_h(0.0)
         .padding(28.0)
-        .gap(24.0)
+        .gap(18.0)
         .radius(12.0)
         .fill(p.elevated)
         .border(1.0, p.line)
         .shadow(12.0, 40.0, shade(if p.dark { 0.5 } else { 0.18 }))
-        .clip_rounded(12.0)
         .child(content)
         .child(footer)
         .modal_tx(false, close);
@@ -165,24 +164,21 @@ fn figure(p: &Pal, key: &str, inner: El, label: &str, caption: &str) -> El {
                 .border(1.0, p.line)
                 .child(inner),
         )
-        .child(text(caption.to_string()).font(ui(11.0, 400.0)).color(p.tertiary).wrap())
+        .child(text(caption.to_string()).font(ui(11.0, 400.0).lines(1.5)).color(p.secondary).wrap())
 }
 
-/// Mistakes per 100 words, old model against the two new ones, as bars on one scale.
+/// Error rates for the old model and the two new ones, as bars on one scale.
 fn accuracy(p: &Pal) -> El {
-    // Word error rate in percent, the mean over FLEURS's 14 languages, each model at Q8_0, as
-    // transcribe.cpp's maintainers measured them.
+    // The transcribe.cpp maintainers measured all three models at Q8_0 on 14 FLEURS languages.
+    // They counted errors by character for Chinese, Japanese and Korean, and by word elsewhere.
     let rates: [(&str, f32, rune::Color); 3] = [
         ("Transcribe 03-2026", 6.71, p.strong_line),
         ("Transcribe 2 Nano", 5.67, p.accent.alpha(0.55)),
         ("Transcribe 2", 4.31, p.accent),
     ];
     let scale = 7.0;
-    let mut bars = col()
-        .w_full()
-        .gap(10.0)
-        .child(text("Mistakes per 100 words").font(ui(12.0, MEDIUM)).color(p.text))
-        .a11y_hidden();
+    let mut bars =
+        col().w_full().gap(10.0).child(text("Error rate, %").font(ui(12.0, MEDIUM)).color(p.text)).a11y_hidden();
     for (name, rate, color) in rates {
         bars = bars.child(
             row()
@@ -207,8 +203,8 @@ fn accuracy(p: &Pal) -> El {
         p,
         "whats-new-accuracy",
         bars,
-        "Mistakes per 100 words: Transcribe 03-2026 6.7, Transcribe 2 Nano 5.7, Transcribe 2 4.3.",
-        "A third fewer mistakes than 03-2026. Word error rate averaged over the 14 languages of the FLEURS test set; lower is better.",
+        "Average error rate on FLEURS: Transcribe 03-2026 6.7%, Transcribe 2 Nano 5.7%, Transcribe 2 4.3%.",
+        "A third fewer mistakes than 03-2026. Error rate averaged over the 14 languages of the FLEURS test set, counted by word, and by character for Chinese, Japanese and Korean. Lower is better.",
     )
 }
 
@@ -283,6 +279,6 @@ fn point(p: &Pal, glyph: &'static rune::Icon, title: &str, words: &str) -> El {
                 .gap(3.0)
                 .pt(1.0)
                 .child(text(title.to_string()).font(ui(13.0, SEMIBOLD)).color(p.text).wrap())
-                .child(text(words.to_string()).font(ui(12.5, 400.0)).color(p.secondary).wrap()),
+                .child(text(words.to_string()).font(ui(12.5, 400.0).lines(1.5)).color(p.secondary).wrap()),
         )
 }

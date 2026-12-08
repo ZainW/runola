@@ -19,8 +19,12 @@ use crate::ui::theme::{MEDIUM, Pal, READING_WIDTH, SEMIBOLD, mono, serif, ui};
 pub fn page(s: &App, p: &Pal) -> El {
     let found = s.shown_items(s.show, s.overview.items(Show::All, s.mine));
     let (open, yours) = s.overview.open_count();
-    let mut page = col().key("items-page").w_full().px(36.0).pt(30.0).pb(48.0).child(header(s, p, open, yours));
-    page = page.child(el().w_full().pt(8.0).child(list(s, p, found)));
+    let column = col()
+        .w_full()
+        .max_w(READING_WIDTH)
+        .child(header(s, p, open, yours))
+        .child(el().w_full().pt(8.0).child(list(s, p, found)));
+    let page = col().key("items-page").w_full().px(36.0).pt(30.0).pb(48.0).child(column);
     col().key("items-scroll").w_full().h_full().min_h(0.0).child(page).scroll(ScrollSpec { stick_bottom: false })
 }
 
@@ -84,6 +88,8 @@ fn mine_toggle(s: &App, p: &Pal) -> El {
         .role("checkbox")
         .label("Only mine")
         .checked(on)
+        .focusable(true)
+        .keyboard_focus_only()
         .h(26.0)
         .px(10.0)
         .gap(5.0)
@@ -166,7 +172,7 @@ fn list(s: &App, p: &Pal, found: Vec<At>) -> El {
             move |s: &App, i| {
                 let p = &crate::ui::look(dark).p;
                 match &lines[i] {
-                    Line::Done => text("Done").font(ui(11.5, MEDIUM)).color(p.tertiary).single_line().pt(26.0).pb(2.0),
+                    Line::Done => text("Done").font(ui(11.5, MEDIUM)).color(p.secondary).single_line().pt(26.0).pb(2.0),
                     Line::Meeting { entry, done } => meeting_heading(s, p, *entry, *done),
                     Line::Item(entry, item) => item_row(s, p, At { entry: *entry, item: *item }, false),
                 }
@@ -187,6 +193,8 @@ fn meeting_heading(s: &App, p: &Pal, entry: usize, done: bool) -> El {
         .key(format!("from-{}", e.id))
         .role("button")
         .label(format!("Open {}", e.title))
+        .focusable(true)
+        .keyboard_focus_only()
         .w_full()
         .pt(20.0)
         .pb(4.0)
@@ -204,7 +212,7 @@ fn meeting_heading(s: &App, p: &Pal, entry: usize, done: bool) -> El {
                 .shrink()
                 .min_w(0.0),
         )
-        .child(text(date(&e.started_at)).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
+        .child(text(date(&e.started_at)).font(mono(11.0, 400.0)).color(p.secondary).single_line())
         .child(icon(&I::CHEVRON_RIGHT, 11.0).color(p.tertiary).group_color(p.accent))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
@@ -224,13 +232,15 @@ pub fn item_row(s: &App, p: &Pal, at: At, from: bool) -> El {
             .key("from")
             .role("button")
             .label(format!("Open {}", e.title))
+            .focusable(true)
+            .keyboard_focus_only()
             .gap(6.0)
             .center_y()
             .hover_group()
             .child(
                 text(e.title.clone())
                     .font(ui(12.0, 400.0))
-                    .color(p.tertiary)
+                    .color(p.secondary)
                     .group_color(p.accent)
                     .single_line()
                     .truncate()
@@ -238,7 +248,7 @@ pub fn item_row(s: &App, p: &Pal, at: At, from: bool) -> El {
                     .min_w(0.0),
             )
             .child(text("·").font(ui(12.0, 400.0)).color(p.tertiary))
-            .child(text(date(&e.started_at)).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
+            .child(text(date(&e.started_at)).font(mono(11.0, 400.0)).color(p.secondary).single_line())
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.open_from_page(&id, back.clone());
@@ -266,7 +276,7 @@ pub fn action_row(p: &Pal, id: &str, index: usize, item: &Item, look: Look, belo
     if let Some(owner) = &item.owner {
         content.push_str(owner);
         let ink = if done {
-            p.tertiary
+            p.secondary
         } else if yours {
             p.accent
         } else {
@@ -283,7 +293,7 @@ pub fn action_row(p: &Pal, id: &str, index: usize, item: &Item, look: Look, belo
         }
     }
     let ink = match (done, marked) {
-        (true, _) => p.tertiary,
+        (true, _) => p.secondary,
         (false, true) => p.secondary,
         (false, false) => p.text,
     };

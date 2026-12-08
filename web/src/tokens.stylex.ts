@@ -28,7 +28,7 @@ export const color = stylex.defineVars({
 // dataviz palette validator against paper in both themes: with the clay, every pair stays apart under
 // protanopia and deuteranopia (ΔE ≥ 11), and every mark reaches 3:1.
 export const chart = stylex.defineVars({
-  old: { default: 'oklch(0.66 0.014 84.6)', '@media (prefers-color-scheme: dark)': 'oklch(0.57 0 0)' },
+  old: { default: 'oklch(0.635 0.014 84.6)', '@media (prefers-color-scheme: dark)': 'oklch(0.61 0 0)' },
   nano: { default: 'oklch(0.36 0.01 78.2)', '@media (prefers-color-scheme: dark)': 'oklch(0.9 0 0)' },
 })
 
@@ -36,6 +36,7 @@ export const chart = stylex.defineVars({
 // 1061px is where a chapter has room for its margin note.
 export const media = stylex.defineConsts({
   hover: '@media (hover: hover) and (pointer: fine)',
+  coarse: '@media (pointer: coarse)',
   roomy: '@media (min-width: 700px)',
   wide: '@media (min-width: 1061px)',
   calm: '@media (prefers-reduced-motion: reduce)',

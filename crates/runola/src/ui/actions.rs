@@ -762,7 +762,9 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !ev.mods.cmd
         && s.open().is_some_and(|m| m.playable())
     {
-        toggle_play(s, tx);
+        if !tx.key_repeat() {
+            toggle_play(s, tx);
+        }
         return true;
     }
     // The arrows skip 15 seconds, or with Shift go from turn to turn.
@@ -788,6 +790,9 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     };
     if !is_shortcut(&key, ev.mods.shift, s.editing.is_some(), s.undo.is_some()) {
         return false;
+    }
+    if tx.key_repeat() {
+        return true;
     }
     // A shortcut the palette's field doesn't take still arrives here, open or not: ⌘K closes
     // the palette, and anything else closes it first, so nothing changes behind it.

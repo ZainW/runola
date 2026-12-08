@@ -40,6 +40,8 @@ fn new_meeting(p: &Pal) -> El {
         .w_full()
         .role("button")
         .label("New meeting")
+        .focusable(true)
+        .keyboard_focus_only()
         .h(38.0)
         .px(10.0)
         .gap(9.0)
@@ -51,7 +53,7 @@ fn new_meeting(p: &Pal) -> El {
         .child(el().size(20.0, 20.0).radius(10.0).fill(p.accent).center().child(icon(&I::PLUS, 11.0).color(p.paper)))
         .child(text("New meeting").font(ui(13.0, SEMIBOLD)).color(p.text).single_line())
         .child(el().grow(1.0))
-        .child(text(keys("⌘N")).font(shortcut(11.0)).color(p.tertiary).single_line())
+        .child(text(keys("⌘N")).font(shortcut(11.0)).color(p.secondary).single_line())
         .on_press_tx(actions::new_meeting)
 }
 
@@ -62,6 +64,8 @@ fn import_recording(p: &Pal) -> El {
         .w_full()
         .role("button")
         .label("Import recording…")
+        .focusable(true)
+        .keyboard_focus_only()
         .h(30.0)
         .px(10.0)
         .gap(9.0)
@@ -74,7 +78,7 @@ fn import_recording(p: &Pal) -> El {
         .child(el().size(20.0, 20.0).center().child(icon(&I::IMPORT, 13.0).color(p.secondary).group_color(p.text)))
         .child(text("Import recording…").font(ui(12.5, MEDIUM)).color(p.secondary).group_color(p.text).single_line())
         .child(el().grow(1.0))
-        .child(text(keys("⌘O")).font(shortcut(11.0)).color(p.tertiary).single_line())
+        .child(text(keys("⌘O")).font(shortcut(11.0)).color(p.secondary).single_line())
         .on_press_tx(actions::import_recording)
 }
 
@@ -115,6 +119,8 @@ fn page_row(p: &Pal, key: &str, glyph: &'static rune::Icon, title: &str, count: 
         .key(key.to_string())
         .role("button")
         .label(title.to_string())
+        .focusable(true)
+        .keyboard_focus_only()
         .w_full()
         .h(30.0)
         .px(10.0)
@@ -125,7 +131,7 @@ fn page_row(p: &Pal, key: &str, glyph: &'static rune::Icon, title: &str, count: 
         .child(text(title.to_string()).font(ui(13.0, MEDIUM)).color(p.text).single_line())
         .child(el().grow(1.0));
     if count > 0 {
-        r = r.child(text(count.to_string()).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+        r = r.child(text(count.to_string()).font(mono(11.0, 400.0)).color(p.secondary).single_line());
     }
     if on { r.fill(p.selected) } else { r.hover(p.hover).press(p.hover) }
 }
@@ -139,6 +145,8 @@ fn recording(s: &App, p: &Pal) -> El {
         .key("stop-small")
         .role("button")
         .label("Stop recording")
+        .focusable(true)
+        .keyboard_focus_only()
         .size(24.0, 24.0)
         .radius(6.0)
         .center()
@@ -152,6 +160,8 @@ fn recording(s: &App, p: &Pal) -> El {
         .w_full()
         .role("button")
         .label("Recording")
+        .focusable(true)
+        .keyboard_focus_only()
         .h(38.0)
         .pl(10.0)
         .pr(7.0)
@@ -212,8 +222,10 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
             }
             _ => false,
         })
-        .on_submit(|_: &mut App, tx: &mut Tx| tx.focus("library", false))
-        .build(k);
+        .on_submit(|_: &mut App, tx: &mut Tx| tx.focus("library", false));
+    // Floating over the card, the field takes the focus: otherwise it lands on New meeting, and
+    // Space or Return would start recording.
+    let input = if s.floating() == Some(Panel::Sidebar) { input.autofocus() } else { input }.build(k);
     let mut b = row()
         .key("filter")
         .h(28.0)
@@ -233,6 +245,8 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
             el().key("clear")
                 .role("button")
                 .label("Clear the filter")
+                .focusable(true)
+                .keyboard_focus_only()
                 .size(20.0, 28.0)
                 .center()
                 .help("Clear the filter")
@@ -324,7 +338,7 @@ fn section_header(p: &Pal, title: &str) -> El {
         .px(18.0)
         .pt(14.0)
         .pb(4.0)
-        .child(text(title.to_string()).font(ui(11.5, MEDIUM)).color(p.tertiary).single_line())
+        .child(text(title.to_string()).font(ui(11.5, MEDIUM)).color(p.secondary).single_line())
 }
 
 #[derive(Hash)]
@@ -362,11 +376,11 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
                 .min_w(0.0),
         )
         .child(
-            text(m.when.clone()).font(ui(11.0, MEDIUM).features("'tnum' 1")).color(p.tertiary).single_line().pt(1.5),
+            text(m.when.clone()).font(ui(11.0, MEDIUM).features("'tnum' 1")).color(p.secondary).single_line().pt(1.5),
         );
     let length_text = if live { clock(s.elapsed()) } else { length(m.minutes) };
     let mut meta =
-        row().gap(6.0).center_y().child(text(length_text).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+        row().gap(6.0).center_y().child(text(length_text).font(mono(11.0, 400.0)).color(p.secondary).single_line());
     let (note, tint) = match m.stage {
         Stage::Recording => ("Recording", p.red),
         Stage::Transcribing => ("Transcribing…", p.secondary),
@@ -400,7 +414,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         // Why this meeting matched, with the match itself in full ink.
         let spans = vec![Span::new(found.hit.0, found.hit.1).color(p.text).weight(MEDIUM)];
         body = body
-            .child(rich(found.text.clone(), spans).font(ui(11.5, 400.0)).color(p.tertiary).single_line().truncate());
+            .child(rich(found.text.clone(), spans).font(ui(11.5, 400.0)).color(p.secondary).single_line().truncate());
     }
     // The dot marks notes you haven't read, or the meeting on air.
     let dot_color = if live {
@@ -413,7 +427,11 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
     let dot = el().size(6.0, 6.0).mt(6.0).radius(3.0).fill(dot_color);
     let card =
         row().key("card").w_full().items_start().gap(8.0).pl(10.0).pr(12.0).py(8.0).radius(7.0).child(dot).child(body);
-    let card = if selected { card.fill(p.selected) } else { card.hover(p.hover) };
+    let card = if selected {
+        card.fill(p.selected).focus_ring_for("library", 2.0, -2.0, p.focus_ring)
+    } else {
+        card.hover(p.hover)
+    };
     let (id, menu_id) = (m.id.clone(), m.id.clone());
     el().key(m.id.clone())
         .role("listitem")
@@ -468,15 +486,17 @@ fn update_button(p: &Pal, version: &str) -> El {
     row()
         .key("restart-update")
         .role("button")
-        .label("Restart to Update")
+        .label("Restart to update")
+        .focusable(true)
+        .keyboard_focus_only()
         .h(24.0)
         .px(10.0)
         .center_y()
         .radius(12.0)
         .fill(p.accent.alpha(0.12))
-        .hover(p.accent.alpha(0.2))
-        .press(p.accent.alpha(0.26))
-        .child(text("Restart to Update").font(ui(12.0, SEMIBOLD)).color(p.accent).single_line())
+        .hover_fill(p.accent.alpha(0.18))
+        .press_fill(p.accent.alpha(0.22))
+        .child(text("Restart to update").font(ui(12.0, SEMIBOLD)).color(p.accent_ink).single_line())
         .help(format!("Runola {version} is downloaded. Restarting puts it in place."))
         .on_press_tx(actions::restart_to_update)
 }

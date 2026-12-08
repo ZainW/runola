@@ -24,6 +24,17 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
         Some(asking) => answer(s, p, asking),
         None => results(s, p, palette),
     };
+    let inner = col()
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .child(field(s, p, k, palette))
+        .child(rule(p))
+        .child(body)
+        .child(rule(p))
+        .child(footer(p, palette));
     let panel = col()
         .key("palette")
         .role("dialog")
@@ -37,12 +48,7 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
         // In the dark a shadow can't be seen: a faint light ring draws the edge instead.
         .border(1.0, if p.dark { rune::Color::WHITE.alpha(0.09) } else { p.line })
         .shadow(12.0, 40.0, shade(if p.dark { 0.5 } else { 0.18 }))
-        .clip_rounded(12.0)
-        .child(field(s, p, k, palette))
-        .child(rule(p))
-        .child(body)
-        .child(rule(p))
-        .child(footer(p, palette))
+        .child(inner)
         .modal_tx(true, palette::close);
     let dim = if p.dark { 0.4 } else { 0.12 };
     vec![
@@ -93,7 +99,9 @@ fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
             }
             rune::Key::Tab if !ev.mods.shift => palette::tab(s, tx),
             rune::Key::Escape => {
-                palette::back_or_close(s, tx);
+                if !tx.key_repeat() {
+                    palette::back_or_close(s, tx);
+                }
                 true
             }
             _ => false,
@@ -110,7 +118,7 @@ fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
         .center_y()
         .child(icon(if palette.ask.is_some() { &I::ASK } else { &I::SEARCH }, 15.0).color(p.tertiary))
         .child(input.grow(1.0).shrink().min_w(0.0))
-        .child(text(keys("esc")).font(shortcut(11.0)).color(p.tertiary).single_line())
+        .child(text(keys("esc")).font(shortcut(11.0)).color(p.secondary).single_line())
 }
 
 /// A row's heading, above the first row of its kind.
@@ -133,7 +141,7 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
         list = list.child(
             text(format!("No meeting mentions “{typed}”"))
                 .font(ui(12.5, 400.0))
-                .color(p.tertiary)
+                .color(p.secondary)
                 .single_line()
                 .truncate()
                 .px(12.0)
@@ -149,7 +157,7 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
             list = list.child(
                 text(title)
                     .font(ui(11.5, MEDIUM))
-                    .color(p.tertiary)
+                    .color(p.secondary)
                     .single_line()
                     .px(12.0)
                     .pt(if at == 0 { 6.0 } else { 12.0 })
@@ -195,7 +203,7 @@ fn plain(p: &Pal, words: &str) -> El {
 fn line(p: &Pal, glyph: &'static rune::Icon, main: El, under: Option<String>, hint: Option<String>) -> El {
     let mut words = col().gap(2.0).grow(1.0).shrink().min_w(0.0).child(main);
     if let Some(under) = under {
-        words = words.child(text(under).font(ui(11.5, 400.0)).color(p.tertiary).single_line().truncate());
+        words = words.child(text(under).font(ui(11.5, 400.0)).color(p.secondary).single_line().truncate());
     }
     let mut r = row()
         .w_full()
@@ -207,7 +215,7 @@ fn line(p: &Pal, glyph: &'static rune::Icon, main: El, under: Option<String>, hi
         .child(el().size(16.0, 16.0).center().child(icon(glyph, 13.0).color(p.secondary)))
         .child(words);
     if let Some(hint) = hint {
-        r = r.child(text(hint).font(shortcut(11.0)).color(p.tertiary).single_line());
+        r = r.child(text(hint).font(shortcut(11.0)).color(p.secondary).single_line());
     }
     r
 }
@@ -412,7 +420,10 @@ fn styled(p: &Pal, sources: &[Source], all: bool, body: &str) -> (String, Vec<Sp
                     words.push_str(&label);
                     let range = start..words.len();
                     spans.push(
-                        Span::new(range.start, range.end).color(p.accent).weight(MEDIUM).bg(p.accent.alpha(0.1), 2.0),
+                        Span::new(range.start, range.end)
+                            .color(p.accent_ink)
+                            .weight(MEDIUM)
+                            .bg(p.accent.alpha(0.1), 2.0),
                     );
                     let help = match cite.at_ms {
                         Some(ms) => format!("Show {} at {}", source.title, runola_core::api::clock(ms)),
@@ -497,7 +508,7 @@ fn sources(s: &App, p: &Pal, all: &[Source], cited: &[(usize, Option<u64>)]) -> 
     let mut c = col().key("palette-sources").w_full().pt(6.0).gap(2.0).child(
         text(if cited.len() == 1 { "From" } else { "From these meetings" })
             .font(ui(11.5, MEDIUM))
-            .color(p.tertiary)
+            .color(p.secondary)
             .single_line()
             .pb(2.0),
     );
@@ -521,15 +532,15 @@ fn sources(s: &App, p: &Pal, all: &[Source], cited: &[(usize, Option<u64>)]) -> 
             .child(
                 text(source.title.clone())
                     .font(ui(13.0, MEDIUM))
-                    .color(if known { p.text } else { p.tertiary })
+                    .color(if known { p.text } else { p.secondary })
                     .single_line()
                     .truncate()
                     .shrink()
                     .min_w(0.0),
             )
-            .child(text(source.date.clone()).font(ui(12.0, 400.0)).color(p.tertiary).single_line())
+            .child(text(source.date.clone()).font(mono(11.5, 400.0)).color(p.secondary).single_line())
             .child(el().grow(1.0))
-            .child(text(at.unwrap_or_default()).font(mono(11.0, 400.0)).color(p.accent).single_line());
+            .child(text(at.unwrap_or_default()).font(mono(11.0, 400.0)).color(p.accent_ink).single_line());
         c = c.child(r.on_press_tx(move |s: &mut App, tx: &mut Tx| follow(s, tx, n, at_ms)));
     }
     c
@@ -577,7 +588,7 @@ fn footer(p: &Pal, palette: &Palette) -> El {
             .gap(5.0)
             .center_y()
             .child(text(keys(key)).font(shortcut(11.0)).color(p.secondary).single_line())
-            .child(text(what.to_string()).font(ui(11.5, 400.0)).color(p.tertiary).single_line())
+            .child(text(what.to_string()).font(ui(11.5, 400.0)).color(p.secondary).single_line())
     };
     let mut r = row().key("palette-footer").w_full().h(36.0).px(16.0).gap(14.0).center_y();
     match &palette.ask {
@@ -611,7 +622,7 @@ fn footer(p: &Pal, palette: &Palette) -> El {
         Some(Err(_)) => "No notes model set up".to_string(),
         None => String::new(),
     };
-    r.child(text(who).font(ui(11.5, 400.0)).color(p.tertiary).single_line().truncate().shrink().min_w(0.0))
+    r.child(text(who).font(ui(11.5, 400.0)).color(p.secondary).single_line().truncate().shrink().min_w(0.0))
 }
 
 #[cfg(test)]
