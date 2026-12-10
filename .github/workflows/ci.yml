@@ -42,12 +42,9 @@ jobs:
             libpipewire-0.3-dev libopus-dev libxkbcommon-dev libwayland-dev
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: jdx/mr-boxington-action@v1
         with:
-          shared-key: backend-linux
-          # Pull requests restore master's cache but don't save their own: the repo's caches
-          # share 10 GB, and per-PR copies would push the release cache out.
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          save-on-pull-request: ${{ github.head_ref == 'try-mbx-cache' }}
       - name: Private runtime and state folders
         run: |
           mkdir -p "$RUNNER_TEMP/run" "$RUNNER_TEMP/state"
@@ -57,11 +54,11 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Lints
-        run: cargo clippy --locked -p runola-core -p runola-cli -p runola --no-default-features --all-targets -- -D warnings
+        run: mbx clippy --locked -p runola-core -p runola-cli -p runola --no-default-features --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --locked -p runola-core -p runola-cli --no-default-features
+        run: mbx test --locked -p runola-core -p runola-cli --no-default-features
       - name: Tests, local engine
-        run: cargo test --locked -p runola-core --lib stt::local
+        run: mbx test --locked -p runola-core --lib stt::local
 
   macos:
     runs-on: macos-26
@@ -70,15 +67,12 @@ jobs:
       - uses: actions/checkout@v7
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: jdx/mr-boxington-action@v1
         with:
-          shared-key: backend-macos
-          # Pull requests restore master's cache but don't save their own: the repo's caches
-          # share 10 GB, and per-PR copies would push the release cache out.
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          save-on-pull-request: ${{ github.head_ref == 'try-mbx-cache' }}
       - name: Private state folder
         run: |
           mkdir -p "$RUNNER_TEMP/state"
           echo "XDG_STATE_HOME=$RUNNER_TEMP/state" >>"$GITHUB_ENV"
       - name: Tests
-        run: cargo test --locked -p runola-core -p runola-cli --no-default-features
+        run: mbx test --locked -p runola-core -p runola-cli --no-default-features
