@@ -64,10 +64,11 @@ const styles = stylex.create({
     fontWeight: 500,
     opacity: { default: null, ':active': 0.7 },
     textDecorationLine: 'underline',
-    textDecorationThickness: 1,
-    textUnderlineOffset: 4,
+    textDecorationThickness: '0.09em',
+    textUnderlineOffset: '0.2em',
+    textDecorationSkipInk: 'auto',
     textDecorationColor: {
-      default: color.lineStrong,
+      default: color.text2,
       ':hover': { default: null, [media.hover]: color.accent },
     },
     transitionProperty: 'text-decoration-color',
@@ -97,23 +98,25 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: 8,
     transitionProperty: 'opacity, filter',
-    transitionDuration: '150ms',
+    transitionDuration: { default: '150ms', [media.calm]: '0ms' },
     transitionTimingFunction: 'ease',
   },
-  swapHidden: { opacity: 0, filter: 'blur(2px)', visibility: 'hidden' },
+  swapHidden: { opacity: 0, filter: { default: 'blur(2px)', [media.calm]: 'none' }, visibility: 'hidden' },
   command: {
     display: 'flex',
-    alignItems: 'center',
-    gap: 12,
-    paddingBlock: 8,
-    paddingInlineStart: 16,
-    paddingInlineEnd: 8,
+    flexDirection: { default: 'column', [media.roomy]: 'row' },
+    alignItems: { default: 'stretch', [media.roomy]: 'center' },
+    gap: { default: 8, [media.roomy]: 12 },
+    paddingBlock: { default: 12, [media.roomy]: 8 },
+    paddingInlineStart: { default: 12, [media.roomy]: 16 },
+    paddingInlineEnd: { default: 12, [media.roomy]: 8 },
     borderRadius: radius.card,
     backgroundColor: color.well,
     boxShadow: `inset 0 0 0 1px ${color.line}`,
   },
-  // A file's worth of text keeps its button at the top, beside the first line.
-  commandTall: { alignItems: 'flex-start' },
+  // When the button sits beside a snippet, it lines up with the first line.
+  commandTall: { alignItems: { default: 'stretch', [media.roomy]: 'flex-start' } },
+  commandCopy: { display: 'flex', justifyContent: 'flex-end', flexShrink: 0 },
   commandText: {
     flexGrow: 1,
     minWidth: 0,
@@ -125,6 +128,7 @@ const styles = stylex.create({
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
   },
+  flag: { whiteSpace: 'nowrap' },
 })
 
 type Target = { to: LinkProps['to']; hash?: string; href?: never } | { href: string; to?: never; hash?: never }
@@ -216,10 +220,12 @@ export function CopyButton({
   text,
   variant,
   label = 'Copy',
+  name,
 }: {
   text: string
   variant: 'primary' | 'quiet'
   label?: string
+  name?: string
 }) {
   const [state, setState] = useState<CopyState>('idle')
   const timer = useRef<number | undefined>(undefined)
@@ -229,7 +235,7 @@ export function CopyButton({
   function show(outcome: CopyState) {
     setState(outcome)
     window.clearTimeout(timer.current)
-    timer.current = window.setTimeout(() => setState('idle'), 1500)
+    timer.current = window.setTimeout(() => setState('idle'), outcome === 'failed' ? 4000 : 1500)
   }
 
   function copy() {
@@ -245,6 +251,7 @@ export function CopyButton({
     <>
       <button
         type="button"
+        aria-label={name}
         onClick={copy}
         {...stylex.props(styles.button, styles.buttonSmall, variant === 'quiet' && styles.quiet)}
       >
@@ -262,7 +269,7 @@ export function CopyButton({
       </button>
       <span role="status" {...stylex.props(a11y.srOnly)}>
         {state === 'copied' && 'Copied'}
-        {state === 'failed' && 'Couldn’t copy'}
+        {state === 'failed' && 'Couldn’t copy. Select the text and copy it by hand.'}
       </span>
     </>
   )
@@ -277,12 +284,28 @@ export function Button({ onClick, children }: { onClick: () => void; children: R
   )
 }
 
+// A browser may break a line after a hyphen, and a `--` split in two reads as two single dashes.
+function flagsKeptWhole(command: string): ReactNode[] {
+  return command.split(/(\s+)/).map((part, i) =>
+    part.startsWith('-') ? (
+      <span key={i} {...stylex.props(styles.flag)}>
+        {part}
+      </span>
+    ) : (
+      part
+    ),
+  )
+}
+
 /** A shell command to paste, with the button that copies it. */
 export function Command({ children, variant = 'quiet' }: { children: string; variant?: 'primary' | 'quiet' }) {
+  const multiline = children.includes('\n')
   return (
-    <div {...stylex.props(styles.command, children.includes('\n') && styles.commandTall)}>
-      <code {...stylex.props(styles.commandText)}>{children}</code>
-      <CopyButton text={children} variant={variant} />
+    <div {...stylex.props(styles.command, multiline && styles.commandTall)}>
+      <code {...stylex.props(styles.commandText)}>{multiline ? children : flagsKeptWhole(children)}</code>
+      <span {...stylex.props(styles.commandCopy)}>
+        <CopyButton text={children} variant={variant} name={multiline ? 'Copy snippet' : `Copy: ${children}`} />
+      </span>
     </div>
   )
 }

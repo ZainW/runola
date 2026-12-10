@@ -20,6 +20,8 @@ use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{BOLD, MEDIUM, Pal, READING_WIDTH, SEMIBOLD, mono, serif, shortcut, ui};
 use crate::ui::{actions, transcript};
 
+const NOTES_MEASURE: f32 = 560.0;
+
 pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let body = match m.stage {
         Stage::Recording => pad(s, p, k),
@@ -90,7 +92,7 @@ fn back(s: &App, p: &Pal) -> El {
 
 fn header(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let mut top =
-        row().gap(8.0).center_y().child(text(m.date.clone()).font(mono(11.5, 400.0)).color(p.tertiary).single_line());
+        row().gap(8.0).center_y().child(text(m.date.clone()).font(mono(11.5, 400.0)).color(p.secondary).single_line());
     match m.stage {
         Stage::Recording => top = top.child(chip(p, Some(&I::DISC), "Recording", p.red, None, false)),
         Stage::Unfinished if m.interrupted => {
@@ -128,6 +130,17 @@ fn title(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .on_submit(|s: &mut App, tx: &mut Tx| {
             s.commit_title();
             tx.blur();
+        })
+        .on_input_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let cancel = ev.key == rune::Key::Escape;
+            if cancel {
+                // Put the saved title back before the blur commits what was typed.
+                if let Some(saved) = s.open().map(|m| m.title.clone()) {
+                    s.title = TextEdit::new(saved);
+                }
+                tx.blur();
+            }
+            cancel
         })
 }
 
@@ -177,6 +190,8 @@ fn people(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         };
         c = c
             .role("button")
+            .focusable(true)
+            .keyboard_focus_only()
             .label(format!("Rename {}", m.voice_name(voice)))
             .hover(p.selected)
             .help(if named { "Click to rename" } else { "Click to say who this is" })
@@ -202,6 +217,8 @@ fn suggestion(p: &Pal, m: &Meeting, voice: usize, guess: &runola_core::speakers:
     row()
         .key(format!("guess-{}", voice + 1))
         .role("button")
+        .focusable(true)
+        .keyboard_focus_only()
         .label(format!("Call {who} {}", guess.name))
         .h(24.0)
         .pl(7.0)
@@ -271,6 +288,8 @@ fn outdated_names(p: &Pal, k: &Kit, m: &Meeting) -> El {
         row()
             .key("rewrite-notes")
             .role("button")
+            .focusable(true)
+            .keyboard_focus_only()
             .label("Write the notes again with these names")
             .h(24.0)
             .px(9.0)
@@ -371,13 +390,32 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
     };
     match m.stage {
         Stage::Recording => {
-            r = r.child(
-                action_button(p, "stop", Some(&I::STOP), "Stop and write notes", true, true)
-                    .help(keys("Stop and write notes  ⇧⌘R"))
-                    .on_press_tx(actions::stop),
-            );
+            let stop = action_button(p, "stop", Some(&I::STOP), "Stop and write notes", true, true)
+                .help(keys("Stop and write notes  ⇧⌘R"))
+                .on_press_tx(actions::stop);
+            // Once the call is over, the Stop button itself carries the prompt.
+            let ended = crate::ui::ended_place(s) == Some(crate::ui::Ended::Page);
+            r = r.child(if ended {
+                row()
+                    .key("ended")
+                    .role("status")
+                    .label("The call has ended")
+                    .padding(4.0)
+                    .pr(2.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(p.hover)
+                    .child(stop)
+                    .child(text("The call has ended").font(ui(12.5, MEDIUM)).color(p.text).single_line())
+                    .child(crate::ui::keep_recording(p))
+            } else {
+                stop
+            });
             if s.docked()[Panel::Transcript as usize] {
-                r = r.child(text(keys("⇧⌘R")).font(shortcut(11.0)).color(p.tertiary).single_line().pl(4.0));
+                if !ended {
+                    r = r.child(text(keys("⇧⌘R")).font(shortcut(11.0)).color(p.secondary).single_line().pl(4.0));
+                }
             } else {
                 // With the panel hidden, the clock and levels move here so they are never out of sight.
                 let (mic, system) = s.live.as_ref().map_or((0.0, 0.0), |l| (l.mic, l.system));
@@ -385,7 +423,7 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                     row()
                         .gap(8.0)
                         .center_y()
-                        .child(text(label.to_string()).font(ui(11.0, MEDIUM)).color(p.tertiary).w(40.0))
+                        .child(text(label.to_string()).font(ui(11.0, MEDIUM)).color(p.secondary).w(40.0))
                         .child(level_bar(p, key, level, 96.0))
                 };
                 r = r
@@ -479,7 +517,7 @@ fn pad(s: &App, p: &Pal, k: &Kit) -> El {
         .key("pad")
         .label("Your notes")
         .w_full()
-        .max_w(READING_WIDTH)
+        .max_w(NOTES_MEASURE)
         .min_h(240.0)
         .color(p.text)
         .placeholder("Write as much or as little as you like. Runola fills in the rest when the call ends.", p.tertiary)
@@ -501,7 +539,7 @@ fn notes_editor(s: &App, p: &Pal, k: &Kit) -> El {
     let bar = row()
         .key("editing-bar")
         .w_full()
-        .max_w(READING_WIDTH)
+        .max_w(NOTES_MEASURE)
         .gap(8.0)
         .pb(12.0)
         .center_y()
@@ -543,7 +581,7 @@ fn notes_editor(s: &App, p: &Pal, k: &Kit) -> El {
     let well = el()
         .key("notes-well")
         .w_full()
-        .max_w(READING_WIDTH)
+        .max_w(NOTES_MEASURE)
         .padding(14.0)
         .radius(10.0)
         .fill(p.well)
@@ -630,7 +668,7 @@ const MOST_TIMES: usize = 3;
 /// them is.
 fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
     let doc = &m.doc;
-    let mut c = col().key("enhanced").w_full().max_w(READING_WIDTH);
+    let mut c = col().key("enhanced").w_full().max_w(NOTES_MEASURE);
     let mut notes = Notes { first: true, index: 0 };
     let found = if s.experimental.action_items { crate::overview::items_of(m) } else { Default::default() };
     if found.items.is_empty() {
@@ -673,10 +711,10 @@ fn enhanced(s: &App, p: &Pal, m: &Meeting) -> El {
         c = c.child(
             rich(
                 "Darker text came from your notes. The rest was added from the transcript.",
-                vec![Span::new(0, 11).color(p.secondary)],
+                vec![Span::new(0, 11).color(p.text)],
             )
             .font(ui(12.0, 400.0))
-            .color(p.tertiary)
+            .color(p.secondary)
             .wrap()
             .pt(18.0),
         );
@@ -690,6 +728,7 @@ fn heading(p: &Pal, title: &str, first: bool) -> El {
         .color(p.text)
         .wrap()
         .selectable(true)
+        .role("heading")
         .pt(if first { 0.0 } else { 24.0 })
         .pb(8.0)
 }
@@ -839,7 +878,7 @@ fn own_notes(p: &Pal, notes: &str, none: &str) -> El {
     if lines.is_empty() {
         return text(none.to_string()).font(ui(13.0, 400.0)).color(p.secondary).wrap().max_w(420.0);
     }
-    let mut c = col().key("own-notes").w_full().max_w(READING_WIDTH).gap(2.0);
+    let mut c = col().key("own-notes").w_full().max_w(NOTES_MEASURE).gap(2.0);
     for line in lines {
         c = c.child(text(line.to_string()).font(serif(16.0, 400.0).lines(1.6)).color(p.text).wrap().selectable(true));
     }
@@ -868,7 +907,7 @@ pub(crate) fn status_box(p: &Pal, key: &str, lead: El, title: String, detail: St
                 .min_w(0.0)
                 .child(text(title).font(ui(13.0, MEDIUM).features("'tnum' 1")).color(p.text).wrap())
                 .child(text(detail).font(ui(12.0, 400.0)).color(p.secondary).wrap())
-                .children(under.map(|under| el().pt(7.0).child(under))),
+                .children(under.map(|under| el().w_full().pt(7.0).child(under))),
         )
 }
 
@@ -893,7 +932,7 @@ pub fn writing_up_state(s: &App, m: &Meeting) -> WritingUp {
     match (m.stage, m.downloading, m.step) {
         (Stage::Transcribing, Some(percent), _) => state(
             format!("Getting the transcription models… {percent}%"),
-            "About 880 MB, once. Then nothing is uploaded.",
+            "Downloaded once. Nothing is uploaded.",
             Some(f32::from(percent) / 100.0),
             "Getting the transcription models",
         ),
@@ -990,13 +1029,13 @@ fn unfinished(s: &App, p: &Pal, m: &Meeting) -> El {
         ),
         (None, false, _) => ("This meeting hasn’t been written up yet.", "The recording is on disk, waiting.".into()),
     };
-    let mut fixes = row().key("fixes").gap(8.0).center_y().flex_wrap();
+    let mut fixes = row().key("fixes").w_full().gap(8.0).center_y().flex_wrap();
     let mut any = false;
     if needs_settings(m) {
         // Straight to what needs changing: the step that failed. The one thing to press.
         let page = if m.transcribed { Page::Notes } else { Page::Transcription };
         fixes = fixes.child(
-            action_button(p, "open-settings", Some(&I::GEAR), "Settings", true, true)
+            action_button(p, "open-settings", Some(&I::GEAR), &format!("{} settings", page.title()), true, true)
                 .help(format!("Open Settings at {}", page.title()))
                 .on_press_tx(move |s: &mut App, tx: &mut Tx| actions::open_settings_at(s, tx, page)),
         );

@@ -42,7 +42,8 @@ They are headless renders of the app's built-in scenes, so everyone in them is m
 runola --scene after --size 1240x820 --theme light --snap after-light.png
 ```
 
-`public/shots` holds `after` and `during` in both themes at 1240 and 2480 pixels wide, and the
+`public/shots` holds `after` and `during` in both themes at 1240 and 2480 pixels wide, `during`
+rendered at 420x600 for phones (`during-narrow-*`, at 420 and 840 pixels wide), and the
 transcript card cropped from `playing` rendered at 1240x640. All are AVIF (`avifenc -q 62`).
 
 ## Fonts

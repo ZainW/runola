@@ -57,6 +57,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = s.dark.unwrap_or_else(|| cx.system_dark());
     let look = look(dark);
     let (p, k) = (&look.p, &*look.k);
+    // Full keyboard access: Return presses whatever has focus, and one neutral ring marks it.
+    cx.press_on_return();
+    cx.focus_ring(2.0, 2.0, p.focus_ring);
+    cx.help_look(rune::HelpLook::system(dark).skip_delay(0.3));
     if let Some(width) = cx.layout_with("root", |[_, _, w, _]| w.round()) {
         s.laid_out_at(width);
     }
@@ -112,9 +116,6 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(app) = s.offer.as_ref().filter(|_| s.live.is_none()) {
         root = root.child(offer(p, app));
-    }
-    if s.live.as_ref().is_some_and(|live| live.call_ended) {
-        root = root.child(call_ended(p));
     }
     if let Some(draft) = &s.settings {
         for layer in settings::sheet(s, p, k, draft) {
@@ -175,7 +176,7 @@ fn floating(s: &App, p: &Pal, k: &Kit, dark: bool, panel: Panel) -> El {
     )
 }
 
-/// The toast and the call pills drop in from under the header and go back up, a little faster.
+/// The toast and the call offer drop in from under the header and go back up, a little faster.
 fn from_header() -> rune::Transition {
     rune::Transition::offset(0.0, -8.0).combined(rune::Transition::opacity()).springs(rune::tok::motion::pair::SNAP)
 }
@@ -205,6 +206,7 @@ fn offer(p: &Pal, app: &str) -> El {
                 .child(text(format!("{app} is on a call")).font(ui(12.5, MEDIUM)).color(p.text).single_line())
                 .child(
                     components::action_button(p, "offer-record", None, "Record", true, true)
+                        .radius(15.0)
                         .on_press_tx(actions::record_offer),
                 )
                 .child(
@@ -217,39 +219,53 @@ fn offer(p: &Pal, app: &str) -> El {
 }
 
 /// The call a recording was started for is over: one press stops and writes it up.
-fn call_ended(p: &Pal) -> El {
+/// Where the prompt to stop goes once the call a recording was started for has ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// In the meeting's own action row, around its Stop button, while that meeting is open.
+    Page,
+    /// In the header, where it covers nothing, while another page is open.
+    Header,
+}
+
+pub fn ended_place(s: &App) -> Option<Ended> {
+    let live = s.live.as_ref().filter(|live| live.call_ended)?;
+    Some(if s.open().is_some_and(|m| m.id == live.id) { Ended::Page } else { Ended::Header })
+}
+
+fn ended_in_header(p: &Pal) -> El {
     row()
-        .key("ended-layer")
-        .absolute(0.0, HEADER_HEIGHT + 10.0)
-        .w_full()
-        .justify_center()
-        .transition(from_header())
+        .key("ended")
+        .role("status")
+        .label("The call has ended")
+        .h(30.0)
+        .pl(12.0)
+        .pr(3.0)
+        .gap(8.0)
+        .radius(15.0)
+        .center_y()
+        .fill(p.elevated)
+        .border(1.0, p.line)
+        .transition(rune::Transition::opacity().springs(rune::tok::motion::pair::SNAP))
+        .child(el().size(7.0, 7.0).radius(3.5).fill(p.red))
+        .child(text("The call has ended").font(ui(12.5, MEDIUM)).color(p.text).single_line())
         .child(
-            row()
-                .key("ended")
-                .role("status")
-                .h(40.0)
-                .pl(14.0)
-                .pr(5.0)
-                .gap(10.0)
-                .radius(20.0)
-                .center_y()
-                .fill(p.elevated)
-                .border(1.0, p.line)
-                .shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))
-                .child(text("The call has ended").font(ui(12.5, MEDIUM)).color(p.text).single_line())
-                .child(
-                    components::action_button(p, "ended-stop", Some(&I::STOP), "Stop and write notes", true, true)
-                        .on_press_tx(actions::stop),
-                )
-                .child(ChromeButton::new("ended-dismiss", "Keep Recording").icon(&I::CLOSE, 12.0).build(p).on_press(
-                    |s: &mut App| {
-                        if let Some(live) = &mut s.live {
-                            live.call_ended = false;
-                        }
-                    },
-                )),
+            components::action_button(p, "ended-stop", Some(&I::STOP), "Stop and write notes", true, true)
+                .h(24.0)
+                .px(10.0)
+                .radius(12.0)
+                .on_press_tx(actions::stop),
         )
+        .child(keep_recording(p))
+}
+
+/// Puts the prompt away and leaves the recording running.
+pub fn keep_recording(p: &Pal) -> El {
+    ChromeButton::new("ended-dismiss", "Keep Recording").icon(&I::CLOSE, 12.0).build(p).on_press(|s: &mut App| {
+        if let Some(live) = &mut s.live {
+            live.call_ended = false;
+        }
+    })
 }
 
 /// A passing message, with Undo when what it says can be taken back. It stays while the
@@ -279,6 +295,7 @@ fn toast(s: &App, p: &Pal, message: &str) -> El {
                     .on(true)
                     .build(p)
                     .h(24.0)
+                    .radius(12.0)
                     .on_press_tx(|s: &mut App, tx: &mut Tx| {
                         tx.instant();
                         s.undo();
@@ -323,6 +340,8 @@ fn header(s: &App, p: &Pal) -> El {
                 .build(p)
                 .on_press_tx(actions::toggle_sidebar),
         )
+        .child(el().grow(1.0))
+        .children((ended_place(s) == Some(Ended::Header)).then(|| ended_in_header(p)))
         .child(el().grow(1.0))
         .child(
             ChromeButton::new("find", "Search")
@@ -375,6 +394,7 @@ fn sidebar_handle() -> El {
     el().key("sidebar-resize").w(8.0).h_full().absolute(-4.0, 0.0).cursor(Cursor::ResizeColumn).on_drag(
         |s: &mut App, d: &mut Drag, _: &mut Tx| match d.phase {
             Phase::Down => s.drag_from = s.sidebar_width,
+            Phase::Move if d.dx.abs() < 2.0 && s.sidebar_width == s.drag_from => {}
             Phase::Move => {
                 // Not so wide that the card, or the transcript beside it, would have to give way.
                 let transcript = if s.docked()[1] { s.transcript_width + GUTTER } else { 0.0 };
@@ -386,7 +406,12 @@ fn sidebar_handle() -> El {
                 };
                 s.sidebar_width = (s.drag_from + d.dx).clamp(240.0, widest);
             }
-            Phase::Up => {}
+            Phase::Up => {
+                // Escape, or the window losing the pointer, puts the width back.
+                if d.cancelled() {
+                    s.sidebar_width = s.drag_from;
+                }
+            }
         },
     )
 }

@@ -85,10 +85,12 @@ fn draft(s: &mut App) -> Option<&mut SettingsDraft> {
     s.settings.as_mut()
 }
 
-/// Changes the settings file as written, so keys from the environment stay out of it. Made-up
-/// libraries (headless scenes) change nothing on disk.
-/// Saves a change to the settings file. False when it couldn't be saved, which the sheet then
-/// says; a preview, with no engine, saves nothing and counts as saved.
+/// How the sheet starts its line about a save that failed.
+const SAVE_FAILED: &str = "Couldn’t save";
+
+/// Saves a change to the settings file as written, so keys from the environment stay out of it.
+/// False when it couldn't be saved, which the sheet then says; a preview (headless scenes, with
+/// no engine) changes nothing on disk and counts as saved.
 pub(crate) fn change_settings(s: &mut App, change: impl FnOnce(&mut runola_core::config::Config)) -> bool {
     if s.engine.is_none() {
         return true;
@@ -97,11 +99,14 @@ pub(crate) fn change_settings(s: &mut App, change: impl FnOnce(&mut runola_core:
         change(&mut config);
         config.save()
     });
-    let ok = saved.is_ok();
-    if let (Err(e), Some(draft)) = (saved, draft(s)) {
-        draft.problem = Some(format!("Couldn’t save: {e:#}"));
+    let Some(draft) = draft(s) else { return saved.is_ok() };
+    match &saved {
+        Err(e) => draft.problem = Some(format!("{SAVE_FAILED}: {e:#}")),
+        // A save that works after one that didn't takes the complaint back.
+        Ok(()) if draft.problem.as_deref().is_some_and(|p| p.starts_with(SAVE_FAILED)) => draft.problem = None,
+        Ok(()) => {}
     }
-    ok
+    saved.is_ok()
 }
 
 pub fn toggle_assistants(s: &mut App) {
@@ -111,10 +116,15 @@ pub fn toggle_assistants(s: &mut App) {
     }) else {
         return;
     };
-    change_settings(s, |config| config.assistants.enabled = on);
+    if !change_settings(s, |config| config.assistants.enabled = on)
+        && let Some(d) = draft(s)
+    {
+        d.assistants = !on;
+    }
 }
 
 fn toggle_access(s: &mut App, access: Access) {
+    let Some(before) = draft(s).map(|d| d.access.clone()) else { return };
     let Some(granted) = draft(s).map(|d| {
         if !d.access.remove(&access) {
             d.access.insert(access);
@@ -123,7 +133,11 @@ fn toggle_access(s: &mut App, access: Access) {
     }) else {
         return;
     };
-    change_settings(s, |config| config.assistants.access = granted);
+    if !change_settings(s, |config| config.assistants.access = granted)
+        && let Some(d) = draft(s)
+    {
+        d.access = before;
+    }
 }
 
 /// Connects (or disconnects) one assistant, off the app's thread: `claude mcp add` alone takes a
@@ -251,12 +265,12 @@ fn label(p: &Pal, title: &str) -> El {
 }
 
 fn note(p: &Pal, line: &str) -> El {
-    text(line.to_string()).font(ui(12.0, 400.0)).color(p.tertiary).wrap()
+    text(line.to_string()).font(ui(12.0, 400.0)).color(p.secondary).wrap()
 }
 
-/// A row that is a switch: all of it toggles, not only the small switch drawn at its end. The
-/// switch handles its own press too, since it is what the keyboard focuses and what a click on
-/// it lands on.
+/// A row that is a switch: all of it toggles, not only the small switch drawn at its end, and
+/// the row is what the keyboard focuses. The switch handles its own press too, since a click on
+/// it lands there.
 pub(crate) fn switch_row(
     p: &Pal,
     k: &Kit,
@@ -274,6 +288,8 @@ pub(crate) fn switch_row(
         .label(title.to_string())
         .description(about.to_string())
         .checked(on)
+        .focusable(true)
+        .keyboard_focus_only()
         .w_full()
         .px(12.0)
         .py(10.0)
@@ -291,7 +307,10 @@ pub(crate) fn switch_row(
                 .child(text(title.to_string()).font(ui(12.5, MEDIUM)).color(p.text).wrap())
                 .child(text(about.to_string()).font(ui(11.5, 400.0)).color(p.secondary).wrap()),
         )
-        .child(el().a11y_hidden().child(Switch::new(on).on_toggle(move |s: &mut App| toggle(s)).build(k)))
+        .child(
+            el().a11y_hidden()
+                .child(Switch::new(on).flat().on_toggle(move |s: &mut App| toggle(s)).build(k).focusable(false)),
+        )
 }
 
 /// Something to copy: a command or the lines to paste into a file.
@@ -495,7 +514,7 @@ pub fn assistants_page(p: &Pal, k: &Kit, d: &SettingsDraft) -> Vec<El> {
                 .w_full()
                 .gap(12.0)
                 .child(text(what.clone()).font(ui(12.0, 400.0)).color(p.secondary).wrap().grow(1.0).shrink().min_w(0.0))
-                .child(text(at.clone()).font(mono(11.0, 400.0)).color(p.tertiary).single_line()),
+                .child(text(at.clone()).font(mono(11.0, 400.0)).color(p.secondary).single_line()),
         );
     }
     out.push(lately);

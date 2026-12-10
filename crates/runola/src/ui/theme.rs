@@ -35,14 +35,23 @@ pub struct Pal {
     pub well: Color,
     pub text: Color,
     pub secondary: Color,
+    /// Quiet marks, placeholders and disabled controls.
     pub tertiary: Color,
     /// Hairlines between surfaces.
     pub line: Color,
     /// Lines that need to read as structure.
     pub strong_line: Color,
+    /// The edge of a control that has no fill of its own, such as an unticked box: 3:1 on paper.
+    pub control_edge: Color,
     pub hover: Color,
     pub selected: Color,
     pub accent: Color,
+    /// The primary button's fill, a shade under the accent so paper text reads on it.
+    pub accent_fill: Color,
+    /// That fill under the pointer and while pressed.
+    pub accent_fill_over: Color,
+    /// The ring around whatever the keyboard has focused.
+    pub focus_ring: Color,
     /// The accent as text on an accent-tinted fill, dark enough to read there.
     pub accent_ink: Color,
     /// The accent, faintly, behind the line being played.
@@ -78,18 +87,22 @@ impl Pal {
             raised: pick("#FFFFFF", "#2B2B2B"),
             well: pick("#F5F3ED", "#161616"),
             text: pick("#1E1C19", "#ECECEC"),
-            secondary: pick("#6B665E", "#A3A3A3"),
+            secondary: pick("#645F57", "#A3A3A3"),
             tertiary: pick("#9E998F", "#6E6E6E"),
             line: if dark { glow(0.08) } else { ink(0.1) },
             strong_line: if dark { glow(0.14) } else { ink(0.16) },
+            control_edge: pick("#8A857B", "#7A7A7A"),
             hover: if dark { glow(0.05) } else { ink(0.05) },
             selected: if dark { glow(0.085) } else { ink(0.085) },
             accent: pick("#B95A33", "#E08A66"),
-            accent_ink: pick("#A24C2A", "#E08A66"),
+            accent_fill: pick("#B3552E", "#E08A66"),
+            accent_fill_over: pick("#A04822", "#ED9E7D"),
+            accent_ink: pick("#8F4023", "#E08A66"),
+            focus_ring: pick("#1E1C19", "#ECECEC").alpha(0.55),
             accent_wash: if dark { c("#E08A66").alpha(0.09) } else { c("#B95A33").alpha(0.065) },
             green: pick("#3F7D4E", "#7BC48D"),
-            red: pick("#B4443A", "#E5847A"),
-            amber: pick("#9A6B12", "#D9AE5C"),
+            red: pick("#A83D34", "#E5847A"),
+            amber: pick("#855A0C", "#D9AE5C"),
             blue: pick("#3C6A9E", "#86AEDB"),
         }
     }
@@ -111,6 +124,9 @@ impl Pal {
         k.c.text_accent = self.accent;
         k.c.icon_accent = self.accent;
         k.c.bg_accent = self.accent;
+        // The kit seeds a switch's knob from the text colour, which is near-black on paper.
+        let knob = if self.dark { self.text } else { c("#FFFFFF") };
+        (k.c.knob, k.c.knob_on) = (knob, knob);
         k.c.success.fg = self.green;
         k.c.danger.fg = self.red;
         k.c.warning.fg = self.amber;

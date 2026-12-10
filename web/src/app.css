@@ -42,12 +42,8 @@
     -webkit-text-size-adjust: 100%;
     -webkit-tap-highlight-color: transparent;
     font-synthesis: none;
-    scroll-behavior: smooth;
-  }
-
-  /* Room for the sticky header when an in-page link lands on a section. */
-  [id] {
-    scroll-margin-top: 76px;
+    /* Room for the sticky header when an in-page link or keyboard focus lands on something. */
+    scroll-padding-top: 76px;
   }
 
   body {
@@ -93,7 +89,8 @@
   }
 
   a,
-  button {
+  button,
+  summary {
     touch-action: manipulation;
   }
 

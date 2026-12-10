@@ -22,13 +22,15 @@ export const color = stylex.defineVars({
   accentSoft: { default: 'oklch(0.577 0.134 41.9 / 0.12)', '@media (prefers-color-scheme: dark)': 'oklch(0.716 0.117 43.2 / 0.16)' },
   onAccent: { default: 'oklch(0.991 0.004 91.4)', '@media (prefers-color-scheme: dark)': 'oklch(0.222 0 0)' },
   green: { default: 'oklch(0.535 0.098 149.9)', '@media (prefers-color-scheme: dark)': 'oklch(0.758 0.108 151)' },
+  // The app's sheet scrim, shade(0.25) in ui/theme.rs: black at a quarter, in both themes.
+  scrim: 'oklch(0 0 0 / 0.25)',
 })
 
 // Marks in the 0.4.0 error chart beside the clay: the removed model in grey, Nano in ink. Checked with the
 // dataviz palette validator against paper in both themes: with the clay, every pair stays apart under
 // protanopia and deuteranopia (ΔE ≥ 11), and every mark reaches 3:1.
 export const chart = stylex.defineVars({
-  old: { default: 'oklch(0.66 0.014 84.6)', '@media (prefers-color-scheme: dark)': 'oklch(0.57 0 0)' },
+  old: { default: 'oklch(0.635 0.014 84.6)', '@media (prefers-color-scheme: dark)': 'oklch(0.61 0 0)' },
   nano: { default: 'oklch(0.36 0.01 78.2)', '@media (prefers-color-scheme: dark)': 'oklch(0.9 0 0)' },
 })
 
@@ -36,6 +38,7 @@ export const chart = stylex.defineVars({
 // 1061px is where a chapter has room for its margin note.
 export const media = stylex.defineConsts({
   hover: '@media (hover: hover) and (pointer: fine)',
+  coarse: '@media (pointer: coarse)',
   roomy: '@media (min-width: 700px)',
   wide: '@media (min-width: 1061px)',
   calm: '@media (prefers-reduced-motion: reduce)',

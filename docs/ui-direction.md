@@ -48,3 +48,39 @@ Rejected:
 - **Website, a section on the download page**: easy to miss, with no room for troubleshooting.
 - **Website, a story page** (a made-up exchange in a terminal, then promises): sold it well
   but left out the per-assistant detail people come for.
+
+## Sweep follow-ups
+
+Decided 9 December 2026, from five sets of three prototypes built after the UI sweep. Each
+pick is the one the prototype round recommended.
+
+- **Sidebar marks: shape, not colour.** Notes you haven't read get a 7 pt clay ring (1.5 pt
+  line); the meeting being recorded gets a solid 7 pt red dot with a halo that breathes every
+  2 s, in time with the recording control. Reduce Motion drops the halo. The row's label adds
+  "unread notes".
+- **The call has ended: on the thing it is about.** With the recording open, the prompt wraps
+  the page's own Stop button. On any other page it is a compact pill in the header strip
+  (30 pt high, button radius 12). Neither covers the page. "Keep Recording" puts it away.
+- **Website, phone header: a menu.** Below 700 px the header has a Menu button
+  that opens the section links, so they are no longer only in the footer.
+- **Website, chart on phones: every row labelled.** Below 700 px each row shows its three
+  numbers, so nothing depends on tapping a row.
+- **Website, recording screenshot on phones: a narrow render.** Phones get the app drawn at
+  420 by 600 instead of a crop of the wide screenshot.
+
+Rejected:
+
+- **Marks, two dots** (as before): clay and red were 1.01 to 1 against each other in the dark.
+- **Marks, words only** ("New notes", "Recording", no dots): clear, but the list lost the
+  mark you can scan for.
+- **Call ended, floating pill** (as before): it sat over the top of the page and its text.
+- **Call ended, in the sidebar** (the recording control grows to ask): hidden whenever the
+  sidebar is, which is when the window is narrow.
+- **Header, links in the footer only** (as before): the sections could not be reached from
+  the top of a long page.
+- **Header, a second scrolling row of links**: the header grew from 60 to 96 px on every
+  page.
+- **Chart, tap a row** (as before) and **a pinned readout**: both hid the numbers until a
+  row was touched.
+- **Screenshot, a 4:5 crop** (as before): it cut the window mid-sentence. **An inset** of the
+  whole window was too small to read.

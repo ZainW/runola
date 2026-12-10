@@ -261,7 +261,7 @@ function Released({ release }: { release: Release }) {
             <Code>runola --toggle</Code>.
           </li>
           <li>
-            Runola updates itself. When a new version has downloaded, Restart to Update appears in the sidebar. It
+            Runola updates itself. When a new version has downloaded, Restart to update appears in the sidebar. It
             never restarts during a recording.
           </li>
           <li>

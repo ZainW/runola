@@ -186,8 +186,8 @@ function WhatsNew() {
               of Cohere Transcribe 03-2026, and adds its small sibling, Transcribe 2 Nano.
             </p>
             <p>
-              Like everything else in Runola, both run on your computer. Nothing is uploaded unless you choose
-              Soniox.
+              Both run on your computer, so no audio is uploaded. Only Soniox, if you choose it, is sent a
+              recording. Whichever model writes your notes reads your notes and the transcript, never the audio.
             </p>
           </div>
         </div>
@@ -201,9 +201,9 @@ function WhatsNew() {
 
         <Part id="accuracy" title="A third fewer mistakes" figure={<ErrorChart />}>
           <p>
-            Across its 14 languages, Transcribe 2 gets 4.31% of words wrong, where 03-2026 got 6.71%: 36% fewer
-            mistakes. It does better in every one of the 14. Nano, at about a quarter of the download, lands in
-            between at 5.67%.
+            Across its 14 languages, Transcribe 2 averages a 4.31% error rate, where 03-2026 averaged 6.71%: 36%
+            fewer mistakes. It does better in every one of the 14. Nano, at about a quarter of the download, lands
+            in between at 5.67%. Errors are counted by word, and by character for Chinese, Japanese and Korean.
           </p>
         </Part>
 

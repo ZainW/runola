@@ -26,7 +26,7 @@ pub fn card(p: &Pal, k: &Kit, import: &Import) -> El {
         .pt(30.0)
         .pb(48.0)
         .gap(14.0)
-        .child(text(label).font(mono(11.5, 400.0)).color(p.tertiary).single_line().truncate().max_w(READING_WIDTH))
+        .child(text(label).font(mono(11.5, 400.0)).color(p.secondary).single_line().truncate().max_w(READING_WIDTH))
         .child(
             text(import.title.clone())
                 .font(serif(27.0, BOLD).lines(1.3))
@@ -126,10 +126,17 @@ pub fn sidebar_row(s: &App, p: &Pal, import: &Import) -> El {
                 .child(text(line).font(ui(11.5, 400.0).features("'tnum' 1")).color(tint).single_line()),
         );
     let card = if shown { card.fill(p.selected) } else { card.hover(p.hover).press(p.hover) };
-    el().key("import-row").role("button").label(label).w_full().child(card).on_press_tx(|s: &mut App, tx: &mut Tx| {
-        tx.instant();
-        s.show_import();
-    })
+    el().key("import-row")
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .keyboard_focus_only()
+        .w_full()
+        .child(card)
+        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            tx.instant();
+            s.show_import();
+        })
 }
 
 /// Over the whole window while a recording is dragged in: the window steps back behind a

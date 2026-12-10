@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
+use rune_kit::ScrollBar as _;
 use rune_kit::{Kit, Spinner, TextInput};
 
 use crate::app::{
@@ -37,7 +38,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .center_y()
         .child(icon(&I::TRANSCRIPT, 14.0).color(p.accent))
         .child(text("Transcript").font(ui(13.0, SEMIBOLD)).color(p.text).single_line())
-        .child(text(count).font(mono(11.0, 400.0)).color(p.tertiary).single_line())
+        .child(text(count).font(mono(11.0, 400.0)).color(p.secondary).single_line())
         .child(el().grow(1.0))
         .child(
             ChromeButton::new("transcript-close", "Hide Transcript")
@@ -102,6 +103,14 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                         s.following = false;
                     }
                     false
+                })
+                .scroll_bar(k)
+                // So does dragging the scroll bar, which sends no wheel.
+                .on_any_press(|s: &mut App, _, at: rune::PointerEvent, _: &mut Tx| {
+                    let on_bar = at.x > at.w - SCROLL_BAR_WIDTH && at.x <= at.w && at.y >= 0.0 && at.y <= at.h;
+                    if on_bar && s.playback.as_ref().is_some_and(|p| p.playing) {
+                        s.following = false;
+                    }
                 });
             let mut body = col().w_full().grow(1.0).min_h(0.0).child(list);
             if !s.following && current.is_some() {
@@ -111,7 +120,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         }
     };
     let mut card = col()
-        .key("transcript")
+        .key(PANEL)
         .instant_changes()
         .w(s.transcript_width)
         .h_full()
@@ -130,7 +139,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             row().key("audio-removed").w_full().h(40.0).px(16.0).center_y().child(
                 text(format!("The recording was removed after {days} days."))
                     .font(ui(12.0, 400.0))
-                    .color(p.tertiary)
+                    .color(p.secondary)
                     .single_line()
                     .truncate()
                     .min_w(0.0),
@@ -143,9 +152,14 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     card
 }
 
+/// The transcript card: the scope its list is scrolled within.
+pub const PANEL: &str = "transcript";
+
 /// The list of turns, and how much room a turn is reckoned to take before it is measured.
 pub const TURNS: &str = "turns";
 const ROW_ESTIMATE: f32 = 78.0;
+/// The strip at the list's trailing edge that the kit's scroll bar takes presses on.
+const SCROLL_BAR_WIDTH: f32 = 14.0;
 
 pub fn turn_key(line: usize) -> String {
     format!("turn-{line}")
@@ -177,8 +191,8 @@ pub fn follow(s: &mut App, tx: &mut Tx) {
         && (reveal.is_some() || Some(line) != s.followed)
     {
         match reveal {
-            Some(Reveal::Jump) => tx.scroll_center_in_instant(TURNS, turn_key(line)),
-            _ => tx.scroll_center_in(TURNS, turn_key(line)),
+            Some(Reveal::Jump) => tx.scroll_center_in_instant(PANEL, turn_key(line)),
+            _ => tx.scroll_center_in(PANEL, turn_key(line)),
         }
     }
     // Paused, nothing is followed, so playing again goes back to the line.
@@ -209,6 +223,8 @@ fn follow_pill(
             row()
                 .key(key.to_string())
                 .role("button")
+                .focusable(true)
+                .keyboard_focus_only()
                 .label(label.to_string())
                 .help(help.to_string())
                 .h(30.0)
@@ -259,9 +275,9 @@ pub fn show_moment(s: &mut App, tx: &mut Tx, ms: u64) {
     s.following = true;
     s.followed = s.open().and_then(|m| playing_line(s, m));
     if opened {
-        tx.scroll_center_in_instant(TURNS, turn_key(line));
+        tx.scroll_center_in_instant(PANEL, turn_key(line));
     } else {
-        tx.scroll_center_in(TURNS, turn_key(line));
+        tx.scroll_center_in(PANEL, turn_key(line));
     }
     tx.wake_at(until);
 }
@@ -366,7 +382,7 @@ fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, 
             .hover(p.hover)
             .help(match m.guess(t.voice) {
                 Some(guess) => format!("Click to say who this is. Maybe {}?", guess.name),
-                None if named => "Click to rename, on every line".to_string(),
+                None if named => format!("{}. Click to rename, on every line", m.voice_name(t.voice)),
                 None => "Click to say who this is, on every line".to_string(),
             })
             .child(speaker_name(p, m, t.voice, named))
@@ -381,7 +397,7 @@ fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, 
         .child({
             let time = text(clock(t.at))
                 .font(mono(11.0, if current { 500.0 } else { 400.0 }))
-                .color(if current { p.accent } else { p.tertiary })
+                .color(if current { p.accent_ink } else { p.secondary })
                 .single_line();
             // The time is a button: press it to hear this moment, while there is a recording.
             let at = t.at as f64;
@@ -391,12 +407,13 @@ fn turn_row(s: &App, p: &Pal, k: &Kit, m: &Meeting, line: usize, current: bool, 
                     .role("button")
                     .label(format!("Play from {}", clock(t.at)))
                     .px(4.0)
+                    .py(3.0)
                     .radius(4.0)
                     .hover(p.hover)
                     .help("Play from here")
                     .child(time)
                     .on_press(move |s: &mut App| s.play(Some(at))),
-                false => el().key("at").px(4.0).child(time),
+                false => el().key("at").px(4.0).py(3.0).child(time),
             }
         });
     let mut turn = col().key(turn_key(line)).w_full().gap(4.0).px(10.0).py(8.0).radius(8.0);
@@ -452,10 +469,22 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
         .on_drag(move |s: &mut App, d: &mut rune::Drag, _: &mut Tx| {
             let at = (d.x / d.w.max(1.0)).clamp(0.0, 1.0) as f64 * length;
             match d.phase {
-                // Dragging moves the knob; the audio follows when you let go.
-                rune::Phase::Down | rune::Phase::Move => {
+                rune::Phase::Down => {
+                    // Where it was, to put back if the drag is cancelled.
+                    d.data = s.playback.as_ref().map_or(0.0, |p| p.position as f32);
                     if let Some(playback) = &mut s.playback {
                         playback.position = at;
+                    }
+                }
+                // Dragging moves the knob; the audio follows when you let go.
+                rune::Phase::Move => {
+                    if let Some(playback) = &mut s.playback {
+                        playback.position = at;
+                    }
+                }
+                rune::Phase::Up if d.cancelled() => {
+                    if let Some(playback) = &mut s.playback {
+                        playback.position = f64::from(d.data);
                     }
                 }
                 rune::Phase::Up => s.play(Some(at)),
@@ -510,7 +539,7 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
             text(clock(position as u32)).font(mono(11.0, 400.0).features("'tnum' 1")).color(p.secondary).single_line(),
         )
         .child(scrubber)
-        .child(text(clock(m.seconds)).font(mono(11.0, 400.0).features("'tnum' 1")).color(p.tertiary).single_line())
+        .child(text(clock(m.seconds)).font(mono(11.0, 400.0).features("'tnum' 1")).color(p.secondary).single_line())
         .child(speed)
 }
 
@@ -572,7 +601,7 @@ fn listening(s: &App, p: &Pal, k: &Kit) -> El {
         c = c.child(
             text(format!("Started because {source} opened the microphone."))
                 .font(ui(12.0, 400.0))
-                .color(p.tertiary)
+                .color(p.secondary)
                 .wrap(),
         );
     }
@@ -637,8 +666,6 @@ fn rough_transcript(s: &App, p: &Pal, k: &Kit, rough: &Rough) -> El {
                 .min_h(0.0)
                 .child(rows)
                 .scroll(ScrollSpec { stick_bottom: true })
-                // Where the top row is partly scrolled away, it fades into the rule above.
-                .scroll_edge_fade(20.0)
                 .on_at_bottom(|s: &mut App, at: bool| {
                     let Some(live) = &mut s.live else { return };
                     let count = live.rough.as_ref().map_or(0, |rough| rough.lines.len());
@@ -741,7 +768,7 @@ fn rough_line(p: &Pal, line: &RoughLine) -> El {
                 .color(if me { p.text } else { p.secondary })
                 .single_line(),
         )
-        .child(text(clock(line.at)).font(mono(11.0, 400.0)).color(p.tertiary).single_line());
+        .child(text(clock(line.at)).font(mono(11.0, 400.0)).color(p.secondary).single_line());
     col()
         .key(rough_key(line.id))
         .w_full()
@@ -759,7 +786,7 @@ fn waiting(p: &Pal) -> El {
         .grow(1.0)
         .center()
         .padding(24.0)
-        .child(text("The transcript shows here once it’s done.").font(ui(12.5, 400.0)).color(p.tertiary).wrap())
+        .child(text("The transcript shows here once it’s done.").font(ui(12.5, 400.0)).color(p.secondary).wrap())
 }
 
 fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
@@ -777,8 +804,9 @@ fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
                 true
             }
             _ => false,
-        })
-        .build(k);
+        });
+    // Floating over the card, the field takes the focus, so Space doesn't press Hide Transcript.
+    let input = if s.floating() == Some(Panel::Transcript) { input.autofocus() } else { input }.build(k);
     el().w_full().padding(12.0).child(
         row()
             .key("find")
@@ -800,6 +828,33 @@ fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
 mod tests {
     use super::*;
     use crate::app::Playback;
+
+    #[test]
+    fn a_citation_reveals_its_turn_in_the_panel() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        let line = 9;
+        let ms = u64::from(app.open().unwrap().transcript[line].at) * 1000;
+        let mut rt = rune::Runtime::new(
+            app,
+            |s, _| {
+                let look = crate::ui::look(false);
+                panel(s, &look.p, &look.k, s.open().unwrap())
+            },
+            (380.0, 400.0),
+            rune::Env::new(false, 1.0),
+        );
+        let key = turn_key(line);
+        let visible = |rt: &rune::Runtime<App>| {
+            rt.elements().into_iter().any(|el| el.key.as_deref() == Some(key.as_str()) && el.visible[3] > 0.0)
+        };
+        rt.frame(0.0);
+        assert!(!visible(&rt));
+        rt.update(|s, tx| show_moment(s, tx, ms));
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        assert!(visible(&rt));
+    }
 
     #[test]
     fn the_line_being_played_is_the_last_one_started() {
