@@ -390,13 +390,32 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
     };
     match m.stage {
         Stage::Recording => {
-            r = r.child(
-                action_button(p, "stop", Some(&I::STOP), "Stop and write notes", true, true)
-                    .help(keys("Stop and write notes  ⇧⌘R"))
-                    .on_press_tx(actions::stop),
-            );
+            let stop = action_button(p, "stop", Some(&I::STOP), "Stop and write notes", true, true)
+                .help(keys("Stop and write notes  ⇧⌘R"))
+                .on_press_tx(actions::stop);
+            // Once the call is over, the Stop button itself carries the prompt.
+            let ended = crate::ui::ended_place(s) == Some(crate::ui::Ended::Page);
+            r = r.child(if ended {
+                row()
+                    .key("ended")
+                    .role("status")
+                    .label("The call has ended")
+                    .padding(4.0)
+                    .pr(2.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(p.hover)
+                    .child(stop)
+                    .child(text("The call has ended").font(ui(12.5, MEDIUM)).color(p.text).single_line())
+                    .child(crate::ui::keep_recording(p))
+            } else {
+                stop
+            });
             if s.docked()[Panel::Transcript as usize] {
-                r = r.child(text(keys("⇧⌘R")).font(shortcut(11.0)).color(p.secondary).single_line().pl(4.0));
+                if !ended {
+                    r = r.child(text(keys("⇧⌘R")).font(shortcut(11.0)).color(p.secondary).single_line().pl(4.0));
+                }
             } else {
                 // With the panel hidden, the clock and levels move here so they are never out of sight.
                 let (mic, system) = s.live.as_ref().map_or((0.0, 0.0), |l| (l.mic, l.system));

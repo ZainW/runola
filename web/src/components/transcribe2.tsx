@@ -93,7 +93,16 @@ const styles = stylex.create({
     flexWrap: 'wrap',
     columnGap: { default: 20, [media.roomy]: 36 },
     rowGap: 10,
-    marginTop: 8,
+    marginTop: { default: 14, [media.roomy]: 8 },
+  },
+  // Below 700px every row prints its own numbers, so the readout shrinks to a key. Its title and
+  // values stay for screen readers.
+  roomyOnly: {
+    position: { default: 'absolute', [media.roomy]: 'static' },
+    width: { default: 1, [media.roomy]: 'auto' },
+    height: { default: 1, [media.roomy]: 'auto' },
+    overflow: { default: 'hidden', [media.roomy]: 'visible' },
+    clipPath: { default: 'inset(50%)', [media.roomy]: 'none' },
   },
   stat: { display: 'grid', gap: 2 },
   statName: { display: 'flex', alignItems: 'center', gap: 7, color: color.text2, fontSize: 13, whiteSpace: 'nowrap' },
@@ -106,12 +115,28 @@ const styles = stylex.create({
     letterSpacing: '-0.01em',
     fontVariantNumeric: 'tabular-nums',
   },
-  plot: { marginTop: 22, paddingInlineEnd: 14 },
+  // The column heads over the numbers each row prints below 700px.
+  numbersHead: {
+    display: { default: 'grid', [media.roomy]: 'none' },
+    gridTemplateColumns: 'minmax(0, 1fr) repeat(3, 46px)',
+    justifyItems: 'end',
+    marginTop: 18,
+    paddingBottom: 2,
+    color: color.text2,
+    fontSize: 12,
+  },
+  numbersHeadLabel: { justifySelf: 'start' },
+  headDot: { display: 'flex', alignItems: 'center', height: 14 },
+  plot: { marginTop: { default: 4, [media.roomy]: 22 }, paddingInlineEnd: { default: 0, [media.roomy]: 14 } },
+  // Below 700px a row is its name and three numbers, with the lane full width underneath.
   row: {
     display: 'grid',
-    gridTemplateColumns: { default: '88px minmax(0, 1fr)', [media.roomy]: '132px minmax(0, 1fr)' },
+    gridTemplateColumns: { default: 'minmax(0, 1fr) repeat(3, 46px)', [media.roomy]: '132px minmax(0, 1fr)' },
+    gridTemplateAreas: { default: '"label now nano old" "lane lane lane lane"', [media.roomy]: '"label lane"' },
     alignItems: 'center',
-    height: { default: 30, [media.coarse]: 44 },
+    rowGap: 2,
+    height: { default: 'auto', [media.roomy]: { default: 30, [media.coarse]: 44 } },
+    paddingBlock: { default: 6, [media.roomy]: 0 },
     marginInline: -8,
     paddingInline: 8,
     borderRadius: 6,
@@ -120,13 +145,31 @@ const styles = stylex.create({
     outlineOffset: 0,
   },
   rowActive: { backgroundColor: color.hover },
-  rowAverage: { height: { default: 36, [media.coarse]: 44 }, marginBottom: 8 },
-  rowLabel: { color: color.text2, fontSize: 14, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
+  rowAverage: { height: { default: 'auto', [media.roomy]: { default: 36, [media.coarse]: 44 } }, marginBottom: 8 },
+  rowLabel: {
+    gridArea: 'label',
+    color: color.text2,
+    fontSize: 14,
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  },
   rowLabelAverage: { color: color.text, fontWeight: 600 },
+  num: {
+    display: { default: 'block', [media.roomy]: 'none' },
+    justifySelf: 'end',
+    fontSize: 13,
+    lineHeight: 1.4,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  numNow: { gridArea: 'now', color: color.text, fontWeight: 600 },
+  numNano: { gridArea: 'nano', color: color.text },
+  numOld: { gridArea: 'old', color: color.text2 },
   // Gridlines every 2 points on a wide screen, every 4 on a phone.
   lane: {
+    gridArea: 'lane',
     position: 'relative',
-    height: '100%',
+    height: { default: 16, [media.roomy]: '100%' },
     backgroundImage: `linear-gradient(to right, ${color.line} 1px, transparent 1px)`,
     backgroundSize: { default: '25% 100%', [media.roomy]: '12.5% 100%' },
     boxShadow: `inset -1px 0 0 ${color.line}`,
@@ -149,7 +192,7 @@ const styles = stylex.create({
   key: { position: 'relative', top: 'auto', flexShrink: 0, translate: 'none' },
   axis: {
     display: 'grid',
-    gridTemplateColumns: { default: '88px minmax(0, 1fr)', [media.roomy]: '132px minmax(0, 1fr)' },
+    gridTemplateColumns: { default: '0 minmax(0, 1fr)', [media.roomy]: '132px minmax(0, 1fr)' },
     height: 24,
   },
   ticks: { position: 'relative' },
@@ -162,6 +205,9 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
   },
   tickWideOnly: { display: { default: 'none', [media.roomy]: 'block' } },
+  // Below 700px the lane runs from padding to padding, so the end ticks sit inside it instead of straddling it.
+  tickStart: { translate: { default: '0 0', [media.roomy]: '-50% 0' } },
+  tickEnd: { translate: { default: '-100% 0', [media.roomy]: '-50% 0' } },
   tickAt: (left: string) => ({ left }),
   footnote: { marginTop: 14, color: color.text2, fontSize: 13, lineHeight: 1.5 },
   numbers: {
@@ -398,6 +444,7 @@ const AVERAGE: Language = { name: 'Average', old: 6.71, now: 4.31, nano: 5.67 }
 const DOMAIN = 16
 const at = (value: number) => percent(value / DOMAIN)
 const shown = (value: number) => `${value.toFixed(2)}%`
+const bare = (value: number) => value.toFixed(2)
 
 function describe(language: Language) {
   return `${language.name}: Transcribe 2 ${shown(language.now)}, Nano ${shown(language.nano)}, 03-2026 ${shown(language.old)}`
@@ -438,6 +485,15 @@ function Row({
         {language.name}
         {language.byCharacter && '*'}
       </span>
+      <span aria-hidden="true" {...stylex.props(styles.num, styles.numNow)}>
+        {bare(language.now)}
+      </span>
+      <span aria-hidden="true" {...stylex.props(styles.num, styles.numNano)}>
+        {bare(language.nano)}
+      </span>
+      <span aria-hidden="true" {...stylex.props(styles.num, styles.numOld)}>
+        {bare(language.old)}
+      </span>
       <span {...stylex.props(styles.lane)} aria-hidden="true">
         <span {...stylex.props(styles.span, styles.spanAt(at(low), at(high - low)))} />
         <span {...stylex.props(styles.dot, styles.dotOld, styles.dotAt(at(language.old)))} />
@@ -477,7 +533,7 @@ export function ErrorChart() {
       <div {...stylex.props(styles.card)} data-export="errors">
         <div {...stylex.props(styles.chartBody)}>
           <p {...stylex.props(styles.chartTitle)}>Error rate, lower is better</p>
-          <p {...stylex.props(styles.readoutTitle)}>
+          <p {...stylex.props(styles.readoutTitle, styles.roomyOnly)}>
             {shownRow
               ? `${shownRow.name}${shownRow.byCharacter ? ', by character' : ''}`
               : 'Average of the 14 languages'}
@@ -488,23 +544,32 @@ export function ErrorChart() {
                 <span {...stylex.props(styles.dot, styles.key, styles.dotNew)} />
                 Transcribe 2
               </dt>
-              <dd {...stylex.props(styles.statValue)}>{shown(shownLanguage.now)}</dd>
+              <dd {...stylex.props(styles.statValue, styles.roomyOnly)}>{shown(shownLanguage.now)}</dd>
             </div>
             <div {...stylex.props(styles.stat)}>
               <dt {...stylex.props(styles.statName)}>
                 <span {...stylex.props(styles.dot, styles.key, styles.dotNano)} />
                 Nano
               </dt>
-              <dd {...stylex.props(styles.statValue)}>{shown(shownLanguage.nano)}</dd>
+              <dd {...stylex.props(styles.statValue, styles.roomyOnly)}>{shown(shownLanguage.nano)}</dd>
             </div>
             <div {...stylex.props(styles.stat)}>
               <dt {...stylex.props(styles.statName)}>
                 <span {...stylex.props(styles.dot, styles.key, styles.dotOld)} />
                 03-2026, removed
               </dt>
-              <dd {...stylex.props(styles.statValue)}>{shown(shownLanguage.old)}</dd>
+              <dd {...stylex.props(styles.statValue, styles.roomyOnly)}>{shown(shownLanguage.old)}</dd>
             </div>
           </dl>
+
+          <div aria-hidden="true" {...stylex.props(styles.numbersHead)}>
+            <span {...stylex.props(styles.numbersHeadLabel)}>% errors</span>
+            {[styles.dotNew, styles.dotNano, styles.dotOld].map((dot, index) => (
+              <span key={index} {...stylex.props(styles.headDot)}>
+                <span {...stylex.props(styles.dot, styles.key, dot)} />
+              </span>
+            ))}
+          </div>
 
           <ul {...stylex.props(styles.plot)} aria-label="Error rate by language" onKeyDown={onKeyDown}>
             {rows.map((language, index) => (
@@ -530,6 +595,8 @@ export function ErrorChart() {
                     {...stylex.props(
                       styles.tick,
                       tick % 4 === 0 ? null : styles.tickWideOnly,
+                      tick === 0 && styles.tickStart,
+                      tick === DOMAIN && styles.tickEnd,
                       styles.tickAt(at(tick)),
                     )}
                   >

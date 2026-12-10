@@ -113,10 +113,16 @@ A short message floating over the page: `p.elevated`, a `p.line` border, the lif
 Neither asks a question that needs an answer. If the user must decide before going on, it is
 a sheet or an inline question on the page.
 
+A prompt about something already on screen goes on that thing instead of floating over the
+page. "The call has ended" wraps the meeting's own Stop button (`p.hover`, radius 12, 4 pt of
+padding) when that meeting is open, and sits in the header strip as a 30 pt pill otherwise.
+
 ## Rows and lists
 
 - A row in a list has radius 7, `p.hover` under the pointer and `p.selected` when it is the
   current one.
+- A row's mark is told apart by shape as well as colour: a clay ring for unread notes, a
+  solid red dot for the meeting being recorded. Say it in the row's label too.
 - Rows in a bordered group are separated by `rule(p)`, not by gaps.
 - A list that can be long is virtualised, as the transcript is. Don't build two hundred rows
   at once.

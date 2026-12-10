@@ -18,6 +18,7 @@ neither of which can read a var.
 | | `accent`, `accentSoft` | Marks and tints |
 | | `accentFill`, `accentFillHover`, `onAccent` | The primary button and the words on it |
 | | `green` | Success |
+| | `scrim` | Behind something that opens over the page (the header's menu). The app's `shade(0.25)` |
 | `chart` | `old`, `nano` | Chart marks only, checked for colour-blind separation beside the clay |
 | `font` | `serif`, `sans`, `mono` | Charter for headings and prose, Inter for the interface, Geist Mono for commands |
 | `radius` | `window` 12, `card` 9, `control` 6 | A screenshot, a card or command box, a small control. A pill is written `999`, inline code `4` |
@@ -123,8 +124,12 @@ Headings are weight 400: Charter carries a title by size, not by boldness.
   is `wide` (the default: the figure under the text and wider than it), `text` (under and as
   wide) or `beside`.
 - `WindowShot` and `TranscriptShot`: screenshots of the app. They are headless renders, never
-  mock-ups, and are regenerated when the app's look changes.
-- `SiteHeader`, `SiteFooter`, `SkipLink`: once, in the root route.
+  mock-ups, and are regenerated when the app's look changes. Below 700 px a `WindowShot` shows a
+  4:5 crop of the wide render, or, for a scene listed in `HAS_NARROW` in `components/Shot.tsx`,
+  the app rendered 420 points wide.
+- `SiteHeader`, `SiteFooter`, `SkipLink`: once, in the root route. Below 700 px the header's
+  links move into its Menu panel; a new link goes in `SECTIONS` or `PAGES` in
+  `components/Site.tsx` so both get it.
 
 ## Rules for anything new
 

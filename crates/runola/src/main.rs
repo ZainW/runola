@@ -681,6 +681,18 @@ fn scene_live_skipped(s: &mut App) {
     rough.lines.insert(6, skipped);
 }
 
+/// The call is over while its meeting is open: the prompt sits around the Stop button.
+fn scene_call_ended(s: &mut App) {
+    scene_during(s);
+    s.live.as_mut().expect("the scene is recording").call_ended = true;
+}
+
+/// The call is over while another meeting is open: the prompt sits in the header.
+fn scene_call_ended_away(s: &mut App) {
+    scene_call_ended(s);
+    s.select("crit");
+}
+
 fn scene_no_mic(s: &mut App) {
     scene_during(s);
     let live = s.live.as_mut().expect("the scene is recording");
@@ -1067,6 +1079,8 @@ const SCENES: &[Scene] = &[
     ("settings-assistants", scene_settings_assistants),
     ("settings-command-line", scene_settings_command_line),
     ("no-mic", scene_no_mic),
+    ("call-ended", scene_call_ended),
+    ("call-ended-away", scene_call_ended_away),
     ("working", scene_working),
     ("after", scene_after),
     ("mine", scene_mine),

@@ -416,26 +416,42 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         body = body
             .child(rich(found.text.clone(), spans).font(ui(11.5, 400.0)).color(p.secondary).single_line().truncate());
     }
-    // The dot marks notes you haven't read, or the meeting on air.
-    let dot_color = if live {
-        p.red
+    // Shape tells the two marks apart, since the reds sit close in the dark: a ring for notes you
+    // haven't read, a solid dot for the meeting on air. A point wider than the old dot, so the gap
+    // after it is a point less and the titles stay where they were.
+    let dot = el().size(7.0, 7.0).mt(5.5).radius(3.5);
+    let dot = if live {
+        // The dot holds full red and a halo breathes around it, in time with the recording
+        // control above. Under Reduce Motion the halo stays away.
+        dot.fill(p.red).child(
+            el().absolute(-3.5, -3.5).size(14.0, 14.0).radius(7.0).border(1.5, p.red).inert().looping(
+                rune::LoopSpec::cycle(rune::Cycle {
+                    period: 2.0,
+                    phase: 0.0,
+                    stops: &[(0.0, 0.0), (0.5, 0.7), (1.0, 0.0)],
+                    still: 0.0,
+                    fps: 24.0,
+                }),
+            ),
+        )
     } else if m.unread {
-        p.accent
+        dot.border(1.5, p.accent)
     } else {
-        p.accent.alpha(0.0)
+        dot
     };
-    let dot = el().size(6.0, 6.0).mt(6.0).radius(3.0).fill(dot_color);
     let card =
-        row().key("card").w_full().items_start().gap(8.0).pl(10.0).pr(12.0).py(8.0).radius(7.0).child(dot).child(body);
+        row().key("card").w_full().items_start().gap(7.0).pl(10.0).pr(12.0).py(8.0).radius(7.0).child(dot).child(body);
     let card = if selected {
         card.fill(p.selected).focus_ring_for("library", 2.0, -2.0, p.focus_ring)
     } else {
         card.hover(p.hover)
     };
     let (id, menu_id) = (m.id.clone(), m.id.clone());
+    // The ring is only seen, so the row says it too.
+    let label = if m.unread && !live { format!("{}, unread notes", m.title) } else { m.title.clone() };
     el().key(m.id.clone())
         .role("listitem")
-        .label(m.title.clone())
+        .label(label)
         .w_full()
         .px(8.0)
         .pb(1.0)

@@ -22,6 +22,8 @@ export const color = stylex.defineVars({
   accentSoft: { default: 'oklch(0.577 0.134 41.9 / 0.12)', '@media (prefers-color-scheme: dark)': 'oklch(0.716 0.117 43.2 / 0.16)' },
   onAccent: { default: 'oklch(0.991 0.004 91.4)', '@media (prefers-color-scheme: dark)': 'oklch(0.222 0 0)' },
   green: { default: 'oklch(0.535 0.098 149.9)', '@media (prefers-color-scheme: dark)': 'oklch(0.758 0.108 151)' },
+  // The app's sheet scrim, shade(0.25) in ui/theme.rs: black at a quarter, in both themes.
+  scrim: 'oklch(0 0 0 / 0.25)',
 })
 
 // Marks in the 0.4.0 error chart beside the clay: the removed model in grey, Nano in ink. Checked with the
