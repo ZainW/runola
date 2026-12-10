@@ -268,9 +268,9 @@ fn note(p: &Pal, line: &str) -> El {
     text(line.to_string()).font(ui(12.0, 400.0)).color(p.secondary).wrap()
 }
 
-/// A row that is a switch: all of it toggles, not only the small switch drawn at its end. The
-/// switch handles its own press too, since it is what the keyboard focuses and what a click on
-/// it lands on.
+/// A row that is a switch: all of it toggles, not only the small switch drawn at its end, and
+/// the row is what the keyboard focuses. The switch handles its own press too, since a click on
+/// it lands there.
 pub(crate) fn switch_row(
     p: &Pal,
     k: &Kit,
