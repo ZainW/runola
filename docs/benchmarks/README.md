@@ -37,6 +37,14 @@ same rows as the baseline. It includes:
   consecutive frame markers. This includes runtime overhead and excludes worker threads,
   direct mappings and aligned allocations. It doesn't measure retained memory.
 
+**Launch means the first complete frame.** Prefer the real window, timed from spawn
+to its first buffered Wayland commit. See [the private Sway comparison](launch.md)
+for commands, cache conditions, blocking-service tests and the loader profile. The
+next DMA-BUF commit measures GPU takeover separately. Without a compositor, use the
+`CPU painter` row when present. The older `start 600 pixels ms` and `fonts start 600
+pixels ms` keys still compare directly; the table labels them **headless, waits for
+GPU**. They include readback and are not the window launch number.
+
 `scripts/perf.sh --only launch` alternates the normal and font-free headless builds of
 the first frame, then the pipeline cache on and off. With `Xvfb` on PATH it also starts
 a private X11 display to compare Rune's automatic and CPU-only startup. These timestamps
