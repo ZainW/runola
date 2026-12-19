@@ -1117,7 +1117,7 @@ pub struct App {
     /// How long Settings says recordings stay, as last read.
     pub keep_audio: runola_core::retention::KeepAudio,
     /// When, on the frame clock, to next delete recordings older than Settings keeps them.
-    pub sweep_at: f64,
+    pub sweep_at: Option<f64>,
     /// Today's date as Home shows it, kept right past midnight.
     pub day: crate::ui::home::Day,
     /// The tray icon, where the desktop has a tray. It remembers what it last showed.
@@ -1223,7 +1223,7 @@ impl Default for App {
             updater: Default::default(),
             experimental: Default::default(),
             keep_audio: Default::default(),
-            sweep_at: 0.0,
+            sweep_at: None,
             day: Default::default(),
             #[cfg(target_os = "linux")]
             tray: crate::desktop::TrayRegistration::Absent,

@@ -72,13 +72,12 @@ fn open_library(waker: Waker) -> Opening {
 fn setup(s: &mut App, waker: Waker) {
     let Some(worker) = s.opening.take() else { return };
     let opening = worker.join().expect("opening the library panicked");
-    s.updater.start(waker.clone(), opening.automatic_updates);
+    s.updater.start(waker, opening.automatic_updates);
     match opening.library {
         Ok((meetings, engine, config)) => {
             s.keep_audio = config.capture.keep_audio;
             s.experimental = config.experimental.clone();
             s.meetings = meetings;
-            s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.speed = engine.speed();
             let record = START_RECORDING.swap(false, Ordering::Relaxed);
             if record {
@@ -131,6 +130,9 @@ impl Startup {
         let Some(engine) = &mut s.engine else { return };
         engine.watch_calls();
         engine.resume();
+        s.indexer = Some(overview::Indexer::start(engine.waker()));
+        s.meetings_changed = true;
+        s.sweep_at = Some(s.now);
         if self.record {
             s.start_from_hotkey(None);
         }
@@ -161,7 +163,10 @@ impl Startup {
 
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(startup) = s.startup.take() {
-        tx.after_presented(move |s: &mut App, _, _| startup.run(s));
+        tx.after_presented(move |s: &mut App, _, tx| {
+            startup.run(s);
+            tx.request_poll();
+        });
     }
     s.now = clock;
     let mut changed = ui::menu::tidy(s, tx);
@@ -311,11 +316,13 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // Recordings older than Settings keeps them go a moment after starting, then a few times
     // a day, on their own thread.
-    if clock >= s.sweep_at {
-        engine.sweep_audio(None);
-        s.sweep_at = clock + SWEEP_EVERY;
+    if let Some(at) = &mut s.sweep_at {
+        if clock >= *at {
+            engine.sweep_audio(None);
+            *at = clock + SWEEP_EVERY;
+        }
+        tx.wake_at(*at);
     }
-    tx.wake_at(s.sweep_at);
     let updates = engine.updates();
     let detected = engine.detect();
     if detected.settling {
