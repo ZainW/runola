@@ -92,7 +92,7 @@ fn pages(s: &App, p: &Pal) -> El {
     let on_people = matches!(s.view, View::People | View::Person(_)) && s.selected.is_none();
     let mut pages = col().key("pages").w_full().px(8.0).pb(4.0).gap(1.0);
     if s.experimental.action_items {
-        let (open, _) = s.overview.open_count();
+        let open = s.overview.entries.iter().flat_map(|e| &e.done).filter(|done| !**done).count();
         pages = pages.child(
             page_row(
                 p,
