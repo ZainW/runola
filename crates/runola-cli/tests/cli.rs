@@ -412,7 +412,11 @@ fn trash_refuses_when_the_running_service_does_not_answer_the_request() {
     });
     let out = sandbox.run(&["trash", &meeting.id(), "--yes"]);
     assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
-    assert!(stderr(&out).contains("Runola is running but didn't answer"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("Runola didn't answer in time; check whether the meeting was moved"),
+        "{}",
+        stderr(&out)
+    );
     assert!(meeting.dir().join("meeting.json").is_file(), "nothing was moved");
     assert!(service.requests().iter().any(|r| r["op"] == "trash"));
 }
@@ -533,6 +537,60 @@ fn mcp_sessions_skip_fifo_files_quickly_and_count_them_unreadable() {
     let card = &listed["result"]["structuredContent"];
     assert_eq!(card["unreadable"]["count"], 1, "{listed}");
     assert_eq!(card["unreadable"]["meetings"][0], "Pricing call", "{listed}");
+}
+
+#[test]
+fn trash_sends_the_uid_it_resolved_and_refuses_a_changed_meeting() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+    let folder = meeting.id();
+    let uid = meeting.uid();
+    let service = FakeService::start(&sandbox, move |request| match request["op"].as_str().unwrap_or_default() {
+        "status" => Some(status_reply(false)),
+        "trash" => Some(serde_json::json!({
+            "ok": false,
+            "error": "the meeting changed while you were deciding; nothing was moved",
+        })),
+        _ => Some(serde_json::json!({"ok": true})),
+    });
+    let out = sandbox.run(&["trash", &meeting.id(), "--yes"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the meeting changed while you were deciding; nothing was moved"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(meeting.dir().join("meeting.json").is_file(), "nothing was moved");
+    let requests = service.requests();
+    let sent = requests.iter().find(|r| r["op"] == "trash").expect("a trash request");
+    assert_eq!(sent["meeting"], folder, "{sent}");
+    assert_eq!(sent["uid"], uid, "the request names the meeting the CLI resolved: {sent}");
+}
+
+#[test]
+fn trash_timeout_says_to_check_whether_the_meeting_moved() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+    let service = FakeService::start(&sandbox, |request| match request["op"].as_str().unwrap_or_default() {
+        "status" => Some(status_reply(false)),
+        "trash" => Some(serde_json::json!({
+            "ok": false,
+            "error": "Runola didn't answer in time",
+        })),
+        _ => Some(serde_json::json!({"ok": true})),
+    });
+    let out = sandbox.run(&["trash", &meeting.id(), "--yes"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("Runola didn't answer in time; check whether the meeting was moved"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(meeting.dir().join("meeting.json").is_file());
+    let requests = service.requests();
+    assert!(requests.iter().any(|r| r["op"] == "trash"), "{requests:?}");
 }
 
 #[test]

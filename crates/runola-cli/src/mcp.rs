@@ -817,7 +817,11 @@ impl Server {
                     bail!("a title is one short line");
                 }
                 if self.running() {
-                    let reply = crate::service::call(&Request::SetTitle { meeting: m.id(), title: title.to_string() })?;
+                    let reply = crate::service::call(&Request::SetTitle {
+                        meeting: m.id(),
+                        uid: m.uid(),
+                        title: title.to_string(),
+                    })?;
                     m = Library::open(config.library_dir()?)?.find(&reply.meeting.unwrap_or(m.uid()))?;
                 } else {
                     m.set_title(title)?;
@@ -833,10 +837,11 @@ impl Server {
                 }
                 if self.running() {
                     let folder = m.id();
+                    let uid = m.uid();
                     let origin = Some(Origin::assistant(self.client()));
                     let request = match name {
-                        "rewrite_notes" => Request::RewriteNotes { meeting: folder.clone(), origin },
-                        _ => Request::WriteUp { meeting: folder.clone(), again, origin },
+                        "rewrite_notes" => Request::RewriteNotes { meeting: folder.clone(), uid, origin },
+                        _ => Request::WriteUp { meeting: folder.clone(), uid, again, origin },
                     };
                     // Nothing left to do is done, whatever went wrong some earlier time.
                     if crate::service::call(&request)?.started && !progress.wait_for_service(&folder)? {

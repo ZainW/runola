@@ -65,12 +65,16 @@ pub enum Request {
     WriteUp {
         meeting: String,
         #[serde(default)]
+        uid: String,
+        #[serde(default)]
         again: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<Origin>,
     },
     RewriteNotes {
         meeting: String,
+        #[serde(default)]
+        uid: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<Origin>,
     },
@@ -78,6 +82,8 @@ pub enum Request {
     /// tracked.
     SetTitle {
         meeting: String,
+        #[serde(default)]
+        uid: String,
         title: String,
     },
     /// A meeting was changed on disk by someone else: read it again. A missing folder means
@@ -89,6 +95,10 @@ pub enum Request {
     /// while it is being edited, recorded, played, written up or has unsaved notes.
     Trash {
         meeting: String,
+        /// The uid the command line resolved before asking. The service reloads the folder
+        /// under its claim and refuses if another meeting is there now.
+        #[serde(default)]
+        uid: String,
     },
 }
 
@@ -105,6 +115,9 @@ impl Request {
         })
     }
 }
+
+/// What the service replies when the app's own thread didn't get to a request in time.
+pub const NO_ANSWER: &str = "Runola didn't answer in time";
 
 /// The service's answer.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

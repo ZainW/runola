@@ -7,6 +7,10 @@ use runola_core::control::{Job, Origin, Problem, Recording, Reply, Status};
 use crate::app::{App, Meeting, Stage};
 use crate::desktop;
 
+/// Refused when the folder no longer holds the meeting the caller resolved.
+const CHANGED_TRASH: &str = "the meeting changed while you were deciding; nothing was moved";
+const CHANGED: &str = "the meeting changed while you were deciding; nothing was changed";
+
 impl App {
     pub fn service_status(&self) -> Status {
         let measured = self.engine.as_ref().and_then(|engine| engine.recording());
@@ -104,14 +108,25 @@ impl App {
 
     #[allow(dead_code)]
     pub fn service_write_up(&mut self, query: &str, again: bool) -> Reply {
-        self.service_write_up_as(query, again, None)
+        self.service_write_up_request(query, "", again, None)
     }
 
+    /// Old callers that didn't carry a uid. New requests go through
+    /// [`Self::service_write_up_request`]; old CLI/MCP requests without a uid are people's for
+    /// one update, as control::Request::WriteUp documents.
+    #[allow(dead_code)]
     pub fn service_write_up_as(&mut self, query: &str, again: bool, origin: Option<Origin>) -> Reply {
+        self.service_write_up_request(query, "", again, origin)
+    }
+
+    pub fn service_write_up_request(&mut self, query: &str, uid: &str, again: bool, origin: Option<Origin>) -> Reply {
         let id = match self.known(query) {
             Ok(id) => id,
             Err(why) => return Reply::error(why),
         };
+        if let Err(why) = self.meeting_uid_matches(&id, uid) {
+            return Reply::error(why);
+        }
         if let Some(refused) = self.busy(&id) {
             return refused;
         }
@@ -135,14 +150,22 @@ impl App {
 
     #[allow(dead_code)]
     pub fn service_rewrite(&mut self, query: &str) -> Reply {
-        self.service_rewrite_as(query, None)
+        self.service_rewrite_request(query, "", None)
     }
 
+    #[allow(dead_code)]
     pub fn service_rewrite_as(&mut self, query: &str, origin: Option<Origin>) -> Reply {
+        self.service_rewrite_request(query, "", origin)
+    }
+
+    pub fn service_rewrite_request(&mut self, query: &str, uid: &str, origin: Option<Origin>) -> Reply {
         let id = match self.known(query) {
             Ok(id) => id,
             Err(why) => return Reply::error(why),
         };
+        if let Err(why) = self.meeting_uid_matches(&id, uid) {
+            return Reply::error(why);
+        }
         if let Some(refused) = self.busy(&id) {
             return refused;
         }
@@ -158,11 +181,19 @@ impl App {
         Reply { started, ..Reply::meeting(id) }
     }
 
+    #[allow(dead_code)]
     pub fn service_retitle(&mut self, query: &str, title: &str) -> Reply {
+        self.service_retitle_request(query, "", title)
+    }
+
+    pub fn service_retitle_request(&mut self, query: &str, uid: &str, title: &str) -> Reply {
         let id = match self.known(query) {
             Ok(id) => id,
             Err(why) => return Reply::error(why),
         };
+        if let Err(why) = self.meeting_uid_matches(&id, uid) {
+            return Reply::error(why);
+        }
         if self.meeting(&id).is_some_and(Meeting::working) {
             return Reply::error("it is being written up; rename it once that's done");
         }
@@ -172,13 +203,36 @@ impl App {
         }
     }
 
+    /// Whether the folder still holds the meeting the caller resolved. No uid is an older
+    /// client from before requests carried one: still accepted as the person asked.
+    fn meeting_uid_matches(&self, folder: &str, uid: &str) -> Result<(), String> {
+        if uid.is_empty() {
+            return Ok(());
+        }
+        let Some(engine) = self.engine.as_ref() else { return Err("Runola has no library open".into()) };
+        let current =
+            runola_core::store::Meeting::load(engine.library_root().join(folder)).map_err(|_| CHANGED.to_string())?;
+        if current.id() != folder || current.uid() != uid {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    /// Old callers without a uid: look up the meeting the window is showing under this name.
+    #[allow(dead_code)]
+    pub fn service_trash(&mut self, query: &str) -> Reply {
+        let uid = self.meeting(query).map(|m| m.uid.clone()).unwrap_or_default();
+        self.service_trash_request(query, &uid)
+    }
+
     /// Moves a meeting to the trash for the command line, in this running Runola and under its
     /// claim. Refuses while the meeting is being edited, recorded, played or written up, or has
-    /// unsaved notes.
-    pub fn service_trash(&mut self, query: &str) -> Reply {
+    /// unsaved notes, and refuses if the folder now holds another meeting than the one the
+    /// caller resolved.
+    pub fn service_trash_request(&mut self, query: &str, uid: &str) -> Reply {
         let id = match self.known(query) {
             Ok(id) => id,
-            Err(why) => return Reply::error(why),
+            Err(_) => return Reply::error(CHANGED_TRASH),
         };
         if self.is_recording(&id) {
             return Reply::error("it is being recorded; stop recording first");
@@ -198,10 +252,42 @@ impl App {
         if self.engine.as_ref().is_some_and(|engine| engine.busy_elsewhere(&id)) {
             return Reply::error("it is being written up elsewhere (the command line, or an assistant)");
         }
-        match self.trash_from_terminal(&id) {
-            Ok(()) => Reply::meeting(id),
-            Err(why) => Reply::error(why),
+        let Some(engine) = self.engine.as_ref() else { return Reply::error("Runola has no library open") };
+        let root = engine.library_root().to_path_buf();
+        let library = match runola_core::store::Library::open(&root) {
+            Ok(library) => library,
+            Err(e) => return Reply::error(format!("{e:#}")),
+        };
+        let mut meeting = match library.load_exact(&id) {
+            Ok(Some(meeting)) => meeting,
+            _ => return Reply::error(CHANGED_TRASH),
+        };
+        if std::fs::symlink_metadata(meeting.dir()).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Reply::error("it is a link, not a folder in the library, so it wasn't moved");
         }
+        let claim = match meeting.claim() {
+            Ok(claim) => claim,
+            Err(e) if e.is::<runola_core::store::Busy>() => return Reply::error(format!("{e:#}")),
+            Err(e) => return Reply::error(format!("{e:#}")),
+        };
+        if !claim.is_cross_process() {
+            return Reply::error("it can't be locked against other Runolas: the runtime lock folder isn't usable");
+        }
+        if meeting.reload().is_err() || meeting.id() != id || meeting.uid() != uid {
+            return Reply::error(CHANGED_TRASH);
+        }
+        let dir = match std::fs::canonicalize(meeting.dir()) {
+            Ok(dir) => dir,
+            Err(e) => return Reply::error(format!("finding the meeting's folder: {e}")),
+        };
+        let moved = runola_core::trash::to_trash(&dir);
+        drop(claim);
+        if let Err(e) = moved {
+            return Reply::error(format!("moving the meeting to the trash: {e}"));
+        }
+        self.removed_from_library(&id);
+        self.say("Moved to the trash from a terminal");
+        Reply::meeting(id)
     }
 
     /// A meeting changed on disk: shows it as it now is, unless the window is busy with it. A
@@ -352,5 +438,39 @@ mod tests {
         assert_eq!(app.toast.as_ref().map(|(said, _)| said.as_str()), Some("Moved to the trash from a terminal"));
         assert!(app.undo.is_none(), "no Undo toast for a trash from the terminal");
         assert!(!tmp.path().join(&id).exists(), "the folder left the library");
+    }
+
+    #[test]
+    fn a_meeting_swapped_into_the_folder_after_resolving_is_not_trashed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let first = library.create("First", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        let second = library.create("Second", "2026-11-11T09:00:00[UTC]".parse().unwrap()).unwrap();
+        let (first_dir, second_dir) = (first.dir().to_path_buf(), second.dir().to_path_buf());
+        let folder = first.id();
+        let engine = crate::engine::Engine::on_library(library, Arc::new(|| {}));
+        let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        app.select(&folder);
+
+        // Another meeting takes the folder after the CLI resolved and confirmed it.
+        let aside = tmp.path().join("aside");
+        std::fs::rename(&first_dir, &aside).unwrap();
+        std::fs::rename(&second_dir, &first_dir).unwrap();
+        std::fs::rename(&aside, &second_dir).unwrap();
+
+        let refused = app.service_trash(&folder);
+        assert!(!refused.ok, "{refused:?}");
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("the meeting changed while you were deciding; nothing was moved"),
+            "{refused:?}"
+        );
+        assert!(
+            first_dir.join("meeting.json").is_file() && second_dir.join("meeting.json").is_file(),
+            "both still there"
+        );
     }
 }
