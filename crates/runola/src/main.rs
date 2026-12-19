@@ -1609,7 +1609,12 @@ fn main() -> std::process::ExitCode {
             (false, command) => command.unwrap_or(desktop::Command::Show).request(),
         };
         match (command, control::call(&request)) {
-            (_, result @ Ok(_)) | (Some(_), result @ Err(CallError::Failed(_))) => return command_result(result),
+            // With no way to ask (a control path too long for a socket) a flag says so, as it
+            // does for any other failure: a Runola may be running, so this is neither "stopped"
+            // nor a reason to start another.
+            (_, result @ Ok(_)) | (Some(_), result @ Err(CallError::Failed(_) | CallError::NoEndpoint)) => {
+                return command_result(result);
+            }
             (Some(desktop::Command::Toggle | desktop::Command::Start), Err(CallError::NotRunning)) => {
                 START_RECORDING.store(true, Ordering::Relaxed)
             }
