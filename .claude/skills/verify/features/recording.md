@@ -17,9 +17,14 @@ the microphone and the system audio as two tracks.
   stays text). Ctrl+Shift+M does nothing with a menu, a sheet, the palette, the title or the
   filter holding the keyboard: with `during`, right-click `roadmap` first and the pad is unchanged.
 - `notes-unsaved`: scene `notes-unsaved` shows the amber line "Your notes couldn't be saved:
-  …" and **Try again** (`retry-notes-save`) above the meeting's header. The real thing needs a
-  folder that stops taking writes, which the unit test `notes_that_could_not_be_saved_are_kept_retried_and_never_cleared`
-  makes; a scene can't.
+  …" above the meeting's header, with **Try again**, **Copy notes** and **Discard…**
+  (`rv keys notes-unsaved` lists them). `notes-unsaved-trying` is a try under way,
+  `notes-unsaved-gone` the meeting whose folder is gone (**Save as a new meeting** in place of
+  Try again), `home-unsaved` the row Home shows for notes recovered at launch, and
+  `confirm-unsaved-trash` the question before trashing a meeting that has them. Recording
+  something new is never held up by another meeting's unsaved notes. The real thing needs a
+  folder that stops taking writes, which the unit tests in `crates/runola/src/app.rs` make
+  (search them for `unsaved`); a scene can't.
 - `spellcheck`: off until Settings → Experimental → **Spellcheck in your notes** (scene
   `pad-spelling` has it on). Markers show only with a dictionary: run the scene with
   `DICPATH=<folder with en_US.aff and en_US.dic>`. Without one there are no markers and no error.
