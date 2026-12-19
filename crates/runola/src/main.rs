@@ -210,6 +210,7 @@ const SWEEP_EVERY: f64 = 6.0 * 3600.0;
 /// The real library: read the recorder, save the notepad, and land background news.
 fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let covered = s.covered();
     let Some(engine) = &mut s.engine else { return false };
     // Meters, the clock and the playhead move ten times a second while there is a window to
     // show them in. Hidden in the tray, a look once a second keeps the state current; news
@@ -221,10 +222,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             && s.window_focused
             && s.view == app::View::Meetings
             && s.selected.as_ref() == Some(&live.id)
-            && s.settings.is_none()
-            && s.onboarding.is_none()
-            && !s.whats_new
-            && s.palette.is_none();
+            && !covered;
         if let Some(alert) = live.alerts.next(recording.seconds, looking, &recording.problems) {
             desktop::notify(alert.title, alert.body, None);
         }

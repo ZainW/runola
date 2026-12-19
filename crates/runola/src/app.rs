@@ -1210,6 +1210,17 @@ impl App {
         self.meetings.iter_mut().find(|m| m.id == id)
     }
 
+    /// Whether anything is drawn over the meeting page: a sheet, the palette or a menu. What
+    /// asks "is the user looking at this?" asks here, so a new sheet is added in one place.
+    pub fn covered(&self) -> bool {
+        self.settings.is_some()
+            || self.onboarding.is_some()
+            || self.whats_new
+            || self.shortcuts
+            || self.palette.is_some()
+            || crate::ui::menu::is_open(self)
+    }
+
     pub fn open(&self) -> Option<&Meeting> {
         self.selected.as_deref().and_then(|id| self.meeting(id))
     }
@@ -2641,6 +2652,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(folder.join("notes.md")).unwrap(), "the important point");
         app.release_pages(Some(&second));
         assert!(!app.meeting(&first).unwrap().loaded, "once saved it is released like any other");
+    }
+
+    #[test]
+    fn anything_over_the_page_counts_as_covering_it() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        assert!(!app.covered());
+        let covers: [fn(&mut App); 4] = [
+            |a| a.whats_new = true,
+            |a| a.shortcuts = true,
+            |a| a.palette = Some(crate::palette::Palette::new(a)),
+            |a| a.onboarding = Some(Onboarding::from(&runola_core::config::Config::default())),
+        ];
+        for cover in covers {
+            let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+            cover(&mut app);
+            assert!(app.covered());
+        }
     }
 
     #[test]
