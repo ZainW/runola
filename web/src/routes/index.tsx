@@ -1,8 +1,8 @@
 import * as stylex from '@stylexjs/stylex'
 import { createFileRoute } from '@tanstack/react-router'
 import { Chapter } from '../components/Chapter'
-import { EngineTable, MeetingFolder, NotesPair } from '../components/figures'
-import { TranscriptShot, WindowShot, windowPreloads } from '../components/Shot'
+import { EngineTable, MeetingFolder, NotesPair, Terminal } from '../components/figures'
+import { AskShot, TranscriptShot, WindowShot, windowPreloads } from '../components/Shot'
 import { ButtonLink, Code, TextLink } from '../components/ui'
 import { getRelease, type Release } from '../release'
 import { SITE_URL } from '../site'
@@ -60,6 +60,8 @@ const styles = stylex.create({
     textAlign: 'center',
     textWrap: 'balance',
   },
+  // Below 700px the palette is wider than the page and scrolls in its frame.
+  captionPhone: { display: { default: 'inline', [media.roomy]: 'none' } },
   closingActions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 24, rowGap: 14, marginTop: 12 },
   closingState: { color: color.text2, fontFamily: font.sans, fontSize: 14 },
 })
@@ -178,10 +180,7 @@ function Home() {
         title="Check any line against the recording"
         layout="beside"
         note={
-          <>
-            <p>Find a word in one transcript, or search the notes and transcripts of every meeting from the sidebar.</p>
-            <p>⌘K, or Ctrl+K on Linux, finds meetings and asks the notes model about them.</p>
-          </>
+          <p>Find a word in one transcript, or search the notes and transcripts of every meeting from the sidebar.</p>
         }
         figure={
           <TranscriptShot alt="The transcript card: each turn has a speaker and a time, with a playback bar and a search field underneath." />
@@ -194,6 +193,40 @@ function Home() {
         <p>
           Your microphone is always Me. Everyone else is told apart by voice, and renaming Speaker 3 once renames
           them through the whole meeting.
+        </p>
+      </Chapter>
+
+      <Chapter
+        id="ask"
+        label="Weeks later"
+        title="Ask what was decided"
+        layout="text"
+        note={
+          <>
+            <p>
+              <Code>runola ask "…"</Code> does the same from a terminal.
+            </p>
+            <p>A meeting you’ve kept from assistants is left out of All meetings.</p>
+          </>
+        }
+        figure={
+          <>
+            <AskShot alt="The ⌘K palette with the question “What did we agree on pricing?” and All meetings chosen. The answer has three statements, each followed by the meeting and the time it came from, and the two meetings it read are listed underneath." />
+            <p {...stylex.props(styles.caption)}>
+              Asked of every meeting. The kickoff didn’t mention pricing, and the answer says so.
+              <span {...stylex.props(styles.captionPhone)}> Scroll the picture sideways to read the rest.</span>
+            </p>
+          </>
+        }
+      >
+        <p>
+          Press ⌘K, or Ctrl+K on Linux, and type. A few words find meetings by title, by notes and by what was said.
+          A question goes to the model that writes your notes, and it answers from your notes and transcripts.
+        </p>
+        <p>
+          Each statement in the answer is followed by the time it came from, and pressing one opens that meeting at
+          that line. You choose This meeting or All meetings. When none of your meetings mention what you asked
+          about, the answer says so instead of guessing.
         </p>
       </Chapter>
 
@@ -227,6 +260,29 @@ function Home() {
           one Ogg file and is written up the same way.
         </p>
         <p>There’s no account and nothing to export. To back up a meeting, copy its folder.</p>
+      </Chapter>
+
+      <Chapter
+        id="terminal"
+        title="It also runs from a terminal, and inside your assistant"
+        layout="text"
+        figure={<Terminal />}
+      >
+        <p>
+          The app is also the command <Code>runola</Code>. It records, imports, searches, asks, lists action items and
+          exports, and the commands that read take <Code>--json</Code> for a script.
+        </p>
+        <p>
+          Claude Code, Claude Desktop, Codex, Cursor, VS Code and OpenCode can read your meetings through a server
+          that runs on your computer, with no port and no account. It is off until you turn it on. Assistants can
+          only read until you allow more, and they can never delete a meeting, hear audio, see file paths or read
+          your keys.
+        </p>
+        <p>
+          <TextLink alone to="/assistants">
+            Set up your assistant
+          </TextLink>
+        </p>
       </Chapter>
 
       <Chapter id="get" title="Runs on Linux and macOS" layout="text">
