@@ -309,6 +309,24 @@ impl Soniox {
         format!("{}/{path}", self.base_url)
     }
 
+    /// Opens an audio track for upload without following a symbolic link. Pipelines already
+    /// refuse linked tracks for assistants and resolve a person's link to its real file, so this
+    /// only guards the open itself.
+    fn open_audio(audio: &Path) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(not(unix))]
+        if std::fs::symlink_metadata(audio).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(std::io::Error::other("refusing to follow a symbolic link"));
+        }
+        options.open(audio)
+    }
+
     /// Sends the track as it is read from disk, never whole in memory: the multipart head,
     /// the file, the tail, with their length said up front. Each try opens the file afresh,
     /// and says through `report` how much of it has gone.
@@ -329,7 +347,7 @@ impl Soniox {
         // The most any try has sent: a try made again says nothing until it gets further.
         let furthest = std::cell::Cell::new(None);
         let response = self.send(doing, Repeat::IfNotTaken, || {
-            let file = std::fs::File::open(audio).map_err(ureq::Error::Io)?;
+            let file = Self::open_audio(audio).map_err(ureq::Error::Io)?;
             // A track that changed size since is sent as it was measured, never past it.
             let body = std::io::Cursor::new(head.clone().into_bytes())
                 .chain(file.take(size))

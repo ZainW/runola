@@ -66,9 +66,13 @@ pub enum Request {
         meeting: String,
         #[serde(default)]
         again: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Origin>,
     },
     RewriteNotes {
         meeting: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Origin>,
     },
     /// Retitling moves the meeting's folder, so it happens where recordings and write-ups are
     /// tracked.
@@ -81,9 +85,9 @@ pub enum Request {
     Changed {
         meeting: String,
     },
-    /// Asks the window whether the command line may move a meeting to the trash: refuses while
-    /// it is being edited, recorded, played or written up.
-    CanTrash {
+    /// Moves a meeting's folder to the trash, in the running Runola and under its claim. Refuses
+    /// while it is being edited, recorded, played, written up or has unsaved notes.
+    Trash {
         meeting: String,
     },
 }

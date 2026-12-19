@@ -136,10 +136,25 @@ export function assistant(key: string | undefined): Assistant {
 
 /** What an assistant may be allowed to do, and whether it can when first connected. */
 export const LEVELS: { name: string; lets: string; first: boolean }[] = [
-  { name: 'read', lets: 'Read meetings: your notes, the finished notes, transcripts and action items, with what’s done', first: true },
+  {
+    name: 'read',
+    lets: 'Read meetings: your notes, the finished notes, transcripts and action items, including what’s done (list_action_items)',
+    first: true,
+  },
   { name: 'edit', lets: 'Name speakers and retitle meetings', first: false },
   { name: 'write_up', lets: 'Transcribe meetings and write their notes, with the services in your settings', first: false },
   { name: 'record', lets: 'Start and stop recordings, which Runola always shows', first: false },
+]
+
+/** The tool that is always offered, even before assistants are turned on. */
+export const STATUS_TOOL = 'runola_status'
+
+/** The tools each level adds, as the MCP server lists them. */
+export const TOOLS: { level: string; names: string[] }[] = [
+  { level: 'read', names: ['list_meetings', 'list_action_items', 'search_meetings', 'read_meeting', 'read_transcript'] },
+  { level: 'edit', names: ['rename_speaker', 'retitle_meeting'] },
+  { level: 'write_up', names: ['write_up_meeting', 'rewrite_notes'] },
+  { level: 'record', names: ['recording_status', 'start_recording', 'stop_recording'] },
 ]
 
 export const NEVER = 'An assistant can never delete meetings, hear the audio, see where files are or read your keys.'
@@ -199,6 +214,10 @@ export function markdown(): string {
     '| Level | Lets it | When first connected |',
     '| --- | --- | --- |',
     ...LEVELS.map((l) => `| \`${l.name}\` | ${l.lets} | ${l.first ? 'Allowed' : 'Not until you allow it'} |`),
+    '',
+    `\`${STATUS_TOOL}\` is always available. The tools each level adds:`,
+    '',
+    ...TOOLS.map((t) => `- \`${t.level}\`: ${t.names.map((name) => `\`${name}\``).join(', ')}`),
     '',
     NEVER,
     '',

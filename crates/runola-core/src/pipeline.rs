@@ -7,7 +7,7 @@ use crate::capture;
 use crate::config::{Config, SttEngine};
 use crate::jobs::{self, Cancel, Cancelled, Kind};
 use crate::notes::Writing;
-use crate::store::{Claim, DEFAULT_TITLE, Failure, Meeting, Status};
+use crate::store::{Claim, DEFAULT_TITLE, Failure, MIC_TRACK, Meeting, SYSTEM_TRACK, Status};
 use crate::stt::{self, Partials, Progress, Tracks};
 
 /// What the pipeline is doing, for whoever is watching.
@@ -171,6 +171,7 @@ fn write_up_claimed(
 fn recover_if_recording(meeting: &mut Meeting) -> Result<()> {
     if meeting.meta.status == Status::Recording {
         // The recording was cut short. Measure what made it to disk and carry on.
+        meeting.refuse_linked_tracks()?;
         let recording = capture::recover(meeting.dir())?;
         meeting.modify(|meta| {
             meta.duration_ms = recording.duration.as_millis() as u64;
@@ -331,11 +332,15 @@ fn transcribe_into(
             removed.after_days
         );
     }
-    let (mic, system) = (meeting.mic_track(), meeting.system_track());
-    let tracks = Tracks {
-        mic: meeting.meta.mic.has_audio().then_some(mic.as_path()),
-        system: meeting.meta.system.has_audio().then_some(system.as_path()),
+    let track = |heard: bool, name: &str| -> Result<Option<std::path::PathBuf>> {
+        if !heard {
+            return Ok(None);
+        }
+        meeting.recording_track(name).map(Some)
     };
+    let mic = track(meeting.meta.mic.has_audio(), MIC_TRACK)?;
+    let system = track(meeting.meta.system.has_audio(), SYSTEM_TRACK)?;
+    let tracks = Tracks { mic: mic.as_deref(), system: system.as_deref() };
     match config.stt_engine() {
         SttEngine::Soniox => {
             let soniox = config.soniox()?.cancel(cancel.clone());
@@ -653,6 +658,32 @@ mod tests {
         assert!(speakers.iter().all(|s| s.starts_with('s')), "{speakers:?}");
         assert_eq!(meeting.meta.status, Status::Enhanced);
         assert!(file.is_file(), "the original stays");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_assistant_write_up_refuses_a_linked_recording_before_any_upload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let meeting = recorded_meeting(&library);
+        let outside = tmp.path().join("outside.ogg");
+        std::fs::rename(meeting.mic_track(), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, meeting.mic_track()).unwrap();
+
+        let uploads = Arc::new(Mutex::new(Vec::new()));
+        let base = services_refusing(Arc::default(), uploads.clone());
+        let config = config(&base);
+
+        let mut assistant = library.load_exact_for_assistants(&meeting.id()).unwrap().unwrap();
+        let error = format!("{:#}", write_up_with(&config, &mut assistant, &mut |_| {}, &Cancel::never()).unwrap_err());
+        assert!(error.contains("its recording can't be read"), "{error}");
+        assert!(uploads.lock().unwrap().is_empty(), "nothing was uploaded: {:?}", uploads.lock().unwrap());
+
+        // The same meeting written up by a person, from the command line, follows the link as before.
+        let mut person = library.find(&meeting.id()).unwrap();
+        write_up_with(&config, &mut person, &mut |_| {}, &Cancel::never()).unwrap();
+        assert!(uploads.lock().unwrap().iter().any(|t| t == MIC_TRACK), "{:?}", uploads.lock().unwrap());
+        assert_eq!(person.meta.status, Status::Enhanced);
     }
 
     #[test]

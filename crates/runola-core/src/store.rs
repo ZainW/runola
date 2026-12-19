@@ -403,25 +403,37 @@ fn real_entry(root_canon: &Path, dir: &Path) -> bool {
 
 /// Opens a file directly inside a meeting folder for reading. When `follow_links` is false
 /// (an assistant read), a symbolic link is not a file: on Unix it is opened with `O_NOFOLLOW`
-/// so the check cannot be raced, and on other platforms a link is refused after checking.
+/// so the check cannot be raced. Reading never blocks on a FIFO: Unix opens with `O_NONBLOCK`
+/// and checks the opened file with `fstat`, and elsewhere a non-regular file is refused before
+/// opening. Anything that isn't a regular file is an error, so a FIFO counts as unreadable
+/// rather than hanging or looking absent.
 fn open_inside(dir: &Path, name: &str, follow_links: bool) -> Result<Option<fs::File>> {
     let path = dir.join(name);
     let context = || format!("reading {}", path.display());
     #[cfg(not(unix))]
-    if !follow_links {
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => return Ok(None),
+    {
+        let checked = if follow_links { fs::metadata(&path) } else { fs::symlink_metadata(&path) };
+        match checked {
+            Ok(meta) if !follow_links && meta.file_type().is_symlink() => return Ok(None),
+            Ok(meta) if !meta.is_file() => {
+                return Err(anyhow::anyhow!("{} is not a regular file", path.display()));
+            }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if !follow_links => return Err(e.into()),
             Err(e) => return Err(e).with_context(context),
         }
     }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    if !follow_links {
+    {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        let mut flags = libc::O_NONBLOCK;
+        if !follow_links {
+            flags |= libc::O_NOFOLLOW;
+        }
+        options.custom_flags(flags);
     }
     let file = match options.open(&path) {
         Ok(file) => file,
@@ -433,7 +445,7 @@ fn open_inside(dir: &Path, name: &str, follow_links: bool) -> Result<Option<fs::
     };
     match file.metadata() {
         Ok(meta) if meta.is_file() => Ok(Some(file)),
-        Ok(_) => Ok(None),
+        Ok(_) => Err(anyhow::anyhow!("{} is not a regular file", path.display())),
         Err(e) if !follow_links => Err(e.into()),
         Err(e) => Err(e).with_context(context),
     }
@@ -553,6 +565,12 @@ impl Meeting {
         Self::load_with(dir, true)
     }
 
+    /// A meeting as an assistant's write-up reads it: a linked folder file is absent, never
+    /// followed out of the library.
+    pub fn load_for_assistants(dir: impl Into<PathBuf>) -> Result<Self> {
+        Self::load_with(dir, false)
+    }
+
     fn load_with(dir: impl Into<PathBuf>, follow_links: bool) -> Result<Self> {
         let dir = dir.into();
         match Self::load_inner(dir.clone(), follow_links)? {
@@ -612,6 +630,40 @@ impl Meeting {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The path to a recording track for the transcriber. A person's linked track is followed
+    /// (the path handed on is the real file, so opening it with no-follow still works). For an
+    /// assistant a link, FIFO or anything but a readable regular file is refused before any
+    /// upload.
+    pub(crate) fn recording_track(&self, name: &str) -> Result<PathBuf> {
+        let path = self.dir.join(name);
+        if self.follow_links {
+            return Ok(fs::canonicalize(&path).unwrap_or(path));
+        }
+        match open_inside(&self.dir, name, false) {
+            Ok(Some(_file)) => Ok(path),
+            Ok(None) => Err(self.file_error("recording", anyhow::anyhow!("its recording can't be read"))),
+            Err(e) => Err(self.file_error("recording", e)),
+        }
+    }
+
+    /// For recovering a cut-short recording for an assistant: linked or non-regular tracks are
+    /// refused before anything opens them.
+    pub(crate) fn refuse_linked_tracks(&self) -> Result<()> {
+        if self.follow_links {
+            return Ok(());
+        }
+        for name in [MIC_TRACK, SYSTEM_TRACK] {
+            let path = self.dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+                Ok(_) => return Err(self.file_error("recording", anyhow::anyhow!("its recording can't be read"))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(self.file_error("recording", e.into())),
+            }
+        }
+        Ok(())
     }
 
     /// Opens a file inside this meeting's folder for reading, without following a link when
