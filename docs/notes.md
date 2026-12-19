@@ -34,7 +34,9 @@ long transcript). The window (`crates/runola/src/doc.rs`) takes them off the tex
 them as chips that go to that moment; it reads them leniently, anywhere in the point and
 inside bold, keeps brackets that aren't all times, and drops times past the meeting's end.
 Notes without them read as before. Copied and exported Markdown keep them as written, as does
-editing the notes by hand.
+editing the notes by hand. `runola export --clean` leaves the times, the bold, your own notes
+and the transcript out for a plain-text recap to paste into an email or a chat; it keeps only
+the action items still open.
 
 Templates (`notes/templates.rs`) add instructions to the base prompt, whose rules (bold for
 your own words, each point's times, an Action items section) hold for each. A meeting's choice is `template` in its
@@ -72,7 +74,7 @@ the Ask row); `runola ask "<question>" [--meeting <id>] [--json]` asks from a te
 The answer streams where the provider does (OpenAI-compatible endpoints); OpenCode's generate
 route answers all at once. There is no MCP tool for it: asking sends meeting text to the notes
 provider, which the access levels count as `write_up`, and an assistant can answer from
-`search` and `read_transcript` itself.
+`search_meetings` and `read_transcript` itself.
 
 ## Apple Intelligence
 

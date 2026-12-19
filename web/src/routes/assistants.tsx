@@ -223,7 +223,7 @@ function Assistants() {
       <h1 {...stylex.props(styles.title)}>Runola in your assistant</h1>
       <p {...stylex.props(styles.lede)}>
         Ask Claude Code or Cursor what was decided, who owns what, what Priya said about pricing. It reads your
-        meetings on your computer, through Runola.
+        meetings, action items and what’s done on your computer, through Runola.
       </p>
       <div {...stylex.props(styles.layout)}>
         <nav aria-label="Assistants" {...stylex.props(styles.side)}>
