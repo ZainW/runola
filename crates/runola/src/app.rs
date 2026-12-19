@@ -423,6 +423,8 @@ pub struct Live {
     /// Input levels, 0 to 1: your microphone, and everyone else.
     pub mic: f32,
     pub system: f32,
+    /// What each side has sounded like for the last minute.
+    pub heard: crate::heard::Heard,
     /// The app whose call this is, when detection found one.
     pub source: Option<String>,
     /// Things going wrong while it records, such as a microphone that isn't there.
@@ -1107,6 +1109,8 @@ pub struct App {
     pub experimental: runola_core::config::Experimental,
     /// When, on the frame clock, to next delete recordings older than Settings keeps them.
     pub sweep_at: f64,
+    /// Today's date as Home shows it, kept right past midnight.
+    pub day: crate::ui::home::Day,
     /// The tray icon, where the desktop has a tray. It remembers what it last showed.
     #[cfg(target_os = "linux")]
     pub tray: Option<crate::desktop::Tray>,
@@ -1187,6 +1191,7 @@ impl Default for App {
             updater: Default::default(),
             experimental: Default::default(),
             sweep_at: 0.0,
+            day: Default::default(),
             #[cfg(target_os = "linux")]
             tray: None,
         }
@@ -1616,6 +1621,7 @@ impl App {
             since: self.now,
             mic: 0.0,
             system: 0.0,
+            heard: Default::default(),
             source,
             problems: Vec::new(),
             call_ended: false,

@@ -418,14 +418,7 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                 }
             } else {
                 // With the panel hidden, the clock and levels move here so they are never out of sight.
-                let (mic, system) = s.live.as_ref().map_or((0.0, 0.0), |l| (l.mic, l.system));
-                let meter = |label: &str, key: &str, level: f32| {
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(text(label.to_string()).font(ui(11.0, MEDIUM)).color(p.secondary).w(40.0))
-                        .child(level_bar(p, key, level, 96.0))
-                };
+                // The strips take a line of their own, at the width that fits the card at its narrowest.
                 r = r
                     .child(
                         text(clock(s.elapsed()))
@@ -434,9 +427,7 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                             .single_line()
                             .pl(6.0),
                     )
-                    .child(
-                        col().gap(5.0).pl(8.0).child(meter("Me", "mic", mic)).child(meter("Others", "system", system)),
-                    );
+                    .child(el().w_full().pt(8.0).child(transcript::heard_strips(s, p, transcript::STRIP_ON_PAGE)));
             }
         }
         Stage::Transcribing | Stage::Writing => {
