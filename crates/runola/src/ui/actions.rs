@@ -550,8 +550,7 @@ pub fn ask_discard_unsaved(s: &mut App, tx: &mut Tx, uid: &str, asking: bool) {
 /// Throws buffer `uid` away, after it was asked.
 pub fn discard_unsaved(s: &mut App, tx: &mut Tx, uid: &str) {
     tx.instant();
-    s.discard_unsaved(uid);
-    if s.view == crate::app::View::Unsaved(uid.to_string()) {
+    if s.discard_unsaved(uid) && s.view == crate::app::View::Unsaved(uid.to_string()) {
         s.show_view(crate::app::View::Meetings);
     }
 }

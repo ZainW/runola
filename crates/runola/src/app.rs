@@ -1878,12 +1878,7 @@ impl App {
         if m.working() {
             return;
         }
-        m.problem = None;
-        m.write_up_stopped = false;
-        // With a transcript already, only the notes are written.
-        m.stage = if m.heard_by.is_some() { Stage::Writing } else { Stage::Transcribing };
-        m.here_once = here;
-        (m.step, m.time_left) = (None, TimeLeft::default());
+        Self::show_write_up(m, here);
         match &self.engine {
             Some(engine) if here => {
                 engine.write_up_here(id);
@@ -1895,6 +1890,32 @@ impl App {
                 engine.write_up(id);
             }
             None => self.stage_ends = Some(self.now + 1.6),
+        }
+    }
+
+    fn show_write_up(m: &mut Meeting, here: bool) {
+        m.problem = None;
+        m.write_up_stopped = false;
+        // With a transcript already, only the notes are written.
+        m.stage = if m.heard_by.is_some() { Stage::Writing } else { Stage::Transcribing };
+        m.here_once = here;
+        (m.step, m.time_left) = (None, TimeLeft::default());
+    }
+
+    fn resume_after_recovery(&mut self, uid: &str) {
+        let Some(m) = self.meetings.iter().find(|m| m.uid == uid && !m.working()) else { return };
+        let Some(id) = self.engine.as_mut().and_then(|engine| engine.resume_after_recovery(uid, &m.id)) else {
+            return;
+        };
+        if id != m.id {
+            let was_open = self.selected.as_deref() == Some(m.id.as_str());
+            self.refresh();
+            if was_open {
+                self.select(&id);
+            }
+        }
+        if let Some(m) = self.meeting_mut(&id).filter(|m| m.uid == uid) {
+            Self::show_write_up(m, false);
         }
     }
 
@@ -2189,7 +2210,7 @@ impl App {
     fn write_up_again_with(&mut self, id: &str, assistant: bool) {
         let Some(m) = self.meeting(id).filter(|m| !m.working()) else { return };
         let replacing = m.stage == Stage::Done;
-        if !self.stop_editing(id) {
+        if !self.ready_to_replace_notes(id) {
             return;
         }
         if let Some(engine) = &self.engine {
@@ -2242,12 +2263,16 @@ impl App {
     /// Chooses the kind of meeting the notes are written for, and writes finished notes again
     /// for it.
     pub fn set_template(&mut self, id: &str, template: Option<String>) {
+        let rewrite = self.meeting(id).is_some_and(|m| m.stage == Stage::Done && !m.markdown.is_empty());
+        if rewrite && !self.ready_to_replace_notes(id) {
+            return;
+        }
         if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.set_template(id, template.as_deref())) {
             return self.say(format!("Couldn’t change that: {e:#}"));
         }
         let Some(m) = self.meeting_mut(id) else { return };
         m.template = template;
-        if m.stage == Stage::Done && !m.markdown.is_empty() {
+        if rewrite {
             self.rewrite_notes(id);
         }
     }
@@ -2530,7 +2555,7 @@ impl App {
     }
 
     fn rewrite_notes_with(&mut self, id: &str, assistant: bool) {
-        if !self.stop_editing(id) {
+        if !self.ready_to_replace_notes(id) {
             return;
         }
         let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
@@ -2569,7 +2594,11 @@ impl App {
     /// the reason is said and returned, and the editor keeps its text.
     pub fn save_edited_notes(&mut self) -> Result<(), String> {
         let Some(editing) = &self.editing else { return Ok(()) };
-        let waiting = self.editor_owner.as_ref().is_some_and(|owner| self.unsaved.contains_key(&owner.uid));
+        let waiting = self
+            .editor_owner
+            .as_ref()
+            .and_then(|owner| self.unsaved.get(&owner.uid))
+            .is_some_and(|draft| matches!(draft.file, NotesFile::Finished { .. }));
         if editing.edit.text == editing.saved && !waiting {
             return Ok(());
         }
@@ -2588,11 +2617,10 @@ impl App {
     /// Saves the notes being edited and stops editing them. If they can't be saved the editor
     /// stays open with what was typed.
     pub fn finish_editing_notes(&mut self) -> Result<(), String> {
-        let saved = self.save_edited_notes();
-        if self.editing.as_ref().is_none_or(|e| e.edit.text == e.saved) {
-            self.editing = None;
-        }
-        saved
+        self.save_edited_notes()?;
+        self.editing = None;
+        self.editor_owner = None;
+        Ok(())
     }
 
     /// Whether meeting `id`'s finished notes were changed by hand: saved so, or typed in the
@@ -2604,23 +2632,38 @@ impl App {
 
     /// Saves and closes the editor if it holds this meeting's notes, which are about to be
     /// replaced. False, with the reason said, when they can't be saved: nothing is replaced then.
-    pub(crate) fn stop_editing(&mut self, id: &str) -> bool {
-        if self.editing.as_ref().is_some_and(|e| e.id == id) {
-            if self.save_edited_notes().is_err() {
-                return false;
-            }
-            self.editing = None;
+    fn ready_to_replace_notes(&mut self, id: &str) -> bool {
+        if self.editing.as_ref().is_some_and(|e| e.id == id) && self.finish_editing_notes().is_err() {
+            return false;
+        }
+        if self.has_unsaved_notes(id) {
+            self.say("Resolve the waiting notes before replacing this meeting’s notes.");
+            return false;
         }
         true
     }
 
     /// Stops editing and puts the notes back as they were before.
     pub fn discard_note_edits(&mut self) {
-        let Some(editing) = self.editing.take() else { return };
-        if editing.saved == editing.before {
+        let Some(editing) = &self.editing else { return };
+        let owner = self.editor_owner.clone().or_else(|| self.meeting(&editing.id).map(unsaved::Owner::from));
+        if let Some(owner) = &owner
+            && self
+                .unsaved
+                .get(&owner.uid)
+                .is_none_or(|u| u.recovered_on.is_none() && matches!(u.file, NotesFile::Finished { .. }))
+            && !self.revoke_unsaved(&owner.uid)
+        {
             return;
         }
-        if let Err(e) = self.set_markdown(&editing.id, &editing.before, editing.was_edited) {
+
+        let editing = self.editing.take().unwrap();
+        self.editor_owner = None;
+        if editing.saved != editing.before
+            && let Some(owner) = owner
+            && let Err(e) =
+                self.save_current_notes(owner, NotesFile::Finished { edited: editing.was_edited }, &editing.before)
+        {
             self.say(format!("Couldn’t put the notes back: {e:#}"));
         }
     }
@@ -2639,14 +2682,14 @@ impl App {
         let Some(owner) = self.pad_owner.clone().or_else(|| self.meeting(&live.id).map(unsaved::Owner::from)) else {
             return;
         };
-        if self.pad.text == self.pad_saved && !self.unsaved.contains_key(&owner.uid) {
+        let waiting = self.unsaved.get(&owner.uid).is_some_and(|draft| draft.file == NotesFile::Pad);
+        if self.pad.text == self.pad_saved && !waiting {
             return;
         }
         let text = self.pad.text.clone();
-        let already_waiting = self.unsaved.contains_key(&owner.uid);
         match self.save_current_notes(owner, NotesFile::Pad, &text) {
             Ok(()) => self.pad_saved = text,
-            Err(why) if !already_waiting => self.say(format!("Couldn’t save your notes: {why:#}")),
+            Err(why) if !waiting => self.say(format!("Couldn’t save your notes: {why:#}")),
             Err(_) => {}
         }
     }
@@ -2664,11 +2707,19 @@ impl App {
         if u.gone || u.recovered_on.is_some() != recovered {
             return;
         }
-        if !recovered && self.live.is_some() && self.pad_owner.as_ref().is_some_and(|owner| owner.uid == uid) {
+        if !recovered
+            && u.file == NotesFile::Pad
+            && self.live.is_some()
+            && self.pad_owner.as_ref().is_some_and(|owner| owner.uid == uid)
+        {
             self.save_pad();
             return;
         }
-        if !recovered && self.editing.is_some() && self.editor_owner.as_ref().is_some_and(|owner| owner.uid == uid) {
+        if !recovered
+            && matches!(u.file, NotesFile::Finished { .. })
+            && self.editing.is_some()
+            && self.editor_owner.as_ref().is_some_and(|owner| owner.uid == uid)
+        {
             let _ = self.save_edited_notes();
             return;
         }
@@ -2697,6 +2748,7 @@ impl App {
                 }
                 self.invalidate_search();
                 if recovered {
+                    self.resume_after_recovery(uid);
                     self.say(if outcome == NotesWritten::AlreadySaved {
                         "These notes are already saved"
                     } else {
@@ -2761,9 +2813,14 @@ impl App {
 
     /// Brings back the buffers a Runola that quit left in recovery files: on their meeting if it
     /// is in the library, else for Home to offer.
+    #[cfg(test)]
     pub fn restore_unsaved_notes(&mut self) {
-        let Some(dir) = self.state_dir.clone() else { return };
-        let (found, unreadable) = unsaved::recovered(&dir);
+        let Some(dir) = self.state_dir.as_deref() else { return };
+        let (found, unreadable) = unsaved::recovered(dir);
+        self.install_recovered_notes(found, unreadable);
+    }
+
+    pub fn install_recovered_notes(&mut self, found: Vec<unsaved::Recovered>, unreadable: usize) {
         self.unreadable_recovery = unreadable;
         for unsaved::Recovered { uid, mut buffer } in found {
             let here = self.meetings.iter().find(|m| m.uid == uid);
@@ -2812,29 +2869,62 @@ impl App {
     pub fn current_unsaved_text(&mut self, uid: &str) -> Option<&str> {
         let u = self.unsaved.get_mut(uid)?;
         if u.recovered_on.is_none() {
-            if self.live.is_some() && self.pad_owner.as_ref().is_some_and(|owner| owner.uid == uid) {
-                u.text.clone_from(&self.pad.text);
-            } else if let Some(editor) = &self.editing
-                && self.editor_owner.as_ref().is_some_and(|owner| owner.uid == uid)
-            {
-                u.text.clone_from(&editor.edit.text);
+            match u.file {
+                NotesFile::Pad
+                    if self.live.is_some() && self.pad_owner.as_ref().is_some_and(|owner| owner.uid == uid) =>
+                {
+                    u.text.clone_from(&self.pad.text);
+                }
+                NotesFile::Finished { .. } if self.editor_owner.as_ref().is_some_and(|owner| owner.uid == uid) => {
+                    if let Some(editor) = &self.editing {
+                        u.text.clone_from(&editor.edit.text);
+                    }
+                }
+                _ => {}
             }
         }
         Some(&u.text)
     }
 
-    pub fn discard_unsaved(&mut self, uid: &str) {
-        if self.unsaved.get(uid).is_some_and(|u| u.recovered_on.is_none()) {
-            if self.live.is_some() && self.pad_owner.as_ref().is_some_and(|owner| owner.uid == uid) {
-                self.pad.text.clone_from(&self.pad_saved);
+    /// An explicit discard is complete only when its owned recovery copy is gone.
+    fn revoke_unsaved(&mut self, uid: &str) -> bool {
+        if let Some(u) = self.unsaved.get_mut(uid)
+            && let Some(recovery) = &u.recovery
+        {
+            if let Err(e) = unsaved::forget(recovery) {
+                self.say(format!("The recovery copy could not be removed: {e:#}"));
+                return false;
             }
-            if let Some(editor) = &mut self.editing
-                && self.editor_owner.as_ref().is_some_and(|owner| owner.uid == uid)
-            {
-                editor.edit.text.clone_from(&editor.saved);
-            }
+            u.recovery = None;
         }
         self.drop_unsaved(uid);
+        true
+    }
+
+    pub fn discard_unsaved(&mut self, uid: &str) -> bool {
+        let Some(u) = self.unsaved.get(uid) else { return true };
+        let (recovered, file) = (u.recovered_on.is_some(), u.file);
+        if !self.revoke_unsaved(uid) {
+            return false;
+        }
+        if recovered {
+            self.resume_after_recovery(uid);
+        } else {
+            match file {
+                NotesFile::Pad
+                    if self.live.is_some() && self.pad_owner.as_ref().is_some_and(|owner| owner.uid == uid) =>
+                {
+                    self.pad.text.clone_from(&self.pad_saved);
+                }
+                NotesFile::Finished { .. } if self.editor_owner.as_ref().is_some_and(|owner| owner.uid == uid) => {
+                    if let Some(editor) = &mut self.editing {
+                        editor.edit.text.clone_from(&editor.saved);
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     /// Makes a meeting of notes whose own meeting is gone, and opens it.
@@ -3316,9 +3406,214 @@ mod tests {
         waiting.file = NotesFile::Finished { edited: true };
         app.unsaved.insert(uid.clone(), waiting);
         app.editing.as_mut().unwrap().edit = TextEdit::new("already on disk");
-        app.save_edited_notes().unwrap();
+        app.finish_editing_notes().unwrap();
+        assert!(app.editing.is_none());
         assert!(!app.unsaved.contains_key(&uid));
         assert_eq!(std::fs::read_to_string(folder.join("enhanced.md")).unwrap(), "already on disk");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_leaves_the_recovered_notepad_unreserved() {
+        use runola_core::store::{Meeting as Stored, Status};
+        let (dir, mut app, first, second, uid) = with_unsaved_first();
+        for (id, status) in [(&first, Status::Recording), (&second, Status::Recorded)] {
+            let mut meeting = Stored::load(dir.path().join("Runola").join(id)).unwrap();
+            meeting
+                .modify(|meta| {
+                    meta.status = status;
+                    meta.mic.peak = 0.5;
+                })
+                .unwrap();
+        }
+        app.state_dir = Some(dir.path().into());
+        assert!(app.keep_recovery_files());
+        app.unsaved.clear();
+        let (recovered, unreadable) = unsaved::recovered(dir.path());
+        let waiting = recovered.iter().map(|draft| draft.uid.as_str()).collect();
+        app.meetings = app.engine.as_mut().unwrap().initial_meetings(&waiting).unwrap();
+        app.install_recovered_notes(recovered, unreadable);
+        assert!(app.unsaved.contains_key(&uid));
+        assert_eq!(
+            app.meeting(&first).unwrap().stage,
+            Stage::Unfinished,
+            "a crashed recording with recovered notes must not be reserved"
+        );
+        assert_eq!(app.meeting(&second).unwrap().stage, Stage::Transcribing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appending_or_discarding_recovered_notes_releases_the_deferred_write_up() {
+        use runola_core::store::{Library, Meeting as Stored, Status};
+        for append in [true, false] {
+            let (dir, mut app, first, _, uid) = with_unsaved_first();
+            let root = dir.path().join("Runola");
+            let folder = root.join(&first);
+            let mut meeting = Stored::load(folder.clone()).unwrap();
+            meeting.modify(|meta| meta.status = Status::Transcribed).unwrap();
+            meeting.set_notes("saved pad").unwrap();
+            // The queued worker can run but must stop locally when it reads the bad transcript.
+            std::fs::write(folder.join("transcript.json"), "{").unwrap();
+            let (wake, updates) = std::sync::mpsc::channel();
+            let mut engine = Engine::on_library(
+                Library::open(root).unwrap(),
+                Arc::new(move || {
+                    let _ = wake.send(());
+                }),
+            );
+            app.state_dir = Some(dir.path().into());
+            assert!(app.keep_recovery_files());
+            app.unsaved.clear();
+            app.meetings = engine.initial_meetings(&std::collections::HashSet::from([uid.as_str()])).unwrap();
+            app.engine = Some(engine);
+            app.restore_unsaved_notes();
+
+            if append {
+                app.append_recovered(&uid);
+            } else {
+                app.discard_unsaved(&uid);
+            }
+            assert!(app.meeting(&first).unwrap().working());
+            assert!(!app.unsaved.contains_key(&uid));
+            let pad = std::fs::read_to_string(folder.join("notes.md")).unwrap();
+            if append {
+                assert!(pad.starts_with("saved pad\n\nRecovered notes from "));
+                assert!(pad.ends_with("the important point"));
+            } else {
+                assert_eq!(pad, "saved pad");
+            }
+            updates.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                app.engine
+                    .as_ref()
+                    .unwrap()
+                    .updates()
+                    .into_iter()
+                    .any(|update| { matches!(update, Update::Finished(id, Err(_)) if id == first) })
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn editing_finished_notes() -> (tempfile::TempDir, App, String, String) {
+        let (dir, mut app, first, _) = library_with_two_meetings();
+        let uid = app.meeting(&first).unwrap().uid.clone();
+        app.engine.as_ref().unwrap().save_enhanced(&first, "original", false).unwrap();
+        app.select(&first);
+        let meeting = app.meeting_mut(&first).unwrap();
+        meeting.stage = Stage::Done;
+        meeting.markdown = "original".into();
+        app.edit_notes();
+        app.editing.as_mut().unwrap().edit = TextEdit::new("discard me");
+        app.state_dir = Some(dir.path().into());
+        (dir, app, first, uid)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_revokes_failed_editor_text_before_a_parked_write_and_quit() {
+        let (dir, mut app, first, uid) = editing_finished_notes();
+        let path = dir.path().join("Runola").join(&first).join("enhanced.md");
+        let original = path.with_extension("backup");
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(app.save_edited_notes().is_err());
+        assert!(app.keep_recovery_files());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&original, &path).unwrap();
+
+        let (release, retry) = parked_write_for(&mut app, &uid, &first, NotesFile::Finished { edited: true });
+        app.discard_note_edits();
+        release.send(()).unwrap();
+        let parked = retry.join().unwrap();
+        assert!(app.can_quit_with_notes());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+        assert_eq!(parked, NotesWritten::Superseded);
+        assert!(app.unsaved.is_empty() && unsaved::recovered(dir.path()).0.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_undo_owes_the_original_finished_notes() {
+        let (dir, mut app, first, uid) = editing_finished_notes();
+        app.save_edited_notes().unwrap();
+        let folder = dir.path().join("Runola").join(&first);
+        let path = folder.join("enhanced.md");
+        let saved_edit = path.with_extension("backup");
+        std::fs::rename(&path, &saved_edit).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        app.editing.as_mut().unwrap().edit = TextEdit::new("another edit");
+        assert!(app.save_edited_notes().is_err());
+        assert!(app.keep_recovery_files());
+
+        app.discard_note_edits();
+        assert!(app.editing.is_none());
+        assert!(unsaved::recovered(dir.path()).0.is_empty());
+        let draft = &app.unsaved[&uid];
+        assert_eq!(draft.text, "original");
+        assert_eq!(draft.file, NotesFile::Finished { edited: false });
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&saved_edit, &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "discard me");
+        assert!(app.can_quit_with_notes());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+        assert!(!runola_core::store::Meeting::load(folder).unwrap().meta.notes_edited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn banner_discard_revokes_the_finished_draft_without_resetting_the_pad() {
+        let (dir, mut app, first, uid) = editing_finished_notes();
+        app.pad_owner = app.editor_owner.clone();
+        app.live = Some(recording(&first));
+        app.pad = TextEdit::new("notepad text");
+        let mut draft = Unsaved::new(&first, "First", "discard me", "disk full", false);
+        draft.file = NotesFile::Finished { edited: true };
+        app.unsaved.insert(uid.clone(), draft);
+        assert!(app.keep_recovery_files());
+
+        let (release, retry) = parked_write_for(&mut app, &uid, &first, NotesFile::Finished { edited: true });
+        assert!(app.discard_unsaved(&uid));
+        release.send(()).unwrap();
+        assert_eq!(retry.join().unwrap(), NotesWritten::Superseded);
+        assert_eq!(app.pad.text, "notepad text");
+        assert_eq!(app.editing.as_ref().unwrap().edit.text, "original");
+        assert!(app.unsaved.is_empty() && unsaved::recovered(dir.path()).0.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_the_notepad_saves_empty_text() {
+        let (dir, mut app, first, _) = library_with_two_meetings();
+        let path = dir.path().join("Runola").join(&first).join("notes.md");
+        app.live = Some(recording(&first));
+        app.pad = TextEdit::new("notepad text");
+        app.save_pad();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "notepad text");
+        app.pad = TextEdit::new("");
+        app.save_pad();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "");
+        assert!(app.unsaved.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_finished_notes_waits_for_a_draft_after_the_editor_closes() {
+        let (_dir, mut app, first, uid) = editing_finished_notes();
+        app.editing = None;
+        app.editor_owner = None;
+        let mut draft = Unsaved::new(&first, "First", "waiting text", "disk full", false);
+        draft.file = NotesFile::Finished { edited: true };
+        app.unsaved.insert(uid.clone(), draft);
+
+        app.write_up_again(&first);
+        app.set_template(&first, Some("new template".into()));
+        let meeting = app.meeting(&first).unwrap();
+        assert!(!meeting.working());
+        assert_eq!(meeting.template, None);
+        assert_eq!(app.unsaved[&uid].text, "waiting text");
     }
 
     #[cfg(unix)]
@@ -3341,6 +3636,16 @@ mod tests {
         uid: &str,
         id: &str,
     ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<NotesWritten>) {
+        parked_write_for(app, uid, id, NotesFile::Pad)
+    }
+
+    #[cfg(unix)]
+    fn parked_write_for(
+        app: &mut App,
+        uid: &str,
+        id: &str,
+        file: NotesFile,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<NotesWritten>) {
         let folder = app.engine.as_ref().unwrap().library_root().join(id);
         let meeting = runola_core::store::Meeting::load(folder).unwrap();
         let uid = uid.to_string();
@@ -3350,7 +3655,7 @@ mod tests {
         let retry = std::thread::spawn(move || {
             paused.recv().unwrap();
             meeting
-                .write_notes(&uid, NotesFile::Pad, || {
+                .write_notes(&uid, file, || {
                     revision.is_current(ticket).then_some(NotesChange::Replace("retry version"))
                 })
                 .unwrap()

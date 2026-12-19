@@ -1,7 +1,7 @@
 //! The real thing behind the window: the library on disk, recording, writing meetings up in
 //! the background, and noticing when a call starts. Everything here goes through `runola-core`.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -259,6 +259,8 @@ pub struct Engine {
     library: Library,
     /// Reserved before the first frame, run afterwards, oldest first.
     recovery: Vec<(Arc<Cancel>, String)>,
+    /// Eligible write-ups waiting for the person to resolve recovered notes, by meeting uid.
+    deferred_write_ups: HashSet<String>,
     /// The recording in progress, and the meeting it belongs to.
     capture: Option<(String, Capture)>,
     /// Held while recording, so no other Runola writes the meeting up underneath it.
@@ -328,6 +330,7 @@ impl Engine {
         Engine {
             library,
             recovery: Vec::new(),
+            deferred_write_ups: HashSet::new(),
             capture: None,
             claim: None,
             live: None,
@@ -645,9 +648,7 @@ impl Engine {
     /// Writes a meeting up on another thread. Progress and the outcome arrive as [`Update`]s.
     /// Does nothing if this process is already writing it up.
     pub fn write_up(&self, id: &str) -> bool {
-        self.in_background(id, |meeting, on_step, cancel| {
-            pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel)
-        })
+        self.in_background(id, write_up_job)
     }
 
     /// Asks the write-up to stop. The window waits for the worker to release the files.
@@ -721,14 +722,17 @@ impl Engine {
     }
 
     /// Reads the library once for both the sidebar and the write-ups left unfinished last time.
-    pub fn initial_meetings(&mut self) -> Result<Vec<Meeting>> {
+    pub fn initial_meetings(&mut self, waiting: &HashSet<&str>) -> Result<Vec<Meeting>> {
         let meetings = self.library.meetings()?;
         let mut rows = Self::summaries(&meetings);
         // The sidebar is newest first, but write-ups resume in the order they were recorded.
         for (meeting, row) in meetings.iter().zip(&mut rows).rev() {
-            if pipeline::should_resume(meeting)
-                && let Some(cancel) = self.take_on_as(&row.id, runola_core::jobs::job_is_assistant(meeting.dir()))
-            {
+            if !pipeline::should_resume(meeting) {
+                continue;
+            }
+            if waiting.contains(row.uid.as_str()) {
+                self.deferred_write_ups.insert(row.uid.clone());
+            } else if let Some(cancel) = self.take_on_as(&row.id, runola_core::jobs::job_is_assistant(meeting.dir())) {
                 (row.stage, row.problem) = (Stage::Transcribing, None);
                 self.recovery.push((cancel, row.id.clone()));
             }
@@ -737,9 +741,7 @@ impl Engine {
     }
 
     pub fn resume(&mut self) {
-        self.resume_with(|meeting, on_step, cancel| {
-            pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel)
-        });
+        self.resume_with(write_up_job);
         std::thread::spawn(|| {
             if runola_core::stt::soniox::cleanup_pending()
                 && let Ok(config) = Config::load()
@@ -747,6 +749,21 @@ impl Engine {
                 pipeline::clean_up_remote(&config);
             }
         });
+    }
+
+    pub fn resume_after_recovery(&mut self, uid: &str, hint: &str) -> Option<String> {
+        self.resume_after_recovery_with(uid, hint, write_up_job)
+    }
+
+    fn resume_after_recovery_with(&mut self, uid: &str, hint: &str, job: Job) -> Option<String> {
+        if !self.deferred_write_ups.remove(uid) {
+            return None;
+        }
+        let meeting = self.library.find_by_uid(uid, hint).ok()?;
+        let id = meeting.id();
+        (pipeline::should_resume(&meeting)
+            && self.in_background_as(&id, job, runola_core::jobs::job_is_assistant(meeting.dir())))
+        .then_some(id)
     }
 
     fn resume_with(&mut self, job: Job) {
@@ -1182,6 +1199,10 @@ fn load_from(root: &std::path::Path, m: &mut Meeting) {
 /// itself, afresh each time, so a key just added in Settings is used.
 pub type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step), &Cancel) -> Result<()>;
 
+fn write_up_job(meeting: &mut store::Meeting, on_step: &mut dyn FnMut(Step), cancel: &Cancel) -> Result<()> {
+    pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel)
+}
+
 /// Does `job` to a meeting the caller has taken on, here and now, and says how it went.
 fn run(
     root: &std::path::Path,
@@ -1524,7 +1545,7 @@ mod tests {
         keyless.save().unwrap();
 
         let mut engine = Engine::on(library, Arc::new(|| {}));
-        let rows = engine.initial_meetings().unwrap();
+        let rows = engine.initial_meetings(&HashSet::new()).unwrap();
         assert_eq!(
             rows.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(),
             ["No key", "Done", "Cut short", "Half done", "Recorded"]
@@ -1583,7 +1604,7 @@ mod tests {
         let queued = make("Queued", "2026-11-10T09:02:00[UTC]");
         let mut engine = Engine::on(library.clone(), Arc::new(|| {}));
         let gate = GATE.lock().unwrap();
-        let rows = engine.initial_meetings().unwrap();
+        let rows = engine.initial_meetings(&HashSet::new()).unwrap();
         engine.resume_with(|_, _, _| {
             let _gate = GATE.lock().unwrap();
             Ok(())
@@ -1613,6 +1634,30 @@ mod tests {
         let notes = meeting.notes()?;
         RESUME_NOTES.lock().unwrap().push((meeting.id(), notes));
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferred_assistant_write_up_keeps_its_origin_when_released() {
+        let (tmp, library) = library();
+        let mut meeting = library.create("Deferred assistant", at("2026-11-10T09:07:00[UTC]")).unwrap();
+        meeting.modify(|meta| meta.status = Status::Transcribed).unwrap();
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "external notes").unwrap();
+        std::os::unix::fs::symlink(&outside, meeting.dir().join("notes.md")).unwrap();
+        runola_core::jobs::remember_job_origin(meeting.dir(), true).unwrap();
+
+        let (id, uid) = (meeting.id(), meeting.uid());
+        let mut engine = Engine::on(library, Arc::new(|| {}));
+        let rows = engine.initial_meetings(&HashSet::from([uid.as_str()])).unwrap();
+        assert!(resuming(&rows).is_empty());
+        assert!(!engine.working.lock().unwrap().contains_key(&id));
+        engine.resume_with(note_resume_meeting);
+        assert_eq!(engine.resume_after_recovery_with(&uid, &id, note_resume_meeting), Some(id.clone()));
+        let outcome = engine.updates_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(matches!(outcome, Update::Finished(done, Ok(())) if done == id), "{id}");
+        assert_eq!(resumed_notes(&id).as_deref(), Some(""), "the assistant must not read the linked notes");
+        assert_eq!(engine.resume_after_recovery_with(&uid, &id, note_resume_meeting), None);
     }
 
     #[test]
@@ -1654,7 +1699,7 @@ mod tests {
         std::fs::remove_file(m.dir().join("notes.md")).unwrap();
         std::os::unix::fs::symlink(&outside, m.dir().join("notes.md")).unwrap();
         let mut engine = Engine::on(library.clone(), Arc::new(|| {}));
-        let queued = resuming(&engine.initial_meetings().unwrap());
+        let queued = resuming(&engine.initial_meetings(&HashSet::new()).unwrap());
         engine.resume_with(note_resume_meeting);
         assert_eq!(queued, vec![m.id()]);
         assert_eq!(finished(&engine, 1), queued);
@@ -1700,7 +1745,7 @@ mod tests {
         std::fs::remove_file(m.dir().join("notes.md")).unwrap();
         std::os::unix::fs::symlink(&outside, m.dir().join("notes.md")).unwrap();
         let mut engine = Engine::on(library.clone(), Arc::new(|| {}));
-        let queued = resuming(&engine.initial_meetings().unwrap());
+        let queued = resuming(&engine.initial_meetings(&HashSet::new()).unwrap());
         engine.resume_with(note_resume_meeting);
         assert_eq!(queued, vec![m.id()]);
         assert_eq!(finished(&engine, 1), queued);

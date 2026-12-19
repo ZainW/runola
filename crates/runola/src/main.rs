@@ -58,16 +58,23 @@ struct Startup {
 struct Opening {
     automatic_updates: bool,
     library: anyhow::Result<(Vec<app::Meeting>, Engine, Config)>,
+    state_dir: Option<std::path::PathBuf>,
+    recovered: Vec<unsaved::Recovered>,
+    unreadable_recovery: usize,
 }
 
 fn open_library(waker: Waker) -> Opening {
     let config = Config::for_launch();
     let automatic_updates = config.as_ref().map_or(true, |config| config.updates.automatic);
+    // Reserve startup write-ups only after we know which meetings are waiting on a draft.
+    let state_dir = runola_core::paths::state_dir().ok();
+    let (recovered, unreadable_recovery) = state_dir.as_deref().map(unsaved::recovered).unwrap_or_default();
+    let waiting = recovered.iter().map(|draft| draft.uid.as_str()).collect();
     let library = config.and_then(|config| {
         let mut engine = Engine::from_config(waker, &config)?;
-        Ok((engine.initial_meetings()?, engine, config))
+        Ok((engine.initial_meetings(&waiting)?, engine, config))
     });
-    Opening { automatic_updates, library }
+    Opening { automatic_updates, library, state_dir, recovered, unreadable_recovery }
 }
 
 fn setup(s: &mut App, waker: Waker) {
@@ -114,8 +121,8 @@ fn setup(s: &mut App, waker: Waker) {
             s.say(why);
         }
     }
-    s.state_dir = runola_core::paths::state_dir().ok();
-    s.restore_unsaved_notes();
+    s.state_dir = opening.state_dir;
+    s.install_recovered_notes(opening.recovered, opening.unreadable_recovery);
     if let Some(state) = s.window_memory.restored.take() {
         window_state::restore(s, &state);
     }
