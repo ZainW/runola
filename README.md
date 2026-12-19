@@ -300,13 +300,19 @@ runola search pricing          # titles, notes and what was said
 runola todo                    # open action items from every meeting (--all, --done, --mine)
 runola ask "what did we agree on pricing?"  # the notes model answers, citing meetings
 runola export last -o notes.md # notes as Markdown (--format txt|json, --transcript)
-runola export last --clean      # a recap to paste in an email: plain text, no times, no bold
+runola export last --clean      # a recap to paste: plain text, no times, no bold, no transcript
 runola speaker last s1 Priya   # name a voice
+runola keep last               # keep this recording, whatever Settings says (--off lets it go)
+runola trash last              # asks first, then moves the meeting to the system trash
 runola doctor                  # check everything, and say how to fix what won't work
+runola doctor --json           # the same checks as JSON, for scripts
 ```
 
 A meeting is `last`, its id, its folder name, or part of the folder name. Reading commands
-take `--json`. While Runola runs, recording and writing up happen in it, so the window shows
+take `--json`. `runola trash <meeting>` asks first and moves the meeting to the system trash;
+`--yes` skips the question, and it refuses a meeting being recorded, edited, played or written
+up. `runola keep <meeting>` keeps a recording whatever Settings says (`--off` lets it follow
+Settings again). While Runola runs, recording and writing up happen in it, so the window shows
 them; on a machine with no desktop, `runola record` records by itself. Keys come from
 `runola keys set soniox` (typed or piped, never an argument) or the environment, which wins:
 
@@ -342,9 +348,11 @@ runola assistants off              # stop them all at once
 ```
 
 Or Settings → Assistants. Connected assistants may only read until you allow more, and never
-delete, hear audio, see file paths or read keys. Recording by an assistant only happens through
-the running Runola, which shows who started it. *Keep from Assistants* in a meeting's More menu
-(`runola hide`) leaves it out of everything they see. The design is in
+delete, hear audio, see file paths or read keys. They can search meetings, read notes and
+transcripts, and list action items with who owns each and whether it is ticked off. Recording by
+an assistant only happens through the running Runola, which shows who started it. *Keep from
+Assistants* in a meeting's More menu (`runola hide`) leaves it out of everything they see. The
+design is in
 [docs/assistants-and-cli.md](docs/assistants-and-cli.md).
 
 Meetings are plain folders under `~/Documents/Runola`, or the folder chosen on first launch or

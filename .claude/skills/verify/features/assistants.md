@@ -42,8 +42,9 @@ Preconditions:
   `rv mcp call search_meetings '{"query":"saml"}'` prints `isError: true` and `Assistants are
   turned off in Runola…`.
 - **Turn on from the CLI.** Run `rv cli assistants on`. It says assistants are on, and none is
-  connected. `rv mcp list` now lists `runola_status`, `list_meetings`, `search_meetings`,
-  `read_meeting` and `read_transcript`.
+  connected. `rv mcp list` now lists `runola_status`, `list_meetings`, `list_action_items`,
+  `search_meetings`, `read_meeting` and `read_transcript`; `list_action_items` lists the action
+  items from finished notes with whether each is ticked.
 - **Widen access.** Run `rv cli assistants access read,edit,write_up,record`. It prints `+` lines
   for each allowance and `- can't delete meetings, hear audio, see file paths or read your keys,
   ever`. `rv mcp list` adds `rename_speaker`, `retitle_meeting`, `write_up_meeting`,

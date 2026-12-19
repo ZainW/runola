@@ -155,8 +155,44 @@ impl App {
         }
     }
 
-    /// A meeting changed on disk: shows it as it now is, unless the window is busy with it.
+    /// Whether the command line may move this meeting to the trash: the window refuses while
+    /// it is being edited, recorded, played or written up.
+    pub fn service_can_trash(&mut self, query: &str) -> Reply {
+        let id = match self.known(query) {
+            Ok(id) => id,
+            Err(why) => return Reply::error(why),
+        };
+        if self.is_recording(&id) {
+            return Reply::error("it is being recorded; stop recording first");
+        }
+        if self.meeting(&id).is_some_and(Meeting::working) {
+            return Reply::error("it is being written up; wait until that finishes");
+        }
+        if self.editing.as_ref().is_some_and(|e| e.id == id) {
+            return Reply::error("it is open for editing; finish or cancel the notes edit first");
+        }
+        if self.playback.as_ref().is_some_and(|p| p.id == id) {
+            return Reply::error("it is open in the player; close it first");
+        }
+        Reply::meeting(id)
+    }
+
+    /// A meeting changed on disk: shows it as it now is, unless the window is busy with it. A
+    /// meeting whose folder is gone was moved to the trash by the command line, so it is dropped.
     pub fn service_changed(&mut self, query: &str) -> Reply {
+        let query = query.trim();
+        let on_disk = self.engine.as_ref().is_some_and(|engine| engine.resolve(query).is_ok());
+        if !on_disk && self.meetings.iter().any(|m| m.id == query) {
+            let id = query.to_string();
+            if self.editing.as_ref().is_some_and(|e| e.id == id) {
+                return Reply::error("it is open for editing; the notes edit was kept");
+            }
+            if self.is_recording(&id) || self.meeting(&id).is_some_and(Meeting::working) {
+                return Reply::error("it is still being recorded or written up");
+            }
+            self.removed_from_library(&id);
+            return Reply::ok();
+        }
         let id = match self.known(query) {
             Ok(id) => id,
             Err(why) => return Reply::error(why),
@@ -241,5 +277,42 @@ impl App {
             (_, None, Stage::Transcribing) => "transcribing…".into(),
             _ => "writing the notes…".into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_meeting_trashed_by_the_command_line_is_dropped_from_the_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let meeting = library.create("Pricing call", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        meeting.set_notes("- mine").unwrap();
+        let root = library.root().to_path_buf();
+        let engine = crate::engine::Engine::on_library(library, Arc::new(|| {}));
+        let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        let id = app.meetings[0].id.clone();
+        app.select(&id);
+
+        // While the notes are open for editing, the command line may not trash the meeting.
+        app.editing = Some(crate::app::NotesEdit {
+            id: id.clone(),
+            edit: rune::TextEdit::new("- unsaved"),
+            saved: "- mine".into(),
+            before: "- mine".into(),
+            was_edited: false,
+        });
+        let refused = app.service_can_trash(&id);
+        assert!(!refused.ok && refused.error.as_deref().unwrap_or_default().contains("editing"), "{refused:?}");
+        app.editing = None;
+        assert!(app.service_can_trash(&id).ok);
+
+        std::fs::remove_dir_all(root.join(&id)).unwrap();
+        assert!(app.service_changed(&id).ok);
+        assert!(app.meeting(&id).is_none(), "gone from the list");
+        assert!(app.selected.is_none(), "and Home is open");
     }
 }

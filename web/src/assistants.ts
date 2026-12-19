@@ -136,7 +136,7 @@ export function assistant(key: string | undefined): Assistant {
 
 /** What an assistant may be allowed to do, and whether it can when first connected. */
 export const LEVELS: { name: string; lets: string; first: boolean }[] = [
-  { name: 'read', lets: 'Read meetings: your notes, the finished notes and transcripts', first: true },
+  { name: 'read', lets: 'Read meetings: your notes, the finished notes, transcripts and action items, with what’s done', first: true },
   { name: 'edit', lets: 'Name speakers and retitle meetings', first: false },
   { name: 'write_up', lets: 'Transcribe meetings and write their notes, with the services in your settings', first: false },
   { name: 'record', lets: 'Start and stop recordings, which Runola always shows', first: false },

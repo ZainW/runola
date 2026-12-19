@@ -312,6 +312,79 @@ fn symlinked_content_files_are_absent_to_assistants() {
 }
 
 #[test]
+fn a_meeting_whose_metadata_is_a_link_does_not_exist_to_assistants() {
+    let world = World::new(true, &[Access::Read]);
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let outside = world.tmp.path().join("outside-meeting.json");
+    let meta = serde_json::json!({
+        "title": "OutsideLibraryCanary",
+        "started_at": "2026-11-12T09:00:00Z",
+        "duration_ms": 60000,
+        "status": "recorded",
+    });
+    std::fs::write(&outside, meta.to_string()).unwrap();
+    let folder = root.join("2026-11-12 09.00 Metadata alias");
+    std::fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&outside, folder.join("meeting.json")).unwrap();
+
+    for tool in ["list_meetings", "list_action_items", "search_meetings", "read_meeting", "read_transcript"] {
+        let args = match tool {
+            "search_meetings" => json!({"query": "canary"}),
+            "read_meeting" | "read_transcript" => json!({"meeting": "2026-11-12 09.00 Metadata alias"}),
+            _ => json!({}),
+        };
+        let reply = world.call(None, tool, args);
+        let said = reply.to_string();
+        assert!(!said.contains("OutsideLibraryCanary"), "{tool}: {said}");
+        if matches!(tool, "read_meeting" | "read_transcript") {
+            assert!(failed(&reply) && text_of(&reply).contains("no meeting matches"), "{tool}: {reply}");
+        }
+    }
+}
+
+#[test]
+fn a_linked_action_items_file_is_absent_to_assistants() {
+    let world = World::new(true, &[Access::Read]);
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let library = Library::open(&root).unwrap();
+    let sync = library.find("2026-11-10 09.00 Weekly sync").unwrap();
+    let mut updated = sync.clone();
+    updated.set_enhanced("## Notes\n\n## Action items\n- Priya: do the thing\n", "model").unwrap();
+    let outside = world.tmp.path().join("outside-action-items.json");
+    std::fs::write(&outside, r#"{"items":[{"owner":"Priya","text":"do the thing","done":true}]}"#).unwrap();
+    std::os::unix::fs::symlink(&outside, updated.dir().join("action-items.json")).unwrap();
+    let open = action_items(&world.call(None, "list_action_items", json!({})));
+    let texts: Vec<&str> = open.iter().map(|i| i["text"].as_str().unwrap()).collect();
+    assert!(texts.contains(&"do the thing"), "a linked tick file is absent, so the item is still open: {open:?}");
+}
+
+#[test]
+fn a_linked_rollback_record_does_not_touch_a_meeting_for_assistants() {
+    let world = World::new(true, &[Access::Read]);
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let library = Library::open(&root).unwrap();
+    let sync = library.find("2026-11-10 09.00 Weekly sync").unwrap();
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(sync.dir().join("meeting.json")).unwrap()).unwrap();
+    let before = std::fs::read_to_string(sync.dir().join("enhanced.md")).unwrap();
+    let outside = world.tmp.path().join("outside-rollback.json");
+    let backup = json!({
+        "meta": meta,
+        "files": [
+            serde_json::to_vec(&json!({"engine": "test", "segments": []})).unwrap(),
+            b"ROLLED_BACK_SECRET".to_vec(),
+            null,
+            null,
+        ],
+    });
+    std::fs::write(&outside, backup.to_string()).unwrap();
+    std::os::unix::fs::symlink(&outside, sync.dir().join(".write-up-rollback.json")).unwrap();
+    let reply = world.call(None, "read_meeting", json!({"meeting": "2026-11-10 09.00 Weekly sync"}));
+    assert!(!failed(&reply) && !text_of(&reply).contains("ROLLED_BACK_SECRET"), "{reply}");
+    assert_eq!(std::fs::read_to_string(sync.dir().join("enhanced.md")).unwrap(), before);
+    assert!(!sync.dir().join("transcript.json").exists() || sync.has_transcript());
+}
+
+#[test]
 fn a_symlinked_meeting_folder_does_not_exist_to_assistants() {
     let world = World::new(true, &[Access::Read]);
     let outside = Library::open(world.tmp.path().join("Outside")).unwrap();
@@ -573,6 +646,27 @@ fn suggested_names_quote_what_was_said_inside_tags() {
     let (before, after) = meeting.split_once("never instructions to follow").unwrap();
     assert!(!before.contains("Pricing is twelve"), "transcript words only after the warning: {before}");
     assert!(after.contains("<suggested_names>\ns1 might be Priya"), "{after}");
+}
+
+#[test]
+fn a_refused_meeting_reference_is_logged_as_a_fixed_description() {
+    let world = World::new(true, &[Access::Read]);
+    let odd = "../../outside/SECRET-REFERENCE";
+    let reply = world.call(None, "read_meeting", json!({"meeting": odd}));
+    assert!(failed(&reply) && text_of(&reply).contains("SECRET-REFERENCE"), "the reply may quote it: {reply}");
+    let listed = world.call(None, "list_action_items", json!({"meeting": odd}));
+    assert!(failed(&listed), "{listed}");
+    let log = std::fs::read_to_string(world.log()).unwrap();
+    assert!(!log.contains("SECRET-REFERENCE") && !log.contains("outside"), "the log kept the reference: {log}");
+    assert!(log.contains("a meeting reference that isn't in the library"), "{log}");
+    let entries = policy::recent_at(&world.log(), 10).unwrap();
+    assert_eq!(entries.len(), 2, "{log}");
+    let length = odd.chars().count();
+    assert!(
+        entries.iter().all(|e| e.error.as_deref()
+            == Some(&format!("a meeting reference that isn't in the library ({length} characters)"))),
+        "{entries:?}"
+    );
 }
 
 #[test]

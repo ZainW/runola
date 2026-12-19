@@ -2162,6 +2162,22 @@ impl App {
         }
     }
 
+    /// Drops a meeting the command line moved to the trash: from the list, the player, the
+    /// selection and search's cache. No Undo is offered for a trash the window didn't do.
+    pub fn removed_from_library(&mut self, id: &str) {
+        if self.playback.as_ref().is_some_and(|p| p.id == id) {
+            self.close_player();
+        }
+        self.meetings.retain(|m| m.id != id);
+        if self.selected.as_deref() == Some(id) {
+            self.selected = None;
+        }
+        if self.renaming.is_some() {
+            self.renaming = None;
+        }
+        self.invalidate_search();
+    }
+
     /// Moves a meeting to the trash. Not while it is being recorded or written up.
     pub fn trash(&mut self, id: &str) {
         let Some(m) = self.meeting(id) else { return };

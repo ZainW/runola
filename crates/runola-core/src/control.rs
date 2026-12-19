@@ -76,8 +76,14 @@ pub enum Request {
         meeting: String,
         title: String,
     },
-    /// A meeting was changed on disk by someone else: read it again.
+    /// A meeting was changed on disk by someone else: read it again. A missing folder means
+    /// it was moved to the trash and the window should drop it.
     Changed {
+        meeting: String,
+    },
+    /// Asks the window whether the command line may move a meeting to the trash: refuses while
+    /// it is being edited, recorded, played or written up.
+    CanTrash {
         meeting: String,
     },
 }

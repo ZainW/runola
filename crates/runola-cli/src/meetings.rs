@@ -1110,6 +1110,17 @@ struct TrashJson {
     in_trash: Option<String>,
 }
 
+/// Asks a running window whether it may let the command line move this meeting to the trash.
+fn window_can_trash(folder: &str, title: &str) -> Result<()> {
+    if !crate::service::status().is_some_and(|status| status.window) {
+        return Ok(());
+    }
+    match crate::service::call(&Request::CanTrash { meeting: folder.to_string() }) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(runola_core::store::Busy(format!("\"{title}\" can't be moved to the trash: {e:#}")).into()),
+    }
+}
+
 pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
     let (_, library) = open_library()?;
     let mut meeting = find(&library, query)?;
@@ -1117,6 +1128,7 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
     if std::fs::symlink_metadata(meeting.dir()).is_ok_and(|meta| meta.file_type().is_symlink()) {
         bail!("\"{title}\" is a link, not a folder in the library, so it wasn't moved");
     }
+    window_can_trash(&folder, &title)?;
     if meeting.claimed_elsewhere() {
         return Err(runola_core::store::Busy(format!(
             "\"{title}\" is being recorded or written up, so it can't be moved to the trash"
@@ -1142,6 +1154,7 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
             }
             return Ok(());
         }
+        window_can_trash(&folder, &title)?;
     }
     let claim = meeting
         .claim()
@@ -1161,6 +1174,7 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
     let moved = runola_core::trash::to_trash(&dir).context("moving the meeting to the trash");
     drop(claim);
     let in_trash = moved?;
+    crate::service::changed(&folder);
     if json {
         let out = TrashJson {
             moved: true,

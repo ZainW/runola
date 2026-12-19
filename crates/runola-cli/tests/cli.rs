@@ -123,7 +123,10 @@ fn enable_assistants(sandbox: &Sandbox, access: &str) {
     assert_success(&sandbox.run(&["assistants", "access", access]));
 }
 
-fn mcp_session(sandbox: &Sandbox, calls: &[(u64, &str, serde_json::Value)]) -> (Vec<serde_json::Value>, String) {
+fn mcp_session(
+    sandbox: &Sandbox,
+    calls: &[(u64, &str, serde_json::Value)],
+) -> (Vec<serde_json::Value>, String, String) {
     let mut input = String::new();
     input.push_str(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n",
@@ -141,10 +144,10 @@ fn mcp_session(sandbox: &Sandbox, calls: &[(u64, &str, serde_json::Value)]) -> (
         sandbox.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let replies =
-        String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
-    (replies, stderr)
+    let replies = stdout.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    (replies, stdout, stderr)
 }
 
 fn dir_exists(path: &Path) -> bool {
@@ -238,6 +241,114 @@ fn doctor_human_output_matches_master_byte_for_byte() {
     }
 }
 
+struct FakeService {
+    requests: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeService {
+    fn start(sandbox: &Sandbox, allow_trash: bool) -> FakeService {
+        let dir = sandbox.run.join("runola");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("runola.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        use std::io::{BufRead, BufReader};
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() {
+                            continue;
+                        }
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        seen.lock().unwrap().push(request.clone());
+                        let reply = match request["op"].as_str().unwrap_or_default() {
+                            "status" => serde_json::json!({
+                                "ok": true,
+                                "status": {
+                                    "version": "test", "recording": null, "working": [], "problems": [],
+                                    "stopped": [], "window": true,
+                                },
+                            }),
+                            "can_trash" if !allow_trash => serde_json::json!({
+                                "ok": false,
+                                "error": "it is open for editing; finish or cancel the notes edit first",
+                            }),
+                            "can_trash" => serde_json::json!({"ok": true, "meeting": request["meeting"]}),
+                            _ => serde_json::json!({"ok": true}),
+                        };
+                        let mut stream = stream;
+                        use std::io::Write;
+                        writeln!(stream, "{reply}").unwrap();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        FakeService { requests, stop, handle: Some(handle) }
+    }
+
+    fn requests(&self) -> Vec<serde_json::Value> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for FakeService {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn trash_asks_a_running_window_and_is_refused_while_it_is_edited() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+    let service = FakeService::start(&sandbox, false);
+    let out = sandbox.run(&["trash", &meeting.id(), "--yes"]);
+    assert_eq!(out.status.code(), Some(5), "busy is exit 5\nstdout: {}\nstderr: {}", stdout(&out), stderr(&out));
+    assert!(stderr(&out).contains("it is open for editing"), "{}", stderr(&out));
+    assert!(meeting.dir().join("meeting.json").is_file(), "the meeting was not moved");
+    let requests = service.requests();
+    assert!(
+        requests.iter().any(|r| r["op"] == "can_trash" && r["meeting"] == meeting.id()),
+        "the CLI asked the window: {requests:?}"
+    );
+    assert!(!requests.iter().any(|r| r["op"] == "changed"), "{requests:?}");
+}
+
+#[test]
+fn trash_tells_a_running_window_when_it_moved_a_meeting() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+    let service = FakeService::start(&sandbox, true);
+    let out = sandbox.run(&["trash", &meeting.id(), "--yes"]);
+    assert_success(&out);
+    assert!(!meeting.dir().exists(), "the meeting moved");
+    let requests = service.requests();
+    assert!(requests.iter().any(|r| r["op"] == "can_trash"), "{requests:?}");
+    assert!(
+        requests.iter().any(|r| r["op"] == "changed" && r["meeting"] == meeting.id()),
+        "the window is told what was removed: {requests:?}"
+    );
+}
+
 #[test]
 fn mcp_errors_never_show_paths_and_list_action_items_reports_unreadable() {
     let kinds: Vec<(&str, Vec<u8>)> = vec![
@@ -251,8 +362,12 @@ fn mcp_errors_never_show_paths_and_list_action_items_reports_unreadable() {
         let sandbox = Sandbox::new();
         let library = sandbox.library();
         let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+        let mut hidden = create_meeting(&library, "Hidden Salary Review", "2026-11-15T15:00:00[UTC]");
+        hidden.set_keep_from_assistants(true).unwrap();
+        let hidden_folder = hidden.id();
         enable_assistants(&sandbox, "read,edit,write_up");
-        std::fs::write(meeting.dir().join(file), bytes).unwrap();
+        std::fs::write(meeting.dir().join(file), &bytes).unwrap();
+        std::fs::write(hidden.dir().join(file), &bytes).unwrap();
         let id = meeting.id();
         let calls = vec![
             (2, "runola_status", serde_json::json!({})),
@@ -268,13 +383,33 @@ fn mcp_errors_never_show_paths_and_list_action_items_reports_unreadable() {
             (12, "start_recording", serde_json::json!({})),
             (13, "stop_recording", serde_json::json!({})),
         ];
-        let (replies, err) = mcp_session(&sandbox, &calls);
+        let (replies, out, err) = mcp_session(&sandbox, &calls);
         let library_path = sandbox.library.display().to_string();
         let home_path = sandbox.home.display().to_string();
         assert!(!err.contains(&library_path) && !err.contains(&home_path), "{file}: stderr leaked a path: {err}");
-        let all = serde_json::to_string(&replies).unwrap();
-        assert!(!all.contains(&library_path) && !all.contains(&home_path), "{file}: a response leaked a path: {all}");
+        assert!(!out.contains(&library_path) && !out.contains(&home_path), "{file}: stdout leaked a path: {out}");
+        let log_path = sandbox.state.join("runola/assistants.jsonl");
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(!log.contains(&library_path) && !log.contains(&home_path), "{file}: activity log leaked a path: {log}");
+        for secret in [hidden_folder.as_str(), "Hidden Salary Review"] {
+            assert!(!out.contains(secret), "{file}: stdout named a hidden meeting: {out}");
+            assert!(!err.contains(secret), "{file}: stderr named a hidden meeting: {err}");
+            assert!(!log.contains(secret), "{file}: activity log named a hidden meeting: {log}");
+        }
         assert!(replies.iter().any(|r| r["id"] == 11), "{file}: the last call was answered");
+
+        if file == "meeting.json" {
+            assert!(err.contains("2 meetings' details couldn't be read"), "{err}");
+            for (id, tool) in [(2, "status"), (3, "meetings"), (4, "items"), (5, "search")] {
+                let reply = replies.iter().find(|r| r["id"] == id).unwrap();
+                let count = reply["result"]["structuredContent"]["unreadable"]["count"].as_u64();
+                assert_eq!(count, Some(2), "{tool}: {reply}");
+            }
+            assert!(
+                log.lines().any(|line| line.contains("2 meetings' details couldn't be read")),
+                "the activity log carries the count: {log}"
+            );
+        }
 
         // A file that makes the meeting unreadable is named in the list, not silently left out.
         let listed = replies.iter().find(|r| r["id"] == 4).unwrap();
