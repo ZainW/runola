@@ -1020,7 +1020,6 @@ pub struct App {
     pub pending_filter: Option<Pending>,
     pub filter_failed_for: Option<String>,
     pub pending_search_open: Option<(String, Pending<Option<Meeting>>)>,
-    pub search_opened: Option<String>,
     pub meetings_changed: bool,
     pub find: TextEdit,
     /// The transcript line last scrolled to while the recording played.
@@ -1142,7 +1141,6 @@ impl Default for App {
             pending_filter: None,
             filter_failed_for: None,
             pending_search_open: None,
-            search_opened: None,
             meetings_changed: true,
             find: TextEdit::new(""),
             followed: None,
@@ -1198,6 +1196,28 @@ impl App {
         self.select_with_details(id, None);
     }
 
+    /// The library owns the saved pages. Keep only the one on screen and those still in use.
+    pub(crate) fn release_pages(&mut self, keep: Option<&str>) {
+        if self.engine.is_none() {
+            return;
+        }
+        for m in &mut self.meetings {
+            if !m.loaded
+                || m.dir.is_none()
+                || Some(m.id.as_str()) == keep
+                || m.working()
+                || m.stage == Stage::Recording
+                || self.editing.as_ref().is_some_and(|e| e.id == m.id)
+                || self.playback.as_ref().is_some_and(|p| p.id == m.id)
+            {
+                continue;
+            }
+            m.loaded = false;
+            (m.notes, m.markdown, m.doc) = Default::default();
+            (m.transcript, m.said, m.guesses) = Default::default();
+        }
+    }
+
     pub fn select_with_details(&mut self, id: &str, prepared: Option<Meeting>) {
         self.commit_title();
         if self.editing.as_ref().is_some_and(|e| e.id != id) {
@@ -1206,13 +1226,7 @@ impl App {
         if self.selected.as_deref() != Some(id) {
             // The player belongs to the meeting on screen.
             self.close_player();
-            if let Some(old) = self.search_opened.take()
-                && let Some(m) = self.meeting_mut(&old).filter(|m| !m.working())
-            {
-                m.loaded = false;
-                (m.notes, m.markdown, m.doc) = Default::default();
-                (m.transcript, m.said, m.others, m.guesses) = Default::default();
-            }
+            self.release_pages(Some(id));
         }
         self.selected = Some(id.to_string());
         self.auto_opened = None;
@@ -1229,7 +1243,6 @@ impl App {
                     (prepared.transcript, prepared.said, prepared.others, prepared.guesses);
                 (m.has_you, m.loaded) = (prepared.has_you, true);
                 m.problem = prepared.problem.or_else(|| m.problem.take());
-                self.search_opened = Some(id.to_string());
             } else {
                 if let (Some(engine), false) = (engine, m.loaded) {
                     engine.load(m);
@@ -1806,6 +1819,7 @@ impl App {
             self.finish_editing_notes();
         }
         self.close_player();
+        self.release_pages(None);
         self.selected = None;
         self.renaming = None;
         self.view = View::Meetings;
@@ -2203,9 +2217,6 @@ impl App {
             if old_title.is_some_and(|old| self.title.text.trim() == old) {
                 self.title = TextEdit::new(title);
             }
-        }
-        if self.search_opened.as_deref() == Some(id) {
-            self.search_opened = Some(new_id.to_string());
         }
         self.invalidate_search();
     }
@@ -3051,6 +3062,27 @@ mod tests {
         app.select(&older.id());
         crate::palette::open_top_hit(&mut app);
         assert!(app.pending_search_open.is_none(), "a selected meeting needs no new page read");
+    }
+
+    #[test]
+    fn leaving_a_meeting_releases_saved_text_but_not_a_page_in_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let meeting = library.create("Call", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        meeting.set_notes("keep these notes").unwrap();
+        let id = meeting.id();
+        let engine = Engine::on_library(library, Arc::new(|| {}));
+        let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        app.select(&id);
+        app.meetings[0].rewriting = true;
+        app.show_view(View::Meetings);
+        assert_eq!(app.meetings[0].notes, "keep these notes");
+        app.meetings[0].rewriting = false;
+        app.select(&id);
+        app.show_view(View::Meetings);
+        assert!(app.meetings[0].notes.is_empty() && !app.meetings[0].loaded);
+        app.select(&id);
+        assert_eq!(app.open().unwrap().notes, "keep these notes");
     }
 
     #[test]

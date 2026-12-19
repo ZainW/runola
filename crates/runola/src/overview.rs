@@ -151,6 +151,7 @@ impl App {
         self.commit_title();
         self.finish_editing_notes();
         self.close_player();
+        self.release_pages(None);
         self.selected = None;
         self.renaming = None;
         self.came_from = None;
