@@ -1,4 +1,7 @@
 use std::cell::RefCell;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 use std::path::PathBuf;
 
 use rune::{Tx, WindowGeometry, WindowHandle};
@@ -11,6 +14,7 @@ pub const MIN_SIZE: (f32, f32) = (760.0, 460.0);
 pub const SIDEBAR_MIN_WIDTH: f32 = 240.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 440.0;
 const SAVE_DELAY: f64 = 0.5;
+const MAX_STATE_BYTES: usize = 4096;
 
 thread_local! {
     static WINDOW: RefCell<Option<WindowHandle>> = const { RefCell::new(None) };
@@ -30,6 +34,15 @@ fn checked(mut state: WindowState) -> Option<WindowState> {
     }
     state.size = fit(state.size, None);
     Some(state)
+}
+
+fn load(path: &Path) -> Option<WindowState> {
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(MAX_STATE_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > MAX_STATE_BYTES {
+        return None;
+    }
+    WindowState::decode(&bytes).and_then(checked)
 }
 
 pub fn restore(app: &mut App, state: &WindowState) {
@@ -80,11 +93,7 @@ pub struct WindowMemory {
 
 impl WindowMemory {
     pub fn open(path: Option<PathBuf>) -> Self {
-        let restored = path
-            .as_ref()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| WindowState::decode(&bytes))
-            .and_then(checked);
+        let restored = path.as_deref().and_then(load);
         Self { path, fitting: restored.is_some(), last_write: restored.clone(), restored, ..Self::default() }
     }
 
@@ -238,5 +247,19 @@ mod tests {
         assert_eq!(memory.observe(final_size, 1.375), Some(1.875));
         assert_eq!(memory.observe(original, 1.5), None);
         assert!(memory.pending.is_none(), "returning to the saved size needs no write");
+    }
+
+    #[test]
+    fn even_valid_json_is_ignored_if_the_state_file_is_too_large() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("window.json");
+        saved().save(&path).unwrap();
+        let mut json = std::fs::read(&path).unwrap();
+        json.resize(MAX_STATE_BYTES, b' ');
+        std::fs::write(&path, &json).unwrap();
+        assert!(WindowMemory::open(Some(path.clone())).restored.is_some());
+        json.push(b' ');
+        std::fs::write(&path, &json).unwrap();
+        assert!(WindowMemory::open(Some(path)).restored.is_none());
     }
 }
