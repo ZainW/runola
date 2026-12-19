@@ -225,19 +225,20 @@ struct Files {
 
 const SEARCHED: [&str; 3] = ["notes.md", "enhanced.md", "transcript.json"];
 
+fn read_file(dir: &std::path::Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let path = dir.join(name);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 impl Files {
     fn read(dir: &std::path::Path) -> Result<Files> {
-        let read = |name: &str| -> Result<Option<Vec<u8>>> {
-            let path = dir.join(name);
-            match std::fs::read(&path) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-            }
-        };
         Ok(Files {
             meeting_dir: dir.to_path_buf(),
-            bytes: [read(SEARCHED[0])?, read(SEARCHED[1])?, read(SEARCHED[2])?],
+            bytes: [read_file(dir, SEARCHED[0])?, read_file(dir, SEARCHED[1])?, read_file(dir, SEARCHED[2])?],
         })
     }
 
@@ -271,18 +272,43 @@ pub struct SearchTexts {
     pub notes: String,
     pub enhanced: String,
     pub transcript: Option<crate::stt::Transcript>,
+    pub problem: Option<String>,
 }
 
-pub fn read_for_search(dir: &std::path::Path, needle: &Needle) -> Result<Option<SearchTexts>> {
-    let files = Files::read(dir)?;
-    if !files.might_contain(&needle.text) {
-        return Ok(None);
+/// With no needle, the window needs the files to open the meeting. In either case, read what
+/// is available even if one file can't be read, and keep the error for the meeting page.
+pub fn read_for_search(dir: &std::path::Path, needle: Option<&Needle>) -> Option<SearchTexts> {
+    let files = SEARCHED.map(|name| read_file(dir, name));
+    if needle.is_some_and(|needle| {
+        !files.iter().enumerate().any(|(i, file)| {
+            file.as_ref().ok().and_then(|b| b.as_deref()).is_some_and(|b| bytes_might_contain(b, &needle.text, i == 2))
+        })
+    }) {
+        return None;
     }
-    let [notes, enhanced, transcript] = files.bytes;
-    let notes = String::from_utf8(notes.unwrap_or_default())?;
-    let enhanced = String::from_utf8(enhanced.unwrap_or_default()).unwrap_or_default();
-    let transcript = transcript.and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    Ok(Some(SearchTexts { notes, enhanced, transcript }))
+    let [notes, enhanced, transcript] = files;
+    let text = |file: Result<Option<Vec<u8>>>, name: &str| -> Result<String> {
+        String::from_utf8(file?.unwrap_or_default()).with_context(|| format!("reading {}", dir.join(name).display()))
+    };
+    let notes = text(notes, SEARCHED[0]);
+    let enhanced = text(enhanced, SEARCHED[1]);
+    let transcript = transcript.and_then(|file| {
+        file.map(|bytes| {
+            serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", dir.join(SEARCHED[2]).display()))
+        })
+        .transpose()
+    });
+    let problem = [notes.as_ref().err(), enhanced.as_ref().err(), transcript.as_ref().err()]
+        .into_iter()
+        .flatten()
+        .next()
+        .map(|e| format!("{e:#}"));
+    Some(SearchTexts {
+        notes: notes.unwrap_or_default(),
+        enhanced: enhanced.unwrap_or_default(),
+        transcript: transcript.unwrap_or_default(),
+        problem,
+    })
 }
 
 /// Whether `needle` (lowercase) may be in a meeting's notes, finished notes or transcript,
@@ -392,6 +418,19 @@ mod tests {
     use super::*;
     use crate::store::Library;
     use crate::stt::{Segment, Transcript};
+
+    #[test]
+    fn an_unreadable_search_file_does_not_hide_the_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "pricing").unwrap();
+        std::fs::write(dir.path().join("enhanced.md"), "launch").unwrap();
+        std::fs::create_dir(dir.path().join("transcript.json")).unwrap();
+        let texts = read_for_search(dir.path(), Some(&Needle::new("pricing"))).unwrap();
+        assert_eq!(texts.notes, "pricing");
+        assert_eq!(texts.enhanced, "launch");
+        assert!(texts.transcript.is_none());
+        assert!(texts.problem.unwrap().contains("transcript.json"));
+    }
 
     #[test]
     fn a_snippet_survives_markup_accents_and_case() {

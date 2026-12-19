@@ -1207,6 +1207,7 @@ impl App {
                 (m.transcript, m.said, m.others, m.guesses) =
                     (prepared.transcript, prepared.said, prepared.others, prepared.guesses);
                 (m.has_you, m.loaded) = (prepared.has_you, true);
+                m.problem = prepared.problem.or_else(|| m.problem.take());
                 self.search_opened = Some(id.to_string());
             } else {
                 if let (Some(engine), false) = (engine, m.loaded) {
@@ -2922,6 +2923,36 @@ mod tests {
         settle(&mut app);
         assert!(app.hits.contains_key(&recent.id()), "the search sees newly saved notes");
         assert!(app.hits.contains_key(&older.id()));
+    }
+
+    #[test]
+    fn an_auto_opened_hit_keeps_the_problem_with_its_unreadable_transcript() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let meeting = library.create("Call", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        meeting.set_notes("price at twelve dollars").unwrap();
+        std::fs::create_dir(meeting.dir().join("transcript.json")).unwrap();
+        let (wake, ready) = std::sync::mpsc::channel();
+        let engine = Engine::on_library(
+            library,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        let mut app = App {
+            meetings: engine.meetings().unwrap(),
+            engine: Some(engine),
+            filter: TextEdit::new("twelve dollars"),
+            ..App::default()
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        while !app.refilter() {
+            ready.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
+        }
+        crate::palette::open_top_hit(&mut app);
+        let opened = app.open().expect("the readable notes matched the filter");
+        assert_eq!(opened.notes, "price at twelve dollars");
+        assert!(opened.problem.as_ref().unwrap().contains("transcript.json"));
     }
 
     #[test]

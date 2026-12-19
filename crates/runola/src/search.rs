@@ -119,11 +119,11 @@ struct Texts {
 }
 
 impl Texts {
-    fn read(dir: &Path, needle: &Needle) -> anyhow::Result<Option<Self>> {
-        let Some(text) = runola_core::search::read_for_search(dir, needle)? else {
+    fn read(dir: &Path, needle: Option<&Needle>) -> anyhow::Result<Option<Self>> {
+        let Some(text) = runola_core::search::read_for_search(dir, needle) else {
             return Ok(None);
         };
-        let runola_core::search::SearchTexts { notes, enhanced: markdown, transcript } = text;
+        let runola_core::search::SearchTexts { notes, enhanced: markdown, transcript, .. } = text;
         let on_disk = runola_core::store::Meeting::load(dir.to_path_buf())?;
         let (mut has_you, mut others) = (false, 0);
         let turns: Vec<_> = transcript
@@ -199,7 +199,6 @@ impl Cache {
                 break;
             }
             let cache = &self.files;
-            let all = &Needle::new("");
             let found = std::thread::scope(|scope| {
                 let workers: Vec<_> = batch
                     .chunks(batch.len().div_ceil(threads))
@@ -209,11 +208,8 @@ impl Cache {
                                 .take_while(|_| !cancel.is_cancelled())
                                 .map(|entry| {
                                     let cached = cache.get(&entry.dir);
-                                    let read_for = if per_meeting == 1 && title_matches(&entry.title, needle) {
-                                        all
-                                    } else {
-                                        needle
-                                    };
+                                    let read_for =
+                                        (!(per_meeting == 1 && title_matches(&entry.title, needle))).then_some(needle);
                                     let read = cached
                                         .is_none()
                                         .then(|| Texts::read(&entry.dir, read_for).ok().flatten())

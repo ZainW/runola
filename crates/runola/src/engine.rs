@@ -990,16 +990,24 @@ impl Drop for Ended {
     }
 }
 
-/// Reads a meeting's notes and transcript from the library at `root`.
 /// Reads page details for the one result the sidebar may open by itself.
 pub fn search_details(dir: &Path) -> Option<Meeting> {
     let on_disk = store::Meeting::load(dir.to_path_buf()).ok()?;
     let mut meeting = summary(&on_disk, &ZonedDateTime::now());
-    load_from(dir.parent()?, &mut meeting);
+    let texts = runola_core::search::read_for_search(dir, None)?;
+    if let Some(transcript) = &texts.transcript {
+        place_voices(&mut meeting, &on_disk, transcript);
+    }
+    (meeting.notes, meeting.markdown, meeting.loaded) = (texts.notes, texts.enhanced, true);
+    if let Some(problem) = texts.problem {
+        meeting.problem = Some(format!("This meeting couldn’t be read: {problem}"));
+    }
+    meeting.read_doc();
     meeting.guess_names();
     Some(meeting)
 }
 
+/// Reads a meeting's notes and transcript from the library at `root`.
 fn load_from(root: &std::path::Path, m: &mut Meeting) {
     m.loaded = true;
     let mut read = || -> Result<()> {
