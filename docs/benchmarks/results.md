@@ -100,3 +100,22 @@
 | slow sink, 120 s of two tracks at 50x real time, 3 s stall | peak RSS over start, MB | 39.1 (38.9–39.1) | 3.1 (3.1–3.2) |
 | slow sink, 120 s of two tracks at 50x real time, 3 s stall | chunks dropped | – | 18973 |
 | slow sink, 120 s of two tracks at 50x real time, 3 s stall | s | 4.6 (4.6–4.63) | 3.56 |
+
+### window search
+
+- Before: `6ca21ca`, synchronous search. After: search worker with a 24 MiB text cache.
+- Machine: Linux 7.2.15-4-omarchy x86_64; 32 cpus; btrfs. 600 hour-long meetings, 600 turns each,
+  made by `cargo run --release -p runola-cli --example bench -- --make <dir>`.
+- `RUNOLA_LIBRARY=<dir> cargo test --release -p runola -- --ignored --nocapture first_search`.
+  Five runs per build in fresh, alternating test processes on the same library. After the
+  change, the test times the window's search dispatch and result handling separately from
+  the wait for the worker; it lets every query finish and checks the results. The typing
+  pause and rendering are outside both measurements.
+
+| measurement | | before | after |
+|---|---|---|---|
+| first sidebar search for `pricing` | ms in window update | 39.66 (37.60–105.34) | 0.2183 (0.1975–0.4162) |
+| first sidebar search for `pricing` | ms until results applied | 39.66 (37.60–105.34) | 25.02 (23.98–41.77) |
+| sidebar typing `pricing` after the first searches | ms in window update, worst keystroke | 0.69 (0.57–1.32) | 0.29 (0.26–0.45) |
+| palette typing `pricing` from cold | ms in window update, worst keystroke | 30.70 (26.84–42.96) | 0.2067 (0.1326–0.2575) |
+| whole search test process | peak RSS, MiB | 277.24 (272.29–290.60) | 64.66 (64.12–64.97) |

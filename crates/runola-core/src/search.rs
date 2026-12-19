@@ -126,6 +126,11 @@ impl Index {
     pub fn is_empty(&self) -> bool {
         self.lower.is_empty()
     }
+
+    /// Allocated bytes, for callers that keep indexes under a memory budget.
+    pub fn capacity(&self) -> usize {
+        self.lower.capacity() + self.ends.capacity() * std::mem::size_of::<usize>()
+    }
 }
 
 /// What a search looks for, prepared once for every [`Index`] it is run against.
@@ -182,7 +187,7 @@ pub fn find_in(meeting: &Meeting, query: &str, limit: usize) -> Result<Vec<Hit>>
         hits.push(Hit { place: Place::Title, snippet: None, speaker: None, at_ms: None });
     }
     // Each file is read once: looked at quickly, and only parsed when it may hold the words.
-    let files = Files::read(meeting)?;
+    let files = Files::read(meeting.dir())?;
     if !files.might_contain(&needle) {
         return Ok(hits);
     }
@@ -221,9 +226,9 @@ struct Files {
 const SEARCHED: [&str; 3] = ["notes.md", "enhanced.md", "transcript.json"];
 
 impl Files {
-    fn read(meeting: &Meeting) -> Result<Files> {
+    fn read(dir: &std::path::Path) -> Result<Files> {
         let read = |name: &str| -> Result<Option<Vec<u8>>> {
-            let path = meeting.dir().join(name);
+            let path = dir.join(name);
             match std::fs::read(&path) {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -231,7 +236,7 @@ impl Files {
             }
         };
         Ok(Files {
-            meeting_dir: meeting.dir().to_path_buf(),
+            meeting_dir: dir.to_path_buf(),
             bytes: [read(SEARCHED[0])?, read(SEARCHED[1])?, read(SEARCHED[2])?],
         })
     }
@@ -258,6 +263,26 @@ impl Files {
             .transpose()?;
         Ok((text(notes, SEARCHED[0])?, text(enhanced, SEARCHED[1])?, transcript))
     }
+}
+
+/// The window's search texts, without building the meeting page. The quick look and the
+/// index use the same bytes; a damaged transcript needn't hide notes that can still be read.
+pub struct SearchTexts {
+    pub notes: String,
+    pub enhanced: String,
+    pub transcript: Option<crate::stt::Transcript>,
+}
+
+pub fn read_for_search(dir: &std::path::Path, needle: &Needle) -> Result<Option<SearchTexts>> {
+    let files = Files::read(dir)?;
+    if !files.might_contain(&needle.text) {
+        return Ok(None);
+    }
+    let [notes, enhanced, transcript] = files.bytes;
+    let notes = String::from_utf8(notes.unwrap_or_default())?;
+    let enhanced = String::from_utf8(enhanced.unwrap_or_default()).unwrap_or_default();
+    let transcript = transcript.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    Ok(Some(SearchTexts { notes, enhanced, transcript }))
 }
 
 /// Whether `needle` (lowercase) may be in a meeting's notes, finished notes or transcript,

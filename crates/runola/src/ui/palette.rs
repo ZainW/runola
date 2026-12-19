@@ -136,7 +136,7 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
     let typed = palette.query.text.trim();
     let dark = p.dark;
     let mut list = col().key("palette-results").w_full().px(6.0).py(6.0);
-    let searched = palette.searched_for.as_deref().is_some_and(|f| !f.is_empty());
+    let searched = !typed.is_empty() && palette.current();
     if searched && palette.found.is_empty() && palette.question().is_none() {
         list = list.child(
             text(format!("No meeting mentions “{typed}”"))

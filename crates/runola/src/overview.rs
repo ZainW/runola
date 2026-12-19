@@ -277,6 +277,7 @@ impl App {
         {
             entry.mark(at, done);
         }
+        self.invalidate_search();
         self.rescan(true);
         true
     }
@@ -455,7 +456,7 @@ impl App {
                 self.renaming = None;
             }
         }
-        self.filtered_for = None;
+        self.invalidate_search();
         let count = plural(done.changed.len(), "meeting");
         let line = match (done.changed.len(), done.failed.first(), undoing) {
             (0, Some((_, why)), _) => format!("Couldn’t rename: {why}"),

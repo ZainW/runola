@@ -8,13 +8,9 @@ use runola_core::jobs::Cancel;
 use runola_core::notes::ask::{self, Source};
 use runola_core::search::Needle;
 
-use std::collections::HashSet;
+use crate::app::{App, Cited, Match, Page, Panel, Playback, Typing};
+use crate::search::{self, Pending, Surface};
 
-use crate::app::{App, Cited, Match, Page, Panel, Typing};
-
-/// The most matches shown for one meeting, and in all.
-const PER_MEETING: usize = 3;
-const MOST_FOUND: usize = 30;
 /// How many of the latest meetings an empty palette offers.
 const RECENT: usize = 5;
 
@@ -26,8 +22,9 @@ pub struct Palette {
     /// What the meetings say about what was typed, and what it was found for.
     pub found: Vec<(String, Match)>,
     pub searched_for: Option<String>,
-    /// Every meeting that held `searched_for`, by id, so typing on looks only in those.
-    matched: Option<(String, HashSet<String>)>,
+    pending: Option<Pending>,
+    /// Enter pressed before this text's results arrive.
+    enter_when_ready: Option<(String, bool)>,
     typing: Typing,
     /// Ask about every meeting, rather than the open one.
     pub everywhere: bool,
@@ -258,13 +255,24 @@ impl Palette {
             selected: Some(0),
             found: Vec::new(),
             searched_for: None,
-            matched: None,
+            pending: None,
+            enter_when_ready: None,
             typing: Typing::default(),
             everywhere: s.open().is_none(),
             ask: None,
             model,
             looking,
         }
+    }
+
+    pub fn current(&self) -> bool {
+        self.searched_for.as_deref() == Some(self.query.text.trim().to_lowercase().as_str())
+    }
+
+    pub fn invalidate_search(&mut self) {
+        self.pending = None;
+        self.searched_for = None;
+        self.found.clear();
     }
 
     /// The question typed, if what is typed reads as one.
@@ -292,7 +300,8 @@ pub fn items(s: &App) -> Vec<Item> {
         return recent.chain(commands.map(Item::Command)).collect();
     }
     let words: Vec<String> = typed.split_whitespace().map(str::to_owned).collect();
-    let found = (0..palette.found.len()).map(Item::Found);
+    let found = (0..if palette.searched_for.as_deref() == Some(typed.as_str()) { palette.found.len() } else { 0 })
+        .map(Item::Found);
     let commands = commands.filter(|c| c.matches(s, &words)).map(Item::Command);
     if palette.question().is_some() {
         std::iter::once(Item::Ask).chain(found).chain(commands).collect()
@@ -376,8 +385,11 @@ pub fn what_enter_does(s: &mut App) -> Enter {
         return if asking.done { Enter::AskAgain } else { Enter::Nothing };
     }
     // Enter before the search has caught up with the typing does what the words now find.
-    if palette.searched_for.as_deref() != Some(Needle::new(&typed).text.as_str()) {
+    if !palette.current() {
         search_now(s);
+    }
+    if !s.palette.as_ref().is_some_and(Palette::current) {
+        return Enter::Nothing;
     }
     let picked = s.palette.as_ref().and_then(|p| p.selected);
     picked.and_then(|at| items(s).get(at).cloned()).map_or(Enter::Nothing, Enter::Row)
@@ -389,7 +401,14 @@ pub fn enter(s: &mut App, tx: &mut Tx, dark: bool) {
     match what_enter_does(s) {
         Enter::AskAgain => ask_now(s, tx),
         Enter::Row(item) => activate(s, tx, &item, dark),
-        Enter::Nothing => {}
+        Enter::Nothing => {
+            if let Some(palette) = &mut s.palette
+                && !palette.current()
+                && palette.ask.is_none()
+            {
+                palette.enter_when_ready = Some((palette.query.text.clone(), dark));
+            }
+        }
     }
 }
 
@@ -428,7 +447,10 @@ pub fn activate(s: &mut App, tx: &mut Tx, item: &Item, dark: bool) {
             s.select(&id);
         }
         Item::Found(at) => {
-            let Some((id, found)) = s.palette.as_ref().and_then(|p| p.found.get(*at)).cloned() else { return };
+            let Some((id, found)) = s.palette.as_ref().filter(|p| p.current()).and_then(|p| p.found.get(*at)).cloned()
+            else {
+                return;
+            };
             close(s, tx);
             jump(s, &id, found.line, true);
         }
@@ -448,6 +470,10 @@ pub fn jump(s: &mut App, id: &str, line: Option<usize>, float: bool) {
     if s.selected.as_deref() != Some(id) {
         s.select(id);
     }
+    show_hit(s, id, line, float, false);
+}
+
+fn show_hit(s: &mut App, id: &str, line: Option<usize>, float: bool, cue: bool) {
     let Some(line) = line else { return };
     let Some(at) = s.meeting(id).and_then(|m| m.transcript.get(line)).map(|t| t.at) else { return };
     if float && !s.showing(Panel::Transcript) {
@@ -461,8 +487,15 @@ pub fn jump(s: &mut App, id: &str, line: Option<usize>, float: bool) {
     // The list is at the line now, so playing from here follows it.
     s.following = true;
     // The player waits there, unless there is nothing to play or it would record itself.
-    if s.live.is_none() && s.meeting(id).is_some_and(|m| m.seconds > 0) {
-        s.seek(at as f64);
+    if s.live.is_none() && s.meeting(id).is_some_and(|m| m.playable()) {
+        if cue {
+            // The filter just opened this meeting, so no recording is playing. Open its
+            // audio only if the listener presses Play.
+            let length = s.open().expect("a search hit just opened").seconds as f64;
+            s.playback = Some(Playback { id: id.to_string(), position: (at as f64).min(length), playing: false });
+        } else {
+            s.seek(at as f64);
+        }
     }
 }
 
@@ -486,6 +519,7 @@ pub fn jump_to_moment(s: &mut App, id: &str, at_ms: Option<u64>) {
 /// yourself stays; so does what is open when the list changes under the same words (a meeting
 /// trashed, a recording thrown away).
 pub fn open_top_hit(s: &mut App) {
+    let prepared = s.search_first.take();
     let words = s.filter.text.trim().to_lowercase();
     if words == s.auto_for {
         return;
@@ -497,8 +531,12 @@ pub fn open_top_hit(s: &mut App) {
     }
     let Some(id) = s.visible().first().map(|m| m.id.clone()) else { return };
     if s.selected.as_deref() != Some(id.as_str()) {
+        if s.engine.is_some() && prepared.is_none() && s.meeting(&id).is_some_and(|m| !m.loaded) {
+            return;
+        }
         let line = s.hit_lines.get(&id).copied();
-        jump(s, &id, line, false);
+        s.select_with_details(&id, prepared);
+        show_hit(s, &id, line, false, s.engine.is_some());
     }
     s.auto_opened = Some(id);
 }
@@ -516,6 +554,7 @@ pub fn ask_now(s: &mut App, tx: &mut Tx) {
     if question.is_empty() {
         return;
     }
+    palette.enter_when_ready = None;
     if let Some(Err(_)) = &palette.model {
         close(s, tx);
         return settings_at(s, tx, Page::Notes);
@@ -636,6 +675,13 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         return changed;
     }
     changed |= search(s, tx);
+    if let Some(palette) = &mut s.palette
+        && palette.current()
+        && let Some((_, dark)) = palette.enter_when_ready.take()
+    {
+        enter(s, tx, dark);
+        changed = true;
+    }
     let now = s.now;
     let Some(palette) = &mut s.palette else { return changed };
     if let Some(rx) = &palette.looking
@@ -687,64 +733,50 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
 fn search(s: &mut App, tx: &mut Tx) -> bool {
     let now = s.now;
     let Some(palette) = &mut s.palette else { return false };
-    let needle = Needle::new(&palette.query.text);
-    if palette.searched_for.as_deref() == Some(needle.text.as_str()) {
+    let text = palette.query.text.trim().to_lowercase();
+    if palette.enter_when_ready.as_ref().is_some_and(|(typed, _)| typed != &palette.query.text) {
+        palette.enter_when_ready = None;
+    }
+    if palette.pending.as_ref().is_some_and(|pending| pending.text != text) {
+        palette.pending = None;
+    }
+    if palette.searched_for.as_deref() == Some(text.as_str()) {
         return false;
     }
-    if let Err(due) = palette.typing.due(&needle.text, palette.searched_for.as_deref(), now) {
+    if palette.pending.is_none()
+        && let Err(due) = palette.typing.due(&text, palette.searched_for.as_deref(), now)
+    {
         tx.wake_at(due);
         return false;
     }
-    search_now(s);
-    true
+    search_now(s)
 }
 
-/// Searches the meetings for what is typed, now.
-pub fn search_now(s: &mut App) {
-    let Some(palette) = &s.palette else { return };
-    let needle = Needle::new(&palette.query.text);
-    let found = find(s, &needle);
-    let Some(palette) = &mut s.palette else { return };
+/// Starts or applies a search for the current text without waiting on the worker.
+pub fn search_now(s: &mut App) -> bool {
+    let Some(palette) = &mut s.palette else { return false };
+    let text = palette.query.text.trim().to_lowercase();
+    if palette.pending.as_ref().is_some_and(|pending| pending.text != text) {
+        palette.pending = None;
+    }
+    let found = if text.is_empty() {
+        Vec::new()
+    } else if s.engine.is_none() {
+        search::in_fixtures(&s.meetings, &Needle::new(&text), Surface::Palette).hits
+    } else if let Some(pending) = &palette.pending {
+        let Some(results) = pending.take() else { return false };
+        palette.pending = None;
+        results.hits
+    } else {
+        let pending = s.request_search(text, Surface::Palette);
+        s.palette.as_mut().expect("search was requested by an open palette").pending = Some(pending);
+        return false;
+    };
     palette.found = found;
-    palette.searched_for = Some(needle.text);
+    palette.searched_for = Some(text);
     let first = first_row(s);
-    if let Some(palette) = &mut s.palette {
-        palette.selected = first;
-    }
-}
-
-/// The places the meetings say `needle`, newest meeting first. Typing on from words already
-/// searched looks only in the meetings that held them, unless what a meeting says has changed.
-pub fn find(s: &mut App, needle: &Needle) -> Vec<(String, Match)> {
-    if needle.text.is_empty() {
-        if let Some(palette) = &mut s.palette {
-            palette.matched = None;
-        }
-        return Vec::new();
-    }
-    let before = s.palette.as_mut().and_then(|p| p.matched.take());
-    let changed = s.index_loaded();
-    let narrowing = before.filter(|(words, _)| !changed && !words.is_empty() && needle.text.contains(words.as_str()));
-    let candidate = |m: &crate::app::Meeting| narrowing.as_ref().is_none_or(|(_, ids)| ids.contains(&m.id));
-    s.read_for(needle, candidate);
-    let empty = runola_core::search::Index::default();
-    let (mut found, mut matched) = (Vec::new(), HashSet::new());
-    for m in s.meetings.iter().filter(|m| candidate(m)) {
-        let index = s.indexes.get(&m.id).filter(|_| m.loaded).map_or(&empty, |(_, index)| index);
-        let left = (MOST_FOUND - found.len()).clamp(1, PER_MEETING);
-        let here = m.find_all(index, needle, left);
-        if here.is_empty() {
-            continue;
-        }
-        matched.insert(m.id.clone());
-        if found.len() < MOST_FOUND {
-            found.extend(here.into_iter().take(MOST_FOUND - found.len()).map(|hit| (m.id.clone(), hit)));
-        }
-    }
-    if let Some(palette) = &mut s.palette {
-        palette.matched = Some((needle.text.clone(), matched));
-    }
-    found
+    s.palette.as_mut().expect("search was applied to an open palette").selected = first;
+    true
 }
 
 #[cfg(test)]
@@ -840,6 +872,49 @@ mod tests {
     }
 
     #[test]
+    fn enter_before_a_library_search_finishes_opens_the_new_hit() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let first = library.create("Design crit", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        let next = library.create("Pricing call", "2026-11-11T09:00:00[UTC]".parse().unwrap()).unwrap();
+        let (wake, ready) = channel();
+        let engine = crate::engine::Engine::on_library(
+            library,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        app.palette = Some(Palette::new(&app));
+        let mut rt = rune::Runtime::new(app, |_, _| rune::el(), (760.0, 560.0), rune::Env::new(false, 1.0));
+        rt.update(|s, tx| {
+            let p = s.palette.as_mut().unwrap();
+            p.searched_for = Some("design".into());
+            p.found = vec![(first.id(), Match { place: runola_core::search::Place::Title, snippet: None, line: None })];
+            p.query = TextEdit::new("pricing");
+            assert!(items(s).iter().all(|row| !matches!(row, Item::Found(_))));
+            enter(s, tx, false);
+            assert!(s.selected.is_none(), "the old result cannot open");
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut opened = false;
+        while !opened {
+            ready.recv_timeout(until.saturating_duration_since(Instant::now())).expect("the worker wakes the window");
+            rt.update(|s, tx| {
+                poll(s, tx);
+                if let Some(id) = &s.selected {
+                    assert_eq!(*id, next.id());
+                    assert!(s.palette.is_none());
+                    opened = true;
+                }
+            });
+        }
+    }
+
+    #[test]
     fn typing_on_narrows_the_search_without_losing_anything() {
         let mut app = app();
         let word = "migration";
@@ -849,8 +924,7 @@ mod tests {
             typed(&mut fresh, &word[..end]);
             assert_eq!(app.palette.as_ref().unwrap().found, fresh.palette.as_ref().unwrap().found, "{}", &word[..end]);
         }
-        let matched = &app.palette.as_ref().unwrap().matched.as_ref().unwrap().1;
-        assert_eq!(matched.iter().collect::<Vec<_>>(), ["roadmap"], "the next letter looks only here");
+        assert!(app.palette.as_ref().unwrap().found.iter().all(|(id, _)| id == "roadmap"));
     }
 
     #[test]
@@ -894,7 +968,7 @@ mod tests {
         assert_eq!(first.place, runola_core::search::Place::MyNotes);
         let said = found.iter().find(|(_, m)| m.line.is_some()).expect("a line of the transcript");
         assert!(said.1.snippet.as_ref().unwrap().text.contains("discount"));
-        assert!(found.iter().filter(|(id, _)| id == "roadmap").count() <= PER_MEETING);
+        assert!(found.iter().filter(|(id, _)| id == "roadmap").count() <= search::PER_MEETING);
         assert_eq!(rows.last(), Some(&Item::Ask), "asking comes last for words");
         typed(&mut app, "copy");
         let rows = items(&app);

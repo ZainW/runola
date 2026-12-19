@@ -262,6 +262,8 @@ fn list(s: &App, p: &Pal) -> El {
     if meetings.is_empty() {
         let line = if s.meetings.is_empty() || s.filter.text.trim().is_empty() {
             "No meetings yet. Start one, or join a call and Runola will offer to record it.".to_string()
+        } else if !s.filter_current() {
+            "Searching…".to_string()
         } else {
             format!("Nothing matches “{}”", s.filter.text.trim())
         };

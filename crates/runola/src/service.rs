@@ -166,7 +166,7 @@ impl App {
                 if self.selected.as_deref() == Some(id.as_str()) {
                     self.renaming = None;
                 }
-                self.filtered_for = None;
+                self.invalidate_search();
                 Reply::meeting(id)
             }
             Err(e) => Reply::error(format!("{e:#}")),
@@ -219,7 +219,7 @@ impl App {
         if self.selected.as_ref().is_some_and(|id| self.meeting(id).is_none()) {
             self.selected = None;
         }
-        self.filtered_for = None;
+        self.invalidate_search();
     }
 }
 

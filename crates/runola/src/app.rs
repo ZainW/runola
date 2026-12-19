@@ -4,6 +4,7 @@
 //! (headless scenes) the same state runs on made-up meetings and a stand-in for the engines.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rune::TextEdit;
 
@@ -14,9 +15,10 @@ use runola_core::stt::{Progress, Segment, YOU};
 use runola_core::time_left::TimeLeft;
 
 use crate::engine::{Engine, Update};
+use crate::search::{self, Pending, Results, Surface, Worker};
 use crate::ui::theme::{CARD_MIN_WIDTH, GUTTER};
 pub use runola_core::search::Snippet;
-use runola_core::search::{Index, Needle, Place};
+use runola_core::search::{Needle, Place};
 
 /// Who said a line: you (the microphone), or one of the voices on the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,50 +232,6 @@ impl Meeting {
         self.rewriting || matches!(self.stage, Stage::Transcribing | Stage::Writing)
     }
 
-    /// Looks for `needle` in the meeting, searching its texts through `index`. A match in the
-    /// title needs no explaining; a match anywhere else comes with the words around it.
-    pub fn find_where(&self, index: &Index, needle: &Needle) -> Option<Match> {
-        if self.title.to_lowercase().contains(&needle.text) {
-            return Some(Match { place: Place::Title, snippet: None, line: None });
-        }
-        self.found_at(index.find(needle)?, needle)
-    }
-
-    /// Up to `limit` places `needle` is in the meeting: the title, then your notes, the
-    /// finished notes and each line of the transcript that says it.
-    pub fn find_all(&self, index: &Index, needle: &Needle, limit: usize) -> Vec<Match> {
-        let mut found = Vec::new();
-        if self.title.to_lowercase().contains(&needle.text) {
-            found.push(Match { place: Place::Title, snippet: None, line: None });
-        }
-        let left = limit.saturating_sub(found.len());
-        found.extend(index.find_all(needle, left).into_iter().filter_map(|at| self.found_at(at, needle)));
-        found
-    }
-
-    /// The match in the text at `at` of [`Meeting::index`].
-    fn found_at(&self, at: usize, needle: &Needle) -> Option<Match> {
-        // A heading's or a point's marks aren't worth showing in front of the words.
-        let in_lines = |text: &str| {
-            text.lines().find_map(|line| {
-                Snippet::around(line.trim_start_matches(['#', '-', '*', '•', ' ']), &needle.text, None)
-            })
-        };
-        let (place, snippet, line) = match at {
-            0 => (Place::MyNotes, in_lines(&self.notes), None),
-            1 => (Place::Notes, in_lines(&self.markdown), None),
-            n => {
-                let t = self.transcript.get(n - 2)?;
-                (
-                    Place::Transcript,
-                    Snippet::around(&t.text, &needle.text, Some(&self.voice_name(t.voice))),
-                    Some(n - 2),
-                )
-            }
-        };
-        Some(Match { place, snippet: Some(snippet?), line })
-    }
-
     /// The meeting as a document to copy or save, with what was said if `transcript`.
     pub fn export(&self, transcript: bool) -> runola_core::export::Export {
         let line = |t: &Turn| runola_core::export::Line {
@@ -290,26 +248,7 @@ impl Meeting {
             transcript: transcript.then(|| self.transcript.iter().map(line).collect()),
         }
     }
-
-    /// The texts [`Meeting::find`] searches, in the order it reports them: your notes, the
-    /// finished notes, then each line of the transcript.
-    pub fn index(&self) -> Index {
-        Index::new(
-            [self.notes.as_str(), self.markdown.as_str()]
-                .into_iter()
-                .chain(self.transcript.iter().map(|t| t.text.as_str())),
-        )
-    }
-
-    /// Changes whenever the texts [`Meeting::index`] reads are replaced.
-    fn stamp(&self) -> Stamp {
-        let text = |s: &String| (s.as_ptr() as usize, s.len());
-        let last = self.transcript.last().map_or((0, 0), |t| text(&t.text));
-        (text(&self.notes), text(&self.markdown), self.transcript.len(), last)
-    }
 }
-
-pub type Stamp = ((usize, usize), (usize, usize), usize, (usize, usize));
 
 /// Why a meeting has no notes when another Runola got to it first.
 pub const WRITTEN_ELSEWHERE: &str = "Another Runola (the command line, or an assistant) is writing it up.";
@@ -1051,8 +990,12 @@ pub struct App {
     /// clears it.
     pub auto_opened: Option<String>,
     pub auto_for: String,
-    /// Each searched meeting's texts, lowercased, and what they were made from.
-    pub indexes: std::collections::HashMap<String, (Stamp, Index)>,
+    pub search_worker: Option<Worker>,
+    pub search_entries: Option<Arc<[search::Entry]>>,
+    pub pending_filter: Option<Pending>,
+    pub search_first: Option<Meeting>,
+    pub search_opened: Option<String>,
+    pub meetings_changed: bool,
     pub find: TextEdit,
     /// The transcript line last scrolled to while the recording played.
     pub followed: Option<usize>,
@@ -1158,7 +1101,12 @@ impl Default for App {
             typed: Typing::default(),
             auto_opened: None,
             auto_for: String::new(),
-            indexes: Default::default(),
+            search_worker: None,
+            search_entries: None,
+            pending_filter: None,
+            search_first: None,
+            search_opened: None,
+            meetings_changed: true,
             find: TextEdit::new(""),
             followed: None,
             note_hover: None,
@@ -1207,6 +1155,10 @@ impl App {
     }
 
     pub fn select(&mut self, id: &str) {
+        self.select_with_details(id, None);
+    }
+
+    pub fn select_with_details(&mut self, id: &str, prepared: Option<Meeting>) {
         self.commit_title();
         if self.editing.as_ref().is_some_and(|e| e.id != id) {
             self.finish_editing_notes();
@@ -1214,6 +1166,13 @@ impl App {
         if self.selected.as_deref() != Some(id) {
             // The player belongs to the meeting on screen.
             self.close_player();
+            if let Some(old) = self.search_opened.take()
+                && let Some(m) = self.meeting_mut(&old).filter(|m| !m.working())
+            {
+                m.loaded = false;
+                (m.notes, m.markdown, m.doc) = Default::default();
+                (m.transcript, m.said, m.others, m.guesses) = Default::default();
+            }
         }
         self.selected = Some(id.to_string());
         self.auto_opened = None;
@@ -1224,126 +1183,113 @@ impl App {
         let engine = self.engine.as_ref();
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) {
             m.unread = false;
-            if let (Some(engine), false) = (engine, m.loaded) {
-                engine.load(m);
+            if let Some(prepared) = prepared.filter(|p| !m.loaded && p.uid == m.uid) {
+                (m.notes, m.markdown, m.doc) = (prepared.notes, prepared.markdown, prepared.doc);
+                (m.transcript, m.said, m.others, m.guesses) =
+                    (prepared.transcript, prepared.said, prepared.others, prepared.guesses);
+                (m.has_you, m.loaded) = (prepared.has_you, true);
+                self.search_opened = Some(id.to_string());
+            } else {
+                if let (Some(engine), false) = (engine, m.loaded) {
+                    engine.load(m);
+                }
+                m.guess_names();
             }
-            m.guess_names();
             self.title = TextEdit::new(m.title.clone());
         }
     }
 
     /// Meetings the sidebar's filter matches, newest first: by title, notes or anything said.
-    /// While a search waits for typing to pause, the list stays as the last search left it.
+    /// The last list stays during the typing pause. Once a new search is sent, only its
+    /// results can bring filtered rows back.
     pub fn visible(&self) -> Vec<&Meeting> {
-        let filtering = self.filtered_for.as_deref().is_some_and(|f| !f.is_empty());
-        self.meetings.iter().filter(|m| !filtering || self.hits.contains_key(&m.id)).collect()
+        let text = self.filter.text.trim();
+        if text.is_empty() || (self.pending_filter.is_none() && self.filtered_for.as_deref() == Some("")) {
+            return self.meetings.iter().collect();
+        }
+        if !self.filter_current() && (self.pending_filter.is_some() || self.filtered_for.is_none()) {
+            return Vec::new();
+        }
+        self.meetings.iter().filter(|m| self.hits.contains_key(&m.id)).collect()
+    }
+
+    pub fn filter_current(&self) -> bool {
+        self.filtered_for.as_deref() == Some(self.filter.text.trim().to_lowercase().as_str())
     }
 
     /// Whether the filter should search now, at `clock`, or else when to look again. Clearing
     /// it, and meetings changing under it, search at once; typing waits for a pause.
     pub fn search_due(&mut self, clock: f64) -> Result<(), f64> {
         let text = self.filter.text.trim().to_lowercase();
+        if self.pending_filter.as_ref().is_some_and(|pending| pending.text != text) {
+            self.pending_filter = None;
+        }
         self.typed.due(&text, self.filtered_for.as_deref(), clock)
     }
 
-    /// Searches again if the filter's text, or the meetings, changed since the last search.
-    /// Returns whether it did.
+    /// Sends the current filter to the worker, or applies its result once it is ready.
     pub fn refilter(&mut self) -> bool {
-        let needle = Needle::new(&self.filter.text);
-        if self.filtered_for.as_deref() == Some(needle.text.as_str()) {
+        let text = self.filter.text.trim().to_lowercase();
+        if self.pending_filter.as_ref().is_some_and(|pending| pending.text != text) {
+            self.pending_filter = None;
+        }
+        if self.filtered_for.as_deref() == Some(text.as_str()) {
             return false;
         }
-        // Typing on narrows the search: what didn't hold the shorter words can't hold these,
-        // unless what a meeting says has changed since.
-        let changed = self.index_loaded();
-        let narrowing = !changed
-            && self.filtered_for.as_deref().is_some_and(|before| !before.is_empty() && needle.text.contains(before));
-        let before = std::mem::take(&mut self.hits);
+        let results = if text.is_empty() {
+            Results::default()
+        } else if self.engine.is_none() {
+            search::in_fixtures(&self.meetings, &Needle::new(&text), Surface::Sidebar)
+        } else if let Some(pending) = &self.pending_filter {
+            let Some(results) = pending.take() else { return false };
+            self.pending_filter = None;
+            results
+        } else {
+            self.pending_filter = Some(self.request_search(text, Surface::Sidebar));
+            return false;
+        };
         self.hit_lines.clear();
-        let candidate = |m: &Meeting| !narrowing || before.contains_key(&m.id);
-        if !needle.text.is_empty() {
-            self.read_for(&needle, candidate);
-            let (empty, indexes) = (Index::default(), &self.indexes);
-            let find = |m: &&Meeting| {
-                let index = indexes.get(&m.id).filter(|_| m.loaded).map_or(&empty, |(_, index)| index);
-                Some((m.id.clone(), m.find_where(index, &needle)?))
-            };
-            let candidates: Vec<&Meeting> = self.meetings.iter().filter(|m| candidate(m)).collect();
-            // A few meetings at a time on every core: a word in none of them reads them all.
-            let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-            let chunk = candidates.len().div_ceil(threads).max(32);
-            self.hits = std::thread::scope(|scope| {
-                let find = &find;
-                let workers: Vec<_> = candidates
-                    .chunks(chunk)
-                    .map(|part| scope.spawn(move || part.iter().filter_map(find).collect::<Vec<_>>()))
-                    .collect();
-                workers
-                    .into_iter()
-                    .flat_map(|w| w.join().expect("a search thread panicked"))
-                    .map(|(id, found)| {
-                        if let Some(line) = found.line {
-                            self.hit_lines.insert(id.clone(), line);
-                        }
-                        (id, found.snippet)
-                    })
-                    .collect()
-            });
-        }
-        self.filtered_for = Some(needle.text);
+        self.hits = results
+            .hits
+            .into_iter()
+            .map(|(id, found)| {
+                if let Some(line) = found.line {
+                    self.hit_lines.insert(id.clone(), line);
+                }
+                (id, found.snippet)
+            })
+            .collect();
+        self.search_first = results.first;
+        self.filtered_for = Some(text);
         true
     }
 
-    /// Reads in full, and indexes, the meetings `candidate` picks that a search for `needle`
-    /// may find something in. A meeting is read the first time a search may find something in
-    /// it; one whose files can't contain the words is passed over (its title is in memory).
-    /// Returns whether a meeting's texts had changed since they were last indexed.
-    pub fn read_for(&mut self, needle: &Needle, candidate: impl Fn(&Meeting) -> bool) -> bool {
-        if let Some(engine) = &self.engine {
-            let unread: Vec<String> =
-                self.meetings.iter().filter(|m| !m.loaded && candidate(m)).map(|m| m.id.clone()).collect();
-            if !unread.is_empty() {
-                let wanted = engine.might_say(unread, &needle.text);
-                engine.load_all(self.meetings.iter_mut().filter(|m| wanted.contains(&m.id)).collect());
-            }
-        }
-        self.index_loaded()
+    pub fn request_search(&mut self, text: String, surface: Surface) -> Pending {
+        let entries = self.search_entries.get_or_insert_with(|| {
+            self.meetings
+                .iter()
+                .filter_map(|m| Some(search::Entry { id: m.id.clone(), title: m.title.clone(), dir: m.dir.clone()? }))
+                .collect()
+        });
+        let worker = self.search_worker.get_or_insert_with(|| {
+            Worker::start(self.engine.as_ref().expect("only the real library needs a worker").waker())
+        });
+        worker.request(entries.clone(), text, surface)
     }
 
-    /// Indexes the meetings read in full that are new to it or whose texts changed, on every
-    /// core at once: the first search reads hundreds. Returns whether any had changed.
-    pub fn index_loaded(&mut self) -> bool {
-        let indexes = &self.indexes;
-        let mut changed = false;
-        let stale: Vec<&Meeting> = self
-            .meetings
-            .iter()
-            .filter(|m| {
-                let stale = m.loaded && indexes.get(&m.id).is_none_or(|(stamp, _)| *stamp != m.stamp());
-                changed |= stale && indexes.contains_key(&m.id);
-                stale
-            })
-            .collect();
-        if stale.is_empty() {
-            return false;
+    /// A mutation cancels both searches before they can put the old text back on screen.
+    pub fn invalidate_search(&mut self) {
+        self.meetings_changed = true;
+        self.filtered_for = None;
+        self.pending_filter = None;
+        self.search_entries = None;
+        self.search_first = None;
+        if let Some(palette) = &mut self.palette {
+            palette.invalidate_search();
         }
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let chunk = stale.len().div_ceil(threads).max(8);
-        let built: Vec<(String, (Stamp, Index))> = std::thread::scope(|scope| {
-            let workers: Vec<_> = stale
-                .chunks(chunk)
-                .map(|part| {
-                    scope.spawn(move || part.iter().map(|m| (m.id.clone(), (m.stamp(), m.index()))).collect::<Vec<_>>())
-                })
-                .collect();
-            workers.into_iter().flat_map(|w| w.join().expect("an indexing thread panicked")).collect()
-        });
-        self.indexes.extend(built);
-        if self.indexes.len() > self.meetings.len() {
-            let ids: std::collections::HashSet<&str> = self.meetings.iter().map(|m| m.id.as_str()).collect();
-            self.indexes.retain(|id, _| ids.contains(id.as_str()));
+        if let Some(worker) = &self.search_worker {
+            worker.clear();
         }
-        changed
     }
 
     /// Seconds recorded so far.
@@ -1375,7 +1321,7 @@ impl App {
         self.close_player();
         self.selected = None;
         self.meetings = meetings;
-        self.filtered_for = None;
+        self.invalidate_search();
         Ok(())
     }
 
@@ -1607,6 +1553,7 @@ impl App {
         };
         let id = meeting.id.clone();
         self.meetings.insert(0, meeting);
+        self.invalidate_search();
         self.pad = TextEdit::new("");
         self.pad.focused = true;
         self.pad_saved.clear();
@@ -1640,7 +1587,7 @@ impl App {
             if self.selected.as_deref() == Some(live.id.as_str()) {
                 self.selected = None;
             }
-            self.filtered_for = None;
+            self.invalidate_search();
             return self.say("Nothing was recorded, so the meeting wasn’t kept.");
         }
         let now = self.now;
@@ -1672,6 +1619,7 @@ impl App {
         if let Some(warning) = warnings.into_iter().next() {
             self.say(warning);
         }
+        self.invalidate_search();
     }
 
     /// Starts (or retries) writing up a meeting that has audio but no notes. Asking again while
@@ -1865,7 +1813,7 @@ impl App {
                     m.stage = Stage::Unfinished;
                     m.problem = Some(WRITTEN_ELSEWHERE.into());
                 }
-                self.filtered_for = None;
+                self.invalidate_search();
             }
             Update::Finished(id, outcome) => {
                 let Some(engine) = &self.engine else { return };
@@ -1897,7 +1845,7 @@ impl App {
                             Some(("Show", crate::desktop::Command::Show)),
                         );
                     }
-                    self.filtered_for = None;
+                    self.invalidate_search();
                     return;
                 }
                 if let Err(problem) = outcome {
@@ -1917,7 +1865,7 @@ impl App {
                         crate::desktop::notify("Notes ready", &title, Some(("Show", crate::desktop::Command::Show)));
                     }
                 }
-                self.filtered_for = None;
+                self.invalidate_search();
             }
         }
     }
@@ -1939,7 +1887,7 @@ impl App {
             m.markdown.clear();
             (m.heard_by, m.written_by) = (None, None);
         }
-        self.filtered_for = None;
+        self.invalidate_search();
         self.write_up(id);
     }
 
@@ -1991,7 +1939,7 @@ impl App {
         if open {
             self.selected = None;
         }
-        self.filtered_for = None;
+        self.invalidate_search();
         let undo = crate::overview::Undo::Trash(Box::new(InTrash { meeting, at, open, trashed }));
         self.say_undoably("Moved to the trash", undo);
     }
@@ -2014,7 +1962,7 @@ impl App {
     fn put_back(&mut self, undo: InTrash) {
         let id = undo.meeting.id.clone();
         self.meetings.insert(undo.at.min(self.meetings.len()), undo.meeting);
-        self.filtered_for = None;
+        self.invalidate_search();
         if undo.open {
             self.select(&id);
         }
@@ -2056,6 +2004,7 @@ impl App {
         self.stage_ends = next;
         if next.is_none() {
             self.tab = NotesTab::Notes;
+            self.invalidate_search();
         }
         true
     }
@@ -2120,7 +2069,10 @@ impl App {
                 self.title = TextEdit::new(title);
             }
         }
-        self.filtered_for = None;
+        if self.search_opened.as_deref() == Some(id) {
+            self.search_opened = Some(new_id.to_string());
+        }
+        self.invalidate_search();
     }
 
     /// Gives the voice being renamed its new name.
@@ -2165,7 +2117,7 @@ impl App {
             m.names_changed = outdated && m.stage == Stage::Done && !m.markdown.is_empty();
             m.guess_names();
         }
-        self.filtered_for = None;
+        self.invalidate_search();
     }
 
     /// Writes the open meeting's notes again from the transcript as it is now named, keeping
@@ -2247,7 +2199,7 @@ impl App {
             m.read_doc();
             m.edited = edited;
         }
-        self.filtered_for = None;
+        self.invalidate_search();
         Ok(())
     }
 
@@ -2261,6 +2213,7 @@ impl App {
             return self.say(format!("Couldn’t save your notes: {e:#}"));
         }
         self.pad_saved = self.pad.text.clone();
+        self.invalidate_search();
     }
 }
 
@@ -2870,6 +2823,66 @@ mod tests {
     }
 
     #[test]
+    fn the_library_filter_applies_only_the_latest_query_and_keeps_details_out_of_the_list() {
+        use runola_core::store::Library;
+        use runola_core::stt::Transcript;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let older = library.create("First", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        older.set_notes("a zebra").unwrap();
+        let mut recent = library.create("Second", "2026-11-11T09:00:00[UTC]".parse().unwrap()).unwrap();
+        recent
+            .set_transcript(&Transcript {
+                engine: "test".into(),
+                segments: vec![Segment {
+                    speaker: "s1".into(),
+                    start_ms: 2_000,
+                    end_ms: 4_000,
+                    text: "a penguin".into(),
+                }],
+            })
+            .unwrap();
+        let (wake, ready) = std::sync::mpsc::channel();
+        let engine = Engine::on_library(
+            library,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        let settle = |app: &mut App| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !app.refilter() {
+                ready
+                    .recv_timeout(until.saturating_duration_since(Instant::now()))
+                    .expect("the worker wakes the window with results");
+            }
+        };
+        app.filter = TextEdit::new("zebra");
+        assert!(!app.refilter(), "the update only sends the query");
+        app.filter = TextEdit::new("penguin");
+        assert!(app.visible().is_empty());
+        settle(&mut app);
+        assert_eq!(app.visible().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [recent.id()]);
+        assert_eq!(app.hit_lines[&recent.id()], 0);
+        assert!(app.meetings.iter().all(|m| !m.loaded));
+        crate::palette::open_top_hit(&mut app);
+        assert_eq!(app.open().unwrap().transcript[0].at, 2);
+        assert!(!app.meeting(&older.id()).unwrap().loaded);
+
+        app.name_voice(0, "Priya");
+        settle(&mut app);
+        assert!(app.hits[&recent.id()].as_ref().unwrap().text.starts_with("Priya: "));
+
+        app.set_markdown(&recent.id(), "The zebra returned.", true).unwrap();
+        app.filter = TextEdit::new("zebra");
+        settle(&mut app);
+        assert!(app.hits.contains_key(&recent.id()), "the search sees newly saved notes");
+        assert!(app.hits.contains_key(&older.id()));
+    }
+
+    #[test]
     fn typing_in_the_filter_searches_once_it_pauses() {
         let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
         app.refilter();
@@ -3101,7 +3114,8 @@ mod tests {
         assert!(app.meetings.is_empty(), "{:?}", app.toast);
     }
 
-    /// How long the window takes to open a large library and search it for the first time.
+    /// Time spent sending and applying searches on the window's thread. The wait for the
+    /// worker is measured separately, and is not counted as time spent in the update.
     /// `cargo run --release -p runola-cli --example bench -- --make <dir>` writes the library;
     /// run this with `RUNOLA_LIBRARY=<dir>` and a throwaway `XDG_CONFIG_HOME`.
     #[test]
@@ -3114,67 +3128,88 @@ mod tests {
             f();
             println!("window     {what:<44} {:>10.2} ms", started.elapsed().as_secs_f64() * 1000.0);
         };
+        let (wake, ready) = std::sync::mpsc::channel();
         let mut app = App::default();
         time("open the library", &mut || {
-            let engine = Engine::open(Arc::new(|| {})).unwrap();
+            let wake = wake.clone();
+            let engine = Engine::open(Arc::new(move || {
+                let _ = wake.send(());
+            }))
+            .unwrap();
             app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
         });
+        let update = |app: &mut App, apply: fn(&mut App) -> bool| {
+            let started = Instant::now();
+            let mut spent = Duration::ZERO;
+            loop {
+                let before = Instant::now();
+                let done = apply(app);
+                spent += before.elapsed();
+                if done {
+                    break;
+                }
+                ready.recv_timeout(Duration::from_secs(10)).expect("worker woke the window");
+            }
+            (spent.as_secs_f64() * 1000.0, started.elapsed().as_secs_f64() * 1000.0)
+        };
+        let filter = |app: &mut App| {
+            if app.refilter() {
+                crate::palette::open_top_hit(app);
+            }
+            app.filter_current()
+        };
+        let palette = |app: &mut App| {
+            app.palette.as_ref().is_some_and(crate::palette::Palette::current) || crate::palette::search_now(app)
+        };
         for needle in ["zebra", "pricing", "e"] {
-            // Each search starts from a window that has read nothing yet.
-            app.meetings.iter_mut().for_each(|m| m.loaded = false);
+            app.invalidate_search();
             app.filter = TextEdit::new(needle);
-            time(&format!("first search for \"{needle}\""), &mut || {
-                app.refilter();
-            });
+            let (blocked, finished) = update(&mut app, filter);
+            assert_eq!(app.hits.is_empty(), needle == "zebra");
+            println!("window     first search for \"{needle}\": blocked {blocked:>8.4} ms, result {finished:>8.2} ms");
         }
         let id = app.meetings[0].id.clone();
         app.meetings[0].loaded = false;
         time("open a meeting", &mut || app.select(&id));
 
-        // Typing into the filter once everything it needs is in memory: each keystroke searches.
+        // Let every letter get as far as it can in a pause in typing.
         for word in ["pricing", "zebra crossing", "hamburg needs saml"] {
             app.filter = TextEdit::new("");
-            app.refilter();
+            update(&mut app, filter);
             let mut worst = 0.0f64;
             let mut total = 0.0;
             for end in 1..=word.len() {
                 app.filter = TextEdit::new(&word[..end]);
-                let started = Instant::now();
-                app.refilter();
-                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                let (ms, _) = update(&mut app, filter);
                 (worst, total) = (worst.max(ms), total + ms);
             }
             let mean = total / word.len() as f64;
             println!("window     typing \"{word}\": mean {mean:>6.2} ms, worst {worst:>6.2} ms per keystroke");
         }
-        // Backspacing can't narrow the search, so each keystroke looks through everything.
         let word = "hamburg needs saml zebra";
         let (mut worst, mut total) = (0.0f64, 0.0);
         for end in (1..word.len()).rev() {
             app.filter = TextEdit::new(&word[..end]);
-            let started = Instant::now();
-            app.refilter();
-            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            let (ms, _) = update(&mut app, filter);
             (worst, total) = (worst.max(ms), total + ms);
         }
         let mean = total / (word.len() - 1) as f64;
         println!("window     backspacing \"{word}\": mean {mean:>6.2} ms, worst {worst:>6.2} ms per keystroke");
 
-        // The palette, typed into from a window that has read nothing yet: the first letter
-        // reads what may hold it, and each letter after looks only where the last one matched.
         for word in ["pricing", "zebra crossing"] {
-            app.meetings.iter_mut().for_each(|m| m.loaded = false);
+            app.invalidate_search();
             app.palette = Some(crate::palette::Palette::new(&app));
-            let (mut worst, mut total) = (0.0f64, 0.0);
+            let (mut worst, mut total, mut latest) = (0.0f64, 0.0, 0.0);
             for end in 1..=word.len() {
                 app.palette.as_mut().unwrap().query = TextEdit::new(&word[..end]);
-                let started = Instant::now();
-                crate::palette::search_now(&mut app);
-                let ms = started.elapsed().as_secs_f64() * 1000.0;
-                (worst, total) = (worst.max(ms), total + ms);
+                let (ms, finished) = update(&mut app, palette);
+                (worst, total, latest) = (worst.max(ms), total + ms, finished);
             }
+            assert_eq!(app.palette.as_ref().unwrap().found.is_empty(), word == "zebra crossing");
             let mean = total / word.len() as f64;
-            println!("palette    typing \"{word}\" cold: mean {mean:>6.2} ms, worst {worst:>6.2} ms per keystroke");
+            println!(
+                "palette    typing \"{word}\" cold: mean {mean:>8.4} ms, worst {worst:>8.4} ms per keystroke, final result {latest:>8.2} ms"
+            );
         }
     }
 }
