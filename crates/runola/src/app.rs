@@ -996,6 +996,7 @@ pub struct App {
     /// The page a meeting was opened from, and the row to come back to.
     pub came_from: Option<(View, String)>,
     pub live: Option<Live>,
+    pub starting: Option<runola_core::jobs::Cancel>,
     pub playback: Option<Playback>,
     /// The recording being imported, or the one that just failed to, until dismissed. Its card
     /// shows while no meeting is open.
@@ -1152,6 +1153,7 @@ impl Default for App {
             undo: None,
             came_from: None,
             live: None,
+            starting: None,
             playback: None,
             import: None,
             dropping: false,
@@ -1459,7 +1461,7 @@ impl App {
         if engine.library_root() == dir {
             return Ok(());
         }
-        if self.live.is_some() {
+        if self.live.is_some() || self.starting.is_some() {
             return Err("Stop recording first, then choose where meetings are kept.".into());
         }
         self.commit_title();
@@ -1704,7 +1706,7 @@ impl App {
 
     /// Starts a new meeting and opens its notepad.
     pub fn start(&mut self) {
-        if self.live.is_some() {
+        if self.live.is_some() || self.starting.is_some() {
             return;
         }
         if let Some(why) = self.unavailable.clone() {
@@ -1721,6 +1723,35 @@ impl App {
             },
             None => crate::fixtures::blank(format!("new-{}", self.meetings.len())),
         };
+        self.started(meeting, source);
+    }
+
+    pub fn start_from_hotkey(&mut self) {
+        let (Some(engine), Some(cancel)) = (&self.engine, self.starting.clone()) else { return };
+        let connect = engine.connect(cancel.clone());
+        if let Some(now) = crate::desktop::in_background(connect, move |s, result| {
+            s.starting = None;
+            match result {
+                Ok(started) => {
+                    let Some(engine) = &mut s.engine else { return };
+                    let meeting = engine.attach(started, !cancel.is_cancelled());
+                    s.close_player();
+                    // A control request may have refreshed the sidebar while we connected.
+                    s.meetings.retain(|m| m.uid != meeting.uid);
+                    s.started(meeting, None);
+                    if cancel.is_cancelled() {
+                        s.stop();
+                    }
+                }
+                Err(e) if !cancel.is_cancelled() => s.say(format!("Couldn’t start recording: {e:#}")),
+                Err(_) => {}
+            }
+        }) {
+            now(self);
+        }
+    }
+
+    fn started(&mut self, meeting: Meeting, source: Option<String>) {
         let id = meeting.id.clone();
         self.pad_owner = Some(unsaved::Owner::from(&meeting));
         self.meetings.insert(0, meeting);
@@ -1748,6 +1779,10 @@ impl App {
 
     /// Stops recording and begins writing up.
     pub fn stop(&mut self) {
+        if let Some(cancel) = &self.starting {
+            cancel.cancel();
+            return;
+        }
         self.save_pad();
         let Some(live) = self.live.take() else { return };
         crate::desktop::withdraw(crate::desktop::Command::Stop);

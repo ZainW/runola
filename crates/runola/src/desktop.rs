@@ -103,7 +103,7 @@ pub fn run(command: Command) {
         Command::Show => handle.open(),
         Command::Quit => handle.request_quit(),
         Command::Toggle | Command::Start | Command::Stop => handle.update(move |s: &mut App, _| {
-            let recording = s.live.is_some();
+            let recording = s.live.is_some() || s.starting.is_some();
             match command {
                 Command::Start | Command::Toggle if !recording => s.start(),
                 Command::Stop | Command::Toggle if recording => s.stop(),
@@ -146,7 +146,7 @@ fn answer(request: Request) -> Reply {
             reply
         }
         Request::Status => ask(handle, |s| Reply { status: Some(s.service_status()), ..Reply::ok() }),
-        Request::Toggle { origin } => ask(handle, move |s| match s.live.is_some() {
+        Request::Toggle { origin } => ask(handle, move |s| match s.live.is_some() || s.starting.is_some() {
             true => s.service_stop(origin),
             false => s.service_start(None, origin),
         }),

@@ -68,6 +68,9 @@ fn setup(s: &mut App, waker: Waker) {
             s.meetings = meetings;
             s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.speed = engine.speed();
+            if START_RECORDING.swap(false, Ordering::Relaxed) {
+                s.starting = Some(Default::default());
+            }
             s.transcribes_here = config.stt.engine == SttEngine::Local;
             s.startup = Some(Startup {
                 // A key still in the file needs moving even when its provider isn't selected.
@@ -103,9 +106,6 @@ fn setup(s: &mut App, waker: Waker) {
     {
         startup.run(s);
     }
-    if s.engine.is_some() && START_RECORDING.swap(false, Ordering::Relaxed) {
-        s.start();
-    }
 }
 
 impl Startup {
@@ -113,6 +113,7 @@ impl Startup {
         let Some(engine) = &mut s.engine else { return };
         engine.watch_calls();
         engine.resume();
+        s.start_from_hotkey();
         #[cfg(target_os = "linux")]
         desktop::start_tray(s);
         if self.read_keys
