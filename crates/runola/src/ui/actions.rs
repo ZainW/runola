@@ -265,6 +265,10 @@ pub fn discard_note_edits(s: &mut App, tx: &mut Tx) {
 /// Does `replace`, which writes the meeting's notes afresh, after asking first if you edited
 /// them by hand. The menu opens from `anchor`.
 pub fn unless_edited(s: &mut App, tx: &mut Tx, id: &str, anchor: &str, replace: impl Fn(&mut App, &str) + 'static) {
+    // What is typed in the editor saves a moment after it is typed. It counts as an edit now.
+    if s.editing.as_ref().is_some_and(|e| e.id == id) {
+        s.save_edited_notes();
+    }
     if !s.meeting(id).is_some_and(|m| m.edited) {
         return replace(s, id);
     }
@@ -1078,6 +1082,27 @@ mod tests {
         app.select("retro");
         copy_notes_plain(&mut app, &mut Tx::default());
         assert!(app.toast.is_none(), "a meeting not written up has no notes to copy");
+    }
+
+    #[test]
+    fn what_is_typed_in_the_editor_counts_as_an_edit_before_it_is_saved() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        let replaced = std::rc::Rc::new(std::cell::Cell::new(false));
+        let again = |app: &mut App| {
+            let seen = replaced.clone();
+            unless_edited(app, &mut Tx::default(), "roadmap", "more", move |_: &mut App, _: &str| seen.set(true));
+        };
+        // Nothing edited: it goes ahead.
+        again(&mut app);
+        assert!(replaced.replace(false));
+        // Typed, and not saved yet: it asks first instead.
+        app.edit_notes();
+        app.editing.as_mut().unwrap().edit.insert("my own words");
+        assert!(!app.meeting("roadmap").unwrap().edited, "the save lags the typing");
+        again(&mut app);
+        assert!(!replaced.get(), "writing again would have lost what was just typed");
+        assert!(app.meeting("roadmap").unwrap().edited);
     }
 
     #[test]
