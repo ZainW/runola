@@ -1048,6 +1048,10 @@ pub struct App {
     /// Notes you typed that the disk wouldn't take, by the meeting's uid: kept here, apart from
     /// the meeting's page, until they are saved or you discard them.
     pub unsaved: BTreeMap<String, Unsaved>,
+    /// A question over the window that has to be answered first.
+    pub confirm: Option<crate::ui::confirm::Confirm>,
+    /// The question about changing the meetings folder was answered yes.
+    pub library_move_confirmed: bool,
     /// Where recovery files go; none in a preview.
     pub state_dir: Option<PathBuf>,
     pub editing: Option<NotesEdit>,
@@ -1167,6 +1171,8 @@ impl Default for App {
             pad_saved: String::new(),
             unsaved: BTreeMap::new(),
             state_dir: None,
+            confirm: None,
+            library_move_confirmed: false,
             editing: None,
             title: TextEdit::new(""),
             renaming: None,
@@ -1214,6 +1220,7 @@ impl App {
             || self.whats_new
             || self.shortcuts
             || self.palette.is_some()
+            || self.confirm.is_some()
             || crate::ui::menu::is_open(self)
     }
 
@@ -2171,6 +2178,28 @@ impl App {
         if self.is_recording(id) || m.working() {
             return self.say("Wait until this meeting has finished recording and writing up.");
         }
+        // Notes you typed that were never saved stay in Runola, not in the trash with the
+        // meeting: say so first.
+        if self.has_unsaved_notes(id) {
+            let (title, id) = (m.title.clone(), id.to_string());
+            self.confirm = Some(crate::ui::confirm::Confirm::new(
+                "Move to the trash?",
+                format!(
+                    "The notes you typed in “{title}” were never saved. They stay in Runola, on Home, until you save, copy or discard them."
+                ),
+                "Move to the trash",
+                move |s: &mut App, _: &mut rune::Tx| s.trash_now(&id),
+            ));
+            return;
+        }
+        self.trash_now(id);
+    }
+
+    fn trash_now(&mut self, id: &str) {
+        let Some(m) = self.meeting(id) else { return };
+        if self.is_recording(id) || m.working() {
+            return self.say("Wait until this meeting has finished recording and writing up.");
+        }
         if self.playback.as_ref().is_some_and(|p| p.id == id) {
             self.close_player();
         }
@@ -2842,6 +2871,80 @@ mod tests {
             std::fs::read_to_string(dir.path().join("Runola").join(&id).join("notes.md")).unwrap(),
             "ship friday"
         );
+    }
+
+    /// Notes of the first meeting that the disk wouldn't take, in a library on a temp dir.
+    #[cfg(unix)]
+    fn with_unsaved_first() -> (tempfile::TempDir, App, String, String, String) {
+        let (dir, mut app, first, second) = library_with_two_meetings();
+        let uid = app.meeting(&first).unwrap().uid.clone();
+        app.unsaved.insert(uid.clone(), Unsaved::new(&first, "First", "the important point", "disk full", false));
+        (dir, app, first, second, uid)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_from_the_command_line_reloads_the_meeting_and_not_the_buffer() {
+        let (_dir, mut app, first, _, uid) = with_unsaved_first();
+        app.select(&first);
+        assert!(app.service_changed(&first).error.is_none());
+        let m = app.meeting(&first).unwrap();
+        assert_eq!(app.unsaved_of(m).map(|u| u.text.as_str()), Some("the important point"));
+        assert!(app.unsaved.contains_key(&uid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refresh_that_drops_a_missing_meeting_keeps_its_notes_waiting() {
+        let (dir, mut app, first, _, uid) = with_unsaved_first();
+        std::fs::remove_dir_all(dir.path().join("Runola").join(&first)).unwrap();
+        app.refresh();
+        assert!(app.meeting(&first).is_none(), "the meeting is gone from the list");
+        assert_eq!(app.unsaved[&uid].text, "the important point", "its notes are not");
+        assert!(app.has_unsaved_notes(&first), "and the folder name still says they wait");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn choosing_another_library_keeps_notes_waiting() {
+        let (dir, mut app, first, _, uid) = with_unsaved_first();
+        app.move_library(&dir.path().join("Another")).unwrap();
+        assert!(app.meeting(&first).is_none(), "the collection is the new folder's");
+        assert_eq!(app.unsaved[&uid].text, "the important point");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trashing_a_meeting_with_unsaved_notes_asks_first_and_the_notes_outlive_the_undo() {
+        let (_dir, mut app, first, _, uid) = with_unsaved_first();
+        app.select(&first);
+        app.trash(&first);
+        let asked = app.confirm.clone().expect("it asks");
+        assert!(asked.body.contains("“First”") && asked.body.contains("never saved"), "{}", asked.body);
+        assert!(app.meeting(&first).is_some(), "nothing moved yet");
+        crate::ui::confirm::cancel(&mut app, &mut rune::Tx::default());
+        assert!(app.meeting(&first).is_some() && app.confirm.is_none());
+        app.trash(&first);
+        (app.confirm.take().unwrap().then)(&mut app, &mut rune::Tx::default());
+        assert!(app.meeting(&first).is_none(), "trashed once confirmed");
+        // The toast's Undo goes away, and the notes are still there to save, copy or discard.
+        app.undo = None;
+        app.toast = None;
+        assert_eq!(app.unsaved[&uid].text, "the important point");
+        assert!(!app.covered());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changing_the_meetings_folder_asks_first_and_names_the_unsaved_notes() {
+        let (dir, mut app, _, _, _) = with_unsaved_first();
+        crate::scene_settings(&mut app);
+        app.settings.as_mut().unwrap().library = dir.path().join("Another");
+        crate::ui::actions::close_settings(&mut app, &mut rune::Tx::default());
+        let asked = app.confirm.clone().expect("it asks");
+        assert!(asked.body.contains("“First”"), "{}", asked.body);
+        assert!(app.settings.is_some(), "Settings stays as it was");
+        assert!(app.covered());
     }
 
     #[test]

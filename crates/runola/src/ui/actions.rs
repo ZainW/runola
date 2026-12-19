@@ -914,6 +914,28 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
     // still saves the folder already moved to.
     let library = draft.library.clone();
     let moved = library != draft.library_was;
+    // Notes that couldn't be saved can't be saved into another folder either: say so first.
+    let changing = s.engine.as_ref().is_some_and(|engine| engine.library_root() != library.as_path());
+    if changing && !s.unsaved.is_empty() && !std::mem::take(&mut s.library_move_confirmed) {
+        let titles: Vec<String> = s
+            .unsaved
+            .values()
+            .map(|u| if u.title.is_empty() { "a meeting".to_string() } else { u.title.clone() })
+            .collect();
+        s.confirm = Some(crate::ui::confirm::Confirm::new(
+            "Change the meetings folder?",
+            format!(
+                "The notes you typed in {} couldn’t be saved yet. They stay in Runola, on Home, but they can’t be saved into the new folder. Copy or discard them there.",
+                crate::ui::confirm::list(&titles)
+            ),
+            "Change folder",
+            |s: &mut App, tx: &mut Tx| {
+                s.library_move_confirmed = true;
+                close_settings(s, tx);
+            },
+        ));
+        return;
+    }
     if let Err(why) = s.move_library(&library) {
         if let Some(draft) = &mut s.settings {
             draft.problem = Some(why);
@@ -1019,6 +1041,14 @@ fn modal_keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     // An open menu is the topmost thing: Escape closes it before the sheet or palette under it.
     if crate::ui::menu::is_open(s) {
         return Some(escape && crate::ui::menu::dismiss(s, tx));
+    }
+    // A question over the window is above any sheet under it.
+    if s.confirm.is_some() {
+        if escape {
+            crate::ui::confirm::cancel(s, tx);
+            return Some(true);
+        }
+        return Some(false);
     }
     if s.onboarding.is_some() {
         // The walkthrough is modal: shortcuts wait until it is done; its key field still types.

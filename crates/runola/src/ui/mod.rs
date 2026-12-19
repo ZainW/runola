@@ -5,6 +5,7 @@ pub mod action_items;
 pub mod actions;
 pub mod assistants;
 pub mod components;
+pub mod confirm;
 pub mod home;
 pub mod icons;
 pub mod import;
@@ -131,6 +132,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.whats_new && s.onboarding.is_none() {
         root = root.children(whats_new::sheet(p));
+    }
+    if let Some(confirm) = &s.confirm {
+        root = root.children(confirm::layers(p, confirm));
     }
     if s.shortcuts && s.onboarding.is_none() {
         root = root.children(shortcuts::sheet(s, p, k));
