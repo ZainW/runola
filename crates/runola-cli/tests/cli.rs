@@ -1,7 +1,7 @@
 //! The command line driven as a person does, in a sandbox of its own, so its output and exit
 //! codes are what a terminal sees.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -90,8 +90,49 @@ fn assert_success(out: &Output) {
 fn create_meeting(library: &Library, title: &str, at: &str) -> runola_core::store::Meeting {
     let mut meeting = library.create(title, at.parse().unwrap()).unwrap();
     meeting.set_notes("- my notes").unwrap();
+    meeting
+        .set_transcript(&runola_core::stt::Transcript {
+            engine: "test".into(),
+            segments: vec![runola_core::stt::Segment {
+                speaker: "s1".into(),
+                start_ms: 0,
+                end_ms: 900,
+                text: "Hello.".into(),
+            }],
+        })
+        .unwrap();
+    meeting.rename_speaker("s1", "Priya").unwrap();
     meeting.set_enhanced("## Notes\n\n## Action items\n- Priya: do the thing\n", "model").unwrap();
     meeting
+}
+
+fn enable_assistants(sandbox: &Sandbox, access: &str) {
+    assert_success(&sandbox.run(&["assistants", "on"]));
+    assert_success(&sandbox.run(&["assistants", "access", access]));
+}
+
+fn mcp_session(sandbox: &Sandbox, calls: &[(u64, &str, serde_json::Value)]) -> (Vec<serde_json::Value>, String) {
+    let mut input = String::new();
+    input.push_str(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n",
+    );
+    input.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    for (id, tool, args) in calls {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": tool, "arguments": args},
+        });
+        input.push_str(&request.to_string());
+        input.push('\n');
+    }
+    let mut child =
+        sandbox.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let replies =
+        String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    (replies, stderr)
 }
 
 fn dir_exists(path: &Path) -> bool {
@@ -157,6 +198,54 @@ fn interactive(sandbox: &Sandbox, args: &[&str], on_prompt: impl FnOnce()) -> (E
     }
     seen.push_str(&err);
     (status, seen)
+}
+
+#[test]
+fn mcp_errors_never_show_paths_and_list_action_items_reports_unreadable() {
+    let kinds: Vec<(&str, Vec<u8>)> = vec![
+        ("notes.md", vec![0xff, 0xfe]),
+        ("enhanced.md", vec![0xff, 0xfe]),
+        ("transcript.json", b"{ not json".to_vec()),
+        ("action-items.json", b"{ not json".to_vec()),
+        ("meeting.json", b"{".to_vec()),
+    ];
+    for (file, bytes) in kinds {
+        let sandbox = Sandbox::new();
+        let library = sandbox.library();
+        let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+        enable_assistants(&sandbox, "read,edit,write_up");
+        std::fs::write(meeting.dir().join(file), bytes).unwrap();
+        let id = meeting.id();
+        let calls = vec![
+            (2, "runola_status", serde_json::json!({})),
+            (3, "list_meetings", serde_json::json!({})),
+            (4, "list_action_items", serde_json::json!({"status": "all"})),
+            (5, "search_meetings", serde_json::json!({"query": "Pricing"})),
+            (6, "read_meeting", serde_json::json!({"meeting": id})),
+            (7, "read_transcript", serde_json::json!({"meeting": id})),
+            (8, "rename_speaker", serde_json::json!({"meeting": id, "speaker": "s1", "name": "Priya"})),
+            (9, "retitle_meeting", serde_json::json!({"meeting": id, "title": "Pricing call"})),
+            (10, "write_up_meeting", serde_json::json!({"meeting": id})),
+            (11, "rewrite_notes", serde_json::json!({"meeting": id})),
+            (12, "start_recording", serde_json::json!({})),
+            (13, "stop_recording", serde_json::json!({})),
+        ];
+        let (replies, err) = mcp_session(&sandbox, &calls);
+        let library_path = sandbox.library.display().to_string();
+        let home_path = sandbox.home.display().to_string();
+        assert!(!err.contains(&library_path) && !err.contains(&home_path), "{file}: stderr leaked a path: {err}");
+        let all = serde_json::to_string(&replies).unwrap();
+        assert!(!all.contains(&library_path) && !all.contains(&home_path), "{file}: a response leaked a path: {all}");
+        assert!(replies.iter().any(|r| r["id"] == 11), "{file}: the last call was answered");
+
+        // A file that makes the meeting unreadable is named in the list, not silently left out.
+        let listed = replies.iter().find(|r| r["id"] == 4).unwrap();
+        let out = &listed["result"]["structuredContent"];
+        if matches!(file, "enhanced.md" | "action-items.json") {
+            assert_eq!(out["unreadable"]["count"], 1, "{file}: {listed}");
+            assert_eq!(out["unreadable"]["meetings"][0], "Pricing call", "{file}: {listed}");
+        }
+    }
 }
 
 #[test]

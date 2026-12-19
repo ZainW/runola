@@ -733,11 +733,14 @@ impl Meeting {
     pub fn action_marks(&self) -> Result<Vec<Mark>> {
         let Some(path) = self.content_file(FILE) else { return Ok(Vec::new()) };
         match fs::read_to_string(&path) {
-            Ok(json) => {
-                Ok(serde_json::from_str::<Marks>(&json).with_context(|| format!("parsing {}", path.display()))?.items)
-            }
+            Ok(json) => serde_json::from_str::<Marks>(&json)
+                .with_context(|| format!("parsing {}", path.display()))
+                .map(|marks| marks.items)
+                .map_err(|e| self.file_error("action items", e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+            Err(e) => Err(e)
+                .with_context(|| format!("reading {}", path.display()))
+                .map_err(|e| self.file_error("action items", e)),
         }
     }
 

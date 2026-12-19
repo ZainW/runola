@@ -364,7 +364,10 @@ fn dispatch(command: Command) -> Result<()> {
                 _ => Ok(()),
             }
         }
-        Command::Mcp { access } => mcp::serve(access),
+        Command::Mcp { access } => {
+            start_mcp_log_redaction();
+            mcp::serve(access)
+        }
         Command::Update { check } => update(check),
     }
 }
@@ -398,6 +401,46 @@ fn update(check_only: bool) -> Result<()> {
 
 struct StderrLog;
 
+/// Set while the MCP server runs, whose stderr goes to an assistant that must not be shown
+/// where the library or home folder is.
+static MCP_LOG_REDACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOG_ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+fn start_mcp_log_redaction() {
+    MCP_LOG_REDACT.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = LOG_ROOTS.set({
+        let mut roots = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.display().to_string());
+        }
+        if let Some(told) = std::env::var_os("RUNOLA_LIBRARY").filter(|dir| !dir.is_empty()) {
+            roots.push(std::path::PathBuf::from(told).display().to_string());
+        }
+        if let Ok(config) = runola_core::config::Config::load()
+            && let Ok(dir) = config.library_dir()
+        {
+            roots.push(dir.display().to_string());
+            if let Ok(real) = std::fs::canonicalize(&dir) {
+                roots.push(real.display().to_string());
+            }
+        }
+        roots.retain(|root| !root.is_empty());
+        roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
+        roots.dedup();
+        roots
+    });
+}
+
+fn redact_log_paths(message: &str) -> String {
+    let mut out = message.to_string();
+    if let Some(roots) = LOG_ROOTS.get() {
+        for root in roots {
+            out = out.replace(root, "<path>");
+        }
+    }
+    out
+}
+
 impl log::Log for StderrLog {
     fn enabled(&self, _: &log::Metadata) -> bool {
         true
@@ -408,7 +451,13 @@ impl log::Log for StderrLog {
         if record.target().starts_with("symphonia") {
             return;
         }
-        eprintln!("{}: {}", record.level().as_str().to_lowercase(), record.args());
+        let message = record.args().to_string();
+        let message = if MCP_LOG_REDACT.load(std::sync::atomic::Ordering::Relaxed) {
+            redact_log_paths(&message)
+        } else {
+            message
+        };
+        eprintln!("{}: {}", record.level().as_str().to_lowercase(), message);
     }
 
     fn flush(&self) {}

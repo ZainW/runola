@@ -282,7 +282,11 @@ impl Library {
                 .filter_map(|dir| match Meeting::load_with(dir, follow_folder_links) {
                     Ok(meeting) => Some(meeting),
                     Err(e) => {
-                        log::warn!("skipping {}: {e:#}", dir.display());
+                        if follow_folder_links {
+                            log::warn!("skipping {}: {e:#}", dir.display());
+                        } else {
+                            log::warn!("{e:#}");
+                        }
                         None
                     }
                 })
@@ -470,9 +474,31 @@ impl Meeting {
     fn load_with(dir: impl Into<PathBuf>, follow_links: bool) -> Result<Self> {
         let dir = dir.into();
         let path = dir.join(META);
-        let json = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let meta = serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?;
+        let missing = || {
+            let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            anyhow::anyhow!("Meeting \"{id}\": its details can't be read")
+        };
+        let json = if follow_links {
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?
+        } else {
+            fs::read_to_string(&path).map_err(|_| missing())?
+        };
+        let meta = if follow_links {
+            serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?
+        } else {
+            serde_json::from_str(&json).map_err(|_| missing())?
+        };
         Ok(Self { dir, meta, follow_links })
+    }
+
+    /// Why a content file couldn't be read: for assistants, the meeting and the kind of file,
+    /// never a path.
+    pub(crate) fn file_error(&self, kind: &str, why: anyhow::Error) -> anyhow::Error {
+        if self.follow_links {
+            why
+        } else {
+            anyhow::anyhow!("Meeting \"{}\" (id {}): its {kind} can't be read", self.meta.title, self.uid())
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -703,7 +729,7 @@ impl Meeting {
 
     pub fn notes(&self) -> Result<String> {
         match self.content_file(NOTES) {
-            Some(path) => read_optional(&path),
+            Some(path) => read_optional(&path).map_err(|e| self.file_error("notes", e)),
             None => Ok(String::new()),
         }
     }
@@ -714,7 +740,7 @@ impl Meeting {
 
     pub fn enhanced(&self) -> Result<Option<String>> {
         let Some(path) = self.content_file(ENHANCED) else { return Ok(None) };
-        Ok(Some(read_optional(&path)?))
+        Ok(Some(read_optional(&path).map_err(|e| self.file_error("finished notes", e))?))
     }
 
     /// Saves finished notes. They were written with the speaker names this was loaded with,
@@ -831,8 +857,14 @@ impl Meeting {
 
     pub fn transcript(&self) -> Result<Option<Transcript>> {
         let Some(path) = self.content_file(TRANSCRIPT) else { return Ok(None) };
-        let json = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        Ok(Some(serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?))
+        let json = fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))
+            .map_err(|e| self.file_error("transcript", e))?;
+        Ok(Some(
+            serde_json::from_str(&json)
+                .with_context(|| format!("parsing {}", path.display()))
+                .map_err(|e| self.file_error("transcript", e))?,
+        ))
     }
 
     pub fn set_transcript(&mut self, transcript: &Transcript) -> Result<()> {

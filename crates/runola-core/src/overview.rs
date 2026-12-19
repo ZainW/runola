@@ -71,15 +71,27 @@ impl Entry {
         self.done = action_items::done(&self.items, &self.marks);
     }
 
-    /// Reads one meeting already loaded from disk: its items and ticks.
+    /// Reads one meeting already loaded from disk: its items and ticks. A damaged file of
+    /// ticks costs the ticks, not the meeting; ticking one sets it aside.
     pub fn of(meeting: &Meeting) -> Result<Entry> {
         let items = meeting.action_items()?;
-        // A damaged file of ticks costs the ticks, not the meeting; ticking one sets it aside.
         let marks = meeting.action_marks().unwrap_or_else(|e| {
             log::warn!("{e:#}");
             Vec::new()
         });
-        Ok(Entry {
+        Ok(Self::with(meeting, items, marks))
+    }
+
+    /// Reads one meeting for an assistant, where an unreadable meeting or file means the
+    /// meeting couldn't be read rather than an empty list of items.
+    pub fn of_readable(meeting: &Meeting) -> Result<Entry> {
+        let items = meeting.action_items()?;
+        let marks = meeting.action_marks()?;
+        Ok(Self::with(meeting, items, marks))
+    }
+
+    fn with(meeting: &Meeting, items: Vec<Item>, marks: Vec<Mark>) -> Entry {
+        Entry {
             id: meeting.id(),
             title: meeting.meta.title.clone(),
             started_at: meeting.meta.started_at.clone(),
@@ -89,7 +101,7 @@ impl Entry {
             items,
             marks,
             stamp: [None; 3],
-        })
+        }
     }
 
     fn read(dir: &Path, stamp: Stamp) -> Result<Entry> {
@@ -181,16 +193,19 @@ impl Overview {
     }
 
     /// The overview of just `meetings`, newest first, without reading any others. Whoever
-    /// chose them chose what is counted and whose names are yours.
-    pub fn from_meetings(meetings: &[Meeting]) -> Overview {
-        let mut entries: Vec<Entry> = meetings
-            .iter()
-            .filter_map(|meeting| {
-                Entry::of(meeting).inspect_err(|e| log::warn!("skipping {}: {e:#}", meeting.dir().display())).ok()
-            })
-            .collect();
+    /// chose them chose what is counted and whose names are yours. Also gives the titles of the
+    /// meetings whose action items couldn't be read, so the caller can say the list is short.
+    pub fn from_meetings(meetings: &[Meeting]) -> (Overview, Vec<String>) {
+        let mut entries = Vec::new();
+        let mut unreadable = Vec::new();
+        for meeting in meetings {
+            match Entry::of_readable(meeting) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => unreadable.push(meeting.meta.title.clone()),
+            }
+        }
         entries.sort_by_key(|e| std::cmp::Reverse(e.started_at.timestamp()));
-        Overview::new(entries, account_names())
+        (Overview::new(entries, account_names()), unreadable)
     }
 
     /// An overview of meetings already read. `account` holds your account's names (lowercase

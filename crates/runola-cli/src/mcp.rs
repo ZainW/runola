@@ -362,13 +362,13 @@ impl Server {
                 self.log(
                     &format!("prompt {name}"),
                     vec![],
-                    got.as_ref().map(|v| v.to_string().len()).map_err(|e| format!("{e:#}")),
+                    got.as_ref().map(|v| v.to_string().len()).map_err(|e| self.scrub_error(anyhow::anyhow!("{e:#}"))),
                 );
-                got.map_err(|e| Fault(-32602, format!("{e:#}")))
+                got.map_err(|e| Fault(-32602, self.scrub_error(e)))
             }
             "resources/list" => self.resources().map_err(failed),
             "resources/templates/list" => Ok(json!({"resourceTemplates": templates()})),
-            "resources/read" => self.read_resource(params).map_err(|e| Fault(-32002, format!("{e:#}"))),
+            "resources/read" => self.read_resource(params).map_err(|e| Fault(-32002, self.scrub_error(e))),
             "logging/setLevel" => Ok(json!({})),
             _ => Err(Fault(-32601, format!("Runola doesn't offer {method}"))),
         }
@@ -418,7 +418,7 @@ impl Server {
         let (result, ok, error) = match outcome {
             Ok(result) => (result, true, None),
             Err(e) => {
-                let message = format!("{e:#}");
+                let message = self.no_paths(&config, &format!("{e:#}"));
                 (json!({"content": [{"type": "text", "text": message}], "isError": true}), false, Some(message))
             }
         };
@@ -458,6 +458,39 @@ impl Server {
 
     fn library(&self, config: &Config) -> Result<Library> {
         Library::open(config.library_dir()?)
+    }
+
+    /// An error as an assistant may see it: no library or home path, even one a lower layer
+    /// put into its message.
+    fn no_paths(&self, config: &Config, message: &str) -> String {
+        let mut roots = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.display().to_string());
+        }
+        if let Ok(dir) = config.library_dir() {
+            roots.push(dir.display().to_string());
+            if let Ok(real) = std::fs::canonicalize(&dir) {
+                roots.push(real.display().to_string());
+            }
+        }
+        if let Ok(told) = std::env::var("RUNOLA_LIBRARY") {
+            roots.push(told);
+        }
+        roots.retain(|root| !root.is_empty());
+        roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
+        let mut cleaned = message.to_string();
+        for root in roots {
+            cleaned = cleaned.replace(&root, "<path>");
+        }
+        cleaned
+    }
+
+    fn scrub_error(&self, error: anyhow::Error) -> String {
+        let raw = format!("{error:#}");
+        match self.policy() {
+            Ok((config, _)) => self.no_paths(&config, &raw),
+            Err(_) => raw,
+        }
     }
 
     /// The meetings this assistant may see, newest first.
@@ -555,7 +588,7 @@ impl Server {
                 }
                 // Only the meetings this assistant may see are read at all, so a kept one is
                 // left out before anything is counted or made yours.
-                let overview = Overview::from_meetings(&meetings);
+                let (overview, unreadable) = Overview::from_meetings(&meetings);
                 let mut found = overview.items(show, mine);
                 let total = found.len();
                 let truncated = total > limit;
@@ -590,6 +623,9 @@ impl Server {
                 });
                 if truncated {
                     out["truncated"] = json!(true);
+                }
+                if !unreadable.is_empty() {
+                    out["unreadable"] = json!({"count": unreadable.len(), "meetings": unreadable});
                 }
                 Ok(structured(out))
             }
@@ -1254,6 +1290,10 @@ fn tools(config: &Config, policy: &Policy) -> Vec<Value> {
                 }, "required": ["text", "owner", "done", "meeting"]}},
                 "total": {"type": "integer"},
                 "truncated": {"type": "boolean"},
+                "unreadable": {"type": "object", "properties": {
+                    "count": {"type": "integer"},
+                    "meetings": {"type": "array", "items": {"type": "string"}},
+                }, "required": ["count", "meetings"]},
                 "note": {"type": "string"},
             }, "required": ["items", "total"]},
             "annotations": read_only,
