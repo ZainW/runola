@@ -223,7 +223,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             && s.view == app::View::Meetings
             && s.selected.as_ref() == Some(&live.id)
             && !covered;
-        if let Some(alert) = live.alerts.next(recording.seconds, looking, &recording.problems) {
+        if let Some(alert) = live.alerts.next(recording.seconds, looking, &recording.problems, recording.failed) {
             desktop::notify(alert.title, alert.body, None);
         }
         let problems_changed = live.problems != recording.problems;
