@@ -590,7 +590,7 @@ fn notes_editor(s: &App, p: &Pal, k: &Kit) -> El {
                 editing.edit.insert("\n");
             }
         })
-        .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+        .on_input_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
             let done = ev.key == rune::Key::Escape;
             if done {
                 actions::finish_editing_notes(s, tx);
