@@ -1,0 +1,33 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Runola · Preview</title>
+<style>
+body{background:#201d19;color:white;display:grid;place-content:center;min-height:100dvh;margin:0;font:16px system-ui}
+iframe{width:min(100vw,150dvh);aspect-ratio:16/9;height:auto;border:0}
+div{display:flex;align-items:center;gap:16px;padding:12px}
+input{flex:1;accent-color:#cc6940}button{width:78px;padding:8px;font:inherit}
+</style>
+<iframe src="index.html" title="Runola"></iframe>
+<div><button>Pause</button><input type="range" aria-label="Seconds" min="0" max="22" step=".01" value="0"><output>0 / 22</output></div>
+<script>
+const frame=document.querySelector('iframe'), slider=document.querySelector('input'), button=document.querySelector('button')
+frame.onload=async()=>{
+  const film=frame.contentWindow
+  await film.document.fonts.ready
+  const fit=()=>film.document.querySelector('main').style.transform=`scale(${frame.clientWidth/1920})`
+  fit()
+  window.onresize=fit
+  let playing=true,time=0,last=performance.now()
+  button.onclick=()=>{playing=!playing;button.textContent=playing?'Pause':'Play'}
+  slider.oninput=()=>time=+slider.value
+  function tick(now){
+    if(playing)time=(time+(now-last)/1000)%film.DURATION
+    last=now
+    slider.value=time
+    document.querySelector('output').value=`${Math.floor(time)} / 22`
+    film.render(time)
+    requestAnimationFrame(tick)
+  }
+  requestAnimationFrame(tick)
+}
+</script>

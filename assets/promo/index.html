@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Runola — 22 seconds</title>
+<style>
+@font-face{font-family:Charter;src:url(../../web/public/fonts/Charter-Regular.woff2)}
+@font-face{font-family:Inter;src:url(../../web/public/fonts/InterVariable.woff2)}
+body{margin:0;background:#fdfcf9;color:#201d19;font:36px Inter;overflow:hidden}
+main{position:absolute;width:1920px;height:1080px;overflow:hidden;transform-origin:0 0}
+header{position:absolute;top:74px;left:78px;display:flex;align-items:center;gap:15px;font:600 43px Inter;letter-spacing:-2px}
+header img{width:74px}
+section{position:absolute;inset:0;display:none}
+h1{margin:0;position:absolute;top:435px;left:84px;font:86px/1.08 Charter;letter-spacing:-3px}
+em{font-style:normal;color:#b34e27}
+#hook h1{top:255px;font-size:152px;letter-spacing:-7px;width:1752px;text-align:center}
+#wave{position:absolute;top:702px;display:flex;align-items:center;height:220px;gap:9px;left:-4px}
+i{width:8px;background:#bc552d;border-radius:8px}
+.shot{position:absolute;left:944px;top:325px;width:912px;overflow:hidden;transform-origin:top left}
+.shot img{display:block;position:relative}
+#record .shot{height:460px;width:720px;left:1040px}
+#record b{position:absolute;left:134px;top:244px;background:#716d63;width:550px;height:8px;border-radius:5px;transform-origin:left}
+#record img{width:2480px;left:-1730px;top:-188px}
+#transcript .shot{height:430px}
+#transcript img{width:912px;top:-484px}
+#notes .shot{height:430px}
+#notes img{width:2356px;left:-638px;top:-708px}
+mark{position:absolute;background:#ffd88b88;mix-blend-mode:multiply;transform-origin:left}
+#transcript mark{top:69px;left:96px;width:756px;height:48px}
+#notes mark{top:197px;left:31px;width:348px;height:43px}
+small{position:absolute;left:84px;top:646px;font:32px Inter;color:#73685f}
+#end{text-align:center;background:#b34e27;color:#fffaf1}
+#end img{width:190px;margin-top:182px}
+#end strong{display:block;font:600 154px Inter;letter-spacing:-10px}
+#end p{font:62px Charter;letter-spacing:-2px;margin:42px 0 142px}
+#end span{font-weight:500}
+</style>
+<main>
+<header><img src="../icon.svg">Runola</header>
+<section id="hook"><h1>The <em>free, local</em> alternative<br>to Granola.</h1><div id="wave"></div></section>
+<section id="record"><h1>Record both sides.<br><em>On your computer.</em></h1><div class="shot"><img src="../../web/public/shots/during-light-2480.avif"><b></b></div></section>
+<section id="transcript"><h1>Transcribe locally.<br><em>No audio uploads.</em></h1><div class="shot"><img src="../../web/public/shots/transcript-light.avif"><mark></mark></div></section>
+<section id="notes"><h1>Turn talk into notes<br><em>with a local model.</em></h1><div class="shot"><img src="../../web/public/shots/after-light-2480.avif"><mark></mark></div><small>Use Ollama or LM Studio. No API key needed.</small></section>
+<section id="end"><img src="../icon.svg"><strong>Runola</strong><p>Free for Mac and Linux.</p><span>runola.wania.app</span></section>
+</main>
+<script src="easing.js"></script>
+<script>
+window.DURATION=22
+const ease=bezier(.22,1,.36,1)
+const scenes=[...document.querySelectorAll('section')]
+const starts=[0,4,8,13,18]
+const bars=Array.from({length:115},()=>wave.appendChild(document.createElement('i')))
+window.render=t=>{
+  const index=starts.findLastIndex(start=>t>=start)
+  const local=t-starts[index]
+  scenes.forEach((scene,i)=>scene.style.display=i===index?'block':'none')
+  const scene=scenes[index]
+  if(index===0){
+    bars.forEach((bar,i)=>{
+      const x=i-7*t
+      bar.style.height=10+190*Math.pow(Math.sin(x*.142),4)*(.35+.65*Math.cos(x*.77)**2)+'px'
+    })
+  }
+  const shot=scene.querySelector('.shot')
+  if(shot){
+    if(index===1)shot.querySelector('b').style.transform=`scaleX(${.5+.32*Math.sin(8*t)**2*Math.sin(4*t)**2})`
+    const progress=ease((local-.3)/.65)
+    shot.style.transform=`translateY(${(1-progress)*34}px)`
+    shot.style.opacity=.65+.35*progress
+    const highlight=shot.querySelector('mark')
+    if(highlight)highlight.style.transform=`scaleX(${ease((local-1.1)/1.1)})`
+  }
+  if(index===4)scene.querySelector('img').style.transform=`scale(${.84+.16*ease((local-.3)/.55)})`
+}
+render(0)
+</script>
