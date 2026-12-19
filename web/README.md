@@ -12,10 +12,12 @@ pnpm run deploy   # build, then wrangler deploy (needs `wrangler login`)
 
 ## What changes without a deploy
 
-The site asks GitHub for the latest release's `latest.json`, the manifest the Release workflow
-publishes. While there is none (or the repository is private) the download page says Runola
-isn't out yet. Once a release is published it shows the version, the install command, the
-archives and their checksums. The answer is kept for five minutes.
+The site reads the latest release's `latest.json` from the `runola-releases` R2 bucket, the
+manifest `scripts/mirror-release.sh` copies there after the Release workflow publishes it.
+While there is none the download page says Runola isn't out yet. Once a release is published it
+shows the version, the install command, the archives and their checksums. A failed read, a
+malformed manifest or a read slower than 1.5 s counts as no release, and the parsed manifest
+is kept in the Worker's Cache API for five minutes.
 
 `VITE_SAMPLE_RELEASE=1 pnpm dev` shows the site as it looks with a release.
 
