@@ -3,11 +3,13 @@
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import resource
 import shutil
 import statistics
 import subprocess as sp
@@ -235,6 +237,83 @@ def attribution(opts, binary):
     return json.loads(re.search(r"perf (\{.*\})", out)[1])
 
 
+def search_cost(opts, binary):
+    root = opts["cwd"]
+    env = dict(opts["env"], RUNOLA_LIBRARY=str(root / "bench600"))
+    start = time.monotonic()
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    with sp.Popen([binary, "--ignored", "--nocapture", "first_search"], cwd=root, env=env,
+                  stdout=sp.PIPE, text=True) as proc:
+        out = proc.stdout.read()
+        # Linux keeps the child's logical read counter until waitpid reaps it.
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        io = Path(f"/proc/{proc.pid}/io").read_text()
+        assert proc.wait() == 0 and "1 passed" in out, out
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return {
+        "search wall s": time.monotonic() - start,
+        "search CPU s": (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime),
+        "search logical MB": int(re.search(r"rchar: (\d+)", io)[1]) / 1e6,
+        "search worst typing ms": max(map(float, re.findall(r"worst +([\d.]+) ms per keystroke", out))),
+    }
+
+
+def details(opts, binary):
+    root = opts["cwd"]
+    rows = search_cost(opts, binary)
+    for case in ("retained", "latency", "sequence"):
+        env = dict(opts["env"], RUNOLA_PERF=case)
+        out = sp.check_output(test(binary, case), cwd=root, env=env, text=True)
+        data = json.loads(re.search(r"perf (\{.*\})", out)[1])
+        if case == "sequence":
+            hits = "\n".join(line for line in out.splitlines() if line.startswith("results "))
+            assert hits and len(hits.splitlines()) == len(data)
+            print("Ordered hits SHA256:", hashlib.sha256(hits.encode()).hexdigest(), file=sys.stderr)
+            data = {f"{key} logical MB": value for key, value in data.items()}
+        rows.update({f"{case} {key}": value for key, value in data.items()})
+        for stage, fields in re.findall(r"memory (\w+) (\{.*\})", out):
+            for key, kib in json.loads(fields).items():
+                rows[f"{case} {stage} {key.removesuffix(' KiB')} MiB"] = kib / 1024
+    for case in ("home", "history", "commands", "menu"):
+        rows.update(window(opts, binary, case))
+        # Interposition perturbs timing. Count allocations in a separate, otherwise identical replay.
+        env = dict(opts["env"], LD_PRELOAD=str(root / "calls.so"))
+        window(dict(opts, env=env), binary, case)
+        calls = re.findall(r"allocs: ([a-f0-9]+) ([a-f0-9]+)", (root / "rune.log").read_text())
+        _, _, frames, warm = scene(case)
+        assert len(calls) == frames
+        for i, key in enumerate(("allocation calls", "requested bytes")):
+            rows[f"{case} {key}"] = statistics.median(int(c[i], 16) for c in calls[warm:])
+    return rows
+
+
+def launch(opts, binary, iteration, xvfb):
+    root = opts["cwd"]
+    rows = {}
+    configs = [("fonts", {}), ("no fonts", {"PERF_NO_FONTS": "1"}),
+               ("cache on", {"RUNE_PIPELINE_CACHE": "on"}), ("cache off", {"RUNE_PIPELINE_CACHE": "off"})]
+    for label, settings in configs[::(-1)**iteration]:
+        trial = window(dict(opts, env=dict(opts["env"], **settings)), binary, "start")
+        marks = json.loads(re.search(r"launch (\{.*\})", (root / "rune.log").read_text())[1])
+        rows.update({f"{label} {k}": v for k, v in (trial | marks).items()})
+    if xvfb:
+        with sp.Popen([xvfb, "-displayfd", "1", "-nolisten", "tcp", "-noreset", "-screen", "0", "1440x960x24"],
+                      **opts, stdout=sp.PIPE, text=True) as server:
+            try:
+                number = server.stdout.readline().strip()
+                assert number.isdigit() and server.poll() is None
+                for mode in ["auto", "only"][::(-1)**iteration]:
+                    env = dict(opts["env"], DISPLAY=":" + number, RUNOLA_PERF_XVFB=":" + number,
+                               RUNOLA_PERF="native", RUNE_CPU_FIRST=mode)
+                    out = sp.check_output(test(binary, "native"), cwd=root, env=env, timeout=15, text=True)
+                    marks = json.loads(re.search(r"perf (\{.*\})", out)[1])
+                    rows[f"X11 {mode} first CPU frame ms"] = marks["frame.first.cpu"]
+                    rows[f"X11 {mode} window create ms"] = marks["window.create"]
+            finally:
+                server.terminate()
+    return rows
+
+
 def mcp(p):
     def ask(method, params):
         request = dict(jsonrpc="2.0", id=1, method=method, params=params)
@@ -317,6 +396,13 @@ def pipeline(opts, binary, speech):
         commands.append(("speech", [AUDIO, "speech"]))
     for name, cmd in commands:
         output, usage = measured(opts, cmd, name)
+        if name == "speech" and "RUNOLA_PERF_COMPARE" in opts["env"]:
+            words = (opts["cwd"] / "utterances.json").read_bytes()
+            print("Timed utterances SHA256:", hashlib.sha256(words).hexdigest(), file=sys.stderr)
+        if name == "import" and output.startswith("stages "):
+            times = output.splitlines()[0].split()[1:]
+            labels = ("decode CPU s", "resample CPU s", "peak and encode CPU s", "sync wall s")
+            rows.update(zip(labels, map(float, times), strict=True))
         rows.update(usage)
         rows.update(json.loads(re.search(r"(\{.*\})", output)[1]))
     shutil.rmtree(opts["cwd"] / "import")
@@ -374,17 +460,28 @@ GROUPS = ("size", "window", "recording", "backend", "pipeline", "capture", "attr
 
 def run(opts, binary, groups, n, report):
     root = opts["cwd"]
-    if set(groups).intersection(("window", "recording", "backend", "attribution")):
+    if "details" in groups:
+        sp.run(["cc", "-O2", "-shared", "-fPIC", "-o", root / "calls.so", ROOT / "scripts/perf-calls.c"],
+               **opts, check=True)
+        sp.run([BENCH, "--make", "bench600"], **opts, check=True)
+    if set(groups).intersection(("window", "recording", "backend", "attribution", "details", "launch")):
         opts["env"]["RUNOLA_LIBRARY"] = str(root / "600")
         (root / "config/runola").mkdir()
         (root / "config/runola/config.toml").write_text('[assistants]\nenabled = true\naccess = ["read"]\n')
         sp.run([BENCH, "--make", "600", "--long-last"], **opts, check=True)
+    if "launch" in groups:
+        xvfb = shutil.which("Xvfb")
+        if not xvfb:
+            report["skips"].append("native CPU launch: missing Xvfb")
+        window(opts, binary, "start")
     if "window" in groups:
         for count in (0, 3000):
             sp.run([BENCH, "--make", str(count), "--meetings", str(count)], **opts, check=True)
         # Pay shader compilation and the first font cache fill before timing a cold process.
         window(opts, binary, "start", 0)
     if "pipeline" in groups:
+        if os.getenv("RUNOLA_PERF_COMPARE") == "1":
+            opts["env"]["RUNOLA_PERF_COMPARE"] = "1"
         speech = generate_audio(opts)
         if not speech:
             report["skips"].append("speech: missing models or transcribe.cpp sample")
@@ -404,6 +501,10 @@ def run(opts, binary, groups, n, report):
                 measure(case, window, binary, case)
         if "recording" in groups:
             measure("recording", window, binary, "recording")
+        if "details" in groups:
+            measure("details", details, binary)
+        if "launch" in groups:
+            measure("launch", launch, binary, i, xvfb)
         if "backend" in groups:
             measure("backend", backend)
         if "attribution" in groups:
@@ -425,7 +526,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"))
     parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--only", nargs="+", choices=GROUPS, default=GROUPS)
+    parser.add_argument("--only", nargs="+", choices=(*GROUPS, "details", "launch"), default=GROUPS)
     parser.add_argument("--out", type=Path, default=TARGET / "perf.json")
     args = parser.parse_args()
     if args.compare:

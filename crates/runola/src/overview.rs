@@ -151,6 +151,7 @@ impl App {
         self.commit_title();
         self.finish_editing_notes();
         self.close_player();
+        self.release_pages(None);
         self.selected = None;
         self.renaming = None;
         self.came_from = None;
@@ -285,6 +286,9 @@ impl App {
     /// Whether an item was ticked or unticked on this page since it opened.
     pub fn lingers(&self, at: At) -> bool {
         let entry = &self.overview.entries[at.entry];
+        if !self.lingering.iter().any(|(id, _)| *id == entry.id) {
+            return false;
+        }
         let item = &entry.items[at.item];
         let words = key(&format!("{} {}", item.owner.as_deref().unwrap_or_default(), item.text));
         self.lingering.iter().any(|(id, w)| *id == entry.id && *w == words)
@@ -302,7 +306,10 @@ impl App {
                 Show::All => true,
             })
             .collect();
-        found.sort_by_key(|at| (shown_done(at), at.entry, at.item));
+        // The overview already gives us this order until a tick has to stay in place.
+        if !self.lingering.is_empty() {
+            found.sort_by_key(|at| (shown_done(at), at.entry, at.item));
+        }
         found
     }
 
