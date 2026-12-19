@@ -179,3 +179,25 @@ Rejected:
 - **A red "Move to Trash"** on Linux only: the same menu would read differently on the two
   platforms.
 
+## Launch
+
+Decided 19 December 2026.
+
+- **The first thing on screen is the window itself.** On Linux Rune paints the first frame
+  on the CPU before a GPU exists, and it is the whole real frame: the theme's own chrome and
+  paper, the sidebar and card where they will stay, at the size and sidebar state the window
+  closed with, with its text. The GPU takes over later and nothing changes. So Runola draws
+  nothing of its own before that frame.
+- **It opens in the colours it closed in.** The desktop's light or dark is kept from the
+  last run (`appearance.rs`), so the first frame doesn't wait for the desktop to say again.
+  If the desktop changed while Runola was closed and is slow to answer, the window opens in
+  the old colours and turns once; before, it waited up to a tenth of a second instead.
+- **The hand-over is a cut.** No fade, with Reduce Motion or without.
+
+Rejected:
+
+- **A splash or a logo**: it would be replaced within a refresh.
+- **A skeleton of flat shapes**: the real frame costs the same 12 ms to draw, and a skeleton
+  that is wrong about one panel is worse than paper.
+- **A fade from the early frame to the GPU's**: they are the same picture.
+

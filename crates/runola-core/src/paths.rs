@@ -39,6 +39,11 @@ pub fn window_state_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("window.json"))
 }
 
+/// Where the window keeps whether the desktop was light or dark when it last ran.
+pub fn appearance_path() -> Result<PathBuf> {
+    Ok(state_dir()?.join("appearance.json"))
+}
+
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 300.0;
 
 fn default_sidebar_width() -> f32 {
