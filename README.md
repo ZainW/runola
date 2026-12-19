@@ -191,18 +191,34 @@ The first launch walks through choosing where meetings are kept, the transcripti
 who writes the notes; change them in Settings (Ctrl+,), or use the environment variables below.
 A meeting that fails to write up keeps its recording and can be retried. ⌘K (Ctrl+K on Linux)
 finds meetings, runs commands and asks the notes model about them.
-⇧⌘M (Ctrl+Shift+M) while recording marks the moment in your notes, `[13:32] `, to come back to:
-the notes are written with what was said around it in mind. ⌘F (Ctrl+F) finds words in the
-transcript of the meeting you are reading, or filters the list when none is open; ⇧⌘F always
-filters the list. `?` lists every shortcut.
+The window comes back at the size you left it, with the sidebar and transcript as they were
+and the meeting you had open. Menus are drawn in the window on Linux.
+
+⇧⌘M (Ctrl+Shift+M) while recording marks the moment in your notes, `[13:32] `, to come back to.
+The notes are written with what was said around it in mind, and afterwards the time in My notes
+goes to that moment in the transcript. ⌘F (Ctrl+F) finds words in the transcript of the meeting
+you are reading, or filters the list when no meeting with a transcript is open; ⇧⌘F always
+filters the list. `?`, or **Keyboard shortcuts** in ⌘K, lists every key.
+
+A write-up can be stopped, from the Stop button on the meeting's page or from ⌘K. The recording
+is kept, and so are the notes you had: stopping **Write up again** leaves them as they were.
+
+If a recording runs into trouble while Runola isn't in front (the disk fills, the microphone is
+unplugged, the call isn't heard), it posts a notification.
+
+Notes you typed that the disk won't take are kept on the page, with the reason and a **Try
+again** button, until they can be saved. Settings → Experimental also has **Spellcheck in your
+notes**, off by default: it marks misspelt words in the notepad during a call, in the language of
+your system, with the system's dictionaries (hunspell on Linux, so one must be installed).
 
 Recordings are kept forever unless Settings → Recording (or `runola setup --keep-audio 30d`)
 says 90, 30 or 7 days. After that the running Runola deletes a meeting's audio and keeps its
 transcript, notes and details; it checks when it starts and every few hours. Audio is never
 deleted from a meeting not yet written up, one whose write-up failed, one being recorded or
-worked on, one kept from assistants, or one whose recording is kept with `runola keep <meeting>`
-(`runola keep <meeting> --off` lets it follow the setting again); an imported one counts from
-when it was imported. Older versions of Runola don't know about a per-meeting keep and can drop
+worked on, one kept from assistants, or one whose recording is kept: **Keep This Recording** in
+the meeting's More menu, or `runola keep <meeting>` (`runola keep <meeting> --off` lets it follow
+the setting again). A kept recording shows a "Recording kept" chip on its page when a period is
+set. An imported one counts from when it was imported. Older versions of Runola don't know about a per-meeting keep and can drop
 it when they rewrite the meeting.
 Settings asks before a shorter time deletes anything, and shows how much room the meetings
 folder takes. The same page turns off the offer to record when a call starts

@@ -50,6 +50,11 @@ On the Mac that opens the system's menu. Linux has no system menu to open, so Ru
 request to `ui/menu.rs`, which draws it in the window with rune-kit's `Menu`. The call is the
 same on both; nothing in a view checks the platform.
 
+A choice a palette command asks for ("Notes for…", "Replace my edits or keep them") is not a
+menu. It is rows of the palette itself, `palette::open_choice`, on the Mac and on Linux alike:
+the keyboard is already there, and a menu hanging off the palette would be two floating things.
+Enter alone never picks one of them; an arrow key or the pointer does.
+
 ```rust
 // Correct (ui/settings.rs): the picker's key is the anchor, the current value is checked
 let menu = rune::PopupMenu::new()

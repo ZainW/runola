@@ -14,6 +14,13 @@ In a terminal, `runola search` prints the hits, and assistants get the same hits
 - `transcript-find`: with a meeting that has a transcript open, Ctrl+F opens the transcript if it
   is closed and puts the caret in "Find in transcript", selecting what is there. Escape clears
   the words and gives the keyboard back to the page.
+- `palette-fits`: the palette is 640 wide, or the window minus 12 on each side, so
+  `rv scene palette p --size 420x600` has it 396 wide, and its footer drops hints (Move, then
+  Ask) before it truncates. Scenes: `palette`, `palette-results`, `ask-answer`, `ask-all`,
+  `palette-choice`. The window is never smaller than 760x460.
+- `palette-never-destructive`: typing `red`, `trash`, `keep` or `stop` into ⌘K and pressing Enter
+  alone runs nothing that changes or removes a meeting; those commands sit after the rest and
+  take an arrow key first.
 - `cli-search`: `runola search WORDS` prints hits grouped by meeting.
 - `mcp-search`: the `search_meetings` tool returns the same hits as JSON.
 

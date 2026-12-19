@@ -13,6 +13,18 @@ from the terminal.
 - `cli-list-show`: `runola list` and `runola show` print meetings, notes and transcripts.
 - `retitle`: `runola title` (or MCP `retitle_meeting`) renames a meeting and its folder.
 - `speaker-name`: `runola speaker` (or MCP `rename_speaker`) names a speaker throughout the transcript.
+- `keep-recording`: **Keep This Recording** in the More menu (a separator after Notes For…), or
+  "Keep this recording" / "Let this recording expire" in ⌘K. Scene `kept-recording` has it kept
+  with a 30-day setting, so the facts row shows a "Recording kept" chip; under Forever there is
+  no chip, and the menu says "Recordings are kept forever now". `rv scene kept-recording k
+  --script <[{"t":0.3,"key":"more"}]>` shows the checked item.
+- `stop-write-up`: ⌘K "Stop writing up" in scene `working`, reached by an arrow key and Enter,
+  never by Enter alone. The write-up's own **Stop** button is `stop-write-up`.
+- `shortcuts-sheet`: `?` (or ⌘K "Keyboard shortcuts") opens scene `shortcuts`; **Done**
+  (`shortcuts-done`) or Escape closes it. It lists every key, from one table.
+- `find-keys`: Ctrl+F in a meeting with a transcript goes to **Find in transcript** (key
+  `transcript-find`), and Ctrl+Shift+F to the sidebar's filter.
+- `palette-choice`: ⌘K "Notes for…" shows its choices as palette rows (scene `palette-choice`).
 - `todo`: `runola todo` lists open action items from every meeting's notes.
 
 ## How to get to it (user POV)
