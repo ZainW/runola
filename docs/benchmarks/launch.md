@@ -5,6 +5,59 @@ CPU paints the whole first frame. GPU initialization can run concurrently, and
 the application can accept input before the first GPU buffer arrives. The most
 expensive **window** delays here were synchronous service calls.
 
+## The window before the GPU, `826293f`
+
+**Faster to the first complete window than master, and than the merged tree.** Twelve
+alternating pairs per cache state with `scripts/perf-wayland.py`, private Sway, 600
+meetings, Home; load 1.0–2.9. Two runs, each pairing `826293f` with one other build.
+
+| Spawn to, ms | Master `6ca21ca` | `826293f` beside it | `next-level` `c2bcfc6` | `826293f` beside it |
+|---|---:|---:|---:|---:|
+| First window, warm | 15.03 (13.91–16.01) | **13.80 (12.46–14.53)** | 19.83 (18.88–23.79) | **13.41 (12.60–52.81)** |
+| First window, fresh graphics caches | 14.51 (13.71–15.47) | **13.86 (13.20–14.96)** | 20.04 (18.91–24.78) | **13.89 (13.18–15.04)** |
+| First GPU buffer, warm | 46.37 (45.22–47.60) | 38.86 (36.89–55.16) | 42.58 (41.39–47.44) | 41.65 (37.95–87.28) |
+| First GPU buffer, fresh | 192.69 (188.91–196.21) | 126.98 (122.25–138.44) | 120.24 (116.97–147.87) | 129.26 (122.86–141.58) |
+
+Against master the first window is 1.2 ms sooner warm and 0.7 fresh; the ranges overlap at
+their edges. Against the merged tree it is 6.4 and 6.2 ms sooner. One warm launch of the 24
+took 52.81 ms to its first window and 87.28 to the GPU; it is in the ranges and unexplained.
+The GPU's first buffer comes 9 ms later than the merged tree's with fresh caches and no
+later warm. A restored meeting, 10 pairs at load 7.2: 30.74 (27.61–36.94) → 23.27
+(20.84–39.36).
+
+**What it is.** Rune starts a GPU prewarm thread before it builds the event loop for any app
+that opens a window at launch (`LaunchConfig::prewarm`, see the issue draft in
+[results.md](results.md)). On Linux the first frame is the CPU's and needs no GPU, and that
+thread was what held the main thread up. `main` now starts the app as it starts the service,
+`App::windowless()`, and asks for the window with `AppHandle::open()` before `run`. Rune then
+has no window at launch to prewarm for; the window is created at once, painted on the CPU
+and shown; and Rune's own rule starts the GPU for it when that frame is ready. `CpuFirst`
+stays `Auto`, no environment variable is set, and a Mac is compiled as before
+(`OPENS_AFTER_START` is `cfg!(target_os = "linux")`). It is public API used for a side
+effect: nothing in Rune's documentation promises the prewarm follows `opens_at_launch`.
+
+**What was checked**, private Sway, fresh graphics caches so the GPU comes at about 125 ms,
+the merged tree beside it for each:
+
+| | `826293f` | merged tree |
+|---|---|---|
+| Buffers committed through the hand-over | one `wl_shm`, then DMA-BUF; `wl_shm` first in all 48 timed launches | the same |
+| The CPU's Home against the GPU's | largest channel difference 1 of 255, both 1240×820 | not repeated |
+| Ctrl+K at +40 ms | palette drawn by the CPU at +55 ms; its frame and the GPU's differ by 2 of 255 | the same |
+| Click on the sidebar button at +46 ms | handled, but not drawn until the GPU's frame at +131 ms | the same, +122 ms |
+| Output resized to 1000×700 at +47 ms | handled, drawn at the new size only by the GPU at +130 ms | the same, +123 ms |
+| Quit 10 ms after the first frame | exit 0 in 3 ms, no process left | the same |
+| No Vulkan driver (`VK_DRIVER_FILES` and `VK_ICD_FILENAMES` to nothing) | window at +17 ms, stays on the CPU, Ctrl+K drawn, clean exit | the same |
+| A second launch 5 ms into the first | exit 0, one window | the same |
+| Close 70 ms after the first frame, no tray host | process exits | the same |
+| `runola service`, then a launch | no window, then one | the same |
+| X11 (private Xvfb) | window drawn | the same |
+
+The click and the resize are Rune's and predate this change; they are in the issue draft.
+Not run: a wheel scroll before the hand-over (nothing here could send one), and the
+recording dot and level history across the hand-over (they need a private audio graph).
+All 342 scene renders are byte for byte what they were.
+
 ## Final comparison, master → c884c72
 
 **Slower to the first complete window.** This branch missed the 15.6 ms

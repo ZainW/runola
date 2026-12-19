@@ -634,6 +634,29 @@ trace contention between GPU warm-up and main-thread runtime initialization
 and allow the first CPU frame to proceed independently. These measurements
 locate the delay, not a particular lock. See [launch](launch.md).
 
+Where the warm-up starts: `rune-host/src/window/event_loop.rs` calls
+`render::prewarm_gpu_for(config.cpu_first)` before the event loop is built whenever
+`LaunchConfig::prewarm` is set, and `LaunchConfig::for_app` sets it to
+`app.gpu.is_none() && opens_at_launch`. That thread (`rune-gpu-prewarm`) loads the Vulkan
+driver while the main thread is on its way to the first CPU frame. The window's own path
+already waits: `linux/handover.rs` starts its GPU only once `first_frame.ready()`
+(`gpu_owed`). An app has no option to turn the prewarm off. Runola now gets the same effect
+with `App::windowless()` and `AppHandle::open()` before `run`, which makes
+`opens_at_launch` false: first buffered commit 19.83 (18.88–23.79) → 13.41 (12.60–52.81) ms
+warm and 20.04 (18.91–24.78) → 13.89 (13.18–15.04) fresh, 12 alternating pairs, with the
+first GPU buffer at 42.58 → 41.65 warm and 120.24 → 129.26 fresh. That relies on how
+`opens_at_launch` is computed today, not on anything documented. Please either don't
+prewarm when the window will open on the CPU (`CpuFirst::Auto` on Linux), or give apps
+`App::prewarm_gpu(false)`.
+
+**Wayland: a click or a resize between the first CPU frame and the GPU's is drawn only at
+the hand-over.** Private Sway, fresh graphics caches so the hand-over comes at about 125 ms.
+A Ctrl+K at +40 ms is drawn by the CPU at +55 ms (two more `wl_shm` commits). A pointer
+click at +46 ms on a button, or an output mode change at +47 ms, is handled (the GPU's first
+frame shows the result, at the new size) but no `wl_shm` buffer is committed for it: the
+window shows the old frame until the GPU's at +123 to +131 ms. The same at `1ad86917` with
+and without the prewarm above.
+
 **Linux: headless GPU startup spends most of first-frame time reaching adapter selection.**
 At `1ad86917`, run the generated 600-meeting `start` test five times in fresh processes
 sharing the same warm XDG cache. `rune-devtools/src/tooling/headless/plan.rs` calls
