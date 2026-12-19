@@ -23,6 +23,7 @@ BENCH = BIN / "examples/bench"
 
 
 def sandbox(root):
+    root = root.resolve()
     env = {"PATH": "/usr/bin:/bin", "RUNOLA_KEYRING": "off", "LANG": "C.UTF-8",
            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dev/null", "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/dev/null"}
     for key, directory in dict(HOME="home", XDG_CONFIG_HOME="config", XDG_DATA_HOME="data",
