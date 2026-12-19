@@ -51,6 +51,7 @@ static SERVICE: AtomicBool = AtomicBool::new(false);
 
 struct Startup {
     read_keys: bool,
+    record: bool,
 }
 
 fn setup(s: &mut App, waker: Waker) {
@@ -69,7 +70,8 @@ fn setup(s: &mut App, waker: Waker) {
             s.meetings = meetings;
             s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.speed = engine.speed();
-            if START_RECORDING.swap(false, Ordering::Relaxed) {
+            let record = START_RECORDING.swap(false, Ordering::Relaxed);
+            if record {
                 s.starting = Some(Default::default());
             }
             s.transcribes_here = config.stt.engine == SttEngine::Local;
@@ -79,6 +81,7 @@ fn setup(s: &mut App, waker: Waker) {
                     || (!s.transcribes_here && runola_core::keys::Secret::Soniox.from_env().is_none())
                     || !config.stt.soniox.api_key.is_empty()
                     || !config.notes.api_key.is_empty(),
+                record,
             });
             s.models_here = Engine::local_models_present();
             if config.onboarded {
@@ -114,7 +117,9 @@ impl Startup {
         let Some(engine) = &mut s.engine else { return };
         engine.watch_calls();
         engine.resume();
-        s.start_from_hotkey();
+        if self.record {
+            s.start_from_hotkey(None);
+        }
         #[cfg(target_os = "linux")]
         desktop::start_tray(s);
         if self.read_keys

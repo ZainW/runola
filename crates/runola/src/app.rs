@@ -1730,9 +1730,11 @@ impl App {
         self.started(meeting, source);
     }
 
-    pub fn start_from_hotkey(&mut self) {
+    pub fn start_from_hotkey(&mut self, request: Option<crate::service::StartRequest>) {
         let (Some(engine), Some(cancel)) = (&self.engine, self.starting.clone()) else { return };
         let connect = engine.connect(cancel.clone());
+        self.close_player();
+        let source = self.take_offer();
         if let Some(now) = crate::desktop::in_background(connect, move |s, result| {
             s.starting = None;
             match result {
@@ -1742,13 +1744,16 @@ impl App {
                     s.close_player();
                     // A control request may have refreshed the sidebar while we connected.
                     s.meetings.retain(|m| m.uid != meeting.uid);
-                    s.started(meeting, None);
+                    s.started(meeting, source);
                     if cancel.is_cancelled() {
                         s.stop();
                     }
                 }
                 Err(e) if !cancel.is_cancelled() => s.say(format!("Couldn’t start recording: {e:#}")),
                 Err(_) => {}
+            }
+            if let Some(request) = request {
+                request.answer(s);
             }
         }) {
             now(self);

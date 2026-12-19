@@ -146,11 +146,16 @@ fn answer(request: Request) -> Reply {
             reply
         }
         Request::Status => ask(handle, |s| Reply { status: Some(s.service_status()), ..Reply::ok() }),
-        Request::Toggle { origin } => ask(handle, move |s| match s.recording_or_starting() {
-            true => s.service_stop(origin),
-            false => s.service_start(None, origin),
+        Request::Toggle { origin } => ask_with_reply(handle, move |s, reply| {
+            if s.recording_or_starting() {
+                let _ = reply.send(s.service_stop(origin));
+            } else {
+                s.request_recording(None, origin, reply);
+            }
         }),
-        Request::Start { title, origin } => ask(handle, move |s| s.service_start(title, origin)),
+        Request::Start { title, origin } => {
+            ask_with_reply(handle, move |s, reply| s.request_recording(title, origin, reply))
+        }
         Request::Stop { origin } => ask(handle, move |s| s.service_stop(origin)),
         Request::WriteUp { meeting, uid, again } => {
             ask(handle, move |s| s.service_write_up_request(&meeting, &uid, again, None))
@@ -183,18 +188,24 @@ fn assistant_origin(origin: Option<Origin>) -> Origin {
 /// Runs `f` on the app's thread if it is still before `deadline`, and waits for what it says.
 /// A request that waited past its deadline in the queue is never run: the caller already heard
 /// nothing came back, so carrying it out later would be acting after being given up on.
-fn ask_until(handle: &AppHandle<App>, deadline: Instant, f: impl FnOnce(&mut App) -> Reply + Send + 'static) -> Reply {
+fn ask_with_reply(
+    handle: &AppHandle<App>,
+    f: impl FnOnce(&mut App, std::sync::mpsc::SyncSender<Reply>) + Send + 'static,
+) -> Reply {
+    let deadline = Instant::now() + ANSWER_WITHIN;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     handle.update(move |s: &mut App, _| {
         if Instant::now() < deadline {
-            let _ = tx.send(f(s));
+            f(s, tx);
         }
     });
     rx.recv_timeout(ANSWER_WITHIN).unwrap_or_else(|_| Reply::error(control::NO_ANSWER))
 }
 
 fn ask(handle: &AppHandle<App>, f: impl FnOnce(&mut App) -> Reply + Send + 'static) -> Reply {
-    ask_until(handle, Instant::now() + ANSWER_WITHIN, f)
+    ask_with_reply(handle, move |s, reply| {
+        let _ = reply.send(f(s));
+    })
 }
 
 /// Does slow work (running another program, say) off the app's thread, then lands its result on
