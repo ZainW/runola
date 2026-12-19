@@ -375,3 +375,187 @@ auto-opens. The 24 MiB text cache is unchanged; each surface can reuse up to 1 M
 The fixed pool and narrower searches cut total time and reads relative to the first worker.
 The synchronous version still does less total work on this sequence because it retains the
 whole library's text once read. The follow-up keeps that text bounded and may have to read it again.
+
+## Round two: merged window, 18–19 December 2026
+
+`raw/2026-12-18-merged.json` is clean `5ba2049`, before instrumentation changes:
+106 trials, five repetitions except size, no errors or skips. Compare it with
+`raw/2026-12-18-baseline.json` using `scripts/perf.sh --compare`. Medians (min–max):
+
+| Measure | Master | Merged |
+|---|---:|---:|
+| 600 meetings to headless pixels, ms | 465 (425–488) | 454 (441–502) |
+| Home rebuild, ms | 0.196 (0.185–0.279) | 0.319 (0.313–0.338) |
+| Live, 10 Hz, ms | 2.93 (2.87–2.95) | 4.31 (4.20–4.35) |
+| Worst filter poll, ms | 44.7 (43.8–107) | 0.25 (0.23–0.32) |
+| Worst palette poll, ms | 44.1 (40.6–52.2) | 0.22 (0.20–0.32) |
+| Open 20, search 20: RSS growth, MiB | 200 (199.94–200.34) | 53.54 (53.39–53.93) |
+| Action items, ms | 3.39 (3.34–3.75) | 3.50 (3.45–3.50) |
+| Opening, median frame, ms | 5.19 (4.10–6.06) | 3.56 (3.53–5.74) |
+| Local speech, MiB peak | 1548 (1546–1550) | 1548 (1546–1551) |
+| Import CPU, s | 23.05 (22.85–23.12) | 22.83 (22.51–24.46) |
+| Stripped app, bytes | 66,722,192 | 75,327,952 |
+
+Load rose from 1.26 before launch to 94.69 on 32 CPUs. Keep the 2,511 ms filter frame,
+683 s import and 72 s write-up in the raw record. Five fresh imports still took 38–187 s
+for 24–28 s CPU. Linux full I/O pressure exceeded 80% over a minute during follow-up work.
+Wall time under those conditions can't establish a win. For each code decision we alternated
+builds on the same generated inputs, reversing the order every pair. N=5 per build unless noted.
+`raw/2026-12-19-experiments.json` records these runs, their build labels, the matched output
+hashes and the speech trace. In `sequence`, `true` is sidebar, `false` palette. The timing
+unit is ms unless shown otherwise; `wall` and `CPU` in the search comparisons are seconds.
+
+The first seven priorities stayed in order. Search blocking is down, but the new worker
+still reads more than twice as much. Keeping 600 meetings instead of 20 exposes a larger
+memory problem. Launch still dominates the first frame. New static surfaces are below
+1.1 ms each on the repeat, behind the action list. The paced live page is slower than
+master but still within its 100 ms tick. Size came last to avoid changing the build for
+the other comparisons.
+
+### Ranking and decisions
+
+1. **Memory after use, `98e1f9d`.** The merged search worker owns the lowercase indexes,
+   with text limited to 24 MiB and recent results to 1 MiB per surface. Regular manual opens
+   still kept 600 pages, including 36,139,000 bytes each of source and display strings,
+   about 492 kB in document runs, and guess slots (no actual suggestions on this fixture).
+   The guesser's lowercase tokens are temporary. Give saved inactive pages a zero-byte text
+   budget on navigation. Keep metadata, fixtures, recordings, active editors including failed
+   saves, playback and write-ups. A return Home after opening all 600 took RSS from
+   155.1 (155.0–155.5) to 23.6 (23.4–23.8) MiB, anonymous PSS from 139.2 (139.16–139.18)
+   to 7.51 (7.46–7.51). This prevents accumulation; it doesn't force allocator pages back
+   to the OS. The window's 20+20 RSS increase fell from 53.9 (53.4–54.4) to 49.3
+   (49.1–49.8). Reopening cost 0.82 (0.82–0.84) → 1.00 (0.99–1.03) ms before step 5.
+
+2. **Total search work, `388e094`.** A repeat of `first_search` on the round-one
+   release test binary and merged build measured 0.201 → 0.301 s **elapsed**, 1.53 → 1.38 s
+   **CPU** across threads and 377.43 → 876.55 MB logical reads. Master held all text;
+   the worker also waits for the automatically opened page. In the separate 600-page cold
+   `pricing` probe, dispatch took 0.12 ms, worker plus wake 29.9 ms, application 0.22 ms
+   and preparing/opening the top hit 3.19 ms. These are medians of components, not a sum
+   of medians. Debounce and display time are outside that measurement.
+
+   Candidate narrowing already existed, but `hamburg nee` reread 71 MB. When a longer
+   ASCII prefix still starts at the first match and that preview includes the rest of the line,
+   only move the highlight end. Otherwise use normal matching. This reduced that step to
+   38 MB. The full test fell from 876.55 to 638.87 MB (constant to two decimals) and from
+   1.57 (1.46–1.73) to 1.10 (0.94–1.25) CPU seconds. Wall 385 (329–435) → 313 (236–349)
+   ms overlaps. All 3,081,065 bytes of ordered hit dumps matched. Don't display a provisional
+   subset: a previous first match can disappear while a later one still qualifies. The last
+   complete set stays visible until the new one is ready. Worst typing 0.44 (0.41–0.49)
+   → 0.53 (0.35–0.82) ms. A busier seven-pair repeat had 1.44 and 1.43 ms outliers:
+   the 1 ms goal isn't a hard scheduling guarantee. At load 8–9, seven more pairs gave
+   0.48 (0.39–0.71) → 0.40 (0.34–0.66) ms for typing. The separate cold `pricing`
+   query still had a slow first pair (3.66 → 4.07 ms blocked). The other six stayed
+   below 0.58 ms. Worker plus wake took 28.51 (25.09–48.23) ms after the change,
+   applying results 0.17 (0.16–0.20) ms, opening the top hit 3.24 (2.86–4.37) ms.
+
+3. **Launch: no app change.** Removing all six fonts for diagnosis changed headless
+   466 (452–573) to 459 (378–649) ms, within noise and visually unacceptable. The
+   first layout took 8.6 ms with fonts. `AppSpec` doesn't set MSAA, request special
+   pipelines or prewarm shaders. `RUNE_PIPELINE_CACHE=on` vs `off` in a warmed sandbox
+   gave 479 (452–546) vs 464 (425–572) ms. Most time elapsed *before* the adapter mark.
+   Moving the 4.9 ms library open to `init_send` can't explain it. Native Linux already defers GPU
+   work. See the unfiled issue below.
+
+4. **Action items, `a8529a0`.** Ignore meetings without pending ticks before normalizing
+   owner/text, keep the overview order until a tick needs repositioning, and count just
+   the open flags in the sidebar. Filter/sort fell from 1.64 (1.55–2.50) to 0.006
+   (0.006–0.010) ms. Full rebuild 3.77 (3.55–5.59) → 1.15 (1.04–1.43) ms. People also
+   fell from 1.06 (1.03–1.14) to 0.73 (0.71–1.00) ms. Home overlapped. The quieter
+   repeat confirmed the item-page gain: 4.11 (3.89–4.40) → 1.09 (1.06–1.16) ms.
+
+5. **Opening, `944da12`.** The header and transcript need suggestions on frame one.
+   Borrow already-lowercase ASCII words instead of postponing guesses. Reopen 1.00
+   (1.00–1.05) → 0.78 (0.78–0.85) ms, open poll 1.25 (1.15–1.41) → 0.99
+   (0.91–1.10) ms. Full frame 4.00 (3.57–5.83) → 3.65 (3.35–5.54) ms overlaps.
+   A three-way repeat gave 0.82 → 1.02 → 0.79 ms for merged, page release and
+   borrowed words, with 139.18 → 7.51 → 7.00 MiB anonymous PSS back at Home.
+
+6. **Speech: reverted.** The session was already dropped. Dropping the recognizer weights
+   then too moved peak RSS 1547.5 (1546.1–1548.9) → 1547.7 (1546.1–1548.0) MiB,
+   RTF 0.0374 (0.0347–0.0395) → 0.0353 (0.0348–0.0372), both within noise. All ten
+   serialized outputs matched the reference byte for byte (44 utterances, speaker, start,
+   end and text). In a separate 50 ms `/proc` trace the peak came at 1.57 s, roughly
+   839 MiB anonymous plus 714 file-backed, before Sortformer mapped at 6.91 s.
+   `transcribe.cpp` owns the active inference workspace. A two-track meeting uses the
+   recognizer again for the mic; releasing it early would force a reload.
+
+7. **Import: keep it serial.** With `import-timing.patch`, thread CPU for an hour of
+   44.1 kHz stereo AAC was 1.97 (1.84–2.15) s decoding and mixing, 0.64 (0.61–0.67) s
+   resampling, 21.89 (20.97–22.72) s measuring the peak and feeding the Opus writer.
+   Total CPU 24.57 (23.47–25.63) s includes demux and clock reads. Even perfect overlap
+   hides only about 2.6 s. Wall 53.0 (25.1–199.0) s; final track sync alone 0.061
+   (0.001–1.40) s. That sync doesn't explain all the waiting. A producer queue would add
+   memory and cancellation paths for a gain below the observed wall-time spread.
+
+8. **Package size, `d6f98b4`.** `scripts/package.sh` builds both binaries together on Linux.
+   Neither it nor `release.yml` had a separate symbol upload. Keep the original unstripped
+   binaries and measure GNU `strip` on copies. `cargo bloat --release -p runola --crates`
+   estimates 6.6 MiB of text in Rune runtime, 4.6 in std, 2.5 in Rune host and 2.4 in
+   runtime paint. Duplicate bitflags, nom, shlex and syn versions include build tools.
+   Even summing *all* text symbols containing `::fmt::` with `nm -SC` gave 628 kB,
+   including Jiff parsers. Neither justifies a dependency or release profile change.
+
+   Select the desktop features Runola uses, including the kit's menu, text editing,
+   spellcheck, accessibility, native dialogs, CPU boot, precompiled shaders and layer
+   effects. Runola uses its own audio path. Removing unused media, image codecs, runtime
+   WGSL compilation and extra kit features cut 94,176,880 → 91,292,600 bytes unstripped
+   and 75,325,264 → 73,122,864 stripped. These are file lengths, one build each. The
+   WGSL and media symbols alone accounted for about 1.1 MB. Headless launch 474
+   (457–512) → 465 (461–552) ms and Home 0.35 (0.33–0.51) → 0.34 (0.33–0.50) ms
+   overlap. One filter poll took 21.74 ms. A fresh five pairs gave worst filter polls
+   0.31 (0.23–0.45) → 0.25 (0.23–0.32) ms and worst typing 0.46 (0.34–0.57) →
+   0.46 (0.36–0.57) ms. The Mac build was cross-checked, not run.
+
+### New scenes
+
+Fresh merged test processes, five runs each, 120 frames after warmup. Times below use
+the interleaved repeat because the initial menu run ranged from 0.95 to 3.81 ms. Count
+allocations separately; the frame-thread median counts were identical across runs.
+
+| 600 meetings | CPU frame ms, median (range) | calls/frame | bytes requested/frame |
+|---|---:|---:|---:|
+| Home | 0.34 (0.33–0.37) | 821 | 103,019 |
+| Recording with both 120-sample histories | 0.55 (0.53–0.93) | 909 | 200,222 |
+| Palette, 30 commands before availability checks | 0.87 (0.85–0.95) | 1,384 | 226,199 |
+| In-window menu, 40 rows | 0.99 (0.92–1.05) | 1,888 | 334,474 |
+
+These are forced rebuilds at 60 simulated Hz. The one-minute recording case above
+uses wall pacing at 10 Hz. Neither measures recording devices. An interleaved repeat
+of the merged filter gave a worst frame of 11.63 (10.10–16.17) ms, well below the
+2,511 ms outlier. The full result dump and screenshots check behavior separately.
+
+### Rune issue draft (not filed)
+
+**Linux: headless GPU startup spends most of first-frame time reaching adapter selection.**
+At `1ad86917`, run the generated 600-meeting `start` test five times in fresh processes
+sharing the same warm XDG cache. `rune-devtools/src/tooling/headless/plan.rs` calls
+`Gpu::for_headless_setup` with `Renderer::try_new_classified`. From test entry, the
+`gpu.adapter` mark in `rune-host/src/render/device/request.rs` arrives at 445 (426–474) ms,
+`gpu.device` at 446 (432–476) ms; spawn to pixels 466 (452–573) ms. Please split instance
+setup, adapter enumeration and selection in the marks and investigate what can be skipped
+for a single offscreen target. This doesn't measure native scanout. The same view and fonts
+in a private Xvfb window reached `frame.first.cpu` at 110 (110–111) ms with Auto, 110
+(109–110) ms with CPU only. `window.create` was already at 100 ms with no session bus.
+Xvfb lacks DRI3 here; physical GPU handover and Mac launch are unmeasured.
+Quitting immediately after the CPU mark sometimes aborted in the native test process
+on Xvfb. The committed probe reads the timestamps after two seconds instead. In five
+fresh pairs on the smaller build, the first CPU mark was 35 (33–37) ms Auto, 26
+(25–28) ms CPU only. Window creation started earlier too. These probes have different
+event loops; don't attribute the difference to the feature selection.
+
+### Optimized probes
+
+`a218b34` adds `--only details launch`. Five runs with the shipping changes and those
+probes gave 638.87 MB, 0.95 (0.92–0.95) CPU seconds, 0.231 (0.219–0.240) elapsed
+and 0.37 (0.30–0.51) ms worst typing. Every ordered-hit digest matched `prior.results`.
+After opening all 600, Home RSS was 23.51 (23.34–23.77) MiB, anonymous PSS 6.96
+(6.957–6.961) MiB, reopen 0.786 (0.780–0.791) ms. The four forced rebuilds above
+took 0.324, 0.534, 0.873 and 0.946 ms, with the same allocation counts. See
+`optimized-probes` in the experiments file for the individual runs.
+
+All 165 scripted PNGs matched the originals byte for byte, including both themes
+and narrow windows. Eight older review scripts needed local fixture adjustments:
+one started from `after` rather than `marking`; seven stopped at dismissal instead
+of clicking an item that wasn't present anymore. The dismissed menu had no actionable
+rows. Those runs verify dismissal, not a subsequent command.
