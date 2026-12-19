@@ -379,6 +379,9 @@ impl Cache {
         let entries = &query.entries;
         self.people.resize(entries.len(), None);
         let candidates = previous.candidates(&query.text, entries.len());
+        let continuing =
+            previous.recent.back().filter(|(prior, _, _)| per_meeting == 1 && query.text.starts_with(&prior.text));
+        let mut earlier = continuing.into_iter().flat_map(|(_, result, _)| &result.hits).peekable();
         let mut results = Results::default();
         let mut matched = Vec::new();
         let mut scanned = 0;
@@ -388,13 +391,25 @@ impl Cache {
             }
             let mut replies = Vec::new();
             for part in batch.chunks(batch.len().div_ceil(pool.0.len())) {
-                let work: Vec<_> =
-                    part.iter().map(|&at| (at, self.files.get(&entries[at].dir).cloned(), self.people[at])).collect();
+                let work: Vec<_> = part
+                    .iter()
+                    .map(|&at| {
+                        let entry = &entries[at];
+                        let same = earlier.next_if(|(id, _)| *id == entry.id).and_then(|(_, hit)| {
+                            let snippet = hit.snippet.as_ref()?.extended(&needle.text)?;
+                            Some(Match { snippet: Some(snippet), ..hit.clone() })
+                        });
+                        (at, self.files.get(&entry.dir).cloned(), self.people[at], same)
+                    })
+                    .collect();
                 let (entries, needle, cancel) = (entries.clone(), needle.clone(), query.cancel.clone());
                 replies.push(pool.send(replies.len(), move || {
                     work.into_iter()
                         .take_while(|_| !cancel.is_cancelled())
-                        .map(|(at, cached, people)| {
+                        .map(|(at, cached, people, same)| {
+                            if let Some(hit) = same {
+                                return (at, (vec![hit], true, None));
+                            }
                             (at, search_entry(&entries[at], &needle, per_meeting, cached.as_deref(), people))
                         })
                         .collect::<Vec<_>>()

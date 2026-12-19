@@ -20,6 +20,20 @@ impl Snippet {
     const LEAD: usize = 18;
     const LENGTH: usize = 90;
 
+    /// A longer needle can only move the first match forward. If it still starts here and
+    /// the preview includes the rest of the line, only the highlight changes.
+    pub fn extended(&self, needle: &str) -> Option<Self> {
+        let (start, end) = self.hit;
+        if !needle.is_ascii() || self.text[end..].chars().count() >= Self::LENGTH {
+            return None;
+        }
+        let next = start + needle.len();
+        self.text
+            .get(start..next)?
+            .eq_ignore_ascii_case(needle)
+            .then(|| Self { text: self.text.clone(), hit: (start, next) })
+    }
+
     /// The words around the first place `needle` (lowercase) appears in `text`, on the line it
     /// is on, with `who:` before them when it is something a speaker said.
     pub fn around(text: &str, needle: &str, who: Option<&str>) -> Option<Snippet> {
@@ -504,6 +518,16 @@ mod tests {
         // "İ" is two characters once lowercased, which must not push the match off the end.
         let found = Snippet::around("İşte bu İstanbul", "l", None).unwrap();
         assert_eq!((found.text.as_str(), &found.text[found.hit.0..found.hit.1]), ("İşte bu İstanbul", "l"));
+    }
+
+    #[test]
+    fn extending_a_highlight_needs_the_same_match_and_a_complete_tail() {
+        let line = "We chose **Friday** for the review";
+        let hit = Snippet::around(line, "fri", Some("Dana")).unwrap();
+        assert_eq!(hit.extended("friday"), Snippet::around(line, "friday", Some("Dana")));
+        assert_eq!(hit.extended("friend"), None);
+        let clipped = Snippet::around(&format!("{line} {}", "x".repeat(100)), "fri", None).unwrap();
+        assert_eq!(clipped.extended("friday"), None);
     }
 
     #[test]
