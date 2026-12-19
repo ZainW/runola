@@ -6,8 +6,12 @@ license.workspace = true
 description = "Runola: a meeting notepad that records and writes up the call, drawn with Rune."
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "1ad86917d43fc2a11374c03b6a57a5375ebcc883", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "1ad86917d43fc2a11374c03b6a57a5375ebcc883" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "1ad86917d43fc2a11374c03b6a57a5375ebcc883", default-features = false, features = [
+    "accessibility", "cpu-boot", "devtools", "embedded-fonts", "hunspell", "layer-effects",
+    "macos-standard-menus", "metal-backend", "native-file-dialog", "partial-damage", "png",
+    "retained-paint", "svg-raster", "text-edit", "text-selection", "virtual-list", "wayland-csd-title", "x11",
+] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "1ad86917d43fc2a11374c03b6a57a5375ebcc883", default-features = false, features = ["menu"] }
 runola-core = { path = "../runola-core", default-features = false }
 runola-cli = { path = "../runola-cli", default-features = false }
 jiff = "1.1"
