@@ -82,6 +82,11 @@ pub fn write_up(s: &mut App, tx: &mut Tx) {
     }
 }
 
+pub fn stop_write_up(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.stop_write_up();
+}
+
 /// Writes up the open meeting, transcribing it on this computer this once.
 pub fn write_up_here(s: &mut App, tx: &mut Tx) {
     tx.instant();

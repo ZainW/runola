@@ -34,6 +34,9 @@ const ENHANCED: &str = "enhanced.md";
 const TRANSCRIPT: &str = "transcript.json";
 /// New finished notes that would have replaced ones changed by hand meanwhile.
 const ENHANCED_NEW: &str = "enhanced.new.md";
+const REWRITE: &str = ".write-up-staging";
+const ROLLBACK: &str = ".write-up-rollback.json";
+const WRITE_UP_FILES: [&str; 4] = [TRANSCRIPT, ENHANCED, ENHANCED_NEW, NOTES_PARTS];
 /// Notes on the parts of a transcript too long to send whole, kept until the finished notes
 /// are saved, so a retry doesn't pay for them again.
 pub(crate) const NOTES_PARTS: &str = ".notes-parts.json";
@@ -103,6 +106,9 @@ pub struct Meta {
     /// Why the last write-up failed, until one gets through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Failure>,
+    /// The user stopped the write-up. Wait until they ask to start it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub write_up_stopped: bool,
     /// The kind of meeting the notes are written for, when it isn't the one Settings chooses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -133,6 +139,7 @@ impl Meta {
             keep_from_assistants: false,
             problems: Vec::new(),
             failed: None,
+            write_up_stopped: false,
             template: None,
             imported: None,
             audio_removed: None,
@@ -411,7 +418,16 @@ impl Meeting {
         let path = dir.join(META);
         let json = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let meta = serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?;
-        Ok(Self { dir, meta })
+        let mut meeting = Self { dir, meta };
+        // A rewrite never changes these files until the replacement is ready. A crash in
+        // that final swap leaves a rollback record for the next reader that can claim it.
+        if meeting.dir.join(ROLLBACK).is_file()
+            && let Ok(_claim) = meeting.claim()
+        {
+            let _notes = meeting.hold("notes")?;
+            meeting.rollback_rewrite()?;
+        }
+        Ok(meeting)
     }
 
     pub fn dir(&self) -> &Path {
@@ -845,34 +861,105 @@ impl Meeting {
         self.modify(|meta| meta.template = template.map(str::to_owned))
     }
 
-    /// Throws away the transcript and the finished notes, leaving the recording and your own
-    /// notes, so the meeting can be written up afresh (with another engine, say). Speaker
-    /// names go too: a new transcript numbers its voices anew.
-    pub fn forget_write_up(&mut self) -> Result<()> {
-        // As it is on disk now, not as this was loaded: the audio may have gone since.
-        let on_disk = Meeting::load(&self.dir).ok().and_then(|m| m.meta.audio_removed);
-        if let Some(removed) = on_disk.or(self.meta.audio_removed) {
+    /// Gives a rewrite its own files, leaving the current write-up readable.
+    pub(crate) fn stage_rewrite(&self, _claim: &Claim) -> Result<(Staged, Meeting)> {
+        if let Some(removed) = self.meta.audio_removed {
             bail!(
                 "the recording of \"{}\" was removed after {} days, so it can't be written up again from the start; its notes can still be written again",
                 self.meta.title,
                 removed.after_days
             );
         }
-        for name in [TRANSCRIPT, ENHANCED, ENHANCED_NEW, NOTES_PARTS] {
-            remove_if_there(&self.dir.join(name))?;
+        let dir = self.dir.join(REWRITE);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        self.forget_partials()?;
-        self.modify(|meta| {
-            meta.speakers.clear();
-            (meta.transcribed_with, meta.enhanced_with) = (None, None);
-            meta.enhanced_names = None;
-            meta.failed = None;
-            meta.notes_edited = false;
-            if meta.status != Status::Recording {
-                meta.status = Status::Recorded;
-            }
-        })
+        fs::create_dir(&dir)?;
+        let stage = Staged { dir: Some(dir.clone()) };
+        let mut meta = Meta::new(self.meta.title.clone(), self.meta.started_at.clone());
+        meta.template = self.meta.template.clone();
+        meta.status = Status::Recorded;
+        let staged = Meeting { dir, meta };
+        staged.save()?;
+        staged.set_notes(&self.notes()?)?;
+        Ok((stage, staged))
     }
+
+    /// Replaces the old files only after the new transcript and notes are both ready.
+    pub(crate) fn publish_rewrite(&mut self, staged: &Meeting, before: Option<u64>, _claim: &Claim) -> Result<()> {
+        let _notes = self.hold("notes")?;
+        if self.enhanced_revision()? != before {
+            return Err(Edited("The notes were edited while the meeting was being written up again.".into()).into());
+        }
+        self.save_rollback()?;
+        let outcome = (|| {
+            for name in [TRANSCRIPT, ENHANCED] {
+                write_atomic(&self.dir.join(name), &fs::read_to_string(staged.dir.join(name))?)?;
+            }
+            for name in [ENHANCED_NEW, NOTES_PARTS] {
+                remove_if_there(&self.dir.join(name))?;
+            }
+            self.modify(|meta| copy_write_up(meta, &staged.meta))?;
+            remove_if_there(&self.dir.join(ROLLBACK))?;
+            crate::fsx::sync_dir(&self.dir)
+        })();
+        if outcome.is_err() {
+            self.rollback_rewrite()?;
+        } else if let Err(e) = self.forget_partials() {
+            log::warn!("couldn't remove old transcript fragments: {e:#}");
+        }
+        outcome
+    }
+
+    fn save_rollback(&self) -> Result<()> {
+        let files = WRITE_UP_FILES
+            .map(|name| match fs::read(self.dir.join(name)) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            })
+            .into_iter()
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let meta = serde_json::from_slice(&fs::read(self.dir.join(META))?)?;
+        let backup = WriteUpBackup { meta, files };
+        crate::fsx::write_atomic(&self.dir.join(ROLLBACK), &serde_json::to_vec(&backup)?, true)
+    }
+
+    fn rollback_rewrite(&mut self) -> Result<()> {
+        let path = self.dir.join(ROLLBACK);
+        if !path.is_file() {
+            return Ok(());
+        }
+        let backup: WriteUpBackup = serde_json::from_slice(&fs::read(&path)?)?;
+        for (name, bytes) in WRITE_UP_FILES.into_iter().zip(backup.files) {
+            match bytes {
+                Some(bytes) => crate::fsx::write_atomic(&self.dir.join(name), &bytes, false)?,
+                None => remove_if_there(&self.dir.join(name))?,
+            }
+        }
+        self.modify(|meta| copy_write_up(meta, &backup.meta))?;
+        remove_if_there(&path)?;
+        crate::fsx::sync_dir(&self.dir)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WriteUpBackup {
+    meta: Meta,
+    files: Vec<Option<Vec<u8>>>,
+}
+
+fn copy_write_up(to: &mut Meta, from: &Meta) {
+    to.status = from.status;
+    to.speakers.clone_from(&from.speakers);
+    to.transcribed_with.clone_from(&from.transcribed_with);
+    to.enhanced_with.clone_from(&from.enhanced_with);
+    to.enhanced_names.clone_from(&from.enhanced_names);
+    to.failed.clone_from(&from.failed);
+    to.notes_edited = from.notes_edited;
+    to.write_up_stopped = from.write_up_stopped;
 }
 
 /// One track's transcript as its engine gave it, before the tracks are merged.
@@ -1162,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    fn forgetting_a_write_up_keeps_the_recording_and_your_notes() {
+    fn reopening_after_an_interrupted_swap_restores_the_previous_write_up() {
         let (_tmp, library) = library();
         let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
         meeting.set_notes("- mine").unwrap();
@@ -1172,15 +1259,21 @@ mod tests {
         meeting.rename_speaker("s1", "Priya").unwrap();
         meeting.set_enhanced("## Notes", "model").unwrap();
 
-        meeting.forget_write_up().unwrap();
+        fs::write(meeting.dir().join(ENHANCED_NEW), b"an alternative").unwrap();
+        meeting.save_rollback().unwrap();
+        fs::write(meeting.dir().join(ENHANCED), b"half a replacement").unwrap();
+        fs::remove_file(meeting.dir().join(TRANSCRIPT)).unwrap();
+        fs::remove_file(meeting.dir().join(ENHANCED_NEW)).unwrap();
+        meeting.modify(|meta| meta.speakers.clear()).unwrap();
         let reloaded = library.find("Call").unwrap();
-        assert_eq!(reloaded.meta.status, Status::Recorded);
-        assert!(reloaded.transcript().unwrap().is_none() && reloaded.enhanced().unwrap().is_none());
-        assert!(reloaded.meta.speakers.is_empty() && reloaded.meta.transcribed_with.is_none());
+        assert_eq!(reloaded.meta.status, Status::Enhanced);
+        assert_eq!(reloaded.transcript().unwrap().unwrap().segments[0].text, "Hello");
+        assert_eq!(reloaded.enhanced().unwrap().as_deref(), Some("## Notes"));
+        assert_eq!(reloaded.speaker_name("s1"), "Priya");
+        assert_eq!(fs::read(reloaded.dir().join(ENHANCED_NEW)).unwrap(), b"an alternative");
         assert_eq!(reloaded.notes().unwrap(), "- mine");
         assert!(reloaded.mic_track().is_file(), "the recording is untouched");
-        // Doing it twice is harmless.
-        meeting.forget_write_up().unwrap();
+        assert!(!reloaded.dir().join(ROLLBACK).exists());
     }
 
     #[test]
@@ -1338,9 +1431,10 @@ mod tests {
         meeting.save_part(Track::Mic, 2, "k", &heard).unwrap();
         assert_eq!(meeting.load_part(Track::Mic, 2, "k").unwrap(), heard);
         assert!(meeting.load_part(Track::Mic, 2, "other").is_none(), "cut or made another way");
-        meeting.forget_write_up().unwrap();
-        assert!(meeting.load(Track::Mic, "soniox:v", false, "a").is_none(), "starting over starts from nothing");
-        assert!(meeting.load_part(Track::Mic, 2, "k").is_none());
+        let claim = meeting.claim().unwrap();
+        let (_stage, staged) = meeting.stage_rewrite(&claim).unwrap();
+        assert!(staged.load(Track::Mic, "soniox:v", false, "a").is_none(), "starting over starts from nothing");
+        assert!(staged.load_part(Track::Mic, 2, "k").is_none());
     }
 
     #[test]
@@ -1356,8 +1450,6 @@ mod tests {
         meeting.set_enhanced("## Plan\n- new", "model").unwrap();
         assert!(!library.find("Call").unwrap().meta.notes_edited, "written again, they are the model's");
         meeting.edit_enhanced("x", true).unwrap();
-        meeting.forget_write_up().unwrap();
-        assert!(!library.find("Call").unwrap().meta.notes_edited);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! The commands about meetings: recording, listing, searching, reading, writing up, naming.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -192,6 +193,7 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
     eprintln!("Recording \"{folder}\". Press Ctrl-C to stop.");
     let limit = seconds.map(|s| s.saturating_mul(1000));
     let mut missed = 0;
+    let mut warnings = HashSet::new();
     loop {
         std::thread::sleep(Duration::from_millis(200));
         // Only one meeting records at a time, so this is ours, even if it was renamed meanwhile.
@@ -213,6 +215,7 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
             break;
         };
         folder = recording.meeting.clone();
+        recording_warnings(&mut warnings, &recording.problems);
         eprint!(
             "\r{}  mic {}  system {} ",
             api::clock(recording.seconds * 1000),
@@ -226,6 +229,12 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
             break;
         }
     }
+    // In particular, a disk failure can end the recording between two status requests.
+    if let Ok((_, library)) = open_library()
+        && let Ok(meeting) = folder_in(&library, &folder)
+    {
+        recording_warnings(&mut warnings, &meeting.meta.problems);
+    }
     if no_wait {
         println!("{folder}");
         eprintln!("Runola is writing it up. `runola show {}` when it's done.", shell_quote(&folder));
@@ -236,6 +245,15 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
     wait_for(&folder, interrupts)?;
     let (_, library) = open_library()?;
     show(&folder_in(&library, &folder)?.id(), Part::All, false)
+}
+
+fn recording_warnings(seen: &mut HashSet<String>, problems: &[String]) {
+    for problem in problems {
+        let key = problem.split_once(':').map_or(problem.as_str(), |(key, _)| key);
+        if seen.insert(key.to_owned()) {
+            eprintln!("\nwarning: {problem}");
+        }
+    }
 }
 
 /// A meter position, 0 to 1, as a bar.
@@ -253,13 +271,25 @@ fn folder_in(library: &Library, folder: &str) -> Result<Meeting> {
 /// Waits while the service writes a meeting up, showing what it is doing. Ctrl-C (one more
 /// than `interrupts`) stops waiting and leaves the work running.
 fn wait_for(folder: &str, interrupts: usize) -> Result<()> {
+    wait_for_status(folder, interrupts, service::status)
+}
+
+fn wait_for_status(
+    folder: &str,
+    interrupts: usize,
+    mut read: impl FnMut() -> Option<runola_core::control::Status>,
+) -> Result<()> {
     let mut said = String::new();
     loop {
         if INTERRUPTS.load(Ordering::Relaxed) > interrupts {
             eprintln!("\nStill writing it up in Runola. `runola show {}` when it's done.", shell_quote(folder));
             std::process::exit(0);
         }
-        let status = service::status().context("Runola stopped while writing the meeting up")?;
+        let status = read().context("Runola stopped while writing the meeting up")?;
+        if status.stopped.iter().any(|id| id == folder) {
+            eprintln!();
+            return Err(Coded::new(exit::FAILED, "The write-up was stopped in the Runola window.").into());
+        }
         if let Some(problem) = status.problems.iter().find(|p| p.meeting == folder) {
             eprintln!();
             bail!("{} wasn't written up: {}", folder, problem.message);
@@ -303,11 +333,13 @@ fn record_here(title: &str, seconds: Option<u64>) -> Result<()> {
     eprintln!("Recording into {}", tilde(meeting.dir()));
     eprintln!("Press Ctrl-C to stop.");
     let limit = seconds.map(Duration::from_secs);
+    let mut warnings = HashSet::new();
     while INTERRUPTS.load(Ordering::Relaxed) == 0
         && !capture.failed()
         && limit.is_none_or(|limit| capture.elapsed() < limit)
     {
         let (elapsed, levels) = (capture.elapsed().as_secs(), capture.levels());
+        recording_warnings(&mut warnings, &capture.problems());
         eprint!(
             "\r{:02}:{:02}  mic {}  system {} ",
             elapsed / 60,
@@ -327,9 +359,7 @@ fn record_here(title: &str, seconds: Option<u64>) -> Result<()> {
         meta.status = Status::Recorded;
     })?;
     drop(claim);
-    for problem in &recording.problems {
-        eprintln!("warning: {problem}");
-    }
+    recording_warnings(&mut warnings, &recording.problems);
     if !recording.mic.has_audio() && !recording.system.has_audio() {
         eprintln!("warning: both tracks are silent");
     }
@@ -795,9 +825,8 @@ pub fn import(file: &std::path::Path, title: Option<String>, template: Option<&s
 }
 
 /// Writes a meeting up here, stopping on Ctrl-C. Ctrl-C is counted rather than left to end
-/// the program once [`listen_for_ctrl_c`] is listening, so the write-up is told to stop; if it
-/// can't at once (a part being transcribed on this machine runs to its end), Runola goes,
-/// leaving what was done for `runola write-up` to carry on from.
+/// the program once [`listen_for_ctrl_c`] is listening. The first interrupt gives the write-up
+/// time to stop safely, including finding out what Soniox accepted and deleting it.
 fn write_up_until_ctrl_c(config: &Config, meeting: &mut Meeting) -> Result<()> {
     use runola_core::jobs::{Cancel, Cancelled};
     let cancel = Cancel::default();
@@ -814,8 +843,7 @@ fn write_up_until_ctrl_c(config: &Config, meeting: &mut Meeting) -> Result<()> {
             std::thread::sleep(Duration::from_millis(100));
         }
         stop.cancel();
-        let asked = Instant::now();
-        while asked.elapsed() < Duration::from_secs(2) {
+        while INTERRUPTS.load(Ordering::Relaxed) <= pressed + 1 {
             if done.load(Ordering::Relaxed) {
                 return;
             }
@@ -1093,6 +1121,16 @@ pub fn watch() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_up_stopped_in_the_window_returns_a_nonzero_exit_code() {
+        let outcome = wait_for_status("meeting", usize::MAX, || {
+            Some(runola_core::control::Status { stopped: vec!["meeting".into()], ..Default::default() })
+        });
+        let error = outcome.unwrap_err().downcast::<Coded>().unwrap();
+        assert_eq!(error.code, exit::FAILED);
+        assert!(error.message.contains("stopped in the Runola window"));
+    }
 
     #[test]
     fn a_meeting_exports_in_each_format() {

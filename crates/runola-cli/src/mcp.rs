@@ -700,8 +700,8 @@ impl Server {
                         _ => Request::WriteUp { meeting: folder.clone(), again },
                     };
                     // Nothing left to do is done, whatever went wrong some earlier time.
-                    if crate::service::call(&request)?.started {
-                        progress.wait_for_service(&folder)?;
+                    if crate::service::call(&request)?.started && !progress.wait_for_service(&folder)? {
+                        return Ok(text("The write-up was stopped in the Runola window.".into()));
                     }
                 } else {
                     // Done here, so this server's: cancelling the call stops it where stopping is
@@ -862,7 +862,7 @@ impl Progress<'_> {
 
     /// Waits while the running Runola writes a meeting up. The write-up is Runola's: stopping
     /// waiting, or assistants being turned off meanwhile, leaves it to carry on.
-    fn wait_for_service(&self, folder: &str) -> Result<()> {
+    fn wait_for_service(&self, folder: &str) -> Result<bool> {
         let mut said = String::new();
         loop {
             if self.cancelled() {
@@ -874,10 +874,13 @@ impl Progress<'_> {
                 );
             }
             let status = crate::service::status().context("Runola stopped while writing the meeting up")?;
+            if status.stopped.iter().any(|id| id == folder) {
+                return Ok(false);
+            }
             if let Some(problem) = status.problems.iter().find(|p| p.meeting == folder) {
                 bail!("it wasn't written up: {}", problem.message);
             }
-            let Some(job) = status.working.iter().find(|job| job.meeting == folder) else { return Ok(()) };
+            let Some(job) = status.working.iter().find(|job| job.meeting == folder) else { return Ok(true) };
             if job.step != said {
                 said = job.step.clone();
                 // A Runola that doesn't say how far it is gets a rough place by its step.

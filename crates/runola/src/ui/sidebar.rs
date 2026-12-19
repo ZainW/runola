@@ -385,6 +385,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         Stage::Recording => ("Recording", p.red),
         Stage::Transcribing => ("Transcribing…", p.secondary),
         Stage::Writing => ("Writing notes…", p.secondary),
+        Stage::Unfinished if m.write_up_stopped => ("Write-up stopped", p.secondary),
         Stage::Unfinished if m.interrupted => ("Recording interrupted", p.amber),
         Stage::Unfinished => ("Not written up", p.amber),
         Stage::Done => ("", p.secondary),
@@ -401,7 +402,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
             .child(text(detail).font(ui(11.5, 400.0)).color(tint).single_line().truncate().shrink().min_w(0.0));
     }
     meta = meta.child(el().grow(1.0).min_w(4.0));
-    if m.stage == Stage::Unfinished {
+    if m.stage == Stage::Unfinished && !m.write_up_stopped {
         let why = if m.interrupted {
             "The recording stopped early. What was captured is kept."
         } else {

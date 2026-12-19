@@ -14,9 +14,11 @@ mod fixtures;
 mod heard;
 mod overview;
 mod palette;
+mod recording_alerts;
 mod service;
 mod ui;
 mod updates;
+mod window_state;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -76,15 +78,18 @@ fn setup(s: &mut App, waker: Waker) {
             {
                 s.tray = desktop::Tray::start();
             }
-            if START_RECORDING.swap(false, Ordering::Relaxed) {
-                s.start();
-            }
         }
         Err(e) => {
             let why = format!("Couldn’t open your meetings: {e:#}");
             s.unavailable = Some(why.clone());
             s.say(why);
         }
+    }
+    if let Some(state) = s.window_memory.restored.take() {
+        window_state::restore(s, &state);
+    }
+    if s.engine.is_some() && START_RECORDING.swap(false, Ordering::Relaxed) {
+        s.start();
     }
 }
 
@@ -177,6 +182,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     changed |= if s.engine.is_some() { poll_engine(s, clock, tx) } else { poll_made_up(s, clock, tx) };
     changed |= s.poll_overview(meetings_changed || s.filtered_for.is_none(), tx);
     ui::transcript::follow(s, tx);
+    window_state::poll(s, clock, tx);
     changed
 }
 
@@ -193,6 +199,17 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let showing = desktop::window_showing();
     let tick = Duration::from_millis(if showing { 100 } else { 1000 });
     if let (Some(recording), Some(live)) = (engine.recording(), &mut s.live) {
+        let looking = showing
+            && s.window_focused
+            && s.view == app::View::Meetings
+            && s.selected.as_ref() == Some(&live.id)
+            && s.settings.is_none()
+            && s.onboarding.is_none()
+            && !s.whats_new
+            && s.palette.is_none();
+        if let Some(alert) = live.alerts.next(recording.seconds, looking, &recording.problems) {
+            desktop::notify(alert.title, alert.body, None);
+        }
         let problems_changed = live.problems != recording.problems;
         (live.base, live.since, live.mic, live.system) = (recording.seconds, clock, recording.mic, recording.system);
         live.heard.feed(recording.seconds, recording.mic, recording.system);
@@ -653,6 +670,7 @@ fn scene_during(s: &mut App) {
         heard: fixtures::heard(812.0, |_, levels| levels),
         source: Some("Firefox".into()),
         problems: Vec::new(),
+        alerts: Default::default(),
         call_ended: false,
         started_by: None,
         rough: None,
@@ -846,6 +864,46 @@ fn scene_writing_parts(s: &mut App) {
     let m = s.meeting_mut("roadmap").expect("the roadmap meeting is in the library");
     m.stage = Stage::Writing;
     m.step = Some(Step::Writing(Writing::Part { part: 2, parts: 4 }));
+}
+
+fn scene_write_up_stopped(s: &mut App) {
+    scene_writing_parts(s);
+    s.stop_write_up();
+}
+
+fn scene_rewriting_from_scratch(s: &mut App) {
+    scene_after(s);
+    s.write_up_again("roadmap");
+}
+
+fn scene_restored_window(s: &mut App) {
+    library(s);
+    window_state::restore(
+        s,
+        &runola_core::paths::WindowState {
+            size: (1080.0, 660.0),
+            sidebar_visible: false,
+            sidebar_width: runola_core::paths::DEFAULT_SIDEBAR_WIDTH,
+            transcript_visible: true,
+            transcript_width: 288.0,
+            meeting_uid: Some("crit".into()),
+        },
+    );
+}
+
+fn scene_restored_sidebar(s: &mut App) {
+    library(s);
+    window_state::restore(
+        s,
+        &runola_core::paths::WindowState {
+            size: (1080.0, 660.0),
+            sidebar_visible: true,
+            sidebar_width: 265.0,
+            transcript_visible: false,
+            transcript_width: 288.0,
+            meeting_uid: Some("crit".into()),
+        },
+    );
 }
 
 fn scene_settings_local(s: &mut App) {
@@ -1119,6 +1177,10 @@ const SCENES: &[Scene] = &[
     ("call-ended", scene_call_ended),
     ("call-ended-away", scene_call_ended_away),
     ("working", scene_working),
+    ("write-up-stopped", scene_write_up_stopped),
+    ("rewriting-from-scratch", scene_rewriting_from_scratch),
+    ("restored-window", scene_restored_window),
+    ("restored-sidebar", scene_restored_sidebar),
     ("after", scene_after),
     ("mine", scene_mine),
     ("find", scene_find),
@@ -1270,8 +1332,7 @@ fn main() -> std::process::ExitCode {
         log::set_max_level(log::LevelFilter::Info);
     }
     rune::set_app_id("com.zain.runola");
-    let headless =
-        args.iter().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--script" | "--list-scenes" | "--strip"));
+    let headless = rune::is_headless();
     HEADLESS.store(headless, Ordering::Relaxed);
 
     // `runola --toggle` and friends talk to the Runola that is already running. That is what a
@@ -1316,33 +1377,46 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
 
+    let path = if headless || cfg!(test) { None } else { runola_core::paths::window_state_path().ok() };
+    let window_memory = window_state::WindowMemory::open(path);
+    let size = window_memory.restored.as_ref().map_or(window_state::DEFAULT_SIZE, |state| state.size);
     let spec = AppSpec {
-        min_size: Some((760.0, 460.0)),
+        min_size: Some(window_state::MIN_SIZE),
         scenes: SCENES,
         fonts: ui::theme::FONTS,
         families: ui::theme::FAMILIES,
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(ui::actions::on_key),
-        ..AppSpec::new("Runola", (1240.0, 820.0), App::default, ui::view)
+        ..AppSpec::new("Runola", size, App::default, ui::view)
     };
     let mut app = rune::App::new(spec)
+        .init(move || App { window_memory, ..App::default() })
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((13.0, 13.0)), drag_regions: true })
+        .on_focus(|s, focused, _| s.window_focused = focused)
         .standard_menus()
         // Closing the window mid-call must not lose the recording.
         .on_quit(|s: &mut App, _: &mut Tx| {
             s.save_pad();
             s.save_edited_notes();
+            window_state::save(s);
             s.stop();
         });
     if !headless {
         // With a tray icon, or while there is work in hand, closing the window only hides it.
         // Started as the service, it never quits on its own.
-        app = app.keep_running().on_close(|s: &mut App, tx: &mut Tx| {
-            if !SERVICE.load(Ordering::Relaxed) && !s.outlives_its_window() {
-                tx.quit();
-            }
-        });
+        app = app
+            .on_window(window_state::opened)
+            .on_window_released(window_state::released)
+            .on_window_geometry(window_state::geometry)
+            .keep_running()
+            .on_close(|s: &mut App, tx: &mut Tx| {
+                if !SERVICE.load(Ordering::Relaxed) && !s.outlives_its_window() {
+                    tx.quit();
+                } else {
+                    window_state::save(s);
+                }
+            });
         if service {
             app = app.windowless();
         }

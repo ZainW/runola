@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow};
-use transcribe_cpp::{DiarizeOptions, Model, RunOptions, SpeakerSegment};
+use transcribe_cpp::{CancelToken, DiarizeOptions, Model, RunOptions, SpeakerSegment};
 
 use super::{Engine, Piece, Progress, Report, Utterance, group};
 use crate::audio::{SAMPLE_RATE, SPEECH_RATE, TrackReader, to_speech_rate};
+use crate::jobs::Cancel;
 
 /// One slice of level-measuring, 30 ms.
 const FRAME: usize = SPEECH_RATE as usize * 30 / 1000;
@@ -34,6 +35,7 @@ pub struct Local {
     recogniser: PathBuf,
     diarizer: PathBuf,
     loaded: Mutex<Loaded>,
+    cancel: Cancel,
 }
 
 #[derive(Default)]
@@ -51,7 +53,13 @@ impl Local {
             recogniser: models.recogniser,
             diarizer: models.diarizer,
             loaded: Mutex::default(),
+            cancel: Cancel::never(),
         }
+    }
+
+    pub fn cancel(mut self, cancel: Cancel) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     fn run_options(&self) -> RunOptions {
@@ -59,7 +67,7 @@ impl Local {
     }
 
     /// Who is speaking when, over the whole track.
-    fn turns(&self, pcm: &[f32]) -> Result<Vec<SpeakerSegment>> {
+    fn turns(&self, pcm: &[f32], token: &CancelToken) -> Result<Vec<SpeakerSegment>> {
         // The whole track goes to the speaker model in one run, which is how it keeps track of
         // who is who: it works through the audio a chunk at a time itself, carrying the voices
         // it has heard so far. Cutting the track up here would number the voices afresh in
@@ -70,6 +78,8 @@ impl Local {
             .model(|l| &mut l.diarizer, &self.diarizer)
             .and_then(|m| Ok(m.diarize_session()?))
             .context("loading the speaker model")?;
+        self.cancel.check()?;
+        session.set_cancel_token(token);
         session.run(pcm, &DiarizeOptions::default()).context("telling the speakers apart")
     }
 
@@ -94,27 +104,34 @@ impl Local {
 
     fn transcribe_here(&self, audio: &Path, diarize: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
         report(Progress::Done(0.0));
-        let pcm = speech_audio(audio)?;
-        let heard = self.timed(&pcm, diarize, report);
+        let pcm = speech_audio(audio, &self.cancel)?;
+        let token = CancelToken::new();
+        let stop = token.clone();
+        let _interrupt = self.cancel.on_cancel(move || stop.cancel())?;
+        let heard = self.timed(&pcm, diarize, report, &token);
+        self.cancel.check()?;
         report(Progress::Done(1.0));
         heard
     }
 
     /// The words first, each timed, then each goes to whoever was speaking.
-    fn timed(&self, pcm: &[f32], diarize: bool, report: Report<'_>) -> Result<Vec<Utterance>> {
+    fn timed(&self, pcm: &[f32], diarize: bool, report: Report<'_>, token: &CancelToken) -> Result<Vec<Utterance>> {
         let chunks = chunks(pcm, &speech_regions(pcm), MAX_CHUNK);
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
         let words_share = if diarize { 1.0 / (1.0 + DIARIZING) } else { 1.0 };
         let mut said = Said::new(&chunks, 0.0, words_share, report);
+        self.cancel.check()?;
         let mut session = self
             .model(|l| &mut l.recogniser, &self.recogniser)
             .and_then(|m| Ok(m.session()?))
             .context("loading the transcription model")?;
+        session.set_cancel_token(token);
         let options = self.run_options();
         let mut words = Vec::new();
         for chunk in chunks {
+            self.cancel.check()?;
             let offset_ms = samples_to_ms(chunk.start);
             let heard = session.run(&pcm[chunk.clone()], &options).context("transcribing")?;
             said.done(&chunk);
@@ -133,7 +150,8 @@ impl Local {
             }));
         }
         drop(session);
-        let turns = if diarize { self.turns(pcm)? } else { Vec::new() };
+        self.cancel.check()?;
+        let turns = if diarize { self.turns(pcm, token)? } else { Vec::new() };
         Ok(group(words.into_iter().filter(|w| !w.text.is_empty()).map(|w| Piece {
             speaker: speaker_of(&w, &turns),
             text: format!(" {}", w.text),
@@ -233,12 +251,13 @@ fn lower_priority() {
 ///
 /// The playback reader decodes in pieces already. A streaming decoder made for this in
 /// `audio` can take its place: only this function reads the file.
-fn speech_audio(path: &Path) -> Result<Vec<f32>> {
+fn speech_audio(path: &Path, cancel: &Cancel) -> Result<Vec<f32>> {
     let mut reader = TrackReader::open(path)?;
     let mut block = vec![0f32; SAMPLE_RATE as usize * 10];
     let mut resampler = Downsampler::default();
     let mut out = Vec::new();
     loop {
+        cancel.check()?;
         let n = reader.read(&mut block).with_context(|| format!("decoding {}", path.display()))?;
         if n == 0 {
             break;
@@ -517,7 +536,7 @@ mod tests {
         writer.push(&track).unwrap();
         writer.finish().unwrap();
         let whole = to_speech_rate(&crate::audio::read_ogg_opus(&path).unwrap());
-        let streamed = speech_audio(&path).unwrap();
+        let streamed = speech_audio(&path, &Cancel::never()).unwrap();
         // The whole-file decoder trims the encoder's padding off the end; the reader doesn't.
         assert!(
             streamed.len() >= whole.len() && streamed.len() - whole.len() < 400,

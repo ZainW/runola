@@ -549,11 +549,12 @@ mod tests {
         let claim = m.claim().unwrap();
         m.remove_audio(30, &claim).unwrap();
         drop(claim);
-        let error = m.forget_write_up().unwrap_err();
+        let config = crate::config::Config::default();
+        let error =
+            crate::pipeline::write_up_again(&config, &mut m, &mut |_| {}, &crate::jobs::Cancel::never()).unwrap_err();
         assert!(format!("{error:#}").contains("removed after 30 days"), "{error:#}");
         let read = Meeting::load(m.dir()).unwrap();
         assert!(read.transcript().unwrap().is_some(), "the transcript is still there");
-        let config = crate::config::Config::default();
         let error = crate::pipeline::transcribe(&config, &read, &mut |_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("nothing to transcribe"), "{error:#}");
     }
@@ -615,7 +616,8 @@ mod tests {
         let read = Meeting::load(m.dir()).unwrap();
         assert_eq!(read.meta.audio_removed, None, "the recording is all still there");
         assert_eq!(read.audio_files().len(), 2);
-        read.clone().forget_write_up().unwrap();
+        let claim = read.claim().unwrap();
+        assert!(read.stage_rewrite(&claim).is_ok());
     }
 
     #[test]
@@ -661,9 +663,15 @@ mod tests {
         let mut stale = Meeting::load(m.dir()).unwrap();
         assert_eq!(sweep(&library, KeepAudio::Days30, &now, None, |_| Some(())).unwrap().removed.len(), 1);
         assert!(stale.meta.audio_removed.is_none(), "it doesn't know yet");
-        let claim = stale.claim().unwrap();
-        assert!(stale.forget_write_up().is_err());
-        drop(claim);
+        assert!(
+            crate::pipeline::write_up_again(
+                &crate::config::Config::default(),
+                &mut stale,
+                &mut |_| {},
+                &crate::jobs::Cancel::never(),
+            )
+            .is_err()
+        );
         let read = Meeting::load(m.dir()).unwrap();
         assert!(read.transcript().unwrap().is_some() && read.enhanced().unwrap().is_some());
     }
