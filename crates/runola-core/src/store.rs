@@ -1511,6 +1511,10 @@ pub struct Claim {
 }
 
 impl Claim {
+    pub(crate) fn is_for(&self, meeting: &Meeting) -> bool {
+        self.key == meeting.lock_name("work")
+    }
+
     /// Whether this claim is held against other Runola processes, not only inside this one.
     /// Without a usable runtime lock folder it is only process-local.
     pub fn is_cross_process(&self) -> bool {

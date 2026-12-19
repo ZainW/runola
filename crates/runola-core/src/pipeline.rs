@@ -90,12 +90,19 @@ pub const MEETING_CHANGED: &str = "the meeting changed; nothing was written up";
 pub struct MeetingJob {
     pub folder: String,
     pub uid: String,
-    pub assistant: bool,
+    pub origin: JobOrigin,
+}
+
+#[derive(Clone, Copy)]
+pub enum JobOrigin {
+    Person,
+    Assistant,
+    Resume,
 }
 
 impl MeetingJob {
-    pub fn new(folder: impl Into<String>, uid: impl Into<String>, assistant: bool) -> Self {
-        Self { folder: folder.into(), uid: uid.into(), assistant }
+    pub fn new(folder: impl Into<String>, uid: impl Into<String>, origin: JobOrigin) -> Self {
+        Self { folder: folder.into(), uid: uid.into(), origin }
     }
 
     pub fn with_claim<T>(
@@ -113,7 +120,12 @@ impl MeetingJob {
         );
         let claim = Meeting::claim_uid(library, &self.uid, &self.folder)?;
         let dir = library.join(folder);
-        let mut meeting = if self.assistant { Meeting::load_for_assistants(dir) } else { Meeting::load(dir) }
+        let assistant = match self.origin {
+            JobOrigin::Person => false,
+            JobOrigin::Assistant => true,
+            JobOrigin::Resume => jobs::job_is_assistant(&dir, &self.uid),
+        };
+        let mut meeting = if assistant { Meeting::load_for_assistants(dir) } else { Meeting::load(dir) }
             .map_err(|_| anyhow::anyhow!(MEETING_CHANGED))?;
         anyhow::ensure!(meeting.uid() == self.uid, MEETING_CHANGED);
         work(&mut meeting, &claim)
@@ -146,16 +158,20 @@ pub fn write_up_claimed_saving_failure(
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<()> {
-    jobs::remember_job_origin(meeting.dir(), meeting.reads_for_assistants())?;
-    write_up_saving_failure(config, meeting, claim, on_step, cancel)
+    with_job_origin(meeting, claim, |meeting| write_up_saving_failure(config, meeting, claim, on_step, cancel))
 }
 
-/// Clears the "who started this job" marker once a write-up succeeds. A failure or a crash
-/// leaves it, so the next launch's resume knows an assistant's job is still an assistant's.
-fn job_finished(meeting: &Meeting) {
-    if let Err(e) = jobs::remember_job_origin(meeting.dir(), false) {
+/// A failure or crash leaves the origin for the next launch. Only the holder can replace it.
+fn with_job_origin(meeting: &mut Meeting, claim: &Claim, work: impl FnOnce(&mut Meeting) -> Result<()>) -> Result<()> {
+    anyhow::ensure!(claim.is_for(meeting), MEETING_CHANGED);
+    jobs::remember_job_origin(meeting, meeting.reads_for_assistants())?;
+    let outcome = work(meeting);
+    if outcome.is_ok()
+        && let Err(e) = jobs::remember_job_origin(meeting, false)
+    {
         log::warn!("couldn't clear who started the write-up: {e:#}");
     }
+    outcome
 }
 
 /// Writes a replacement off to the side, keeping the previous write-up until it is ready.
@@ -176,8 +192,7 @@ pub fn write_up_again_claimed(
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<()> {
-    jobs::remember_job_origin(meeting.dir(), meeting.reads_for_assistants())?;
-    let outcome = (|| -> Result<()> {
+    with_job_origin(meeting, claim, |meeting| {
         cancel.check()?;
         let before = meeting.enhanced_revision()?;
         let (stage, mut staged) = meeting.stage_rewrite(claim)?;
@@ -191,11 +206,7 @@ pub fn write_up_again_claimed(
         drop(stage);
         name_from_notes(meeting, claim, &writer, cancel);
         Ok(())
-    })();
-    if outcome.is_ok() {
-        job_finished(meeting);
-    }
-    outcome
+    })
 }
 
 fn write_up_saving_failure(
@@ -221,8 +232,6 @@ fn write_up_saving_failure(
                 log::warn!("couldn't save why \"{}\" wasn't written up: {saving:#}", meeting.meta.title);
             }
         }
-    } else {
-        job_finished(meeting);
     }
     outcome
 }
@@ -321,12 +330,10 @@ pub fn write_notes_claimed(
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<()> {
-    jobs::remember_job_origin(meeting.dir(), meeting.reads_for_assistants())?;
-    let outcome = meeting.reconcile(claim).and_then(|_| notes(config, meeting, claim, on_step, cancel));
-    if outcome.is_ok() {
-        job_finished(meeting);
-    }
-    outcome
+    with_job_origin(meeting, claim, |meeting| {
+        meeting.reconcile(claim)?;
+        notes(config, meeting, claim, on_step, cancel)
+    })
 }
 
 /// Transcribes a meeting and saves the transcript, replacing any it had.

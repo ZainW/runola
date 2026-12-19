@@ -1868,7 +1868,8 @@ impl App {
     }
 
     fn meeting_job(&self, id: &str) -> Option<runola_core::pipeline::MeetingJob> {
-        self.meeting(id).map(|m| runola_core::pipeline::MeetingJob::new(&m.id, &m.uid, false))
+        use runola_core::pipeline::{JobOrigin, MeetingJob};
+        self.meeting(id).map(|m| MeetingJob::new(&m.id, &m.uid, JobOrigin::Person))
     }
 
     pub(crate) fn write_up_with(&mut self, target: runola_core::pipeline::MeetingJob, here: bool) {

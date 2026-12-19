@@ -5,7 +5,7 @@
 use std::sync::mpsc::SyncSender;
 
 use runola_core::control::{Job, Origin, Problem, Recording, Reply, Status};
-use runola_core::pipeline::{MEETING_CHANGED, MeetingJob};
+use runola_core::pipeline::{JobOrigin, MEETING_CHANGED, MeetingJob};
 
 use crate::app::{App, Meeting, Stage};
 use crate::desktop;
@@ -218,7 +218,9 @@ impl App {
         if uid != row.uid || self.meeting_uid_matches(id, uid).is_err() {
             return Err(MEETING_CHANGED.into());
         }
-        Ok(MeetingJob::new(id, uid, origin.is_some_and(|origin| origin.assistant)))
+        let origin =
+            if origin.is_some_and(|origin| origin.assistant) { JobOrigin::Assistant } else { JobOrigin::Person };
+        Ok(MeetingJob::new(id, uid, origin))
     }
 
     #[allow(dead_code)]

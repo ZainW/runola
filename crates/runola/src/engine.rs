@@ -15,7 +15,7 @@ use runola_core::config::{Config, LocalModel};
 use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
 use runola_core::import;
 use runola_core::jobs::{Cancel, Cancelled};
-use runola_core::pipeline::{self, MeetingJob, Step};
+use runola_core::pipeline::{self, JobOrigin, MeetingJob, Step};
 use runola_core::playback::Player;
 use runola_core::retention::{self, KeepAudio};
 use runola_core::store::{self, DEFAULT_TITLE, Library, Status};
@@ -584,7 +584,7 @@ impl Engine {
         // Saved: the write-up claims it for itself.
         drop(_claim);
         if !silent && notes_saved {
-            self.write_up(MeetingJob::new(on_disk.id(), uid, false));
+            self.write_up(MeetingJob::new(on_disk.id(), uid, JobOrigin::Person));
         }
         Ok(Stopped { problems: recording.problems, silent, discarded: false })
     }
@@ -621,7 +621,7 @@ impl Engine {
                 &cancel,
             );
             ended.update = Some(match outcome {
-                Ok(meeting) => Update::Imported(Ok(MeetingJob::new(meeting.id(), meeting.uid(), false))),
+                Ok(meeting) => Update::Imported(Ok(MeetingJob::new(meeting.id(), meeting.uid(), JobOrigin::Person))),
                 Err(e) if e.is::<Cancelled>() => Update::ImportStopped,
                 Err(e) => {
                     log::warn!("couldn't import {}: {e:#}", file.display());
@@ -710,9 +710,7 @@ impl Engine {
             }
             if waiting.contains(row.uid.as_str()) {
                 self.deferred_write_ups.insert(row.uid.clone());
-            } else if let Some(cancel) =
-                self.take_on(MeetingJob::new(&row.id, &row.uid, runola_core::jobs::job_is_assistant(meeting.dir())))
-            {
+            } else if let Some(cancel) = self.take_on(MeetingJob::new(&row.id, &row.uid, JobOrigin::Resume)) {
                 (row.stage, row.problem) = (Stage::Transcribing, None);
                 self.recovery.push((cancel, row.id.clone()));
             }
@@ -741,7 +739,7 @@ impl Engine {
         }
         let meeting = self.library.find_by_uid(uid, hint).ok()?;
         let id = meeting.id();
-        let target = MeetingJob::new(&id, uid, runola_core::jobs::job_is_assistant(meeting.dir()));
+        let target = MeetingJob::new(&id, uid, JobOrigin::Resume);
         (pipeline::should_resume(&meeting) && self.in_background(target, job)).then_some(id)
     }
 
@@ -1060,7 +1058,7 @@ impl Engine {
     /// [`Engine::write_up`] with a job of the test's choosing, such as one with its own settings.
     #[cfg(test)]
     pub fn write_up_with(&self, id: &str, job: Job) -> bool {
-        self.in_background(MeetingJob::new(id, self.find(id).unwrap().uid(), false), job)
+        self.in_background(MeetingJob::new(id, self.find(id).unwrap().uid(), JobOrigin::Person), job)
     }
 }
 
@@ -1615,6 +1613,92 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_busy_retry_cannot_change_whose_write_up_resumes() {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let mut config = Config::default();
+        config.notes.provider = Some(runola_core::config::NotesProvider::Endpoint);
+        config.notes.base_url = format!("http://{}/v1", server.server_addr());
+        config.notes.api_key = "test".into();
+        let responder = {
+            let server = server.clone();
+            std::thread::spawn(move || {
+                for mut request in server.incoming_requests() {
+                    std::io::copy(&mut request.as_reader(), &mut std::io::sink()).unwrap();
+                    let response = tiny_http::Response::from_string("busy")
+                        .with_status_code(503)
+                        .with_header(tiny_http::Header::from_bytes("Retry-After", "0").unwrap());
+                    request.respond(response).unwrap();
+                }
+            })
+        };
+        for assistant in [true, false] {
+            let (tmp, library) = library();
+            let mut meeting = library.create("Claimed", at("2026-11-10T09:12:00[UTC]")).unwrap();
+            meeting
+                .set_transcript(&Transcript {
+                    engine: "test".into(),
+                    segments: vec![Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hi.".into() }],
+                })
+                .unwrap();
+            let outside = tmp.path().join("outside.md");
+            std::fs::write(&outside, "linked notes").unwrap();
+            std::os::unix::fs::symlink(&outside, meeting.dir().join("notes.md")).unwrap();
+            let (first, second) = if assistant {
+                (JobOrigin::Assistant, JobOrigin::Person)
+            } else {
+                (JobOrigin::Person, JobOrigin::Assistant)
+            };
+            let (entered, claimed) = std::sync::mpsc::sync_channel(0);
+            let (release, proceed) = std::sync::mpsc::channel();
+            let running = {
+                let target = MeetingJob::new(meeting.id(), meeting.uid(), first);
+                let root = library.root().to_owned();
+                let config = config.clone();
+                std::thread::spawn(move || {
+                    target.with_claim(&root, |meeting, claim| {
+                        let mut first = true;
+                        pipeline::write_up_claimed_saving_failure(
+                            &config,
+                            meeting,
+                            claim,
+                            &mut |_| {
+                                if std::mem::take(&mut first) {
+                                    entered.send(()).unwrap();
+                                    proceed.recv().unwrap();
+                                }
+                            },
+                            &Cancel::never(),
+                        )
+                    })
+                })
+            };
+            claimed.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let engine = Engine::on(library.clone(), Arc::new(|| {}));
+            assert!(engine.in_background(
+                MeetingJob::new(meeting.id(), meeting.uid(), second),
+                |meeting, claim, step, cancel| {
+                    pipeline::write_up_claimed_saving_failure(&Config::default(), meeting, claim, step, cancel)
+                },
+            ));
+            let outcome = engine.updates_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(matches!(outcome, Update::Elsewhere(_)));
+            release.send(()).unwrap();
+            assert!(running.join().unwrap().is_err());
+            meeting.reload().unwrap();
+            assert!(pipeline::should_resume(&meeting), "{:?}", meeting.meta.failed);
+            drop(engine);
+            let mut reopened = Engine::on(library, Arc::new(|| {}));
+            reopened.initial_meetings(&HashSet::new()).unwrap();
+            reopened.resume_with(note_resume_meeting);
+            let outcome = reopened.updates_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(matches!(outcome, Update::Finished(_, Ok(()))));
+            assert_eq!(resumed_notes(&meeting.id()).as_deref(), Some(if assistant { "" } else { "linked notes" }));
+        }
+        server.unblock();
+        responder.join().unwrap();
+    }
+
     /// What each resumed meeting's notes read as, by the meeting's folder: tests run side by
     /// side, so one slot for all of them would be the other test's answer half the time.
     static RESUME_NOTES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -1643,7 +1727,7 @@ mod tests {
         let outside = tmp.path().join("outside.txt");
         std::fs::write(&outside, "external notes").unwrap();
         std::os::unix::fs::symlink(&outside, meeting.dir().join("notes.md")).unwrap();
-        runola_core::jobs::remember_job_origin(meeting.dir(), true).unwrap();
+        std::fs::write(meeting.dir().join(".write-up-job.json"), r#"{"assistant":true}"#).unwrap();
 
         let (id, uid) = (meeting.id(), meeting.uid());
         let mut engine = Engine::on(library, Arc::new(|| {}));
@@ -1880,7 +1964,7 @@ mod tests {
         let busy = Mutex::new(HashMap::from([(
             working.id(),
             WriteUp {
-                target: MeetingJob::new(working.id(), working.uid(), false),
+                target: MeetingJob::new(working.id(), working.uid(), JobOrigin::Person),
                 cancel: Arc::default(),
                 running: true,
             },
