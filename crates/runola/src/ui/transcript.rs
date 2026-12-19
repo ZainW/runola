@@ -797,10 +797,13 @@ fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
         .text_style(ui(13.0, 400.0))
         .placeholder("Find in transcript")
         .on_edit(|s: &mut App| &mut s.find)
-        .on_key(|s: &mut App, ev: &rune::KeyEvent, _: &mut Tx| match ev.key {
-            // Empty, Escape goes on to put away a transcript floating over the card.
-            rune::Key::Escape if !s.find.text.is_empty() => {
+        .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
+            // Escape clears the words and gives the keyboard back to the page. Empty, it goes
+            // on to put away a transcript floating over the card.
+            rune::Key::Escape if !s.find.text.is_empty() || s.floating() != Some(Panel::Transcript) => {
+                tx.instant();
                 s.find.clear();
+                tx.blur();
                 true
             }
             _ => false,
@@ -809,7 +812,7 @@ fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
     let input = if s.floating() == Some(Panel::Transcript) { input.autofocus() } else { input }.build(k);
     el().w_full().padding(12.0).child(
         row()
-            .key("find")
+            .key("transcript-find")
             .w_full()
             .h(38.0)
             .pl(12.0)

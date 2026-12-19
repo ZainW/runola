@@ -24,8 +24,25 @@ pub fn focus_filter(s: &mut App, tx: &mut Tx) {
     if !s.showing(Panel::Sidebar) {
         s.show_panel(Panel::Sidebar);
     }
-    tx.focus("filter/input", true);
-    tx.select_all_text("filter/input");
+    tx.focus("filter", true);
+    let end = s.filter.text.len();
+    s.filter.set_selection(0, end);
+}
+
+/// ⌘F: with a meeting that has a transcript open, finds in it: the transcript shows, and the
+/// caret goes to its find box with what is there selected. With none open, or one without a
+/// transcript to look in, it is the sidebar's filter.
+pub fn find_in_meeting(s: &mut App, tx: &mut Tx) {
+    if !s.open().is_some_and(|m| !m.transcript.is_empty()) {
+        return focus_filter(s, tx);
+    }
+    tx.instant();
+    if !s.showing(Panel::Transcript) {
+        s.show_panel(Panel::Transcript);
+    }
+    tx.focus("transcript-find", true);
+    let end = s.find.text.len();
+    s.find.set_selection(0, end);
 }
 
 pub fn new_meeting(s: &mut App, tx: &mut Tx) {
@@ -836,7 +853,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     match key.as_str() {
         "k" => crate::palette::open(s, tx),
-        "f" => focus_filter(s, tx),
+        "f" if ev.mods.shift => focus_filter(s, tx),
+        "f" => find_in_meeting(s, tx),
         "l" => toggle_transcript(s, tx),
         "n" => new_meeting(s, tx),
         "o" => import_recording(s, tx),
@@ -862,6 +880,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Panel;
     use crate::ui::shortcuts::{TABLE, is_chord};
     use rune::Mods;
 
@@ -902,6 +921,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The window as it lies after ⌘F: a wide window, with the sidebar and transcript put away.
+    fn after_command_f(open: Option<&str>, shift: bool) -> App {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.laid_out_at(1400.0);
+        if let Some(id) = open {
+            app.select(id);
+        }
+        app.transcript_visible = false;
+        app.sidebar_visible = false;
+        let mods = Mods { cmd: true, ctrl: true, shift, ..Mods::default() };
+        assert!(on_key(&mut app, &KeyEvent { key: Key::Command('f'), mods }, &mut Tx::default()));
+        app
+    }
+
+    #[test]
+    fn command_f_finds_in_the_transcript_of_the_meeting_being_read() {
+        let app = after_command_f(Some("roadmap"), false);
+        assert!(app.showing(Panel::Transcript), "the transcript opens for the find box");
+        assert!(!app.showing(Panel::Sidebar), "the sidebar's filter isn't the one asked for");
+    }
+
+    #[test]
+    fn command_f_filters_the_list_with_no_meeting_open_or_none_with_a_transcript() {
+        for open in [None, Some("retro")] {
+            let app = after_command_f(open, false);
+            assert!(app.showing(Panel::Sidebar), "{open:?}");
+            assert!(!app.showing(Panel::Transcript), "{open:?}");
+        }
+    }
+
+    #[test]
+    fn command_shift_f_always_filters_the_list() {
+        let app = after_command_f(Some("roadmap"), true);
+        assert!(app.showing(Panel::Sidebar));
+        assert!(!app.showing(Panel::Transcript));
     }
 
     #[test]

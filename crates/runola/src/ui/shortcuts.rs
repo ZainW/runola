@@ -114,7 +114,8 @@ pub const TABLE: &[Entry] = &[
     entry(Playback, "Previous turn", "⇧←", Some("When a recording can be played"), None),
     entry(Playback, "Next turn", "⇧→", Some("When a recording can be played"), None),
     entry(Finding, "Search everything", "⌘K", None, chord("k", Any, Always)),
-    entry(Finding, "Filter meetings", "⌘F", None, chord("f", Any, Always)),
+    entry(Finding, "Find in the transcript", "⌘F", Some("In a meeting with a transcript"), chord("f", Any, Always)),
+    entry(Finding, "Filter meetings", "⇧⌘F", Some("Also ⌘F, with no transcript to find in"), chord("f", Held, Always)),
     entry(Finding, "Next meeting", "J", Some("When the list has the keyboard"), None),
     entry(Finding, "Previous meeting", "K", Some("When the list has the keyboard"), None),
     entry(Window, "Show or hide sidebar", "⌘\\", None, chord("\\", Any, Always)),
@@ -324,6 +325,6 @@ mod tests {
     fn the_two_columns_come_out_about_as_long() {
         let (left, right) = Group::ALL.split_at(split());
         let rows = |gs: &[Group]| gs.iter().map(|g| of(*g).count() + 1).sum::<usize>();
-        assert!(rows(left).abs_diff(rows(right)) <= 5, "{} against {}", rows(left), rows(right));
+        assert!(rows(left).abs_diff(rows(right)) <= 6, "{} against {}", rows(left), rows(right));
     }
 }
