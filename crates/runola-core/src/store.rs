@@ -206,6 +206,19 @@ impl Library {
         Ok(meeting)
     }
 
+    /// Publishes a finished, handwritten meeting only after the notes and privacy setting exist.
+    pub fn create_notes_only(&self, title: &str, text: &str, hidden: bool) -> Result<Meeting> {
+        let stage = self.stage()?;
+        let mut meta = Meta::new(title.to_string(), ZonedDateTime::now());
+        meta.status = Status::Enhanced;
+        meta.notes_edited = true;
+        meta.keep_from_assistants = hidden;
+        let staged = Meeting { dir: stage.dir().to_path_buf(), meta: meta.clone(), follow_links: true };
+        staged.save()?;
+        staged.write_notes(&staged.uid(), NotesFile::Finished { edited: true }, || Some(NotesChange::Replace(text)))?;
+        self.adopt(stage, meta)
+    }
+
     /// A hidden folder in the library to build a meeting in, out of sight until
     /// [`Library::adopt`] moves it into place whole. Dropped without that, it goes, with
     /// whatever was put in it. Ones a crash left behind are cleared away here, once old.
@@ -365,6 +378,19 @@ impl Library {
         self.load_exact_with(query, true)
     }
 
+    /// A folder name is only a fast path. Never match a fragment or a similarly named meeting.
+    pub fn find_by_uid(&self, uid: &str, hint: &str) -> Result<Meeting> {
+        if let Some(meeting) = self.load_exact(hint)?
+            && meeting.uid() == uid
+        {
+            return Ok(meeting);
+        }
+        let mut matches = self.meetings()?.into_iter().filter(|meeting| meeting.uid() == uid);
+        let found = matches.next().ok_or(NotesMeetingGone)?;
+        anyhow::ensure!(matches.next().is_none(), "more than one meeting has this uid");
+        Ok(found)
+    }
+
     /// Like [`Library::load_exact`], for assistants: a linked folder, or one whose real folder
     /// isn't directly inside the library's real folder, doesn't exist.
     pub fn load_exact_for_assistants(&self, query: &str) -> Result<Option<Meeting>> {
@@ -407,7 +433,8 @@ fn real_entry(root_canon: &Path, dir: &Path) -> bool {
 /// and checks the opened file with `fstat`, and elsewhere a non-regular file is refused before
 /// opening. Anything that isn't a regular file is an error, so a FIFO counts as unreadable
 /// rather than hanging or looking absent.
-fn open_inside(dir: &Path, name: &str, follow_links: bool) -> Result<Option<fs::File>> {
+pub fn open_inside(dir: &Path, name: &str, follow_links: bool) -> Result<Option<fs::File>> {
+    anyhow::ensure!(is_plain_name(name), "expected a file name");
     let path = dir.join(name);
     let context = || format!("reading {}", path.display());
     #[cfg(not(unix))]
@@ -559,6 +586,46 @@ pub struct Meeting {
     /// so a symlink to another meeting's notes or transcript is simply not there.
     follow_links: bool,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotesFile {
+    Pad,
+    Finished { edited: bool },
+}
+
+pub enum NotesChange<'a> {
+    Replace(&'a str),
+    Append { text: &'a str, date: &'a str },
+}
+
+#[derive(Debug)]
+pub struct NotesMeetingGone;
+
+impl std::fmt::Display for NotesMeetingGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the original meeting is no longer in this folder")
+    }
+}
+
+impl std::error::Error for NotesMeetingGone {}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotesWritten {
+    Saved,
+    AlreadySaved,
+    Superseded,
+}
+
+#[derive(Debug)]
+struct NotesSuperseded;
+
+impl std::fmt::Display for NotesSuperseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a newer draft is waiting")
+    }
+}
+
+impl std::error::Error for NotesSuperseded {}
 
 impl Meeting {
     pub fn load(dir: impl Into<PathBuf>) -> Result<Self> {
@@ -899,6 +966,7 @@ impl Meeting {
     /// Renames a meeting the caller has claimed already: the one it is recording, say. Open
     /// audio files keep recording into the moved folder.
     pub fn retitle_claimed(&mut self, title: &str, _claim: &Claim) -> Result<()> {
+        let _notes = self.hold("notes")?;
         let title = clean_title(title);
         let parent = self.dir.parent().context("meeting folder has no parent")?;
         let target = free_dir(parent, &folder_name(&self.meta.started_at, &title), Some(&self.dir))?;
@@ -915,7 +983,67 @@ impl Meeting {
     }
 
     pub fn set_notes(&self, markdown: &str) -> Result<()> {
-        write_atomic(&self.dir.join(NOTES), markdown)
+        self.write_notes(&self.uid(), NotesFile::Pad, || Some(NotesChange::Replace(markdown))).map(|_| ())
+    }
+
+    /// Checks the uid and chooses the current draft after taking the notes lock.
+    pub fn write_notes<'a>(
+        &self,
+        uid: &str,
+        file: NotesFile,
+        current: impl Fn() -> Option<NotesChange<'a>>,
+    ) -> Result<NotesWritten> {
+        let _notes = self.hold("notes")?.context("the meeting’s notes lock is unavailable")?;
+        let Some(change) = current() else { return Ok(NotesWritten::Superseded) };
+        let verify = || -> Result<()> {
+            let details = open_inside(&self.dir, META, self.follow_links)?.ok_or(NotesMeetingGone)?;
+            let meta: Meta = serde_json::from_reader(details)?;
+            if uid_for(&meta.started_at) != uid {
+                return Err(NotesMeetingGone.into());
+            }
+            Ok(())
+        };
+        verify()?;
+        let name = match file {
+            NotesFile::Pad => NOTES,
+            NotesFile::Finished { .. } => ENHANCED,
+        };
+        let appended;
+        let mut before = None;
+        let text = match change {
+            NotesChange::Replace(text) => text,
+            NotesChange::Append { text, date } => {
+                let disk = self.read_inside_string(name, "notes")?.unwrap_or_default();
+                if disk.ends_with(text) {
+                    return Ok(NotesWritten::AlreadySaved);
+                }
+                appended = format!("{disk}\n\nRecovered notes from {date}\n\n{text}");
+                before = Some(disk);
+                &appended
+            }
+        };
+        let result = crate::fsx::write_atomic_checked(&self.dir.join(name), text.as_bytes(), false, || {
+            verify()?;
+            if let Some(before) = &before {
+                anyhow::ensure!(
+                    self.read_inside_string(name, "notes")?.unwrap_or_default() == *before,
+                    "the notes changed while adding the recovery; try again"
+                );
+            }
+            if current().is_none() {
+                return Err(NotesSuperseded.into());
+            }
+            Ok(())
+        });
+        if result.as_ref().is_err_and(|e| e.is::<NotesSuperseded>()) {
+            return Ok(NotesWritten::Superseded);
+        }
+        result?;
+        if let NotesFile::Finished { edited } = file {
+            verify()?;
+            self.clone().modify(|meta| meta.notes_edited = edited)?;
+        }
+        Ok(NotesWritten::Saved)
     }
 
     pub fn enhanced(&self) -> Result<Option<String>> {
@@ -967,9 +1095,9 @@ impl Meeting {
     /// Saves finished notes changed by hand. `edited` is false when putting back the notes
     /// as they were written.
     pub fn edit_enhanced(&mut self, markdown: &str, edited: bool) -> Result<()> {
-        let _held = self.hold("notes")?;
-        write_atomic(&self.dir.join(ENHANCED), markdown)?;
-        self.modify(|meta| meta.notes_edited = edited)
+        self.write_notes(&self.uid(), NotesFile::Finished { edited }, || Some(NotesChange::Replace(markdown)))?;
+        self.meta.notes_edited = edited;
+        Ok(())
     }
 
     /// One of the meeting's own locks, waited for. `None` without a lock folder.

@@ -20,11 +20,22 @@ use anyhow::{Context, Result};
 /// `private` makes the file readable by this user only from the moment it exists, for files
 /// that may hold keys. Otherwise it gets the usual permissions, like any file you save.
 pub fn write_atomic(path: &Path, contents: &[u8], private: bool) -> Result<()> {
+    write_atomic_checked(path, contents, private, || Ok(()))
+}
+
+/// Verifies the destination after staging, just before the temporary file replaces it.
+pub(crate) fn write_atomic_checked(
+    path: &Path,
+    contents: &[u8],
+    private: bool,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let (tmp, mut file) = create_beside(path, private)?;
     let written = (|| -> Result<()> {
         file.write_all(contents).with_context(|| format!("writing {}", tmp.display()))?;
         file.sync_all().with_context(|| format!("flushing {} to disk", tmp.display()))?;
         drop(file);
+        verify()?;
         fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
     })();
     if written.is_err() {
