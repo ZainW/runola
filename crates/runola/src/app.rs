@@ -1064,6 +1064,7 @@ pub struct App {
     pub renaming: Option<Renaming>,
     /// An app that has just started a call, which Runola is offering to record.
     pub offer: Option<String>,
+    pub offer_number: u64,
     /// Whether a meeting app held the microphone when detection was last asked.
     pub on_call: bool,
     /// A passing message, and when it goes away on the frame clock.
@@ -1176,6 +1177,7 @@ impl Default for App {
             title: TextEdit::new(""),
             renaming: None,
             offer: None,
+            offer_number: 0,
             on_call: false,
             toast: None,
             toast_held: false,
@@ -1654,6 +1656,25 @@ impl App {
         self.follow_again();
     }
 
+    pub fn offer_call(&mut self, app: String) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.offer_number = NEXT.fetch_add(1, Ordering::Relaxed);
+        crate::desktop::notify_call(&app, self.offer_number);
+        self.offer = Some(app);
+    }
+
+    pub fn matches_offer(&self, number: u64) -> bool {
+        self.offer.is_some() && self.offer_number == number
+    }
+
+    pub fn take_offer(&mut self) -> Option<String> {
+        let offer = self.offer.take()?;
+        crate::desktop::withdraw(crate::desktop::Command::Start);
+        Some(offer)
+    }
+
     /// Starts a new meeting and opens its notepad.
     pub fn start(&mut self) {
         if self.live.is_some() {
@@ -1672,8 +1693,7 @@ impl App {
             return self.say(why);
         }
         self.close_player();
-        let source = self.offer.take();
-        crate::desktop::withdraw(crate::desktop::Command::Start);
+        let source = self.take_offer();
         let meeting = match &mut self.engine {
             Some(engine) => match engine.start() {
                 Ok(meeting) => meeting,

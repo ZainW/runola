@@ -531,7 +531,7 @@ pub fn record_offer(s: &mut App, tx: &mut Tx) {
 }
 
 pub fn dismiss_offer(s: &mut App, _: &mut Tx) {
-    s.offer = None;
+    s.take_offer();
 }
 
 pub fn open_settings(s: &mut App, tx: &mut Tx) {
