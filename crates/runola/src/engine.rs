@@ -1186,6 +1186,7 @@ fn summary(m: &store::Meeting, now: &ZonedDateTime) -> Meeting {
         dir: Some(m.dir().to_path_buf()),
         loaded: false,
         kept: m.meta.keep_from_assistants,
+        unsaved_notes: None,
         keep_audio: m.meta.keep_audio,
         template: m.meta.template.clone(),
         edited: m.meta.notes_edited,

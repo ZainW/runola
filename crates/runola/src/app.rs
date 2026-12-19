@@ -129,6 +129,10 @@ pub struct Meeting {
     pub loaded: bool,
     /// Kept from assistants: they can't see it at all.
     pub kept: bool,
+    /// Why the notes you typed couldn't be written to disk, while they can't. The latest text is
+    /// only in memory then (the notepad while recording, [`Meeting::notes`] after), so the page
+    /// is never released, replaced or cleared until a save works.
+    pub unsaved_notes: Option<String>,
     /// Its recording is kept however long Settings says recordings stay.
     pub keep_audio: bool,
     /// The kind of meeting its notes are written for, by template id; `None` follows Settings.
@@ -153,6 +157,19 @@ pub fn initials(name: &str) -> String {
 }
 
 impl Meeting {
+    /// Takes the notes that aren't on disk, with why, out of a page about to be replaced by a
+    /// read of the disk, which has only the older text.
+    pub(crate) fn hold_unsaved(&mut self) -> Option<(String, String)> {
+        self.unsaved_notes.take().map(|why| (why, self.notes.clone()))
+    }
+
+    /// Puts what [`Meeting::hold_unsaved`] took back on the replacement.
+    pub(crate) fn restore_unsaved(&mut self, held: Option<(String, String)>) {
+        if let Some((why, notes)) = held {
+            (self.unsaved_notes, self.notes) = (Some(why), notes);
+        }
+    }
+
     /// Whether there is a recording to play.
     pub fn playable(&self) -> bool {
         self.seconds > 0 && self.audio_removed.is_none()
@@ -1212,6 +1229,7 @@ impl App {
                 || Some(m.id.as_str()) == keep
                 || m.working()
                 || m.stage == Stage::Recording
+                || m.unsaved_notes.is_some()
                 || self.editing.as_ref().is_some_and(|e| e.id == m.id)
                 || self.playback.as_ref().is_some_and(|p| p.id == m.id)
             {
@@ -1629,6 +1647,13 @@ impl App {
         if self.live.is_some() {
             return;
         }
+        // Notes that never reached the disk are saved first, and are never cleared to make room.
+        if let Some((id, title)) =
+            self.meetings.iter().find(|m| m.unsaved_notes.is_some()).map(|m| (m.id.clone(), m.title.clone()))
+            && let Err(why) = self.save_unsaved_notes(&id)
+        {
+            return self.say(format!("Couldn’t start recording: your notes of “{title}” aren’t saved yet: {why}"));
+        }
         if let Some(why) = self.unavailable.clone() {
             // Made-up meetings are for headless scenes. Here they would look like a recording
             // while nothing was being recorded.
@@ -1675,6 +1700,12 @@ impl App {
         let seconds = (live.base + (self.now - live.since).max(0.0)) as u32;
         let notes = self.pad.text.clone();
         let outcome = self.engine.as_mut().map(|engine| engine.stop(&live.id, &notes));
+        // A stop that failed part-way may not have saved them: try once more, and keep them
+        // here, flagged, if that fails too.
+        let unsaved = match (&outcome, &self.engine) {
+            (Some(Err(_)), Some(engine)) => engine.save_notes(&live.id, &notes).err().map(|e| format!("{e:#}")),
+            _ => None,
+        };
         if let Some(Ok(stopped)) = &outcome
             && stopped.discarded
         {
@@ -1690,6 +1721,7 @@ impl App {
         let Some(m) = self.meeting_mut(&live.id) else { return };
         m.minutes = seconds.div_ceil(60);
         m.notes = notes;
+        m.unsaved_notes = unsaved;
         match outcome {
             // Made-up meetings write themselves up on a timer.
             None => {
@@ -1729,6 +1761,12 @@ impl App {
     }
 
     fn write_up_with(&mut self, id: &str, here: bool) {
+        // The write-up reads the notes from disk, so what is only in memory is saved first.
+        if self.meeting(id).is_some_and(|m| m.unsaved_notes.is_some())
+            && let Err(why) = self.save_unsaved_notes(id)
+        {
+            return self.say(format!("Couldn’t write it up: your notes aren’t saved yet: {why}"));
+        }
         let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
         if m.working() {
             return;
@@ -1778,7 +1816,9 @@ impl App {
             let problem = m.problem.take();
             if let Some(fresh) = fresh {
                 let (day, when) = (m.day, m.when.clone());
+                let held = m.hold_unsaved();
                 *m = Meeting { day, when, ..fresh };
+                m.restore_unsaved(held);
             }
             m.stage = if replacing { Stage::Done } else { Stage::Unfinished };
             m.problem = if replacing { problem } else { None };
@@ -1946,7 +1986,9 @@ impl App {
                 let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
                 if let Ok(fresh) = fresh {
                     let (day, when) = (m.day, m.when.clone());
+                    let held = m.hold_unsaved();
                     *m = Meeting { day, when, ..fresh };
+                    m.restore_unsaved(held);
                 }
                 if m.stage != Stage::Done {
                     m.stage = Stage::Unfinished;
@@ -1974,7 +2016,9 @@ impl App {
                         } else {
                             !open && fresh.stage == Stage::Done && !(rewrote && failed)
                         };
+                        let held = m.hold_unsaved();
                         *m = Meeting { day, when, unread, ..fresh };
+                        m.restore_unsaved(held);
                     }
                     Err(e) => m.problem = Some(format!("{e:#}")),
                 }
@@ -2367,17 +2411,66 @@ impl App {
         Ok(())
     }
 
-    /// Saves the notepad if it changed since it was last saved.
+    /// Saves the notepad if it changed since it was last saved, and tries again for notes of a
+    /// stopped meeting that couldn't be saved.
     pub fn save_pad(&mut self) {
-        let Some(id) = self.live.as_ref().map(|l| l.id.clone()) else { return };
-        if self.pad.text == self.pad_saved {
-            return;
+        if let Some(id) = self.live.as_ref().map(|l| l.id.clone()) {
+            let failing = self.meeting(&id).is_some_and(|m| m.unsaved_notes.is_some());
+            if self.pad.text != self.pad_saved || failing {
+                let _ = self.save_unsaved_notes_as(&id, !failing);
+            }
         }
-        if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.save_notes(&id, &self.pad.text)) {
-            return self.say(format!("Couldn’t save your notes: {e:#}"));
+        let stopped: Vec<String> = self
+            .meetings
+            .iter()
+            .filter(|m| m.unsaved_notes.is_some() && !self.is_recording(&m.id))
+            .map(|m| m.id.clone())
+            .collect();
+        for id in stopped {
+            let _ = self.save_unsaved_notes_as(&id, false);
         }
-        self.pad_saved = self.pad.text.clone();
-        self.invalidate_search();
+    }
+
+    /// Whether notes you typed are waiting for a save that has been failing.
+    pub fn has_unsaved_notes(&self) -> bool {
+        self.meetings.iter().any(|m| m.unsaved_notes.is_some())
+    }
+
+    /// Writes meeting `id`'s notes to disk now: the notepad if it is being recorded, else what
+    /// was kept in memory. On failure the reason is kept on the meeting, and returned.
+    pub fn save_unsaved_notes(&mut self, id: &str) -> Result<(), String> {
+        self.save_unsaved_notes_as(id, false)
+    }
+
+    /// [`App::save_unsaved_notes`]; `say_so` puts the failure in a toast too, for the first one.
+    fn save_unsaved_notes_as(&mut self, id: &str, say_so: bool) -> Result<(), String> {
+        let live = self.is_recording(id);
+        let text =
+            if live { self.pad.text.clone() } else { self.meeting(id).map(|m| m.notes.clone()).unwrap_or_default() };
+        let saved = match &self.engine {
+            Some(engine) => engine.save_notes(id, &text).map_err(|e| format!("{e:#}")),
+            None => Ok(()),
+        };
+        match &saved {
+            Ok(()) => {
+                if live {
+                    self.pad_saved = text;
+                }
+                if let Some(m) = self.meeting_mut(id) {
+                    m.unsaved_notes = None;
+                }
+                self.invalidate_search();
+            }
+            Err(why) => {
+                if let Some(m) = self.meeting_mut(id) {
+                    m.unsaved_notes = Some(why.clone());
+                }
+                if say_so {
+                    self.say(format!("Couldn’t save your notes: {why}"));
+                }
+            }
+        }
+        saved
     }
 }
 
@@ -2392,6 +2485,92 @@ mod tests {
         while app.pending_search_open.is_some() && !crate::palette::poll_top_hit(app) {
             ready.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
         }
+    }
+
+    /// A library whose meeting folder can be made unwritable and writable again.
+    #[cfg(unix)]
+    fn library_with_two_meetings() -> (tempfile::TempDir, App, String, String) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::Permissions::from_mode(0o755);
+        let dir = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(dir.path().join("Runola")).unwrap();
+        let stamp = |s: &str| s.parse::<jiff::ZonedDateTime>().unwrap();
+        let (a, b) = (
+            library.create("First", stamp("2026-11-10T09:00:00-05:00[America/Toronto]")).unwrap(),
+            library.create("Second", stamp("2026-11-10T10:00:00-05:00[America/Toronto]")).unwrap(),
+        );
+        let engine = Engine::on_library(library, Arc::new(|| {}));
+        let app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        (dir, app, a.id(), b.id())
+    }
+
+    #[cfg(unix)]
+    fn recording(id: &str) -> Live {
+        Live {
+            id: id.into(),
+            base: 0.0,
+            since: 0.0,
+            mic: 0.0,
+            system: 0.0,
+            heard: Default::default(),
+            source: None,
+            problems: Vec::new(),
+            alerts: Default::default(),
+            call_ended: false,
+            started_by: None,
+            rough: None,
+            rough_away: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notes_that_could_not_be_saved_are_kept_retried_and_never_cleared() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, mut app, first, second) = library_with_two_meetings();
+        let folder = dir.path().join("Runola").join(&first);
+        let set = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        if std::fs::write(folder.join("probe"), "").is_ok() && {
+            set(0o555);
+            let writable = std::fs::write(folder.join("probe2"), "").is_ok();
+            set(0o755);
+            writable
+        } {
+            return; // running as someone who can write anywhere
+        }
+        // Recording the first meeting, and the folder stops taking writes.
+        app.select(&first);
+        app.live = Some(recording(&first));
+        app.pad = TextEdit::new("the important point");
+        set(0o555);
+        app.save_pad();
+        assert!(app.meeting(&first).unwrap().unsaved_notes.is_some(), "the failure is kept on the meeting");
+        assert_eq!(app.pad.text, "the important point");
+        // Stopping can't save either: the text stays on the meeting, whose page is pinned.
+        app.stop();
+        let m = app.meeting(&first).unwrap();
+        assert_eq!((m.notes.as_str(), m.unsaved_notes.is_some()), ("the important point", true));
+        // Another meeting opening releases pages: this one is kept.
+        app.select(&second);
+        app.release_pages(Some(&second));
+        let m = app.meeting(&first).unwrap();
+        assert!(m.loaded && m.notes == "the important point", "an unsaved page is never released");
+        // A new recording saves first, fails, and refuses without clearing anything.
+        app.pad = TextEdit::new("the important point");
+        app.start();
+        assert!(app.live.is_none(), "no recording starts over unsaved notes");
+        assert_eq!(app.pad.text, "the important point");
+        assert!(app.toast.as_ref().is_some_and(|(t, _)| t.contains("aren’t saved yet")), "{:?}", app.toast);
+        // Writing it up would read the older notes from disk: it saves first too, and refuses.
+        app.write_up(&first);
+        assert!(!app.meeting(&first).unwrap().working());
+        // The folder comes back: the next try saves it, and the page is let go.
+        set(0o755);
+        app.save_pad();
+        assert!(app.meeting(&first).unwrap().unsaved_notes.is_none());
+        assert_eq!(std::fs::read_to_string(folder.join("notes.md")).unwrap(), "the important point");
+        app.release_pages(Some(&second));
+        assert!(!app.meeting(&first).unwrap().loaded, "once saved it is released like any other");
     }
 
     #[test]

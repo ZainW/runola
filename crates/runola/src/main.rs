@@ -299,7 +299,8 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     s.on_call = detected.on_call;
     // Typing is saved about once a second, so a crash loses almost nothing.
-    if s.live.is_some() && s.pad.text != s.pad_saved && clock.fract() < 0.12 {
+    // Notes that couldn't be saved are tried again at the same pace.
+    if (s.live.is_some() && s.pad.text != s.pad_saved || s.has_unsaved_notes()) && clock.fract() < 0.12 {
         s.save_pad();
     }
     for update in updates {
@@ -502,6 +503,13 @@ fn scene_kept_recording(s: &mut App) {
     scene_after(s);
     s.keep_audio = runola_core::retention::KeepAudio::Days30;
     s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").keep_audio = true;
+}
+
+/// Notes typed during the call that the disk wouldn't take.
+fn scene_notes_unsaved(s: &mut App) {
+    scene_after(s);
+    s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").unsaved_notes =
+        Some("writing /home/me/Runola/Q1 roadmap/notes.md: No space left on device (os error 28)".into());
 }
 
 fn scene_after(s: &mut App) {
@@ -1292,6 +1300,7 @@ const SCENES: &[Scene] = &[
     ("restored-window", scene_restored_window),
     ("restored-sidebar", scene_restored_sidebar),
     ("after", scene_after),
+    ("notes-unsaved", scene_notes_unsaved),
     ("kept-recording", scene_kept_recording),
     ("menu-more", scene_menu_more),
     ("menu-model", scene_menu_model),
