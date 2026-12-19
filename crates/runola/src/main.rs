@@ -67,9 +67,6 @@ fn setup(s: &mut App, waker: Waker) {
             s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.speed = engine.speed();
             s.engine = Some(engine);
-            // Notes a Runola that quit couldn't save are back, to be saved or dealt with.
-            s.state_dir = runola_core::paths::state_dir().ok();
-            s.restore_unsaved_notes();
             s.transcribes_here = Engine::transcribes_here();
             s.models_here = Engine::local_models_present();
             // The first time, before anything else is asked of you: where meetings are kept and
@@ -98,6 +95,8 @@ fn setup(s: &mut App, waker: Waker) {
             s.say(why);
         }
     }
+    s.state_dir = runola_core::paths::state_dir().ok();
+    s.restore_unsaved_notes();
     if let Some(state) = s.window_memory.restored.take() {
         window_state::restore(s, &state);
     }
@@ -294,15 +293,9 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     s.on_call = detected.on_call;
     // Typing is saved about once a second, so a crash loses almost nothing.
-    // Notes that couldn't be saved are tried again at the same pace.
-    if (s.live.is_some() && s.pad.text != s.pad_saved || s.has_unsaved_live_pad()) && clock.fract() < 0.12 {
+    if s.live.is_some() && s.pad.text != s.pad_saved && clock.fract() < 0.12 {
         s.save_pad();
     }
-    let trying = s.unsaved.values().filter(|u| u.trying).count();
-    if let Some(at) = s.drive_unsaved(clock) {
-        tx.wake_at(at);
-    }
-    changed |= s.unsaved.values().filter(|u| u.trying).count() != trying;
     for update in updates {
         changed = true;
         s.apply(update);
@@ -521,12 +514,12 @@ fn scene_notes_unsaved(s: &mut App) {
     );
 }
 
-/// A try at saving them under way, off the window's thread.
-fn scene_notes_unsaved_trying(s: &mut App) {
+/// Read-back text waiting for the person to add it to the meeting.
+fn scene_notes_recovered(s: &mut App) {
     scene_notes_unsaved(s);
     let uid = s.meeting("roadmap").expect("the roadmap meeting is in the library").uid.clone();
     if let Some(u) = s.unsaved.get_mut(&uid) {
-        u.trying = true;
+        u.recovered_on = Some("2026-11-10".into());
     }
 }
 
@@ -548,6 +541,7 @@ fn scene_notes_unsaved_gone(s: &mut App) {
 /// Notes whose meeting is no longer in the library, waiting on Home.
 fn scene_home_unsaved(s: &mut App) {
     scene_home(s);
+    s.unreadable_recovery = 1;
     s.unsaved.insert(
         "gone-1".into(),
         unsaved::Unsaved::new(
@@ -1351,7 +1345,7 @@ const SCENES: &[Scene] = &[
     ("notes-unsaved", scene_notes_unsaved),
     ("notes-unsaved-gone", scene_notes_unsaved_gone),
     ("confirm-unsaved-trash", scene_confirm_unsaved_trash),
-    ("notes-unsaved-trying", scene_notes_unsaved_trying),
+    ("notes-recovered", scene_notes_recovered),
     ("home-unsaved", scene_home_unsaved),
     ("kept-recording", scene_kept_recording),
     ("menu-more", scene_menu_more),
@@ -1571,6 +1565,11 @@ fn main() -> std::process::ExitCode {
         .init(move || App { window_memory, ..App::default() })
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((13.0, 13.0)), drag_regions: true })
         .standard_menus()
+        .on_quit_request(
+            |s: &mut App, _: &mut Tx| {
+                if s.can_quit_with_notes() { rune::QuitResponse::Quit } else { rune::QuitResponse::Defer }
+            },
+        )
         // Closing the window mid-call must not lose the recording.
         .on_quit(|s: &mut App, _: &mut Tx| {
             s.take_offer();
@@ -1593,7 +1592,7 @@ fn main() -> std::process::ExitCode {
             .keep_running()
             .on_close(|s: &mut App, tx: &mut Tx| {
                 if !SERVICE.load(Ordering::Relaxed) && !s.outlives_its_window() {
-                    tx.quit();
+                    tx.request_quit();
                 } else {
                     window_state::save(s);
                 }

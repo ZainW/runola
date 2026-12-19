@@ -22,6 +22,7 @@ pub struct Confirm {
     /// The words on the button that goes ahead.
     pub button: String,
     pub then: Then,
+    copy: Option<Then>,
 }
 
 impl Confirm {
@@ -31,7 +32,12 @@ impl Confirm {
         button: impl Into<String>,
         then: impl Fn(&mut App, &mut Tx) + 'static,
     ) -> Self {
-        Confirm { title: title.into(), body: body.into(), button: button.into(), then: Rc::new(then) }
+        Confirm { title: title.into(), body: body.into(), button: button.into(), then: Rc::new(then), copy: None }
+    }
+
+    pub fn with_copy(mut self, copy: impl Fn(&mut App, &mut Tx) + 'static) -> Self {
+        self.copy = Some(Rc::new(copy));
+        self
     }
 }
 
@@ -80,6 +86,10 @@ pub fn layers(p: &Pal, confirm: &Confirm) -> Vec<El> {
         .w_full()
         .gap(8.0)
         .center_y()
+        .children(confirm.copy.clone().map(|copy| {
+            action_button(p, "confirm-copy-notes", None, "Copy notes", false, true)
+                .on_press(move |s: &mut App, tx: &mut Tx| copy(s, tx))
+        }))
         .child(el().grow(1.0))
         .child(action_button(p, "confirm-cancel", None, "Cancel", false, true).autofocus().on_press(cancel))
         .child(destructive_button(p, "confirm-accept", &confirm.button).on_press(accept));

@@ -533,7 +533,7 @@ pub fn retry_unsaved(s: &mut App, tx: &mut Tx, uid: &str) {
 
 /// Copies what is in buffer `uid`, so it can be put anywhere.
 pub fn copy_unsaved(s: &mut App, tx: &mut Tx, uid: &str) {
-    if let Some(text) = s.unsaved.get(uid).map(|u| u.text.clone()) {
+    if let Some(text) = s.current_unsaved_text(uid) {
         tx.copy(text);
         s.say("Notes copied");
     }
@@ -550,7 +550,7 @@ pub fn ask_discard_unsaved(s: &mut App, tx: &mut Tx, uid: &str, asking: bool) {
 /// Throws buffer `uid` away, after it was asked.
 pub fn discard_unsaved(s: &mut App, tx: &mut Tx, uid: &str) {
     tx.instant();
-    s.drop_unsaved(uid);
+    s.discard_unsaved(uid);
     if s.view == crate::app::View::Unsaved(uid.to_string()) {
         s.show_view(crate::app::View::Meetings);
     }
@@ -896,6 +896,9 @@ pub fn restart_to_update(s: &mut App, tx: &mut Tx) {
     }
     if s.engine.is_none() {
         return s.say("This is a preview: nothing is updated.");
+    }
+    if !s.can_quit_with_notes() {
+        return;
     }
     if let Err(e) = runola_core::update::install(&staged) {
         return s.say(format!("{e:#}"));

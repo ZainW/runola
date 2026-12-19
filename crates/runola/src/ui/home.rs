@@ -25,16 +25,27 @@ pub fn home(s: &App, p: &Pal, k: &Kit) -> El {
         .child(text(today(s)).key("home-date").font(serif(30.0, SEMIBOLD)).color(p.text).pb(18.0))
         .child(start(s, p))
         .child(detection(s, p).pt(14.0));
-    if s.meetings.is_empty() {
-        // Nothing to search and nothing to list yet: the one other way to begin.
-        return page(c.child(empty_library(p)));
-    }
     let waiting: Vec<&Meeting> = s.meetings.iter().filter(|m| waits(m)).collect();
     // Notes you typed that the disk wouldn't take, whose meeting isn't in the library now.
     let kept: Vec<(&String, &crate::unsaved::Unsaved)> =
         s.unsaved.iter().filter(|(uid, _)| !s.meetings.iter().any(|m| &m.uid == *uid)).collect();
-    if !waiting.is_empty() || !kept.is_empty() {
+    if !waiting.is_empty() || !kept.is_empty() || s.unreadable_recovery > 0 {
         let mut list = list_card(p, "waiting-list");
+        if s.unreadable_recovery > 0 {
+            list = list.child(
+                col()
+                    .key("unreadable-recovery")
+                    .gap(4.0)
+                    .padding(14.0)
+                    .child(text("Notes that couldn’t be read back").font(ui(13.0, SEMIBOLD)).color(p.text).wrap())
+                    .child(
+                        text("Runola left the recovery files where they were.")
+                            .font(ui(12.5, 400.0))
+                            .color(p.secondary)
+                            .wrap(),
+                    ),
+            );
+        }
         for (uid, u) in &kept {
             list = list.child(unsaved_row(p, uid, u));
             if !waiting.is_empty() {
@@ -51,6 +62,9 @@ pub fn home(s: &App, p: &Pal, k: &Kit) -> El {
         if waiting.len() > LISTED {
             c = c.child(more(p, waiting.len() - LISTED));
         }
+    }
+    if s.meetings.is_empty() {
+        return page(c.child(empty_library(p)));
     }
     let unread: Vec<&Meeting> = s.meetings.iter().filter(|m| m.unread && m.stage == Stage::Done).collect();
     if !unread.is_empty() {
