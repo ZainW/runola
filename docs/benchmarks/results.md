@@ -669,6 +669,19 @@ median of 10,074 of 4,067,200 pixels differing, never by more than 2 of 255; a t
 fill over the whole window differs nearly everywhere (3,764,910). Not visible; reported so
 the claim stays true, and because rounding under a translucent layer looks like the cause.
 
+**Text: the ASCII shaping table is built inside the first frame.** `rune-text`'s
+`engine/shaper/mod.rs` builds an `AsciiShapeTable` for a `ShapePlan` on its fourth run, or
+on one run of 64 bytes (`ASCII_WARMUP_RUNS`, `ASCII_WARMUP_BYTES`). A window's first frame
+crosses both for most of its font instances. Runola's Home, 600 meetings, private Sway,
+release: at `f7c0022` the first frame shaped 52 runs in 1.26 ms; at `1ad86917` 42 runs in
+2.99 ms (N=12 each, `text.shape_ns`). `perf record -F 25000 -e cpu-clock:u`, main thread:
+1.47 ms a launch under `ascii_table::audit`, `rune_font::audit`, `ot::layout::coverage_index`
+and `class_def` on Home, about 4.7 ms on a restored meeting page, which uses more faces. The first
+complete buffer went from 15.0 to 22.2 ms across the upgrade, 1.9 of it in this frame. Please
+don't count a window's first frame toward the warm-up, or build the table after the frame is
+presented or off the UI thread; the frame can shape through `rune-font` directly, as a cold
+plan does. Details in [launch.md](launch.md).
+
 ### Optimized probes
 
 `a218b34` adds `--only details launch`. Five runs with the shipping changes and those

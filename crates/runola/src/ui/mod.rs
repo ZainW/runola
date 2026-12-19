@@ -65,7 +65,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     cx.press_on_return();
     cx.focus_ring(2.0, 2.0, p.focus_ring);
     cx.help_look(rune::HelpLook::system(dark).skip_delay(0.3));
-    if let Some(width) = cx.layout_with("root", |[_, _, w, _]| w.round()) {
+    // The window's own width, which is known before anything is laid out. Reading the root's
+    // rect instead answers only after a layout, so the first frame built everything twice.
+    let width = cx.window_width().round();
+    if width > 0.0 {
         s.laid_out_at(width);
     }
     let [sidebar_docked, transcript_docked] = s.docked();
