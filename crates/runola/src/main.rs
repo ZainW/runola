@@ -223,7 +223,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             && s.view == app::View::Meetings
             && s.selected.as_ref() == Some(&live.id)
             && !covered;
-        if let Some(alert) = live.alerts.next(recording.seconds, looking, &recording.problems) {
+        if let Some(alert) = live.alerts.next(recording.seconds, looking, &recording.problems, recording.failed) {
             desktop::notify(alert.title, alert.body, None);
         }
         let problems_changed = live.problems != recording.problems;
@@ -265,14 +265,9 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // Read when a call starts, so turning offers off anywhere counts at once.
     let offers = || runola_core::config::Config::peek().map_or(true, |config| config.capture.offer_to_record);
     if let Some(app) = detected.started.filter(|_| s.live.is_none() && offers()) {
-        desktop::notify(
-            &format!("{app} is on a call"),
-            "Record it with Runola?",
-            Some(("Record", desktop::Command::Start)),
-        );
         // Arriving on its own, it still drops in, so it is noticed.
         tx.animated();
-        s.offer = Some(app);
+        s.offer_call(app);
         changed = true;
     }
     // A recording started for a call offers to stop when that call ends.
@@ -281,16 +276,14 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             // Arriving on its own, it still drops in, so it is noticed.
             tx.animated();
             live.call_ended = true;
-            desktop::notify(
-                "The call has ended",
-                "Stop recording and write the notes?",
-                Some(("Stop", desktop::Command::Stop)),
-            );
+            let id = live.id.clone();
+            if let Some(meeting) = s.meeting(&id) {
+                desktop::notify_stop("The call has ended", "Stop recording and write the notes?", &meeting.uid);
+            }
             changed = true;
         }
         // The offer goes with the call, and the window shows it going.
-        desktop::withdraw(desktop::Command::Start);
-        if s.offer.take().is_some() {
+        if s.take_offer().is_some() {
             tx.animated();
             changed = true;
         }
@@ -1519,10 +1512,12 @@ fn main() -> std::process::ExitCode {
         .standard_menus()
         // Closing the window mid-call must not lose the recording.
         .on_quit(|s: &mut App, _: &mut Tx| {
+            s.take_offer();
             s.save_pad();
             let _ = s.save_edited_notes();
             window_state::save(s);
             s.stop();
+            desktop::finish_notifications();
         });
     if !headless {
         // With a tray icon, or while there is work in hand, closing the window only hides it.

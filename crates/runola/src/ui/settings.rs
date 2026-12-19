@@ -922,8 +922,8 @@ fn toggle_offers(s: &mut App) {
     draft.recording.offer_to_record = !draft.recording.offer_to_record;
     let on = draft.recording.offer_to_record;
     crate::ui::assistants::change_settings(s, |config| config.capture.offer_to_record = on);
-    if !on && s.offer.take().is_some() {
-        crate::desktop::withdraw(crate::desktop::Command::Start);
+    if !on {
+        s.take_offer();
     }
 }
 

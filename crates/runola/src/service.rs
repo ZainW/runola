@@ -5,7 +5,7 @@
 use runola_core::control::{Job, Origin, Problem, Recording, Reply, Status};
 
 use crate::app::{App, Meeting, Stage};
-use crate::desktop::{self, Command};
+use crate::desktop;
 
 impl App {
     pub fn service_status(&self) -> Status {
@@ -68,12 +68,14 @@ impl App {
                 Err(e) => self.say(format!("Couldn’t name the meeting: {e:#}")),
             }
         }
-        if let Some(by) = origin.filter(|o| o.assistant).map(|o| o.by) {
+        if let Some(by) = origin.filter(|o| o.assistant).map(|o| o.by)
+            && let Some(meeting) = self.meeting(&id)
+        {
             // You should never be recorded without knowing, least of all by an assistant.
-            desktop::notify(
+            desktop::notify_stop(
                 &format!("{by} started recording"),
                 "Runola is recording your microphone and the computer’s audio.",
-                Some(("Stop", Command::Stop)),
+                &meeting.uid,
             );
         }
         Reply::meeting(id)
