@@ -85,8 +85,55 @@ fn page(column: El) -> El {
 /// Today in words: "Friday 18 December". The window already says whose it is.
 fn today(s: &App) -> String {
     // Made-up meetings have a made-up today, so a scene looks the same whenever it is drawn.
-    let date = if s.engine.is_some() { jiff::ZonedDateTime::now().date() } else { crate::fixtures::today() };
+    let date = match (s.day.today, &s.engine) {
+        (Some(date), _) => date,
+        (None, Some(_)) => jiff::ZonedDateTime::now().date(),
+        (None, None) => crate::fixtures::today(),
+    };
     date.strftime("%A %-d %B").to_string()
+}
+
+/// The date Home shows, and when to look at the calendar again. A window left open overnight
+/// would otherwise go on showing yesterday.
+#[derive(Default)]
+pub struct Day {
+    /// `None` until first read, and always with made-up meetings.
+    today: Option<jiff::civil::Date>,
+    /// On the frame clock: when the date may next be read, and when midnight comes.
+    look_at: f64,
+    midnight: f64,
+}
+
+/// How often, in seconds, the date is read again when the app is awake anyway. The frame
+/// clock can stand still while the computer sleeps, so the wake set for midnight isn't enough.
+const LOOK_EVERY: f64 = 60.0;
+
+/// Reads today's date at most once a minute, wakes the app just after midnight, and says
+/// whether the day turned, which draws Home again.
+pub fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    if s.engine.is_none() {
+        return false;
+    }
+    let day = &mut s.day;
+    if day.today.is_some() && clock < day.look_at.min(day.midnight) {
+        tx.wake_at(day.midnight);
+        return false;
+    }
+    let now = jiff::ZonedDateTime::now();
+    let (changed, until_midnight) = turned(day.today, &now);
+    *day = Day { today: Some(now.date()), look_at: clock + LOOK_EVERY, midnight: clock + until_midnight };
+    tx.wake_at(day.midnight);
+    changed
+}
+
+/// Whether the day is no longer the one `shown`, and how many seconds from `now` until just
+/// after the next midnight where the user is. A date not shown yet hasn't changed.
+fn turned(shown: Option<jiff::civil::Date>, now: &jiff::ZonedDateTime) -> (bool, f64) {
+    let changed = shown.is_some_and(|shown| shown != now.date());
+    // Measured on the clock, not the calendar: the day the clocks change isn't 24 hours long.
+    let midnight = now.tomorrow().and_then(|tomorrow| tomorrow.start_of_day());
+    let until = midnight.map_or(3600.0, |midnight| now.duration_until(&midnight).as_secs_f64());
+    (changed, until.max(0.0) + 1.0)
 }
 
 fn section_label(p: &Pal, title: &str) -> El {
@@ -421,7 +468,35 @@ fn waiting_row(p: &Pal, k: &Kit, m: &Meeting) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::with;
+    use super::{turned, with};
+    use jiff::civil::date;
+    use jiff::tz::TimeZone;
+
+    #[test]
+    fn the_day_has_turned_once_the_date_is_not_the_one_shown() {
+        let friday = date(2026, 12, 18);
+        let late = friday.at(23, 59, 30, 0).to_zoned_datetime(TimeZone::UTC).unwrap();
+        let after = date(2026, 12, 19).at(0, 0, 1, 0).to_zoned_datetime(TimeZone::UTC).unwrap();
+        assert!(!turned(Some(friday), &late).0);
+        assert!(turned(Some(friday), &after).0);
+        assert!(!turned(None, &after).0, "a date not shown yet hasn't changed");
+    }
+
+    #[test]
+    fn the_next_look_is_just_after_midnight() {
+        let late = date(2026, 12, 18).at(23, 59, 30, 0).to_zoned_datetime(TimeZone::UTC).unwrap();
+        assert_eq!(turned(None, &late).1, 31.0);
+        let noon = date(2026, 12, 18).at(12, 0, 0, 0).to_zoned_datetime(TimeZone::UTC).unwrap();
+        assert_eq!(turned(None, &noon).1, 12.0 * 3600.0 + 1.0);
+    }
+
+    #[test]
+    fn midnight_is_an_hour_nearer_on_the_day_the_clocks_go_forward() {
+        // Skipped where the system has no time zone database.
+        let Ok(new_york) = TimeZone::get("America/New_York") else { return };
+        let early = date(2026, 3, 8).at(0, 30, 0, 0).to_zoned_datetime(new_york).unwrap();
+        assert_eq!(turned(None, &early).1, 22.5 * 3600.0 + 1.0);
+    }
 
     #[test]
     fn who_was_there_reads_as_a_sentence() {

@@ -141,6 +141,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     changed |= ui::settings::poll(s, tx);
     changed |= ui::onboarding::poll(s, tx);
+    changed |= ui::home::poll(s, clock, tx);
     let (updated, say, check_at) = s.updater.poll(clock);
     changed |= updated;
     if let Some(line) = say {

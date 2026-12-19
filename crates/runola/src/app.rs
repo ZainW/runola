@@ -1109,6 +1109,8 @@ pub struct App {
     pub experimental: runola_core::config::Experimental,
     /// When, on the frame clock, to next delete recordings older than Settings keeps them.
     pub sweep_at: f64,
+    /// Today's date as Home shows it, kept right past midnight.
+    pub day: crate::ui::home::Day,
     /// The tray icon, where the desktop has a tray. It remembers what it last showed.
     #[cfg(target_os = "linux")]
     pub tray: Option<crate::desktop::Tray>,
@@ -1189,6 +1191,7 @@ impl Default for App {
             updater: Default::default(),
             experimental: Default::default(),
             sweep_at: 0.0,
+            day: Default::default(),
             #[cfg(target_os = "linux")]
             tray: None,
         }
