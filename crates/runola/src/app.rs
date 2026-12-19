@@ -1303,7 +1303,11 @@ impl App {
         self.renaming = None;
         let engine = self.engine.as_ref();
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) {
-            m.unread = false;
+            if std::mem::take(&mut m.unread)
+                && let Some(engine) = engine
+            {
+                let _ = engine.mark_notes_read(id);
+            }
             if let Some(prepared) = prepared.filter(|p| !m.loaded && p.uid == m.uid) {
                 (m.notes, m.markdown, m.doc) = (prepared.notes, prepared.markdown, prepared.doc);
                 (m.transcript, m.said, m.others, m.guesses) =
@@ -2137,17 +2141,16 @@ impl App {
                 let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
                 let rewrote = m.rewriting;
                 let replaced = m.replacing_write_up;
-                let failed = outcome.is_err();
-                let unread_before = m.unread;
                 match fresh {
                     Ok(fresh) => {
                         // The sidebar keeps saying "now" until the next launch regroups the list.
                         let (day, when) = (m.day, m.when.clone());
-                        let unread = if replaced && failed {
-                            unread_before
-                        } else {
-                            !open && fresh.stage == Stage::Done && !(rewrote && failed)
-                        };
+                        // What the meeting says on disk, which a failed write-up left as it was.
+                        // Written while the meeting is on screen, it was read as it finished.
+                        let unread = fresh.unread && fresh.stage == Stage::Done && !open;
+                        if fresh.unread && open {
+                            let _ = engine.mark_notes_read(&id);
+                        }
                         *m = Meeting { day, when, unread, ..fresh };
                     }
                     Err(e) => m.problem = Some(format!("{e:#}")),
@@ -4891,6 +4894,60 @@ mod tests {
                 "palette    typing \"{word}\" cold: mean {mean:>8.4} ms, worst {worst:>8.4} ms per keystroke, final result {latest:>8.2} ms"
             );
         }
+    }
+
+    /// A library on disk with one meeting whose write-up finished, as the app starts from it.
+    fn launched(library: &runola_core::store::Library) -> App {
+        let engine = Engine::on_library(library.clone(), Arc::new(|| {}));
+        App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() }
+    }
+
+    fn written_up_library() -> (tempfile::TempDir, runola_core::store::Library, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(dir.path().join("Runola")).unwrap();
+        let mut meeting =
+            library.create("Pricing", "2026-11-10T09:00:00-05:00[America/Toronto]".parse().unwrap()).unwrap();
+        meeting.set_enhanced("## Notes\n- A point", "model").unwrap();
+        let id = meeting.id();
+        (dir, library, id)
+    }
+
+    #[test]
+    fn a_write_up_nobody_opened_is_still_new_after_a_relaunch_until_it_is_opened() {
+        let (_dir, library, id) = written_up_library();
+        let listed = |app: &App| {
+            app.meetings.iter().filter(|m| m.unread && m.stage == Stage::Done).map(|m| m.id.clone()).collect::<Vec<_>>()
+        };
+        // Quit and launch, twice, without opening it.
+        assert_eq!(listed(&launched(&library)), std::slice::from_ref(&id));
+        assert_eq!(listed(&launched(&library)), std::slice::from_ref(&id));
+        // Opening it is what reads it, for every launch after.
+        let mut app = launched(&library);
+        app.select(&id);
+        assert!(!app.meeting(&id).unwrap().unread);
+        assert!(listed(&launched(&library)).is_empty());
+    }
+
+    #[test]
+    fn a_write_up_that_finishes_on_the_meeting_on_screen_is_read_and_stays_read() {
+        let (_dir, library, id) = written_up_library();
+        let mut app = launched(&library);
+        let other = library.create("Other", "2026-11-10T10:00:00-05:00[America/Toronto]".parse().unwrap()).unwrap();
+        app.refresh();
+        app.select(&id);
+        // Written up again while it is open: the write-up lands on disk as news.
+        library.find(&id).unwrap().set_enhanced("## Notes\n- Newer", "model").unwrap();
+        assert!(library.find(&id).unwrap().meta.notes_unread);
+        app.apply(Update::Finished(id.clone(), Ok(())));
+        assert!(!app.meeting(&id).unwrap().unread);
+        assert!(!launched(&library).meeting(&id).unwrap().unread, "read on disk too");
+
+        // The same finish for a meeting that isn't open is news.
+        let mut waiting = library.find(&other.id()).unwrap();
+        waiting.set_enhanced("## Notes", "model").unwrap();
+        app.apply(Update::Finished(other.id(), Ok(())));
+        assert!(app.meeting(&other.id()).unwrap().unread);
+        assert!(launched(&library).meeting(&other.id()).unwrap().unread);
     }
 
     #[cfg(target_os = "linux")]

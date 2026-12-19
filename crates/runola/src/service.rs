@@ -349,10 +349,14 @@ impl App {
             return Reply::meeting(id);
         }
         let Some(engine) = &self.engine else { return Reply::meeting(id) };
+        let on_screen = self.selected.as_deref() == Some(id.as_str());
         match engine.reload(&id) {
             Ok(fresh) => {
                 if let Some(m) = self.meeting_mut(&id) {
-                    let (day, when, unread) = (m.day, m.when.clone(), m.unread);
+                    // What is on disk now, so a write-up the command line finished is unread; one
+                    // for the meeting on screen is read as it lands.
+                    let (day, when) = (m.day, m.when.clone());
+                    let unread = fresh.unread && !on_screen;
                     *m = Meeting { day, when, unread, ..fresh };
                 }
                 // A name being typed in this meeting would now be typed over another's.

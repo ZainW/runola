@@ -1001,6 +1001,12 @@ impl Engine {
         self.find(id)?.mark_action_item(index, owner, text, done)
     }
 
+    /// Records on disk that the window opened this meeting, so its notes stay read across
+    /// launches. A failure is the caller's to ignore: the worst case is a mark that comes back.
+    pub fn mark_notes_read(&self, id: &str) -> Result<()> {
+        self.find(id)?.mark_notes_read()
+    }
+
     pub fn keep_from_assistants(&self, id: &str, keep: bool) -> Result<()> {
         self.find(id)?.set_keep_from_assistants(keep)
     }
@@ -1314,7 +1320,7 @@ fn summary(m: &store::Meeting, now: &ZonedDateTime) -> Meeting {
         transcript: Vec::new(),
         heard_by: m.meta.transcribed_with.as_deref().map(engine_name),
         written_by: m.meta.enhanced_with.clone(),
-        unread: false,
+        unread: m.meta.notes_unread,
         problem,
         write_up_stopped: m.meta.write_up_stopped,
         replacing_write_up: false,
