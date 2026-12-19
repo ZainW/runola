@@ -427,7 +427,8 @@ impl Server {
             Ok(result) => (result, true, None),
             Err(e) => {
                 let message = self.no_paths(&config, &format!("{e:#}"));
-                (json!({"content": [{"type": "text", "text": message}], "isError": true}), false, Some(message))
+                let logged = self.log_error_text(&e);
+                (json!({"content": [{"type": "text", "text": message}], "isError": true}), false, Some(logged))
             }
         };
         let size = result.to_string().len();
@@ -508,6 +509,15 @@ impl Server {
             Ok((config, _)) => self.no_paths(&config, &raw),
             Err(_) => raw,
         }
+    }
+
+    /// What the activity log keeps for a refusal: a fixed description when the assistant sent
+    /// a meeting reference that isn't there, never what it sent.
+    fn log_error_text(&self, error: &anyhow::Error) -> String {
+        if let Some(reference) = error.downcast_ref::<BadReference>() {
+            return reference.log_line();
+        }
+        self.scrub_error(anyhow::anyhow!("{error:#}"))
     }
 
     /// The meetings this assistant may see, newest first, and how many meetings' details
@@ -950,7 +960,7 @@ impl Server {
             Ok((value, folder)) => {
                 self.log(&format!("read {part}"), vec![folder.clone()], Ok(value.to_string().len()), 0)
             }
-            Err(e) => self.log(&format!("read {part}"), vec![], Err(format!("{e:#}")), 0),
+            Err(e) => self.log(&format!("read {part}"), vec![], Err(self.log_error_text(e)), 0),
         }
         read.map(|(value, _)| value)
     }
@@ -1071,11 +1081,38 @@ fn recording(server: &Server, config: &Config, policy: &Policy) -> Value {
     }
 }
 
+/// A meeting reference that didn't name one visible meeting. The activity log keeps only a
+/// fixed description and its length, never what the assistant sent.
+#[derive(Debug)]
+struct BadReference {
+    length: usize,
+    message: String,
+}
+
+impl BadReference {
+    fn log_line(&self) -> String {
+        format!("a meeting reference that isn't in the library ({} characters)", self.length)
+    }
+}
+
+impl std::fmt::Display for BadReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BadReference {}
+
 /// A meeting this assistant may see, by `last`, id, folder name, or a fragment only one has.
 fn resolve(visible: &[Meeting], query: &str) -> Result<Meeting> {
     // Only the visible meetings are searched, so a kept one can't be found or even hinted at.
-    runola_core::store::resolve_in(visible, query)
-        .map_err(|e| anyhow::anyhow!("{e:#}. list_meetings and search_meetings give ids"))
+    runola_core::store::resolve_in(visible, query).map_err(|e| {
+        BadReference {
+            length: query.chars().count(),
+            message: format!("{e:#}. list_meetings and search_meetings give ids"),
+        }
+        .into()
+    })
 }
 
 /// A meeting's details and notes, the meeting's own words inside tags.

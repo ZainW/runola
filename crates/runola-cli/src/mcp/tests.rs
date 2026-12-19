@@ -649,6 +649,27 @@ fn suggested_names_quote_what_was_said_inside_tags() {
 }
 
 #[test]
+fn a_refused_meeting_reference_is_logged_as_a_fixed_description() {
+    let world = World::new(true, &[Access::Read]);
+    let odd = "../../outside/SECRET-REFERENCE";
+    let reply = world.call(None, "read_meeting", json!({"meeting": odd}));
+    assert!(failed(&reply) && text_of(&reply).contains("SECRET-REFERENCE"), "the reply may quote it: {reply}");
+    let listed = world.call(None, "list_action_items", json!({"meeting": odd}));
+    assert!(failed(&listed), "{listed}");
+    let log = std::fs::read_to_string(world.log()).unwrap();
+    assert!(!log.contains("SECRET-REFERENCE") && !log.contains("outside"), "the log kept the reference: {log}");
+    assert!(log.contains("a meeting reference that isn't in the library"), "{log}");
+    let entries = policy::recent_at(&world.log(), 10).unwrap();
+    assert_eq!(entries.len(), 2, "{log}");
+    let length = odd.chars().count();
+    assert!(
+        entries.iter().all(|e| e.error.as_deref()
+            == Some(&format!("a meeting reference that isn't in the library ({length} characters)"))),
+        "{entries:?}"
+    );
+}
+
+#[test]
 fn what_an_assistant_sends_cannot_steer_the_terminal_later() {
     let world = World::new(true, &[Access::Read]);
     world.call(None, "read_meeting", json!({"meeting": "\u{1b}]52;c;aGk=\u{7}\u{1b}[2K"}));
