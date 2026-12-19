@@ -290,8 +290,11 @@ def details(opts, binary):
 def launch(opts, binary, iteration, xvfb):
     root = opts["cwd"]
     rows = {}
+    # "CPU painter" is the frame a Linux window shows first, before any GPU exists; the others
+    # wait for the GPU, as only the headless harness does.
     configs = [("fonts", {}), ("no fonts", {"PERF_NO_FONTS": "1"}),
-               ("cache on", {"RUNE_PIPELINE_CACHE": "on"}), ("cache off", {"RUNE_PIPELINE_CACHE": "off"})]
+               ("cache on", {"RUNE_PIPELINE_CACHE": "on"}), ("cache off", {"RUNE_PIPELINE_CACHE": "off"}),
+               ("CPU painter", {"RUNE_CPU_FIRST": "only"})]
     for label, settings in configs[::(-1)**iteration]:
         trial = window(dict(opts, env=dict(opts["env"], **settings)), binary, "start")
         marks = json.loads(re.search(r"launch (\{.*\})", (root / "rune.log").read_text())[1])
@@ -309,6 +312,9 @@ def launch(opts, binary, iteration, xvfb):
                     marks = json.loads(re.search(r"perf (\{.*\})", out)[1])
                     rows[f"X11 {mode} first CPU frame ms"] = marks["frame.first.cpu"]
                     rows[f"X11 {mode} window create ms"] = marks["window.create"]
+                    # Absent where the GPU can't take the window over (Xvfb has no DRI3).
+                    if "gpu.window.handed" in marks:
+                        rows[f"X11 {mode} GPU takes over ms"] = marks["gpu.window.handed"]
             finally:
                 server.terminate()
     return rows

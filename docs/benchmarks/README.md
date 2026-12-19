@@ -42,6 +42,17 @@ the first frame, then the pipeline cache on and off. With `Xvfb` on PATH it also
 a private X11 display to compare Rune's automatic and CPU-only startup. These timestamps
 start inside the test, unlike the spawn-to-pixels timer.
 
+Launch has two numbers and they are different things. **First pixels** is when anything of
+the real window is on screen. **First complete frame** is when everything is. On Linux Rune
+paints a window's first frame on the CPU before a GPU exists, and that frame is the whole
+window, so in a window the two are one moment; the GPU takes the window over later without
+changing a pixel anyone can see. The headless harness has no window and waits for the GPU,
+which is what `fonts start 600 pixels ms` times. `CPU painter start 600 pixels ms` times the
+same test with `RUNE_CPU_FIRST=only`: the frame a window shows first, through a one-pixel
+readback, with no GPU made. Neither is a time on a monitor. `X11 … first CPU frame ms` is
+that frame in a real X11 window, and `X11 … GPU takes over ms` the hand-over, where the
+display lets a GPU present (Xvfb doesn't).
+
 For packet timings apply `git apply docs/benchmarks/import-timing.patch` in a clean checkout,
 then run `scripts/perf.sh --only pipeline`. The example emits `stages` followed by seconds
 of thread CPU for decode/mix, conversion and peak/encode, then elapsed seconds for the final
