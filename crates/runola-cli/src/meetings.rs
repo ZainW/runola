@@ -1056,7 +1056,7 @@ struct TrashJson {
 
 pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
     let (_, library) = open_library()?;
-    let meeting = find(&library, query)?;
+    let mut meeting = find(&library, query)?;
     let (id, folder, title) = (meeting.uid(), meeting.id(), meeting.meta.title.clone());
     if std::fs::symlink_metadata(meeting.dir()).is_ok_and(|meta| meta.file_type().is_symlink()) {
         bail!("\"{title}\" is a link, not a folder in the library, so it wasn't moved");
@@ -1077,6 +1077,12 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
     let claim = meeting
         .claim()
         .with_context(|| format!("\"{title}\" is being recorded or written up, so it can't be moved to the trash"))?;
+    if meeting.reload().is_err() || meeting.id() != folder || meeting.uid() != id {
+        bail!("the meeting changed while you were deciding; nothing was moved");
+    }
+    if std::fs::symlink_metadata(meeting.dir()).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!("\"{title}\" is a link, not a folder in the library, so it wasn't moved");
+    }
     let dir = std::fs::canonicalize(meeting.dir()).context("finding the meeting's folder")?;
     let moved = runola_core::trash::to_trash(&dir).context("moving the meeting to the trash");
     drop(claim);
