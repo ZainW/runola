@@ -1454,14 +1454,18 @@ impl App {
         self.live.as_ref().is_some_and(|l| l.id == id)
     }
 
+    pub fn recording_or_starting(&self) -> bool {
+        self.live.is_some() || self.starting.is_some()
+    }
+
     /// Keeps meetings in `dir` from now on and lists the ones there. Nothing changes if Runola
     /// can't use it, and the reason is given.
     pub fn move_library(&mut self, dir: &std::path::Path) -> Result<(), String> {
-        let Some(engine) = &mut self.engine else { return Ok(()) };
+        let Some(engine) = &self.engine else { return Ok(()) };
         if engine.library_root() == dir {
             return Ok(());
         }
-        if self.live.is_some() || self.starting.is_some() {
+        if self.recording_or_starting() {
             return Err("Stop recording first, then choose where meetings are kept.".into());
         }
         self.commit_title();
@@ -1570,7 +1574,7 @@ impl App {
         let Some((id, length)) = self.open().filter(|m| m.playable()).map(|m| (m.id.clone(), m.seconds as f64)) else {
             return;
         };
-        if self.live.is_some() {
+        if self.recording_or_starting() {
             return self.say("Playback waits until the recording stops, or it would record itself.");
         }
         let resumed = self.playback.as_ref().filter(|p| p.id == id).map(|p| p.position);
@@ -1592,7 +1596,7 @@ impl App {
         let Some((id, length)) = self.open().filter(|m| m.playable()).map(|m| (m.id.clone(), m.seconds as f64)) else {
             return;
         };
-        if self.live.is_some() {
+        if self.recording_or_starting() {
             return self.say("Playback waits until the recording stops, or it would record itself.");
         }
         let position = at.clamp(0.0, length);
@@ -1706,7 +1710,7 @@ impl App {
 
     /// Starts a new meeting and opens its notepad.
     pub fn start(&mut self) {
-        if self.live.is_some() || self.starting.is_some() {
+        if self.recording_or_starting() {
             return;
         }
         if let Some(why) = self.unavailable.clone() {
@@ -1933,7 +1937,7 @@ impl App {
     /// Says whether it started; when it didn't, a toast said why.
     pub fn import(&mut self, file: std::path::PathBuf) -> bool {
         let import = Import::of(&file);
-        if self.live.is_some() {
+        if self.recording_or_starting() {
             self.say("Stop recording first, then import.");
             return false;
         }
@@ -1996,7 +2000,7 @@ impl App {
         let tray = crate::desktop::menu_bar::showing();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let tray = false;
-        tray || self.live.is_some()
+        tray || self.recording_or_starting()
             || self.meetings.iter().any(Meeting::working)
             || self.import.as_ref().is_some_and(Import::running)
     }

@@ -304,7 +304,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // Read when a call starts, so turning offers off anywhere counts at once.
     let offers = || runola_core::config::Config::peek().map_or(true, |config| config.capture.offer_to_record);
-    if let Some(app) = detected.started.filter(|_| s.live.is_none() && offers()) {
+    if let Some(app) = detected.started.filter(|_| !s.recording_or_starting() && offers()) {
         // Arriving on its own, it still drops in, so it is noticed.
         tx.animated();
         s.offer_call(app);

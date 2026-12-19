@@ -17,7 +17,7 @@ use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, shortcut, ui};
 pub fn sidebar(s: &App, p: &Pal, k: &Kit, dark: bool) -> El {
     let mut c = col().key("sidebar").w(s.sidebar_width).h_full().min_h(0.0).fill(p.chrome);
     let mut start = col().px(8.0).pt(2.0).pb(6.0).gap(1.0);
-    start = match s.live.is_some() {
+    start = match s.recording_or_starting() {
         true => start.child(recording(s, p)),
         false => start.child(new_meeting(p)).child(import_recording(p)),
     };
@@ -160,6 +160,16 @@ fn recording(s: &App, p: &Pal) -> El {
         .help("Stop recording")
         .child(icon(&I::STOP, 12.0).color(p.red))
         .on_press(actions::stop);
+    if s.starting.is_some() {
+        return row()
+            .w_full()
+            .h(38.0)
+            .px(8.0)
+            .center_y()
+            .child(text("Starting recording…").font(ui(12.0, MEDIUM)).color(p.secondary).single_line())
+            .child(el().grow(1.0))
+            .child(stop);
+    }
     row()
         .key("recording")
         .w_full()
