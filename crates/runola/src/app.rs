@@ -1893,11 +1893,11 @@ impl App {
             Update::Imported(Err(why)) => {
                 let in_sight = self.import_in_sight();
                 let Some(import) = &mut self.import else { return };
-                import.failed = Some(why.clone());
+                import.failed = Some(why);
                 if !in_sight || !crate::desktop::window_showing() {
                     crate::desktop::notify(
                         &format!("{} wasn’t imported", import.name),
-                        &why,
+                        "Open Runola for details.",
                         Some(("Show", crate::desktop::Command::Show)),
                     );
                 }
@@ -1968,7 +1968,7 @@ impl App {
                     if !open || !crate::desktop::window_showing() {
                         crate::desktop::notify(
                             &format!("{title}: the notes weren’t written again"),
-                            problem,
+                            "Open Runola for details.",
                             Some(("Show", crate::desktop::Command::Show)),
                         );
                     }
@@ -1984,10 +1984,10 @@ impl App {
                         return;
                     }
                     m.stage = Stage::Unfinished;
-                    m.problem = Some(problem.clone());
+                    m.problem = Some(problem);
                     crate::desktop::notify(
                         &format!("{title} wasn’t written up"),
-                        &problem,
+                        "Open Runola for details.",
                         Some(("Show", crate::desktop::Command::Show)),
                     );
                 } else {

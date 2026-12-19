@@ -1932,18 +1932,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-user-notifications"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
-dependencies = [
- "bitflags 2.13.2",
- "block2",
- "objc2",
- "objc2-foundation",
-]
-
-[[package]]
 name = "ogg"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2586,6 +2574,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=1ad86917d43fc2a11374c03b6a57a5375ebcc883#1ad86917d43fc2a11374c03b6a57a5375ebcc883"
+dependencies = [
+ "js-sys",
+ "rune-core",
+ "rune-dbus",
+ "rune-objc",
+ "rune-win32",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "rune-objc"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=1ad86917d43fc2a11374c03b6a57a5375ebcc883#1ad86917d43fc2a11374c03b6a57a5375ebcc883"
@@ -2999,16 +3000,16 @@ name = "runola"
 version = "0.3.1"
 dependencies = [
  "anyhow",
- "block2",
  "jiff",
  "ksni",
  "log",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
- "objc2-user-notifications",
  "rune",
+ "rune-dbus",
  "rune-kit",
+ "rune-notify",
  "runola-cli",
  "runola-core",
  "serde_json",
