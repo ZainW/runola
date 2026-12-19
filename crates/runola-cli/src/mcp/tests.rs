@@ -238,6 +238,36 @@ fn list_action_items_is_offered_with_read_access() {
 }
 
 #[test]
+fn a_symlinked_meeting_folder_does_not_exist_to_assistants() {
+    let world = World::new(true, &[Access::Read]);
+    let outside = Library::open(world.tmp.path().join("Outside")).unwrap();
+    let mut target = outside.create("Linked target", "2026-11-12T09:00:00[UTC]".parse().unwrap()).unwrap();
+    target.set_enhanced("## Notes\n\n## Action items\n- Priya: secret linked task\n", "model").unwrap();
+    target
+        .set_transcript(&Transcript {
+            engine: "test".into(),
+            segments: vec![Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Secret".into() }],
+        })
+        .unwrap();
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    std::os::unix::fs::symlink(target.dir(), root.join("linked")).unwrap();
+
+    let lists = [
+        world.call(None, "list_meetings", json!({})),
+        world.call(None, "list_action_items", json!({"status": "all"})),
+        world.call(None, "search_meetings", json!({"query": "secret"})),
+    ];
+    for reply in &lists {
+        let said = reply.to_string();
+        assert!(!said.contains("Linked target") && !said.contains("secret linked"), "{said}");
+    }
+    for tool in ["read_meeting", "read_transcript"] {
+        let reply = world.call(None, tool, json!({"meeting": "linked"}));
+        assert!(failed(&reply) && text_of(&reply).contains("no meeting matches"), "{tool}: {reply}");
+    }
+}
+
+#[test]
 fn a_kept_meeting_by_its_exact_folder_is_still_refused() {
     let world = World::new(true, &[Access::Read]);
     let hidden = "2026-11-11 09.00 Weekly sync HR";

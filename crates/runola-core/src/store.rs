@@ -256,16 +256,28 @@ impl Library {
     /// meeting whose `meeting.json` can't be read: one damaged folder must not hide the rest.
     /// A link in the library to a folder elsewhere counts: someone put it there on purpose.
     pub fn meetings(&self) -> Result<Vec<Meeting>> {
+        self.meetings_with(true)
+    }
+
+    /// The meetings assistants may see in the library: folders that really sit inside it, with
+    /// no link in the library standing for another folder. The library's own root may be a link.
+    pub fn assistant_meetings(&self) -> Result<Vec<Meeting>> {
+        self.meetings_with(false)
+    }
+
+    fn meetings_with(&self, follow_folder_links: bool) -> Result<Vec<Meeting>> {
         let mut dirs = Vec::new();
         for entry in fs::read_dir(&self.root).with_context(|| format!("reading {}", self.root.display()))? {
             dirs.push(entry?.path());
         }
+        let root_canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
         // Every command and every assistant call starts here, so the files are read on all
         // cores at once.
         let load = |part: &[PathBuf]| -> Vec<Meeting> {
             part.iter()
                 // A meeting still being put together (see [`Library::stage`]) isn't one yet.
                 .filter(|dir| !dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(STAGING)))
+                .filter(|dir| follow_folder_links || real_entry(&root_canon, dir))
                 .filter(|dir| dir.join(META).is_file())
                 .filter_map(|dir| match Meeting::load(dir) {
                     Ok(meeting) => Some(meeting),
@@ -315,16 +327,43 @@ impl Library {
     /// Loads the meeting whose folder is exactly `query`, without reading the other folders.
     /// Nothing outside the library is ever reached: the name must be one plain folder name.
     pub fn load_exact(&self, query: &str) -> Result<Option<Meeting>> {
+        self.load_exact_with(query, true)
+    }
+
+    /// Like [`Library::load_exact`], for assistants: a linked folder, or one whose real folder
+    /// isn't directly inside the library's real folder, doesn't exist.
+    pub fn load_exact_for_assistants(&self, query: &str) -> Result<Option<Meeting>> {
+        self.load_exact_with(query, false)
+    }
+
+    fn load_exact_with(&self, query: &str, follow_folder_links: bool) -> Result<Option<Meeting>> {
         let query = query.trim();
         if !is_plain_name(query) {
             return Ok(None);
         }
         let exact = self.root.join(query);
-        if exact.is_dir() && exact.join(META).is_file() {
+        if follow_folder_links {
+            if exact.is_dir() && exact.join(META).is_file() {
+                return Meeting::load(exact).map(Some);
+            }
+            return Ok(None);
+        }
+        let root_canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        if real_entry(&root_canon, &exact) && exact.join(META).is_file() {
             return Meeting::load(exact).map(Some);
         }
         Ok(None)
     }
+}
+
+/// Whether `dir` is a real folder directly inside `root_canon`, not a link or something reached
+/// through one.
+fn real_entry(root_canon: &Path, dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else { return false };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    fs::canonicalize(dir).is_ok_and(|real| real.parent() == Some(root_canon))
 }
 
 /// Picks the meeting `query` means from `meetings` (newest first): `last`, a uid, a folder

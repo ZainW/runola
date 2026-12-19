@@ -463,7 +463,7 @@ impl Server {
     /// The meetings this assistant may see, newest first.
     fn visible(&self, config: &Config, policy: &Policy) -> Result<Vec<Meeting>> {
         let now = ZonedDateTime::now();
-        Ok(self.library(config)?.meetings()?.into_iter().filter(|m| policy.shows(m, &now)).collect())
+        Ok(self.library(config)?.assistant_meetings()?.into_iter().filter(|m| policy.shows(m, &now)).collect())
     }
 
     fn running(&self) -> bool {
@@ -852,7 +852,7 @@ impl Server {
     /// checked against the same policy as the scanned list.
     fn visible_meeting(&self, config: &Config, policy: &Policy, query: &str) -> Result<Meeting> {
         let now = ZonedDateTime::now();
-        if let Ok(Some(meeting)) = self.library(config)?.load_exact(query)
+        if let Ok(Some(meeting)) = self.library(config)?.load_exact_for_assistants(query)
             && policy.shows(&meeting, &now)
         {
             return Ok(meeting);
@@ -864,7 +864,11 @@ impl Server {
     fn shown(&self, config: &Config, policy: &Policy, folder: &str) -> bool {
         let Ok(library) = self.library(config) else { return false };
         // A folder name, so exactly that meeting is read; nothing else in the library is.
-        library.find(folder).is_ok_and(|m| m.id() == folder && policy.shows(&m, &ZonedDateTime::now()))
+        library
+            .load_exact_for_assistants(folder)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.id() == folder && policy.shows(&m, &ZonedDateTime::now()))
     }
 
     fn read_resource(&self, params: &Value) -> Result<Value> {
