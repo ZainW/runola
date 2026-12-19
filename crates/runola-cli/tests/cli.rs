@@ -84,10 +84,6 @@ impl Sandbox {
     fn library(&self) -> Library {
         Library::open(&self.library).unwrap()
     }
-
-    fn config_file(&self) -> PathBuf {
-        self.config.join("runola/config.toml")
-    }
 }
 
 fn stderr(out: &Output) -> String {
@@ -214,6 +210,32 @@ fn interactive(sandbox: &Sandbox, args: &[&str], answer: &str, on_prompt: impl F
     }
     seen.push_str(&err);
     (status, seen)
+}
+
+#[test]
+fn doctor_human_output_matches_master_byte_for_byte() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["doctor"]);
+    assert_success(&out);
+    assert!(out.stderr.is_empty(), "stderr: {}", stderr(&out));
+    let expected = if cfg!(feature = "local") {
+        include_str!("fixtures/doctor-human-local.txt")
+    } else {
+        include_str!("fixtures/doctor-human-nolocal.txt")
+    };
+    let expected = expected.replace("{{SANDBOX}}", &sandbox.tmp.path().display().to_string());
+    assert_eq!(stdout(&out), expected, "doctor's human output changed from master's");
+
+    let json_out = sandbox.run(&["doctor", "--json"]);
+    assert_success(&json_out);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&stdout(&json_out)).unwrap();
+    assert!(!rows.is_empty());
+    for row in &rows {
+        assert!(row["check"].is_string(), "{row}");
+        assert!(row["ok"].is_boolean(), "{row}");
+        assert!(row["detail"].is_string(), "{row}");
+        assert!(row.get("fix").is_some(), "{row}");
+    }
 }
 
 #[test]

@@ -349,8 +349,16 @@ fn a_kept_meeting_by_its_exact_folder_is_still_refused() {
         let reply = world.call(None, tool, json!({"meeting": hidden}));
         assert!(failed(&reply) && text_of(&reply).contains("no meeting matches"), "{tool}: {reply}");
     }
+    // A scan would now fail, so only the exact-folder fast path can answer this.
+    use std::os::unix::fs::PermissionsExt;
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o111)).unwrap();
     let visible = world.call(None, "read_meeting", json!({"meeting": "2026-11-10 09.00 Weekly sync"}));
+    let transcript = world.call(None, "read_transcript", json!({"meeting": "2026-11-10 09.00 Weekly sync"}));
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
     assert!(!failed(&visible) && text_of(&visible).contains("Weekly sync"), "{visible}");
+    assert!(!failed(&transcript) && text_of(&transcript).contains("Priya"), "{transcript}");
 
     let editing = World::new(true, &[Access::Read, Access::Edit]);
     let renamed = editing.call(None, "rename_speaker", json!({"meeting": hidden, "speaker": "s1", "name": "X"}));

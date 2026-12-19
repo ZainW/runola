@@ -1321,42 +1321,6 @@ mod tests {
     }
 
     #[test]
-    fn doctor_keeps_its_human_lines_and_gives_the_same_checks_as_json() {
-        let mut human = DoctorReport::new(false);
-        human.section("Settings");
-        human.check("settings", &Check::Good("config reads".into()));
-        human.section("Recording");
-        human.check("microphone", &Check::Note("the system's default microphone".into()));
-        human.check(
-            "library",
-            &Check::Bad("can't write to ~/Documents/Runola".into(), "choose another folder with `runola setup`".into()),
-        );
-        assert_eq!(
-            human.lines,
-            [
-                "Settings",
-                "  ok    config reads",
-                "Recording",
-                "  note  the system's default microphone",
-                "  fix   can't write to ~/Documents/Runola\n        choose another folder with `runola setup`",
-            ]
-        );
-
-        let mut json = DoctorReport::new(true);
-        json.section("Settings");
-        json.check("settings", &Check::Good("config reads".into()));
-        json.check("library", &Check::Bad("can't write".into(), "do this".into()));
-        assert!(json.lines.is_empty(), "nothing human in JSON mode");
-        assert_eq!(
-            serde_json::to_value(&json.rows).unwrap(),
-            serde_json::json!([
-                {"check": "settings", "ok": true, "detail": "config reads", "fix": null},
-                {"check": "library", "ok": false, "detail": "can't write", "fix": "do this"},
-            ])
-        );
-    }
-
-    #[test]
     fn a_notes_choice_changes_only_who_writes_them() {
         let mut chosen = Config::default();
         chosen.notes.provider = Some(NotesProvider::Endpoint);
