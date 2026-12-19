@@ -42,6 +42,9 @@ fn main() {
             let words = engine.transcribe_track(Path::new("speech.ogg"), true, &|_| {}).unwrap();
             let seconds = start.elapsed().as_secs_f64();
             assert!(words.last().unwrap().end_ms > 290_000 && words.iter().map(|w| w.text.len()).sum::<usize>() > 1000);
+            if std::env::var_os("RUNOLA_PERF_COMPARE").is_some() {
+                std::fs::write("utterances.json", serde_json::to_vec(&words).unwrap()).unwrap();
+            }
             println!(
                 "{}",
                 json!({"speech seconds":seconds, "speech RTF":seconds/300., "speech utterances":words.len()})

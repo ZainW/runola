@@ -1,0 +1,55 @@
+diff --git i/crates/runola-core/src/import.rs w/crates/runola-core/src/import.rs
+index 39865c9..245ef02 100644
+--- i/crates/runola-core/src/import.rs
++++ w/crates/runola-core/src/import.rs
+@@ -426,6 +426,13 @@ fn decode_into(
+     let mut said = -1.0f32;
+     let mut problem = None;
+     let mut bad_packets = 0u32;
++    let cpu = || {
++        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
++        // SAFETY: clock_gettime initializes the timespec on success.
++        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
++        t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
++    };
++    let (mut decode, mut resample, mut encode) = (0., 0., 0.);
+     loop {
+         cancel.check()?;
+         let packet = match format.next_packet() {
+@@ -443,6 +450,7 @@ fn decode_into(
+             continue;
+         }
+         mixed.clear();
++        let start = cpu();
+         let rate = match decoder.decode(&packet, &mut mixed) {
+             Ok(rate) => rate,
+             Err(e) if bad_packets < DAMAGED_PACKETS_SKIPPED => {
+@@ -459,6 +467,8 @@ fn decode_into(
+         if !RATES.contains(&rate) {
+             return Err(odd_rate(&what, rate));
+         }
++        let decoded = cpu();
++        decode += decoded - start;
+         let to_write: &[f32] = if rate == SAMPLE_RATE {
+             &mixed
+         } else {
+@@ -472,8 +482,11 @@ fn decode_into(
+             }
+             &resampled
+         };
++        let converted = cpu();
++        resample += converted - decoded;
+         peak = to_write.iter().fold(peak, |peak, s| peak.max(s.abs()));
+         writer.push(to_write)?;
++        encode += cpu() - converted;
+         if writer.samples() > LONGEST {
+             return Err(unreadable(format!(
+                 "{what} runs longer than a day, which no meeting does. It may be damaged."
+@@ -491,5 +504,7 @@ fn decode_into(
+     }
+     let out = writer.finish()?;
+     let out = out.into_inner().map_err(|e| e.into_error()).with_context(|| format!("writing {}", track.display()))?;
++    let sync = std::time::Instant::now();
+     out.sync_all().with_context(|| format!("flushing {} to disk", track.display()))?;
++    println!("stages {decode} {resample} {encode} {}", sync.elapsed().as_secs_f64());
+     on_progress(1.0);

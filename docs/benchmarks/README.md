@@ -18,6 +18,38 @@ HOME, XDG folders and library, with the keyring off. The script stops on failed 
 Rune's frame hooks and Linux process counters supply the timings and memory figures directly;
 no Strobe installation or background service is needed.
 
+For the extra round-two cases run `scripts/perf.sh --only details --out target/details.json`
+on Linux with glibc and a C compiler. This group is opt-in so a default run still has the
+same rows as the baseline. It includes:
+
+- The `first_search` test on 600 one-hour meetings. Linux `rchar` counts logical bytes,
+  including cache hits. CPU sums all child threads. Separately, `latency` times a cold
+  `pricing` query through opening its top match on the standard library with a two-hour
+  newest meeting. It excludes debounce, rendering and the delay until the next frame.
+  `sequence` uses that same library to measure logical reads per prefix. Compare its
+  ordered-hit SHA256 on stderr across builds, including places, snippets and highlights.
+- A sweep through all 600 pages, then Home and reopening the most recent 20 in reverse.
+  Source, display and document counters are string capacities, excluding container overhead.
+- Home, full live level history, the palette with the 30-command catalogue (normal availability
+  rules apply), and a 40-row pop-up. Timings use 120 rebuilds after 30 warmups. Each scene
+  runs again with `perf-calls.c` preloaded **only in the isolated test**. It counts successful
+  `malloc`, `calloc` and `realloc` calls and requested bytes on the frame thread between
+  consecutive frame markers. This includes runtime overhead and excludes worker threads,
+  direct mappings and aligned allocations. It doesn't measure retained memory.
+
+`scripts/perf.sh --only launch` alternates the normal and font-free headless builds of
+the first frame, then the pipeline cache on and off. With `Xvfb` on PATH it also starts
+a private X11 display to compare Rune's automatic and CPU-only startup. These timestamps
+start inside the test, unlike the spawn-to-pixels timer.
+
+For packet timings apply `git apply docs/benchmarks/import-timing.patch` in a clean checkout,
+then run `scripts/perf.sh --only pipeline`. The example emits `stages` followed by seconds
+of thread CPU for decode/mix, conversion and peak/encode, then elapsed seconds for the final
+track sync. Undo with `git apply -R docs/benchmarks/import-timing.patch` before other runs.
+For a separate correctness run use `RUNOLA_PERF_COMPARE=1 scripts/perf.sh --only pipeline`.
+It emits the digest of the whole timed transcript on stderr. The extra write happens
+after transcription but still counts toward child wall time and peak RSS.
+
 - Each row gives N, median and min–max across runs. Compare like machines and matching groups.
   Overlapping ranges or a change no larger than either spread count as **within noise**.
   Check `runs[].load` (uptime before each trial) and alternate builds to check a close result.
