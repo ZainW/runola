@@ -19,6 +19,8 @@ const MOST_FOUND: usize = 30;
 const RECENT: usize = 5;
 
 pub struct Palette {
+    /// A short list to choose from in place of the search, where a pop-up menu can't open.
+    pub choice: Option<Choice>,
     pub query: TextEdit,
     /// The row Enter does, by position in [`items`]: the first, unless that is asking about
     /// words that aren't a question, which only an arrow key or Tab picks.
@@ -77,6 +79,8 @@ pub enum Item {
     /// A match in a meeting, by its place in [`Palette::found`].
     Found(usize),
     Command(Command),
+    /// One of the options of [`Palette::choice`], by position.
+    Option(usize),
 }
 
 /// What the palette can do besides finding and asking.
@@ -378,6 +382,7 @@ impl Palette {
             },
         };
         Palette {
+            choice: None,
             query: TextEdit::new(""),
             selected: Some(0),
             found: Vec::new(),
@@ -409,6 +414,13 @@ fn who_answers() -> Result<String, String> {
 /// first.
 pub fn items(s: &App) -> Vec<Item> {
     let Some(palette) = &s.palette else { return Vec::new() };
+    if let Some(choice) = &palette.choice {
+        let typed = palette.query.text.trim().to_lowercase();
+        return (0..choice.options.len())
+            .filter(|i| choice.options[*i].label.to_lowercase().contains(&typed))
+            .map(Item::Option)
+            .collect();
+    }
     let typed = palette.query.text.trim().to_lowercase();
     let commands = Command::ALL.into_iter().filter(|c| c.available(s));
     if typed.is_empty() {
@@ -439,6 +451,45 @@ pub fn open(s: &mut App, tx: &mut Tx) {
     }
     s.commit_title();
     s.palette = Some(Palette::new(s));
+    tx.focus(FIELD, false);
+}
+
+/// What is done with the id of the option chosen.
+type Pick = std::rc::Rc<dyn Fn(&mut App, &mut Tx, &str)>;
+
+/// One option of a [`Choice`].
+pub struct ChoiceOption {
+    pub id: String,
+    pub label: String,
+    pub checked: bool,
+}
+
+/// What the palette shows in place of its search while one of a few things is to be picked:
+/// the way to choose where the window can't open a pop-up menu (Linux has none).
+pub struct Choice {
+    pub title: String,
+    pub options: Vec<ChoiceOption>,
+    pick: Pick,
+}
+
+/// Opens the palette to choose among `options`; `pick` is called with the id of the one chosen.
+/// Escape goes back to the search, and Enter alone chooses nothing.
+pub fn open_choice(
+    s: &mut App,
+    tx: &mut Tx,
+    title: &str,
+    options: Vec<ChoiceOption>,
+    pick: impl Fn(&mut App, &mut Tx, &str) + 'static,
+) {
+    if s.settings.is_some() || s.onboarding.is_some() {
+        return;
+    }
+    tx.instant();
+    s.commit_title();
+    let mut palette = Palette::new(s);
+    palette.choice = Some(Choice { title: title.to_string(), options, pick: std::rc::Rc::new(pick) });
+    palette.selected = None;
+    s.palette = Some(palette);
     tx.focus(FIELD, false);
 }
 
@@ -476,6 +527,10 @@ pub fn row_key(at: usize) -> String {
 /// meetings anywhere or rewrites them by surprise.
 fn first_row(s: &App) -> Option<usize> {
     let palette = s.palette.as_ref()?;
+    // A choice rewrites something: it takes an arrow key or the pointer, never Enter alone.
+    if palette.choice.is_some() {
+        return None;
+    }
     match items(s).first() {
         Some(Item::Ask) if palette.question().is_none() => None,
         Some(Item::Command(command)) if command.destructive() => None,
@@ -526,7 +581,7 @@ pub fn enter(s: &mut App, tx: &mut Tx, dark: bool) {
 /// Whether Tab asks: only something typed and not yet asked. Otherwise Tab moves on as it
 /// would, to the choice of meetings.
 pub fn tab_asks(s: &App) -> bool {
-    s.palette.as_ref().is_some_and(|p| p.ask.is_none() && !p.query.text.trim().is_empty())
+    s.palette.as_ref().is_some_and(|p| p.choice.is_none() && p.ask.is_none() && !p.query.text.trim().is_empty())
 }
 
 /// Tab: asks, when [`tab_asks`]. Returns whether it did.
@@ -540,6 +595,15 @@ pub fn tab(s: &mut App, tx: &mut Tx) -> bool {
 
 /// Esc: from an answer back to what was found, else closes.
 pub fn back_or_close(s: &mut App, tx: &mut Tx) {
+    if s.palette.as_ref().is_some_and(|p| p.choice.is_some()) {
+        tx.instant();
+        if let Some(palette) = &mut s.palette {
+            palette.choice = None;
+            palette.query = TextEdit::new("");
+        }
+        search_now(s);
+        return;
+    }
     let Some(palette) = s.palette.as_mut().filter(|p| p.ask.is_some()) else { return close(s, tx) };
     tx.instant();
     palette.ask = None;
@@ -551,6 +615,13 @@ pub fn back_or_close(s: &mut App, tx: &mut Tx) {
 
 pub fn activate(s: &mut App, tx: &mut Tx, item: &Item, dark: bool) {
     match item {
+        Item::Option(at) => {
+            let Some(choice) = s.palette.as_mut().and_then(|p| p.choice.take()) else { return };
+            let Some(option) = choice.options.get(*at) else { return };
+            let (pick, id) = (choice.pick.clone(), option.id.clone());
+            close(s, tx);
+            pick(s, tx, &id);
+        }
         Item::Ask => ask_now(s, tx),
         Item::Recent(id) => {
             let id = id.clone();
@@ -1195,6 +1266,54 @@ mod tests {
         for words in ["show", "allow", "let", "unhide"] {
             assert!(offers(&mut app, words, Command::Keep), "{words}");
         }
+    }
+
+    /// Where a pop-up menu can't open, the palette's own rows stand in for it.
+    #[test]
+    fn notes_for_is_a_choice_in_the_palette_where_no_menu_can_open() {
+        if rune::popup_menu_supported() {
+            return;
+        }
+        let mut app = app();
+        app.select("roadmap");
+        typed(&mut app, "notes for");
+        let tx = &mut Tx::default();
+        activate(&mut app, tx, &Item::Command(Command::NotesFor), false);
+        let palette = app.palette.as_ref().expect("the palette stays open, to choose");
+        let options = &palette.choice.as_ref().unwrap().options;
+        assert!(options.len() > 2 && options[0].label.starts_with("As in Settings"), "{}", options.len());
+        assert!(options[0].checked, "the meeting follows Settings, so that one is current");
+        assert_eq!(first_row(&app), None, "Enter alone chooses nothing");
+        let rows = items(&app);
+        assert!(rows.iter().all(|r| matches!(r, Item::Option(_))), "{rows:?}");
+        // Escape goes back to the search.
+        back_or_close(&mut app, tx);
+        assert!(app.palette.as_ref().is_some_and(|p| p.choice.is_none()));
+        // Picking a kind writes the notes for it.
+        activate(&mut app, tx, &Item::Command(Command::NotesFor), false);
+        let at = app.palette.as_ref().unwrap().choice.as_ref().unwrap().options.len() - 1;
+        let picked = app.palette.as_ref().unwrap().choice.as_ref().unwrap().options[at].id.clone();
+        activate(&mut app, tx, &Item::Option(at), false);
+        assert!(app.palette.is_none());
+        assert_eq!(app.meeting("roadmap").unwrap().template.as_deref(), Some(picked.as_str()));
+    }
+
+    #[test]
+    fn write_up_again_asks_in_the_palette_before_replacing_edits_where_no_menu_can_open() {
+        if rune::popup_menu_supported() {
+            return;
+        }
+        let mut app = app();
+        app.select("roadmap");
+        app.meeting_mut("roadmap").unwrap().edited = true;
+        let tx = &mut Tx::default();
+        activate(&mut app, tx, &Item::Command(Command::WriteUpAgain), false);
+        let choice = app.palette.as_ref().and_then(|p| p.choice.as_ref()).expect("it asks first");
+        assert_eq!(choice.options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["replace", "keep"]);
+        assert!(app.meeting("roadmap").unwrap().edited && !app.meeting("roadmap").unwrap().working());
+        activate(&mut app, tx, &Item::Option(1), false);
+        assert!(!app.meeting("roadmap").unwrap().working(), "keeping the edits writes nothing up");
+        assert!(app.meeting("roadmap").unwrap().edited);
     }
 
     #[test]

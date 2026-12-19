@@ -7,6 +7,7 @@ use runola_core::notes::plans::Plan;
 
 use crate::app::{App, NotesTab, NotesVia, Page, Panel, SettingsDraft, Stage};
 use crate::engine::Engine;
+use crate::palette::ChoiceOption;
 use crate::ui::shortcuts::{Now, is_chord};
 
 pub fn toggle_sidebar(s: &mut App, tx: &mut Tx) {
@@ -290,12 +291,48 @@ pub fn discard_note_edits(s: &mut App, tx: &mut Tx) {
 /// Does `replace`, which writes the meeting's notes afresh, after asking first if you edited
 /// them by hand. The menu opens from `anchor`.
 pub fn unless_edited(s: &mut App, tx: &mut Tx, id: &str, anchor: &str, replace: impl Fn(&mut App, &str) + 'static) {
+    unless_edited_as(s, tx, id, anchor, false, replace);
+}
+
+/// Whether a choice is to be offered as rows in the palette: where there are no pop-up menus
+/// to open (Linux has none), a menu would answer nothing at once.
+fn rows() -> bool {
+    !rune::popup_menu_supported()
+}
+
+/// [`unless_edited`], asking in the palette's rows when `rows`.
+fn unless_edited_as(
+    s: &mut App,
+    tx: &mut Tx,
+    id: &str,
+    anchor: &str,
+    rows: bool,
+    replace: impl Fn(&mut App, &str) + 'static,
+) {
     // What is typed in the editor saves a moment after it is typed. It counts as an edit now.
     if s.editing.as_ref().is_some_and(|e| e.id == id) {
         s.save_edited_notes();
     }
     if !s.meeting(id).is_some_and(|m| m.edited) {
         return replace(s, id);
+    }
+    if rows {
+        let (id, options) = (id.to_string(), vec![("replace", "Replace my edits"), ("keep", "Keep my edits")]);
+        let options = options
+            .into_iter()
+            .map(|(id, label)| ChoiceOption { id: id.into(), label: label.into(), checked: false })
+            .collect();
+        return crate::palette::open_choice(
+            s,
+            tx,
+            "You edited these notes. Writing them again replaces your edits.",
+            options,
+            move |s: &mut App, _: &mut Tx, picked: &str| {
+                if picked == "replace" {
+                    replace(s, &id);
+                }
+            },
+        );
     }
     let menu = PopupMenu::new()
         .item(
@@ -339,10 +376,11 @@ pub fn write_up_again_of(s: &mut App, tx: &mut Tx, id: &str) {
     unless_edited(s, tx, id, "more", App::write_up_again);
 }
 
-/// [`write_up_again_of`] the meeting that is open as it is pressed.
+/// Writes the meeting that is open as the palette's command is pressed up again, asking in
+/// the palette's rows where menus can't open.
 pub fn write_up_again(s: &mut App, tx: &mut Tx) {
     if let Some(id) = s.selected.clone() {
-        write_up_again_of(s, tx, &id);
+        unless_edited_as(s, tx, &id, "more", rows(), App::write_up_again);
     }
 }
 
@@ -690,16 +728,23 @@ pub fn pick_template(s: &mut App, tx: &mut Tx) {
 const SETTINGS_TEMPLATE: &str = "runola:settings-template";
 
 /// Offers the kinds of meeting this one's notes can be written for. Choosing writes them again.
+///
+/// This is the palette's command, so where menus can't open the kinds are rows of the palette.
 pub fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
     if let Some(id) = s.selected.clone() {
-        pick_meeting_template_of(s, tx, &id);
+        pick_template_as(s, tx, &id, rows());
     }
 }
 
-/// [`pick_meeting_template`] for meeting `id`.
+/// [`pick_meeting_template`] for meeting `id`, as the meeting's menu opens it.
 pub fn pick_meeting_template_of(s: &mut App, tx: &mut Tx, id: &str) {
+    pick_template_as(s, tx, id, false);
+}
+
+fn pick_template_as(s: &mut App, tx: &mut Tx, id: &str, rows: bool) {
     let Some(m) = s.meeting(id) else { return };
     let (id, chosen) = (m.id.clone(), m.template.clone());
+    let chosen_by = chosen.clone();
     let dir = runola_core::notes::templates::dir();
     let all = runola_core::notes::templates::all(dir.as_deref());
     let default = match &s.engine {
@@ -714,11 +759,32 @@ pub fn pick_meeting_template_of(s: &mut App, tx: &mut Tx, id: &str) {
         menu =
             menu.item(PopupItem::new(t.id.clone(), t.name.clone()).checked(chosen.as_deref() == Some(t.id.as_str())));
     }
-    tx.popup_menu(menu, "more", move |s: &mut App, picked, tx| {
-        let Some(picked) = picked else { return };
+    let choose = move |s: &mut App, tx: &mut Tx, picked: &str| {
         let template = (picked != SETTINGS_TEMPLATE).then(|| picked.to_string());
         if template != chosen {
-            unless_edited(s, tx, &id, "more", move |s: &mut App, id: &str| s.set_template(id, template.clone()));
+            unless_edited_as(s, tx, &id, "more", rows, move |s: &mut App, id: &str| {
+                s.set_template(id, template.clone())
+            });
+        }
+    };
+    if rows {
+        let mut list = vec![ChoiceOption {
+            id: SETTINGS_TEMPLATE.into(),
+            label: format!("As in Settings ({default_name})"),
+            checked: chosen_by.is_none(),
+        }];
+        for t in &all {
+            list.push(ChoiceOption {
+                id: t.id.clone(),
+                label: t.name.clone(),
+                checked: chosen_by.as_deref() == Some(t.id.as_str()),
+            });
+        }
+        return crate::palette::open_choice(s, tx, "Notes for…", list, choose);
+    }
+    tx.popup_menu(menu, "more", move |s: &mut App, picked, tx| {
+        if let Some(picked) = picked {
+            choose(s, tx, picked);
         }
     });
 }
@@ -1249,7 +1315,8 @@ mod tests {
 
     #[test]
     fn marking_a_moment_does_nothing_where_the_notepad_cant_take_it() {
-        let blocked: [(&str, fn(&mut App)); 6] = [
+        type Cover = fn(&mut App);
+        let blocked: [(&str, Cover); 6] = [
             ("the palette", |a| a.palette = Some(crate::palette::Palette::new(a))),
             ("What's new", |a| a.whats_new = true),
             ("the shortcuts", |a| a.shortcuts = true),
