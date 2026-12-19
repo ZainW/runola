@@ -844,11 +844,7 @@ pub fn import(file: &std::path::Path, title: Option<String>, template: Option<&s
     if INTERRUPTS.load(Ordering::Relaxed) > 0 {
         bail!("stopped before writing it up; `runola write-up {}` does that", shell_quote(&folder));
     }
-    in_service_or_here(
-        &folder,
-        |meeting| Request::WriteUp { meeting, again: false, origin: None },
-        write_up_until_ctrl_c,
-    )
+    in_service_or_here(&folder, |meeting, uid| Request::WriteUp { meeting, uid, again: false }, write_up_until_ctrl_c)
 }
 
 /// Writes a meeting up here, stopping on Ctrl-C. Ctrl-C is counted rather than left to end
@@ -940,7 +936,7 @@ impl Drop for Shown {
 /// running, does it here.
 fn in_service_or_here(
     query: &str,
-    request: impl FnOnce(String) -> Request,
+    request: impl FnOnce(String, String) -> Request,
     here: impl FnOnce(&Config, &mut Meeting) -> Result<()>,
 ) -> Result<()> {
     let (config, library) = open_library()?;
@@ -948,7 +944,8 @@ fn in_service_or_here(
     if crate::service::status().is_some() {
         listen_for_ctrl_c()?;
         let folder = meeting.id();
-        if service::call(&request(folder.clone()))?.started {
+        let uid = meeting.uid();
+        if service::call(&request(folder.clone(), uid))?.started {
             eprintln!("Runola is on it. Ctrl-C stops waiting.");
             wait_for(&folder, INTERRUPTS.load(Ordering::Relaxed))?;
         }
@@ -990,7 +987,7 @@ pub fn write_up(query: &str, again: bool, template: Option<&str>) -> Result<()> 
     }
     in_service_or_here(
         query,
-        |meeting| Request::WriteUp { meeting, again, origin: None },
+        |meeting, uid| Request::WriteUp { meeting, uid, again },
         |config, meeting| {
             let mut shown = Shown::new();
             let mut progress = |step| shown.step(step);
@@ -1007,7 +1004,7 @@ pub fn rewrite_notes(query: &str, template: Option<&str>) -> Result<()> {
     choose_template(query, template)?;
     in_service_or_here(
         query,
-        |meeting| Request::RewriteNotes { meeting, origin: None },
+        |meeting, uid| Request::RewriteNotes { meeting, uid },
         |config, meeting| {
             let mut shown = Shown::new();
             pipeline::write_notes(config, meeting, &mut |step| shown.step(step))
@@ -1036,6 +1033,7 @@ pub fn transcribe(query: &str) -> Result<()> {
 pub fn speaker(query: &str, id: &str, name: &str) -> Result<()> {
     let (_, library) = open_library()?;
     let mut meeting = find(&library, query)?;
+    let (uid, folder) = (meeting.uid(), meeting.id());
     let known = meeting.transcript()?.is_some_and(|t| t.segments.iter().any(|s| s.speaker == id));
     if !known {
         bail!(
@@ -1043,6 +1041,9 @@ pub fn speaker(query: &str, id: &str, name: &str) -> Result<()> {
             meeting.meta.title,
             shell_quote(&meeting.id())
         );
+    }
+    if meeting.reload().is_err() || meeting.id() != folder || meeting.uid() != uid {
+        bail!("the meeting changed while you were deciding; nothing was changed");
     }
     meeting.rename_speaker(id, name)?;
     service::changed(&meeting.id());
@@ -1057,11 +1058,18 @@ pub fn title(query: &str, title: &str) -> Result<()> {
     let (_, library) = open_library()?;
     let mut meeting = find(&library, query)?;
     if service::status().is_some() {
-        let reply = service::call(&Request::SetTitle { meeting: meeting.id(), title: title.to_string() })?;
+        let (folder, uid) = (meeting.id(), meeting.uid());
+        let reply = service::call(&Request::SetTitle { meeting: folder, uid, title: title.to_string() })?;
         println!("{}", reply.meeting.unwrap_or_default());
         return Ok(());
     }
-    meeting.set_title(title)?;
+    let uid = meeting.uid();
+    let folder = meeting.id();
+    let claim = meeting.claim()?;
+    if meeting.reload().is_err() || meeting.id() != folder || meeting.uid() != uid {
+        bail!("the meeting changed while you were deciding; nothing was changed");
+    }
+    meeting.retitle_claimed(title, &claim)?;
     println!("{}", meeting.id());
     Ok(())
 }
@@ -1069,6 +1077,10 @@ pub fn title(query: &str, title: &str) -> Result<()> {
 pub fn hide(query: &str, keep: bool) -> Result<()> {
     let (_, library) = open_library()?;
     let mut meeting = find(&library, query)?;
+    let (uid, folder) = (meeting.uid(), meeting.id());
+    if meeting.reload().is_err() || meeting.id() != folder || meeting.uid() != uid {
+        bail!("the meeting changed while you were deciding; nothing was changed");
+    }
     meeting.set_keep_from_assistants(keep)?;
     service::changed(&meeting.id());
     println!(
@@ -1082,6 +1094,7 @@ pub fn hide(query: &str, keep: bool) -> Result<()> {
 pub fn keep(query: &str, keep: bool) -> Result<()> {
     let (_, library) = open_library()?;
     let mut meeting = find(&library, query)?;
+    let (uid, folder) = (meeting.uid(), meeting.id());
     let claim = meeting.claim().with_context(|| {
         format!(
             "\"{}\" is being recorded or written up, so its recording can't be kept differently yet",
@@ -1089,6 +1102,9 @@ pub fn keep(query: &str, keep: bool) -> Result<()> {
         )
     })?;
     meeting.reload()?;
+    if meeting.id() != folder || meeting.uid() != uid {
+        bail!("the meeting changed while you were deciding; nothing was changed");
+    }
     if keep && meeting.meta.audio_removed.is_some() {
         bail!("the recording of \"{}\" is already gone, so it can't be kept", meeting.meta.title);
     }
@@ -1197,12 +1213,13 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
         RunningService::Unclear(why) => return Err(runola_core::store::Busy(why).into()),
         RunningService::Running => {
             use runola_core::control::CallError;
-            let reply = match runola_core::control::call(&Request::Trash { meeting: folder.clone() }) {
+            let reply = match runola_core::control::call(&Request::Trash { meeting: folder.clone(), uid: id.clone() }) {
                 Ok(reply) => reply,
-                Err(CallError::Failed(e)) => {
-                    return Err(runola_core::store::Busy(format!(
-                        "Runola is running but didn't answer ({e}); nothing was moved"
-                    ))
+                // The request may have arrived and been carried out before the answer was lost.
+                Err(CallError::Failed(_)) => {
+                    return Err(runola_core::store::Busy(
+                        "Runola didn't answer in time; check whether the meeting was moved".into(),
+                    )
                     .into());
                 }
                 Err(CallError::NotRunning) => {
@@ -1214,11 +1231,17 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
             };
             if !reply.ok {
                 let why = reply.error.unwrap_or_else(|| "Runola refused".into());
+                if why == runola_core::control::NO_ANSWER {
+                    return Err(runola_core::store::Busy(
+                        "Runola didn't answer in time; check whether the meeting was moved".into(),
+                    )
+                    .into());
+                }
                 return Err(runola_core::store::Busy(format!("\"{title}\" can't be moved to the trash: {why}")).into());
             }
             if reply.meeting.as_deref() != Some(folder.as_str()) {
                 return Err(runola_core::store::Busy(format!(
-                    "Runola is running but didn't answer clearly about \"{title}\"; nothing was moved"
+                    "Runola didn't answer clearly about \"{title}\"; check whether the meeting was moved"
                 ))
                 .into());
             }

@@ -9,14 +9,72 @@
 //! plenty, so it is bounded too. A slot is a lock file in the private runtime folder, held for
 //! as long as the job runs and let go when it ends, however it ends, a crash included.
 
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::fsx::Lock;
+
+/// The notice kept in a meeting's folder while a write-up is under way: whose job it is, so a
+/// retry after a restart keeps an assistant's no-follow rule. It goes when a person starts a
+/// write-up and when one finishes.
+const JOB_RECORD: &str = ".write-up-job.json";
+
+#[derive(Serialize, Deserialize)]
+struct JobRecord {
+    assistant: bool,
+}
+
+/// Remembers whether the write-up starting in `dir` is an assistant's job. A person's retry
+/// clears any assistant marker, which is the person's job from then on.
+pub fn remember_job_origin(dir: &Path, assistant: bool) -> Result<()> {
+    let path = dir.join(JOB_RECORD);
+    if assistant {
+        let bytes = serde_json::to_vec(&JobRecord { assistant })?;
+        crate::fsx::write_atomic(&path, &bytes, true)?;
+    } else {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Whether the meeting folder has an assistant's unfinished write-up recorded. A missing or
+/// unreadable record (or one that isn't a regular file) reads as a person's.
+pub fn job_is_assistant(dir: &Path) -> bool {
+    let path = dir.join(JOB_RECORD);
+    #[cfg(not(unix))]
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return false,
+        Err(_) => return false,
+        Ok(_) => {}
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let Ok(file) = options.open(&path) else { return false };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let mut text = String::new();
+    if file.take(4096).read_to_string(&mut text).is_err() {
+        return false;
+    }
+    serde_json::from_str::<JobRecord>(&text).is_ok_and(|record| record.assistant)
+}
 
 /// What kind of work a slot is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

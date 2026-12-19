@@ -2,10 +2,10 @@
 //! icon, and desktop notifications.
 
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::AppHandle;
-use runola_core::control::{self, Reply, Request};
+use runola_core::control::{self, Origin, Reply, Request};
 
 use crate::app::App;
 
@@ -143,23 +143,49 @@ fn answer(request: Request) -> Reply {
         }),
         Request::Start { title, origin } => ask(handle, move |s| s.service_start(title, origin)),
         Request::Stop { origin } => ask(handle, move |s| s.service_stop(origin)),
-        Request::WriteUp { meeting, again, origin } => {
-            ask(handle, move |s| s.service_write_up_as(&meeting, again, origin))
+        Request::WriteUp { meeting, uid, again } => {
+            ask(handle, move |s| s.service_write_up_request(&meeting, &uid, again, None))
         }
-        Request::RewriteNotes { meeting, origin } => ask(handle, move |s| s.service_rewrite_as(&meeting, origin)),
-        Request::SetTitle { meeting, title } => ask(handle, move |s| s.service_retitle(&meeting, &title)),
+        Request::RewriteNotes { meeting, uid } => ask(handle, move |s| s.service_rewrite_request(&meeting, &uid, None)),
+        Request::WriteUpForAssistant { meeting, uid, again, origin } => {
+            let origin = Some(assistant_origin(origin));
+            ask(handle, move |s| s.service_write_up_request(&meeting, &uid, again, origin))
+        }
+        Request::RewriteNotesForAssistant { meeting, uid, origin } => {
+            let origin = Some(assistant_origin(origin));
+            ask(handle, move |s| s.service_rewrite_request(&meeting, &uid, origin))
+        }
+        Request::SetTitle { meeting, uid, title } => {
+            ask(handle, move |s| s.service_retitle_request(&meeting, &uid, &title))
+        }
         Request::Changed { meeting } => ask(handle, move |s| s.service_changed(&meeting)),
-        Request::Trash { meeting } => ask(handle, move |s| s.service_trash(&meeting)),
+        Request::Trash { meeting, uid } => ask(handle, move |s| s.service_trash_request(&meeting, &uid)),
     }
 }
 
-/// Runs `f` on the app's thread and waits for what it says.
-fn ask(handle: &AppHandle<App>, f: impl FnOnce(&mut App) -> Reply + Send + 'static) -> Reply {
+/// The assistant variant is always an assistant's job, whatever an old client put in origin.
+fn assistant_origin(origin: Option<Origin>) -> Origin {
+    match origin {
+        Some(origin) => Origin { by: origin.by, assistant: true },
+        None => Origin::assistant("an assistant"),
+    }
+}
+
+/// Runs `f` on the app's thread if it is still before `deadline`, and waits for what it says.
+/// A request that waited past its deadline in the queue is never run: the caller already heard
+/// nothing came back, so carrying it out later would be acting after being given up on.
+fn ask_until(handle: &AppHandle<App>, deadline: Instant, f: impl FnOnce(&mut App) -> Reply + Send + 'static) -> Reply {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     handle.update(move |s: &mut App, _| {
-        let _ = tx.send(f(s));
+        if Instant::now() < deadline {
+            let _ = tx.send(f(s));
+        }
     });
-    rx.recv_timeout(ANSWER_WITHIN).unwrap_or_else(|_| Reply::error("Runola didn't answer in time"))
+    rx.recv_timeout(ANSWER_WITHIN).unwrap_or_else(|_| Reply::error(control::NO_ANSWER))
+}
+
+fn ask(handle: &AppHandle<App>, f: impl FnOnce(&mut App) -> Reply + Send + 'static) -> Reply {
+    ask_until(handle, Instant::now() + ANSWER_WITHIN, f)
 }
 
 /// Does slow work (running another program, say) off the app's thread, then lands its result on

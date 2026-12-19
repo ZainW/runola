@@ -2222,6 +2222,7 @@ impl App {
 
     /// Moves a meeting to the trash because the command line asked: no Undo in the window,
     /// just a toast. The meeting's own menu uses [`App::trash`], which offers Undo.
+    #[allow(dead_code)]
     pub fn trash_from_terminal(&mut self, id: &str) -> Result<(), String> {
         let Some(engine) = self.engine.as_mut() else { return Err("Runola has no library open".into()) };
         engine.trash(id).map_err(|e| format!("{e:#}"))?;

@@ -817,7 +817,11 @@ impl Server {
                     bail!("a title is one short line");
                 }
                 if self.running() {
-                    let reply = crate::service::call(&Request::SetTitle { meeting: m.id(), title: title.to_string() })?;
+                    let reply = crate::service::call(&Request::SetTitle {
+                        meeting: m.id(),
+                        uid: m.uid(),
+                        title: title.to_string(),
+                    })?;
                     m = Library::open(config.library_dir()?)?.find(&reply.meeting.unwrap_or(m.uid()))?;
                 } else {
                     m.set_title(title)?;
@@ -833,13 +837,21 @@ impl Server {
                 }
                 if self.running() {
                     let folder = m.id();
+                    let uid = m.uid();
                     let origin = Some(Origin::assistant(self.client()));
                     let request = match name {
-                        "rewrite_notes" => Request::RewriteNotes { meeting: folder.clone(), origin },
-                        _ => Request::WriteUp { meeting: folder.clone(), again, origin },
+                        "rewrite_notes" => Request::RewriteNotesForAssistant { meeting: folder.clone(), uid, origin },
+                        _ => Request::WriteUpForAssistant { meeting: folder.clone(), uid, again, origin },
+                    };
+                    let reply = match crate::service::call(&request) {
+                        Ok(reply) => reply,
+                        Err(e) if older_service(&e) => bail!(
+                            "This Runola can't run an assistant's write-up yet; restart Runola to finish updating, then try again."
+                        ),
+                        Err(e) => return Err(e),
                     };
                     // Nothing left to do is done, whatever went wrong some earlier time.
-                    if crate::service::call(&request)?.started && !progress.wait_for_service(&folder)? {
+                    if reply.started && !progress.wait_for_service(&folder)? {
                         return Ok(text("The write-up was stopped in the Runola window.".into()));
                     }
                 } else {
@@ -1056,6 +1068,14 @@ impl Progress<'_> {
             std::thread::sleep(Duration::from_millis(400));
         }
     }
+}
+
+/// An older Runola answers a request variant it doesn't know with an error, never acting on it.
+fn older_service(error: &anyhow::Error) -> bool {
+    let said = format!("{error:#}").to_lowercase();
+    said.contains("doesn't understand that request")
+        || said.contains("unknown request")
+        || said.contains("unknown variant")
 }
 
 fn recording(server: &Server, config: &Config, policy: &Policy) -> Value {

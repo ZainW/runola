@@ -670,10 +670,15 @@ impl Engine {
 
     fn resume_with(&self, job: Job) -> Vec<String> {
         let Ok(meetings) = self.library.meetings() else { return Vec::new() };
-        let mut ids: Vec<String> = meetings.iter().filter(|m| pipeline::should_resume(m)).map(|m| m.id()).collect();
+        let mut waiting: Vec<(String, bool)> = meetings
+            .iter()
+            .filter(|m| pipeline::should_resume(m))
+            .map(|m| (m.id(), runola_core::jobs::job_is_assistant(m.dir())))
+            .collect();
         // Oldest first: the order they were recorded in.
-        ids.reverse();
-        let queued: Vec<_> = ids.into_iter().filter_map(|id| Some((self.take_on(&id)?, id))).collect();
+        waiting.reverse();
+        let queued: Vec<_> =
+            waiting.into_iter().filter_map(|(id, assistant)| Some((self.take_on_as(&id, assistant)?, id))).collect();
         if queued.is_empty() {
             return Vec::new();
         }
@@ -690,10 +695,6 @@ impl Engine {
     }
 
     /// Marks a meeting as this process's to write up, unless it already is.
-    fn take_on(&self, id: &str) -> Option<Arc<Cancel>> {
-        self.take_on_as(id, false)
-    }
-
     fn take_on_as(&self, id: &str, assistant: bool) -> Option<Arc<Cancel>> {
         let mut working = self.working.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Entry::Vacant(slot) = working.entry(id.to_owned()) else { return None };
@@ -1127,6 +1128,9 @@ fn run(
         work.running = true;
         work.assistant
     };
+    if let Err(e) = runola_core::jobs::remember_job_origin(&root.join(id), assistant) {
+        log::warn!("couldn't remember who started the write-up: {e:#}");
+    }
     let mut now = id.to_string();
     let outcome = (|| -> Result<()> {
         let mut meeting = match assistant {
@@ -1515,6 +1519,105 @@ mod tests {
         assert_eq!(finished(&engine, 1), [first]);
         assert!(engine.in_background(&queued, |_, _, _| Ok(())));
         assert_eq!(finished(&engine, 1), [queued]);
+    }
+
+    static RESUME_NOTES: Mutex<Option<String>> = Mutex::new(None);
+
+    fn note_resume_meeting(meeting: &mut store::Meeting, _: &mut dyn FnMut(Step), _: &Cancel) -> Result<()> {
+        *RESUME_NOTES.lock().unwrap() = Some(meeting.notes()?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_assistant_job_resumed_after_a_transient_failure_stays_the_assistants() {
+        let (tmp, library) = library();
+        let mut m = library.create("Writing", at("2026-11-10T09:01:00[UTC]")).unwrap();
+        m.set_notes("- mine").unwrap();
+        m.set_transcript(&Transcript {
+            engine: "test".into(),
+            segments: vec![Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hi.".into() }],
+        })
+        .unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", server.server_addr());
+        std::thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                let mut body = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut request.as_reader(), &mut body);
+                let mut response = tiny_http::Response::from_string("busy").with_status_code(503);
+                response.add_header(tiny_http::Header::from_bytes("Retry-After", "0").unwrap());
+                let _ = request.respond(response);
+            }
+        });
+        let mut config = Config::default();
+        config.notes.provider = Some(runola_core::config::NotesProvider::Endpoint);
+        config.notes.base_url = base;
+        config.notes.api_key = "n".into();
+        let mut assistant = library.load_exact_for_assistants(&m.id()).unwrap().unwrap();
+        assert!(
+            pipeline::write_up_with(&config, &mut assistant, &mut |_| {}, &Cancel::never()).is_err(),
+            "the notes model is unreachable"
+        );
+        let failed = library.find(&m.id()).unwrap();
+        assert!(pipeline::should_resume(&failed), "{:?}", failed.meta.failed);
+
+        // If resume treats it as a person's job, this linked note is read.
+        let outside = tmp.path().join("secret-notes.md");
+        std::fs::write(&outside, "SECRET").unwrap();
+        std::fs::remove_file(m.dir().join("notes.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, m.dir().join("notes.md")).unwrap();
+        *RESUME_NOTES.lock().unwrap() = None;
+        let engine = Engine::on(library.clone(), Arc::new(|| {}));
+        let queued = engine.resume_with(note_resume_meeting);
+        assert_eq!(queued, vec![m.id()]);
+        assert_eq!(finished(&engine, 1), queued);
+        assert_eq!(RESUME_NOTES.lock().unwrap().clone().unwrap(), "", "resumed as an assistant's job");
+    }
+
+    #[test]
+    fn a_persons_retry_clears_the_assistants_recorded_origin() {
+        let (tmp, library) = library();
+        let mut m = library.create("Writing", at("2026-11-10T09:02:00[UTC]")).unwrap();
+        m.set_notes("- mine").unwrap();
+        m.set_transcript(&Transcript {
+            engine: "test".into(),
+            segments: vec![Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hi.".into() }],
+        })
+        .unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", server.server_addr());
+        std::thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                let mut body = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut request.as_reader(), &mut body);
+                let mut response = tiny_http::Response::from_string("busy").with_status_code(503);
+                response.add_header(tiny_http::Header::from_bytes("Retry-After", "0").unwrap());
+                let _ = request.respond(response);
+            }
+        });
+        let mut config = Config::default();
+        config.notes.provider = Some(runola_core::config::NotesProvider::Endpoint);
+        config.notes.base_url = base;
+        config.notes.api_key = "n".into();
+        let mut assistant = library.load_exact_for_assistants(&m.id()).unwrap().unwrap();
+        assert!(pipeline::write_up_with(&config, &mut assistant, &mut |_| {}, &Cancel::never()).is_err());
+        assert!(pipeline::should_resume(&library.find(&m.id()).unwrap()));
+
+        // The person presses Try again: their job clears the assistant's marker even though
+        // this attempt fails too.
+        let mut person = library.find(&m.id()).unwrap();
+        assert!(pipeline::write_up_with(&config, &mut person, &mut |_| {}, &Cancel::never()).is_err());
+
+        let outside = tmp.path().join("secret-notes.md");
+        std::fs::write(&outside, "SECRET").unwrap();
+        std::fs::remove_file(m.dir().join("notes.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, m.dir().join("notes.md")).unwrap();
+        *RESUME_NOTES.lock().unwrap() = None;
+        let engine = Engine::on(library.clone(), Arc::new(|| {}));
+        let queued = engine.resume_with(note_resume_meeting);
+        assert_eq!(queued, vec![m.id()]);
+        assert_eq!(finished(&engine, 1), queued);
+        assert_eq!(RESUME_NOTES.lock().unwrap().clone().unwrap(), "SECRET", "the person's retry stays a person's");
     }
 
     /// The news from an import, waited for.
