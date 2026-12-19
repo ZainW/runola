@@ -942,6 +942,7 @@ impl Import {
 
 pub struct App {
     pub engine: Option<Engine>,
+    pub start_services: bool,
     /// Why there is no engine although this is not a headless run: the settings or the library
     /// couldn't be opened. Recording is then refused, never pretended.
     pub unavailable: Option<String>,
@@ -1113,6 +1114,7 @@ impl Default for App {
     fn default() -> Self {
         App {
             engine: None,
+            start_services: false,
             unavailable: None,
             transcribes_here: false,
             models_here: false,
@@ -1954,6 +1956,11 @@ impl App {
     /// Lands news from a write-up running in the background.
     pub fn apply(&mut self, update: Update) {
         match update {
+            Update::Watching(watcher) => {
+                if let Some(engine) = &mut self.engine {
+                    engine.watcher = Some(watcher);
+                }
+            }
             Update::Restored(id, outcome) => {
                 let Some(undo) = self.restoring.take_if(|undo| undo.meeting.id == id) else { return };
                 match outcome {

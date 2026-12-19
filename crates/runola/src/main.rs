@@ -61,6 +61,7 @@ fn setup(s: &mut App, waker: Waker) {
             s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.speed = engine.speed();
             s.engine = Some(engine);
+            s.start_services = true;
             s.transcribes_here = Engine::transcribes_here();
             s.models_here = Engine::local_models_present();
             // The first time, before anything else is asked of you: where meetings are kept and
@@ -94,12 +95,24 @@ fn setup(s: &mut App, waker: Waker) {
     if let Some(state) = s.window_memory.restored.take() {
         window_state::restore(s, &state);
     }
+    if SERVICE.load(Ordering::Relaxed) && std::mem::take(&mut s.start_services) {
+        start_services(s);
+    }
     if s.engine.is_some() && START_RECORDING.swap(false, Ordering::Relaxed) {
         s.start();
     }
 }
 
+fn start_services(s: &mut App) {
+    if let Some(engine) = &mut s.engine {
+        engine.watch_calls();
+    }
+}
+
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    if std::mem::take(&mut s.start_services) {
+        tx.after_presented(|s: &mut App, _, _| start_services(s));
+    }
     s.now = clock;
     let mut changed = ui::menu::tidy(s, tx);
     // A menu scene presses its button on its first frame; Rune opens the menu once the

@@ -167,8 +167,9 @@ mod live {
     }
 }
 
-/// News from a write-up running in the background.
+/// News from the engine's background workers.
 pub enum Update {
+    Watching(Watcher),
     Step(String, Step),
     Finished(String, Result<(), String>),
     WriteUpStopped(String),
@@ -267,7 +268,7 @@ pub struct Engine {
     waker: Waker,
     mic_events: Receiver<MicEvent>,
     /// Kept alive so detection keeps running. `None` where it isn't available.
-    watcher: Option<Watcher>,
+    pub watcher: Option<Watcher>,
     detector: MeetingDetector,
 }
 
@@ -275,16 +276,25 @@ impl Engine {
     pub fn open(waker: Waker) -> Result<Engine> {
         let config = Config::load()?;
         let library = Library::open(config.library_dir()?)?;
-        let (mic_tx, mic_events) = channel();
-        let wake = waker.clone();
-        // Detection is a convenience: without it you start recordings yourself.
-        let watcher = Watcher::start(move |event| {
-            let _ = mic_tx.send(event);
-            wake();
-        })
-        .ok();
         let speed = crate::app::nearest_speed(config.playback.speed as f64);
-        Ok(Engine { watcher, mic_events, speed, ..Engine::on(library, waker) })
+        Ok(Engine { speed, ..Engine::on(library, waker) })
+    }
+
+    /// Connecting to the audio server can wait. Recording by hand doesn't need it.
+    pub fn watch_calls(&mut self) {
+        let (mic_tx, mic_events) = channel();
+        self.mic_events = mic_events;
+        let (updates, wake) = (self.updates_tx.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let on_event = wake.clone();
+            if let Ok(watcher) = Watcher::start(move |event| {
+                let _ = mic_tx.send(event);
+                on_event();
+            }) {
+                let _ = updates.send(Update::Watching(watcher));
+                wake();
+            }
+        });
     }
 
     /// An engine on `library` that notices no calls.
