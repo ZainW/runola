@@ -267,6 +267,20 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_closes_when_another_window_takes_over() {
+        let mut rt = window((1240.0, 820.0));
+        rt.window_focus(true);
+        open_more(&mut rt);
+        rt.window_focus(false);
+        frames(&mut rt);
+        assert!(rt.state.menu.is_none());
+        assert!(rt.find(&row("rename")).is_none());
+        // Rune answered it too: More opens a fresh menu, not one queued behind the old.
+        rt.window_focus(true);
+        open_more(&mut rt);
+    }
+
+    #[test]
     fn the_menu_goes_when_its_button_does() {
         let mut rt = window((1240.0, 820.0));
         open_more(&mut rt);

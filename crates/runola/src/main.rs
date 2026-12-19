@@ -35,7 +35,10 @@ static START_RECORDING: AtomicBool = AtomicBool::new(false);
 /// Set for `runola service`: no window to start with, and closing one never quits.
 /// The button a menu scene presses on its first frame. A scene only sets state, and a menu
 /// must be asked for the way a press asks, so that Rune opens it as it would in a window.
-static SCENE_PRESS: std::sync::Mutex<Option<fn(&mut App, &mut Tx)>> = std::sync::Mutex::new(None);
+static SCENE_PRESS: std::sync::Mutex<Option<Press>> = std::sync::Mutex::new(None);
+
+/// What a button does when it is pressed.
+type Press = fn(&mut App, &mut Tx);
 
 static SERVICE: AtomicBool = AtomicBool::new(false);
 
@@ -94,10 +97,9 @@ fn setup(s: &mut App, waker: Waker) {
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     s.now = clock;
     let mut changed = ui::menu::tidy(s, tx);
-    // A menu scene presses its button once there is a window for the menu to hang in.
-    if clock > 0.0
-        && let Some(press) = SCENE_PRESS.lock().ok().and_then(|mut press| press.take())
-    {
+    // A menu scene presses its button on its first frame; Rune opens the menu once the
+    // button has been laid out.
+    if let Some(press) = SCENE_PRESS.lock().ok().and_then(|mut press| press.take()) {
         press(s, tx);
         changed = true;
     }
@@ -476,7 +478,7 @@ fn scene_menu_template(s: &mut App) {
     press_in_scene(ui::actions::pick_template);
 }
 
-fn press_in_scene(press: fn(&mut App, &mut Tx)) {
+fn press_in_scene(press: Press) {
     if let Ok(mut waiting) = SCENE_PRESS.lock() {
         *waiting = Some(press);
     }
