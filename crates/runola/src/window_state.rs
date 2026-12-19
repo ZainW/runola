@@ -183,12 +183,26 @@ mod tests {
     }
 
     #[test]
-    fn a_window_reopens_with_its_panels_and_meeting() {
+    fn the_window_saves_its_layout_to_disk_and_reopens_with_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("window.json");
         let original = saved();
-        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
-        restore(&mut app, &original);
-        assert_eq!(current(&app, original.size), original);
-        assert_eq!(app.open().unwrap().id, "roadmap");
+        let mut first = App {
+            meetings: crate::fixtures::library(),
+            window_memory: WindowMemory::open(Some(path.clone())),
+            ..App::default()
+        };
+        assert!(first.window_memory.restored.is_none());
+        first.window_memory.size = Some(original.size);
+        restore(&mut first, &original);
+        save(&mut first);
+
+        let memory = WindowMemory::open(Some(path));
+        let from_disk = memory.restored.expect("the layout was saved on quit");
+        let mut reopened = App { meetings: crate::fixtures::library(), ..App::default() };
+        restore(&mut reopened, &from_disk);
+        assert_eq!(current(&reopened, from_disk.size), original);
+        assert_eq!(reopened.open().unwrap().id, "roadmap");
     }
 
     #[test]
