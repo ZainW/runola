@@ -294,17 +294,40 @@ pub fn show_in_folder(s: &mut App, _: &mut Tx) {
     }
 }
 
-/// Writes the open meeting up from scratch, after asking first if you edited its notes.
+/// Whether meeting `id` is at rest: there, with no write-up reading its folder, and not the
+/// one being recorded.
+fn at_rest(s: &App, id: &str) -> bool {
+    s.meeting(id).is_some_and(|m| !m.working()) && !s.is_recording(id)
+}
+
+/// Whether meeting `id` can be written up from the start: at rest, finished, with its audio.
+fn can_write_up_again(s: &App, id: &str) -> bool {
+    at_rest(s, id) && s.meeting(id).is_some_and(|m| m.stage == Stage::Done && m.audio_removed.is_none())
+}
+
+/// Writes meeting `id` up from scratch, after asking first if you edited its notes.
+pub fn write_up_again_of(s: &mut App, tx: &mut Tx, id: &str) {
+    unless_edited(s, tx, id, "more", App::write_up_again);
+}
+
+/// [`write_up_again_of`] the meeting that is open as it is pressed.
 pub fn write_up_again(s: &mut App, tx: &mut Tx) {
     if let Some(id) = s.selected.clone() {
-        unless_edited(s, tx, &id, "more", App::write_up_again);
+        write_up_again_of(s, tx, &id);
     }
 }
 
-/// Keeps the open meeting from assistants, or lets them see it again.
+/// Keeps meeting `id` from assistants, or lets them see it again.
+pub fn toggle_keep_of(s: &mut App, id: &str) {
+    if let Some(kept) = s.meeting(id).map(|m| m.kept) {
+        s.keep_from_assistants(id, !kept);
+    }
+}
+
+/// [`toggle_keep_of`] the meeting that is open as it is pressed.
 pub fn toggle_keep(s: &mut App, _: &mut Tx) {
-    if let Some((id, kept)) = s.open().map(|m| (m.id.clone(), m.kept)) {
-        s.keep_from_assistants(&id, !kept);
+    if let Some(id) = s.selected.clone() {
+        toggle_keep_of(s, &id);
     }
 }
 
@@ -360,7 +383,13 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         .item(PopupItem::new("keep", "Keep from Assistants").checked(kept))
         .separator()
         .item(PopupItem::new("trash", "Move to Trash").enabled(idle));
+    // The menu is for this meeting. If another is open by the time something is picked, the
+    // things that act on whichever is open do nothing, and the rest act on this one if they
+    // still apply to it.
     tx.popup_menu(menu, anchor, move |s: &mut App, picked, tx| match picked {
+        Some(_)
+            if s.selected.as_deref() != Some(id.as_str())
+                && !matches!(picked, Some("again" | "template" | "keep" | "trash")) => {}
         Some("rename") => rename_open(s, tx),
         Some("copy-notes") => copy_notes(s, tx),
         Some("copy-both") => copy_notes_and_transcript(s, tx),
@@ -368,10 +397,10 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         Some("save") => save_markdown(s, tx),
         Some("folder") => show_in_folder(s, tx),
         Some("copy-transcript") => copy_transcript(s, tx),
-        Some("again") => write_up_again(s, tx),
-        Some("template") => pick_meeting_template(s, tx),
-        Some("keep") => toggle_keep(s, tx),
-        Some("trash") => trash_open(s, tx),
+        Some("again") if can_write_up_again(s, &id) => write_up_again_of(s, tx, &id),
+        Some("template") if at_rest(s, &id) => pick_meeting_template_of(s, tx, &id),
+        Some("keep") if s.meeting(&id).is_some() => toggle_keep_of(s, &id),
+        Some("trash") if at_rest(s, &id) => s.trash(&id),
         _ => {}
     });
 }
@@ -633,7 +662,14 @@ const SETTINGS_TEMPLATE: &str = "runola:settings-template";
 
 /// Offers the kinds of meeting this one's notes can be written for. Choosing writes them again.
 pub fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
-    let Some(m) = s.open() else { return };
+    if let Some(id) = s.selected.clone() {
+        pick_meeting_template_of(s, tx, &id);
+    }
+}
+
+/// [`pick_meeting_template`] for meeting `id`.
+pub fn pick_meeting_template_of(s: &mut App, tx: &mut Tx, id: &str) {
+    let Some(m) = s.meeting(id) else { return };
     let (id, chosen) = (m.id.clone(), m.template.clone());
     let dir = runola_core::notes::templates::dir();
     let all = runola_core::notes::templates::all(dir.as_deref());
@@ -1042,6 +1078,19 @@ mod tests {
         app.select("retro");
         copy_notes_plain(&mut app, &mut Tx::default());
         assert!(app.toast.is_none(), "a meeting not written up has no notes to copy");
+    }
+
+    #[test]
+    fn a_menu_for_one_meeting_acts_on_that_one_even_when_another_is_open() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("dana");
+        assert!(at_rest(&app, "roadmap") && at_rest(&app, "dana") && !at_rest(&app, "gone"));
+        assert!(can_write_up_again(&app, "roadmap"));
+        assert!(!can_write_up_again(&app, "retro"), "not written up");
+        toggle_keep_of(&mut app, "roadmap");
+        assert!(app.meeting("roadmap").unwrap().kept && !app.meeting("dana").unwrap().kept);
+        app.meeting_mut("roadmap").unwrap().stage = Stage::Writing;
+        assert!(!at_rest(&app, "roadmap") && !can_write_up_again(&app, "roadmap"));
     }
 
     #[test]
