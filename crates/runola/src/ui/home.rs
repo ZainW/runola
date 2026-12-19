@@ -35,16 +35,29 @@ pub fn home(s: &App, p: &Pal, k: &Kit) -> El {
     rows.extend(orphaned.into_iter().map(|(uid, u)| unsaved_row(p, uid, &u.title)));
     if s.unreadable_recovery > 0 {
         rows.push(
-            col()
+            // The same shape as the rows beside it: the mark in its column, a line and a reason.
+            row()
                 .key("unreadable-recovery")
-                .gap(4.0)
-                .padding(14.0)
-                .child(text("Notes that couldn’t be read back").font(ui(13.0, SEMIBOLD)).color(p.text).wrap())
+                .w_full()
+                .gap(10.0)
+                .pl(12.0)
+                .pr(8.0)
+                .py(9.0)
+                .center_y()
+                .child(el().w(14.0).center().child(icon(&I::WARNING, 13.0).color(p.amber)))
                 .child(
-                    text("Runola left the recovery files where they were.")
-                        .font(ui(12.5, 400.0))
-                        .color(p.secondary)
-                        .wrap(),
+                    col()
+                        .gap(3.0)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(text("Notes that couldn’t be read back").font(ui(13.0, MEDIUM)).color(p.text).wrap())
+                        .child(
+                            text("Runola left the recovery files where they were")
+                                .font(ui(12.0, 400.0))
+                                .color(p.amber)
+                                .wrap(),
+                        ),
                 ),
         );
     }
