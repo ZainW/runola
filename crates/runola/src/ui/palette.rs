@@ -184,9 +184,13 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
                 Some(found) => found_row(s, p, found),
                 None => continue,
             },
-            Item::Command(command) => {
-                line(p, command.icon(), plain(p, &command.title(s)), None, command.keys().map(keys))
-            }
+            Item::Command(command) => line(
+                p,
+                command.icon(),
+                plain(p, &command.title(s)),
+                command.note(s).map(str::to_string),
+                command.keys().map(keys),
+            ),
             Item::Option(i) => match palette.choice.as_ref().and_then(|c| c.options.get(*i)) {
                 Some(o) => line(p, &I::NOTES, plain(p, &o.label), o.checked.then(|| "Current".to_string()), None),
                 None => continue,

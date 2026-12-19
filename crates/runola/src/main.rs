@@ -52,6 +52,7 @@ fn setup(s: &mut App, waker: Waker) {
     }
     let config = runola_core::config::Config::load_file().ok();
     s.updater.start(waker.clone(), config.as_ref().is_none_or(|config| config.updates.automatic));
+    s.keep_audio = config.as_ref().map(|config| config.capture.keep_audio).unwrap_or_default();
     s.experimental = config.map(|config| config.experimental).unwrap_or_default();
     match Engine::open(waker.clone()).and_then(|engine| Ok((engine.meetings()?, engine))) {
         Ok((meetings, engine)) => {
@@ -494,6 +495,13 @@ fn scene_home_no_action_items(s: &mut App) {
 /// Nothing recorded or imported yet.
 fn scene_home_empty(s: &mut App) {
     s.indexed = true;
+}
+
+/// A recording kept whatever the setting says, with recordings expiring after 30 days.
+fn scene_kept_recording(s: &mut App) {
+    scene_after(s);
+    s.keep_audio = runola_core::retention::KeepAudio::Days30;
+    s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").keep_audio = true;
 }
 
 fn scene_after(s: &mut App) {
@@ -1251,6 +1259,7 @@ const SCENES: &[Scene] = &[
     ("restored-window", scene_restored_window),
     ("restored-sidebar", scene_restored_sidebar),
     ("after", scene_after),
+    ("kept-recording", scene_kept_recording),
     ("menu-more", scene_menu_more),
     ("menu-model", scene_menu_model),
     ("menu-template", scene_menu_template),

@@ -369,6 +369,13 @@ fn facts(s: &App, p: &Pal, m: &Meeting) -> El {
             .help("Only your notes and the transcript were sent."),
         );
     }
+    // Under Forever every recording stays, so saying it of one would be noise.
+    if m.keep_audio && m.audio_removed.is_none() && s.keep_audio.days().is_some() {
+        r = r.child(
+            chip(p, Some(&I::PIN), "Recording kept", p.secondary, None, false)
+                .help("This recording stays however long Settings says recordings are kept."),
+        );
+    }
     if let Some(file) = &m.imported {
         r = r.child(chip(p, Some(&I::IMPORT), &format!("From {file}"), p.secondary, None, false).help(
             "Imported from this file, which was left as it was. It has no microphone track, so nobody in it is “Me”.",

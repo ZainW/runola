@@ -215,3 +215,8 @@ icon!(
     "lock",
     r#"<rect x="3.6" y="7" width="8.8" height="6.2" rx="1.6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M5.6 7V5.4a2.4 2.4 0 014.8 0V7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#
 );
+icon!(
+    PIN,
+    "pin",
+    r#"<path d="M6 2.8h4l-.6 3.6 2 2H4.6l2-2zM8 8.4v4.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);

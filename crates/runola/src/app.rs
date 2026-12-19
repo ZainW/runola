@@ -129,6 +129,8 @@ pub struct Meeting {
     pub loaded: bool,
     /// Kept from assistants: they can't see it at all.
     pub kept: bool,
+    /// Its recording is kept however long Settings says recordings stay.
+    pub keep_audio: bool,
     /// The kind of meeting its notes are written for, by template id; `None` follows Settings.
     pub template: Option<String>,
     /// The finished notes were changed by hand since they were written.
@@ -1078,6 +1080,8 @@ pub struct App {
     /// What is turned on in Settings, under Experimental: action items ticked off in the
     /// notes and gathered on their page, and the People pages.
     pub experimental: runola_core::config::Experimental,
+    /// How long Settings says recordings stay, as last read.
+    pub keep_audio: runola_core::retention::KeepAudio,
     /// When, on the frame clock, to next delete recordings older than Settings keeps them.
     pub sweep_at: f64,
     /// Today's date as Home shows it, kept right past midnight.
@@ -1173,6 +1177,7 @@ impl Default for App {
             played_at: 0.0,
             updater: Default::default(),
             experimental: Default::default(),
+            keep_audio: Default::default(),
             sweep_at: 0.0,
             day: Default::default(),
             #[cfg(target_os = "linux")]
@@ -2038,6 +2043,18 @@ impl App {
         } else {
             "Assistants can see this meeting again"
         });
+    }
+
+    /// Keeps a meeting's recording whatever Settings says about how long recordings stay, or
+    /// lets it follow the setting again.
+    pub fn keep_recording(&mut self, id: &str, keep: bool) {
+        if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.keep_recording(id, keep)) {
+            return self.say(format!("Couldn’t change that: {e:#}"));
+        }
+        if let Some(m) = self.meeting_mut(id) {
+            m.keep_audio = keep;
+        }
+        self.say(if keep { "This recording is kept" } else { "This recording follows Settings again" });
     }
 
     /// Chooses the kind of meeting the notes are written for, and writes finished notes again

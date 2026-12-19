@@ -874,6 +874,19 @@ impl Engine {
         self.find(id)?.set_keep_from_assistants(keep)
     }
 
+    /// Keeps a meeting's recording whatever Settings says about how long recordings stay, or lets
+    /// it follow the setting again. Holds the meeting's claim while it changes, so a sweep can't
+    /// be part-way through deleting the audio; a meeting being recorded or written up can't.
+    pub fn keep_recording(&self, id: &str, keep: bool) -> Result<()> {
+        let mut meeting = self.find(id)?;
+        let claim = meeting.claim().context("it is being recorded or written up, so wait until that is done")?;
+        meeting.reload()?;
+        if keep && meeting.meta.audio_removed.is_some() {
+            anyhow::bail!("its recording is already gone, so it can't be kept");
+        }
+        meeting.set_keep_audio(keep, &claim)
+    }
+
     /// The kind of meeting its notes are written for; `None` follows Settings.
     pub fn set_template(&self, id: &str, template: Option<&str>) -> Result<()> {
         self.find(id)?.set_template(template)
@@ -1173,6 +1186,7 @@ fn summary(m: &store::Meeting, now: &ZonedDateTime) -> Meeting {
         dir: Some(m.dir().to_path_buf()),
         loaded: false,
         kept: m.meta.keep_from_assistants,
+        keep_audio: m.meta.keep_audio,
         template: m.meta.template.clone(),
         edited: m.meta.notes_edited,
         imported: m.meta.imported.as_ref().map(|from| from.file.clone()),
