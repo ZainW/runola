@@ -5,14 +5,15 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
+use rune::{Color, El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
 use rune_kit::ScrollBar as _;
 use rune_kit::{Kit, Spinner, TextInput};
 
 use crate::app::{
     App, Cited, Meeting, Panel, Reveal, Rough, RoughKind, RoughLine, RoughState, Stage, Voice, speed_label,
 };
-use crate::ui::components::{Chrome, ChromeButton, clock, level_bar, message, rule, voice_disc};
+use crate::heard::Which;
+use crate::ui::components::{Chrome, ChromeButton, clock, level_history, message, rule, voice_disc};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{CARD_RADIUS, MEDIUM, Pal, SEMIBOLD, mono, shade, ui};
@@ -543,20 +544,61 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
         .child(speed)
 }
 
+/// How long a side has been silent, as the card counts it: "0:42", "1:05".
+fn since(seconds: u32) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 /// The call is still on: the clock, and proof that both sides are being heard. With the rough
 /// transcript on, what is being said, below them.
 fn listening(s: &App, p: &Pal, k: &Kit) -> El {
     let live = s.live.as_ref();
     let rough = live.and_then(|l| l.rough.as_ref());
-    let (mic, system) = live.map_or((0.0, 0.0), |l| (l.mic, l.system));
-    let bars_width = s.transcript_width - 2.0 * 24.0 - 56.0;
-    let meter = |label: &str, key: &str, level: f32| {
+    let seconds = live.map_or(0.0, |l| l.base + (s.now - l.since).max(0.0));
+    let quiet = live.and_then(|l| l.heard.gone_quiet(seconds));
+    // No wider than the minute that is kept, so the strip never has a stretch it can't fill.
+    let strip_width = (s.transcript_width - 2.0 * 24.0 - 56.0).min((crate::heard::KEPT + 1) as f32 * 3.0 - 1.0);
+    let meter = |label: &str, key: &str, which: Which, color: Color| {
+        // The minute so far, then the level as it is now.
+        let (side, level) = match (live, which) {
+            (Some(l), Which::Mic) => (Some(&l.heard.mic), l.mic),
+            (Some(l), Which::System) => (Some(&l.heard.system), l.system),
+            (None, _) => (None, 0.0),
+        };
+        let mut samples: Vec<f32> = side.into_iter().flat_map(|side| side.samples()).collect();
+        samples.push(level);
+        let silent = quiet.filter(|(side, _)| *side == which).map(|(_, silent)| silent);
+        let strip = level_history(p, key, &samples, strip_width, color)
+            .role("meter")
+            .label(label.to_string())
+            .range_value(f64::from(level.clamp(0.0, 1.0)), 0.0, 1.0)
+            .a11y_value(match silent {
+                Some(silent) => format!("Nothing heard for {}", since(silent)),
+                None if level > crate::heard::SILENT => "Sound coming through".to_string(),
+                None => "Quiet".to_string(),
+            });
+        let mut side = col().child(strip);
+        if let Some(silent) = silent {
+            side = side.child(
+                text(format!("Nothing heard for {}", since(silent)))
+                    .key(format!("{key}-quiet"))
+                    .font(ui(12.0, 400.0).features("'tnum' 1"))
+                    .color(p.amber)
+                    .single_line()
+                    .pt(2.0),
+            );
+        }
         row()
             .w_full()
             .gap(8.0)
-            .center_y()
-            .child(text(label.to_string()).font(ui(12.0, MEDIUM)).color(p.secondary).w(48.0))
-            .child(level_bar(p, key, level, bars_width))
+            .items_start()
+            .child(
+                el().w(48.0)
+                    .h(24.0)
+                    .center_y()
+                    .child(text(label.to_string()).font(ui(12.0, MEDIUM)).color(p.secondary)),
+            )
+            .child(side)
     };
     let mut c = col()
         .key("listening")
@@ -580,7 +622,12 @@ fn listening(s: &App, p: &Pal, k: &Kit) -> El {
                         .single_line(),
                 ),
         )
-        .child(col().gap(10.0).child(meter("Me", "mic", mic)).child(meter("Others", "system", system)));
+        .child(col().gap(6.0).child(meter("Me", "mic", Which::Mic, p.voice(None))).child(meter(
+            "Others",
+            "system",
+            Which::System,
+            p.secondary,
+        )));
     if rough.is_none() {
         c = c.child(
             text("The transcript appears here when the call ends. Until then, nothing leaves this machine.")

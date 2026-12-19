@@ -423,6 +423,8 @@ pub struct Live {
     /// Input levels, 0 to 1: your microphone, and everyone else.
     pub mic: f32,
     pub system: f32,
+    /// What each side has sounded like for the last minute.
+    pub heard: crate::heard::Heard,
     /// The app whose call this is, when detection found one.
     pub source: Option<String>,
     /// Things going wrong while it records, such as a microphone that isn't there.
@@ -1616,6 +1618,7 @@ impl App {
             since: self.now,
             mic: 0.0,
             system: 0.0,
+            heard: Default::default(),
             source,
             problems: Vec::new(),
             call_ended: false,

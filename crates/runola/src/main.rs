@@ -11,6 +11,7 @@ mod desktop;
 mod doc;
 mod engine;
 mod fixtures;
+mod heard;
 mod overview;
 mod palette;
 mod service;
@@ -193,6 +194,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let (Some(recording), Some(live)) = (engine.recording(), &mut s.live) {
         let problems_changed = live.problems != recording.problems;
         (live.base, live.since, live.mic, live.system) = (recording.seconds, clock, recording.mic, recording.system);
+        live.heard.feed(recording.seconds, recording.mic, recording.system);
         live.problems = recording.problems;
         if let Some(rough) = engine.rough(live.rough.as_ref().map(|rough| rough.revision)) {
             live.rough = Some(rough);
@@ -301,12 +303,19 @@ fn watch_the_banner(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
 fn poll_made_up(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     if let Some(live) = &mut s.live {
-        // You speak in short bursts, they in long ones.
-        let wave = |rate: f64, duty: f64| {
-            ((clock * rate).sin() > duty) as u8 as f64 * (0.45 + 0.35 * (clock * 9.0).sin().abs())
-        };
-        live.mic = (0.04 + wave(0.9, 0.55)) as f32;
-        live.system = (0.05 + wave(0.5, -0.2)) as f32;
+        // A made-up call, and a side of it that has gone quiet stays quiet, so the scene that
+        // shows it holds still.
+        let seconds = live.base + (clock - live.since).max(0.0);
+        let (mut mic, mut system) = fixtures::levels(seconds);
+        // A microphone that isn't being recorded has no level.
+        if live.problems.iter().any(|problem| problem.contains("microphone")) {
+            mic = 0.0;
+        }
+        if matches!(live.heard.gone_quiet(seconds), Some((heard::Which::System, _))) {
+            system = 0.0;
+        }
+        (live.mic, live.system) = (mic, system);
+        live.heard.feed(seconds, mic, system);
         // A made-up rough transcript hears another line every few seconds.
         if let Some(rough) =
             live.rough.as_mut().filter(|r| r.state == app::RoughState::Listening && !r.lines.is_empty())
@@ -625,6 +634,7 @@ fn scene_during(s: &mut App) {
         since: 0.0,
         mic: 0.0,
         system: 0.0,
+        heard: fixtures::heard(812.0, |_, levels| levels),
         source: Some("Firefox".into()),
         problems: Vec::new(),
         call_ended: false,
@@ -681,6 +691,13 @@ fn scene_live_skipped(s: &mut App) {
     rough.lines.insert(6, skipped);
 }
 
+/// Nothing has come from the others for most of a minute while you talk: the card says so.
+fn scene_during_quiet(s: &mut App) {
+    scene_during(s);
+    let live = s.live.as_mut().expect("the scene is recording");
+    live.heard = fixtures::heard(live.base, |ago, (mic, system)| (mic, if ago < 42.0 { 0.0 } else { system }));
+}
+
 /// The call is over while its meeting is open: the prompt sits around the Stop button.
 fn scene_call_ended(s: &mut App) {
     scene_during(s);
@@ -697,6 +714,7 @@ fn scene_no_mic(s: &mut App) {
     scene_during(s);
     let live = s.live.as_mut().expect("the scene is recording");
     live.problems = vec!["The microphone is not being recorded: no target node available".into()];
+    live.heard = fixtures::heard(live.base, |_, (_, system)| (0.0, system));
     live.call_ended = true;
 }
 
@@ -1079,6 +1097,7 @@ const SCENES: &[Scene] = &[
     ("settings-assistants", scene_settings_assistants),
     ("settings-command-line", scene_settings_command_line),
     ("no-mic", scene_no_mic),
+    ("during-quiet", scene_during_quiet),
     ("call-ended", scene_call_ended),
     ("call-ended-away", scene_call_ended_away),
     ("working", scene_working),
