@@ -192,13 +192,6 @@ pub enum Update {
     },
     /// A meeting moved to the trash is back in the library, or couldn't be brought back.
     Restored(String, Result<(), String>),
-    /// A try at saving a meeting's unsaved notes ended, for the text of this revision: saved,
-    /// or why not, and whether the meeting's folder is gone.
-    NotesSaved {
-        uid: String,
-        revision: u64,
-        outcome: Result<(), (String, bool)>,
-    },
 }
 
 /// A recording in progress.
@@ -496,7 +489,7 @@ impl Engine {
     }
 
     /// Stops recording, saves what is known about it, and starts writing it up.
-    pub fn stop(&mut self, id: &str, notes: &str) -> Result<Stopped> {
+    pub fn stop(&mut self, uid: &str, id: &str, notes_empty: bool, notes_saved: bool) -> Result<Stopped> {
         let (_, capture) = self.capture.take().context("nothing is being recorded")?;
         // The rough transcript goes with the call. Nothing it heard is kept: the write-up below
         // transcribes the recording in full, as it would without it.
@@ -507,22 +500,14 @@ impl Engine {
         // line, an assistant) starts writing it up from a half-saved meeting. Let go however
         // this ends, so the write-up (or a retry) can claim it.
         let _claim = self.claim.take();
-        let mut on_disk = self.find(id)?;
-        // Your notes are saved whatever became of the audio.
-        let recording = match recording {
-            Ok(recording) => recording,
-            Err(e) => {
-                on_disk.set_notes(notes)?;
-                return Err(e);
-            }
-        };
+        let mut on_disk = self.library.find_by_uid(uid, id)?;
+        let recording = recording?;
         let silent = !recording.mic.has_audio() && !recording.system.has_audio();
-        if silent && notes.trim().is_empty() {
+        if silent && notes_empty && notes_saved {
             // Started and stopped with nothing said or written: keeping it would only be clutter.
             std::fs::remove_dir_all(on_disk.dir()).context("removing the empty meeting")?;
             return Ok(Stopped { problems: recording.problems, silent, discarded: true });
         }
-        on_disk.set_notes(notes)?;
         on_disk.modify(|meta| {
             meta.duration_ms = recording.duration.as_millis() as u64;
             meta.mic = recording.mic;
@@ -532,8 +517,8 @@ impl Engine {
         })?;
         // Saved: the write-up claims it for itself.
         drop(_claim);
-        if !silent {
-            self.write_up(id);
+        if !silent && notes_saved {
+            self.write_up(&on_disk.id());
         }
         Ok(Stopped { problems: recording.problems, silent, discarded: false })
     }
@@ -871,37 +856,33 @@ impl Engine {
 
     /// Makes a meeting of notes whose own meeting is gone: the title it had, starting now, with
     /// the text as its notes. Returns its folder name.
-    pub fn save_as_new_meeting(&self, title: &str, text: &str) -> Result<String> {
+    pub fn save_as_new_meeting(&self, title: &str, text: &str, hidden: bool) -> Result<String> {
         let title = Some(title.trim()).filter(|t| !t.is_empty()).unwrap_or(DEFAULT_TITLE);
-        let meeting = self.library.create(title, ZonedDateTime::now())?;
-        if let Err(e) = meeting.set_notes(text) {
-            let _ = std::fs::remove_dir_all(meeting.dir());
-            return Err(e);
-        }
-        Ok(meeting.id())
+        Ok(self.library.create_notes_only(title, text, hidden)?.id())
     }
 
-    /// Saves notes on a thread of its own, so a folder that is slow or gone holds nothing up.
-    /// The answer comes back as [`Update::NotesSaved`], with the `revision` it was asked for.
-    pub fn save_notes_in_background(&self, uid: String, id: String, text: String, revision: u64) {
-        let (library, tx, waker) = (self.library.clone(), self.updates_tx.clone(), self.waker.clone());
-        std::thread::spawn(move || {
-            let outcome = library.find(&id).and_then(|m| m.set_notes(&text)).map_err(|e| {
-                let gone = !library.root().join(&id).exists();
-                (format!("{e:#}"), gone)
-            });
-            let _ = tx.send(Update::NotesSaved { uid, revision, outcome });
-            waker();
-        });
+    pub fn can_save_notes_as_new(&self, uid: &str, hint: &str) -> bool {
+        self.library.find_by_uid(uid, hint).is_err_and(|error| error.is::<store::NotesMeetingGone>())
     }
 
-    pub fn save_notes(&self, id: &str, notes: &str) -> Result<()> {
-        self.find(id)?.set_notes(notes)
+    pub fn write_notes<'a>(
+        &self,
+        uid: &str,
+        hint: &str,
+        file: store::NotesFile,
+        draft: impl Fn() -> Option<store::NotesChange<'a>>,
+    ) -> Result<store::NotesWritten> {
+        self.library.find_by_uid(uid, hint)?.write_notes(uid, file, draft)
     }
 
     /// Saves the finished notes as edited by hand, or puts back the ones written.
+    #[cfg(test)]
     pub fn save_enhanced(&self, id: &str, markdown: &str, edited: bool) -> Result<()> {
-        self.find(id)?.edit_enhanced(markdown, edited)
+        let meeting = self.library.load_exact(id)?.context("meeting is gone")?;
+        self.write_notes(&meeting.uid(), id, store::NotesFile::Finished { edited }, || {
+            Some(store::NotesChange::Replace(markdown))
+        })?;
+        Ok(())
     }
 
     /// Renames a meeting, which moves its folder. Returns its new id and cleaned-up title.

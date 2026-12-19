@@ -280,11 +280,12 @@ impl App {
         let mut kept = std::mem::take(&mut self.meetings);
         self.meetings = fresh
             .into_iter()
-            .map(|m| match kept.iter().position(|old| old.id == m.id) {
+            .map(|m| match kept.iter().position(|old| old.id == m.id && old.uid == m.uid) {
                 Some(at) => kept.swap_remove(at),
                 None => m,
             })
             .collect();
+        self.sync_unsaved_targets();
         // A meeting being recorded or written up stays, wherever it went.
         let live = self.live.as_ref().map(|l| l.id.clone());
         self.meetings.extend(kept.into_iter().filter(|m| m.working() || live.as_deref() == Some(m.id.as_str())));

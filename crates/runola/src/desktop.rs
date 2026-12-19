@@ -92,7 +92,7 @@ pub fn run(command: Command) {
     let Some(handle) = HANDLE.get() else { return };
     match command {
         Command::Show => handle.open(),
-        Command::Quit => handle.quit(),
+        Command::Quit => handle.request_quit(),
         Command::Toggle | Command::Start | Command::Stop => handle.update(move |s: &mut App, _| {
             let recording = s.live.is_some();
             match command {
@@ -125,7 +125,7 @@ fn answer(request: Request) -> Reply {
     match request {
         Request::Ping => Reply::ok(),
         Request::Quit => {
-            handle.quit();
+            handle.request_quit();
             Reply::ok()
         }
         Request::Show { meeting } => {
