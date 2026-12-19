@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use runola_core::capture::{CALL_DROPPED, MIC_DROPPED};
+use runola_core::capture::{CALL_DROPPED, MIC_DROPPED, MIC_STREAM_STOPPED, NO_MIC_AUDIO};
 
 /// An alert's title doubles as its identity, independent of changing error or disk details.
 #[derive(Debug)]
@@ -10,7 +10,12 @@ pub struct Alert<'a> {
 }
 
 impl<'a> Alert<'a> {
-    pub fn for_problem(problem: &'a str) -> Self {
+    pub fn for_problem(problem: &'a str) -> Option<Self> {
+        // Muting or listening through a noise gate is ordinary. The card can still show
+        // silent samples, but only a broken microphone stream calls for a notification.
+        if matches!(problem, MIC_DROPPED | NO_MIC_AUDIO) {
+            return None;
+        }
         let (title, body) = if problem.starts_with("Recording stopped: the disk is full") {
             (
                 "Recording stopped: the disk is full",
@@ -31,12 +36,7 @@ impl<'a> Alert<'a> {
                 "Your chosen microphone isn’t connected",
                 "Runola is using the default microphone and still recording the call. Reconnect your chosen microphone and check the input in Recording settings.",
             )
-        } else if problem == MIC_DROPPED || problem.starts_with("Nothing is coming from your microphone") {
-            (
-                if problem == MIC_DROPPED { MIC_DROPPED } else { "Nothing is coming from your microphone" },
-                "Runola hasn’t heard your side. The call can still be recorded. Check that your microphone is connected and unmuted.",
-            )
-        } else if problem.starts_with("The microphone is not being recorded") {
+        } else if problem == MIC_STREAM_STOPPED || problem.starts_with("The microphone is not being recorded") {
             (
                 "Your microphone isn’t being recorded",
                 "The call can still be recorded, but your microphone isn’t being saved. Check that it’s connected and selected in Recording settings.",
@@ -56,7 +56,7 @@ impl<'a> Alert<'a> {
         } else {
             (problem, "Open Runola to check which parts of the recording are still being saved.")
         };
-        Self { title, body }
+        Some(Self { title, body })
     }
 }
 
@@ -70,7 +70,7 @@ pub struct RecordingAlerts {
 impl RecordingAlerts {
     pub fn next<'a>(&mut self, time: f64, showing_recording: bool, problems: &'a [String]) -> Option<Alert<'a>> {
         // A stopped recording won't be polled again. Give that reason first chance.
-        let alerts: Vec<_> = problems.iter().map(|problem| Alert::for_problem(problem)).collect();
+        let alerts: Vec<_> = problems.iter().filter_map(|problem| Alert::for_problem(problem)).collect();
         for (title, clear_since) in &mut self.clear_since {
             if !alerts.iter().any(|alert| alert.title == title) {
                 if clear_since.is_none() {
@@ -110,6 +110,17 @@ mod tests {
         assert_eq!(next(&mut state, 10.0, false, &["A"]).as_deref(), Some("A"));
     }
 
+    #[test]
+    fn muted_samples_do_not_notify_but_a_broken_stream_does() {
+        let mut state = RecordingAlerts::default();
+        assert_eq!(next(&mut state, 60.0, false, &[NO_MIC_AUDIO]), None);
+        assert_eq!(next(&mut state, 120.0, false, &[MIC_DROPPED]), None);
+        assert_eq!(
+            next(&mut state, 121.0, false, &[MIC_STREAM_STOPPED]).as_deref(),
+            Some("Your microphone isn’t being recorded"),
+        );
+        assert_eq!(next(&mut state, 151.0, false, &[CALL_DROPPED]).as_deref(), Some(CALL_DROPPED));
+    }
     #[test]
     fn an_open_recording_needs_no_notification_until_you_look_away() {
         let mut state = RecordingAlerts::default();

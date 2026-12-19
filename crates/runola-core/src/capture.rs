@@ -36,11 +36,13 @@ const SYNC_EVERY: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_secs(1);
 /// A microphone that sends nothing but exact zeros this long is muted, or not really there.
 const SILENCE_LIMIT: Duration = Duration::from_secs(60);
-pub(crate) const NO_MIC_AUDIO: &str =
+pub const NO_MIC_AUDIO: &str =
     "Nothing is coming from your microphone: it has sent only silence for a minute. Check it isn’t muted";
 const DROPOUT_LIMIT: Duration = Duration::from_secs(120);
 pub const MIC_DROPPED: &str = "Nothing heard from your microphone for 2 minutes";
 pub const CALL_DROPPED: &str = "Nothing heard from the call for 2 minutes";
+pub const MIC_STREAM_STOPPED: &str = "Your microphone stopped sending audio";
+const MIC_CALLBACK_RECENT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Track {
@@ -100,6 +102,8 @@ struct Shared {
     spare: [Mutex<Vec<Vec<f32>>>; 2],
     /// Samples dropped because the queue was full, per track, since the encoder last looked.
     dropped: [std::sync::atomic::AtomicU64; 2],
+    /// Counts input callbacks even if the samples are zero or the encoder can't keep up.
+    mic_callbacks: AtomicU64,
 }
 
 fn slot(track: Track) -> usize {
@@ -136,6 +140,9 @@ impl Events {
     /// Hands samples on. When the encoder is too far behind they are dropped and counted, and
     /// the hole they leave becomes silence when the next audio arrives.
     pub(crate) fn audio(&self, track: Track, at: Instant, samples: Vec<f32>) {
+        if track == Track::Mic {
+            self.shared.mic_callbacks.fetch_add(1, Ordering::Relaxed);
+        }
         match self.audio.try_send(Chunk { track, at, samples }) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(chunk)) => {
@@ -519,11 +526,23 @@ fn stopped_saving(e: &anyhow::Error) -> String {
     }
 }
 
-/// A track has dropped out if it had audio before and the other track still has audio in
-/// the last two minutes. Use the saved chunks, since a meter can miss audio between polls.
-fn dropped_out(heard: [Option<Duration>; 2], track: Track, now: Duration) -> bool {
-    let recent = |at: Duration| now.saturating_sub(at) < DROPOUT_LIMIT;
-    heard[slot(track)].is_some_and(|at| !recent(at)) && heard[1 - slot(track)].is_some_and(recent)
+/// The card can report a quiet microphone, but a microphone fault requires missing callbacks.
+/// The call can drop silent even while the microphone is delivering muted samples.
+fn stream_problems(
+    now: Duration,
+    mic_callback: Option<Duration>,
+    heard: [Option<Duration>; 2],
+) -> [(bool, &'static str); 3] {
+    let quiet = |at: Duration| now.saturating_sub(at) >= DROPOUT_LIMIT;
+    let [mic, call] = heard;
+    let mic_silent = mic.is_some_and(quiet) && call.is_some_and(|at| !quiet(at));
+    let mic_stopped = mic_callback.is_some_and(quiet);
+    let mic_sending = mic_callback.is_some_and(|at| now.saturating_sub(at) < MIC_CALLBACK_RECENT);
+    [
+        (mic_silent, MIC_DROPPED),
+        (mic_stopped, MIC_STREAM_STOPPED),
+        (mic_sending && call.is_some_and(quiet), CALL_DROPPED),
+    ]
 }
 
 fn write_tracks<W: Sink>(
@@ -537,7 +556,8 @@ fn write_tracks<W: Sink>(
     let mut failed = None;
     let mut synced = Instant::now();
     let mut heard = [None; 2];
-    let mut dropouts = [false; 2];
+    let mut dropouts = [false; 3];
+    let (mut callbacks, mut mic_callback) = (0, None);
     let mut disk_warning: Option<String> = None;
     let mut ended = false;
     while !ended {
@@ -616,14 +636,16 @@ fn write_tracks<W: Sink>(
             }
         }
         let now = started.elapsed();
+        let mic_callbacks = inbox.shared.mic_callbacks.load(Ordering::Relaxed);
+        if mic_callbacks != callbacks {
+            (callbacks, mic_callback) = (mic_callbacks, Some(now));
+        }
         let mic_lost = status.problems().iter().any(|said| said.starts_with("The microphone is not being recorded"));
         if failed.is_none() && !mic_lost && heard[slot(Track::Mic)].is_none() && now >= SILENCE_LIMIT {
             status.say(NO_MIC_AUDIO);
         }
         if failed.is_none() {
-            for (track, problem) in [(Track::Mic, MIC_DROPPED), (Track::System, CALL_DROPPED)] {
-                let silent = dropped_out(heard, track, now);
-                let was = &mut dropouts[slot(track)];
+            for (was, (silent, problem)) in dropouts.iter_mut().zip(stream_problems(now, mic_callback, heard)) {
                 if silent != *was {
                     if silent {
                         status.say(problem);
@@ -993,18 +1015,22 @@ mod tests {
     }
 
     #[test]
-    fn a_track_only_drops_out_after_two_minutes_while_the_other_side_is_heard() {
-        for (track, other) in [(Track::Mic, Track::System), (Track::System, Track::Mic)] {
-            let mut heard = [None; 2];
-            heard[slot(other)] = Some(secs(120.0));
-            assert!(!dropped_out(heard, track, secs(121.0)), "it never had audio");
-            heard[slot(track)] = Some(secs(1.0));
-            assert!(!dropped_out(heard, track, secs(120.99)));
-            assert!(dropped_out(heard, track, secs(121.0)));
-            assert!(!dropped_out(heard, track, secs(240.0)), "both tracks are now silent");
-            heard[slot(track)] = Some(secs(121.0));
-            assert!(!dropped_out(heard, track, secs(122.0)), "audio came back");
-        }
+    fn the_call_can_drop_out_while_muted_microphone_callbacks_are_still_arriving() {
+        let problems = |now, mic: Option<f64>, heard_at: Option<f64>| {
+            stream_problems(secs(now), mic.map(secs), [None, heard_at.map(secs)])
+                .into_iter()
+                .filter_map(|(active, problem)| active.then_some(problem))
+                .collect::<Vec<_>>()
+        };
+        assert!(problems(120.99, Some(120.0), Some(1.0)).is_empty());
+        assert!(problems(121.0, Some(120.0), None).is_empty(), "the call was never heard");
+        assert_eq!(problems(121.0, Some(120.0), Some(1.0)), [CALL_DROPPED]);
+        assert_eq!(problems(121.0, Some(1.0), Some(1.0)), [MIC_STREAM_STOPPED]);
+        assert!(problems(121.0, Some(120.0), Some(120.0)).is_empty());
+
+        let (events, inbox) = handoff(0);
+        events.audio(Track::Mic, Instant::now(), vec![0.0; 48]);
+        assert_eq!(inbox.shared.mic_callbacks.load(Ordering::Relaxed), 1, "zeros count even if the queue is full");
     }
 
     /// Records real devices for three seconds while something plays. `scripts/real-test.sh`
