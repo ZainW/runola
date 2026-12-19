@@ -84,3 +84,68 @@ Rejected:
   row was touched.
 - **Screenshot, a 4:5 crop** (as before): it cut the window mid-sentence. **An inset** of the
   whole window was too small to read.
+
+## Home shows the day
+
+Decided 18 December 2026.
+
+- **The title is today's date in words** ("Friday 18 December"), where "Runola" was. The
+  window already says whose it is.
+- **Under the Start button, what is waiting, each section only when it has something:**
+  Waiting for notes (as before), New notes (finished notes not yet opened, newest first, at
+  most four, each with the sidebar's clay ring and one line that gives a reason to open it:
+  the first point of the notes when they are in memory, else who was there), and Yours to do
+  (your open action items, at most four, only with the experimental Action items switch on).
+- **Ticking an item on Home takes it off the list**, with the same Undo toast as the Action
+  items page. Home lists what is open, so a ticked row has no place to stay.
+- **An empty library says what will be here** and offers Import recording… beside Start. The
+  key hints are left out there: ⌘O is on the button and there is nothing to search.
+- **Two key hints at the foot**, as text: ⌘K to search or ask, ⌘O to import.
+- **Still one filled button on the card:** Start recording.
+
+Rejected:
+
+- **"Runola" as the title** (as before): it repeated the window's own name and said nothing
+  about the day.
+- **A greeting or a count** ("3 things waiting"): words that only restate the lists under
+  them.
+- **The owner on each of your items** ("Me: …"): every row would start with the same word.
+- **Ticked items staying until you leave**, as on the Action items page: Home has no "since
+  the page opened", and the row would sit ticked in a list headed "to do".
+- **Unread notes read from disk for their first point**: it would read files on the window's
+  thread. A meeting not opened since Runola started says who was there instead.
+- **The key hints as buttons**: the sidebar and the header already have both controls.
+
+## The live card shows the last minute
+
+Decided 18 December 2026.
+
+- **A level history for each side, in place of the level bar.** A bar shows this instant and
+  can't answer "has the other side been coming through?". The strip keeps a minute: two
+  samples a second, each the loudest level since the one before, as 2 pt bars 24 pt tall with
+  the newest at the right. Silence is a row of dots and speech rises out of it. Time before
+  the recording began is drawn as dots in `line`.
+- **"Me" is the accent, "Others" is `secondary`**, as you are the accent everywhere else.
+  Against paper: accent 4.5:1 light and 6.6:1 dark, `secondary` 6.2:1 and 6.8:1.
+- **Nothing eases or slides.** It is data, and the rightmost bar is the level now.
+- **Silence is said in words.** A side heard earlier that has been silent for 30 seconds while
+  the other side is heard gets "Nothing heard for 0:42" under its strip, in amber, counting
+  up, until sound returns. Never both sides at once: a pause is not a fault. Never a side not
+  heard yet: before anyone joins there is nothing to hear.
+- **Silence is a meter position of 0.0625 or less**, about -45 dBFS: just over the meter's
+  -48 dB foot and the -50 dBFS under which a saved track counts as empty. It is also the level
+  the strip draws as a dot, so the words and the picture can't disagree.
+- **The strip is never wider than the minute it keeps** (362 pt), so it has no stretch it
+  can't fill.
+
+Rejected:
+
+- **The level bars** (as before): right about now, silent about the last minute.
+- **A scrolling waveform**: motion beside the notes you are typing, and Reduce Motion would
+  need a second design.
+- **Colouring the quiet strip amber**: colour alone, and the dots already show the silence.
+  The words say how long.
+- **Warning as soon as a side is silent**: people pause. Half a minute with the other side
+  talking is the point where it is more likely a fault than a pause.
+- **A warning when both sides are silent**: that is a quiet room, or a call on hold.
+
