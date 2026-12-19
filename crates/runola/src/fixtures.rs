@@ -321,6 +321,24 @@ pub fn overview(meetings: &[Meeting]) -> runola_core::overview::Overview {
 }
 
 /// The Notes page with OpenCode and LM Studio running here, as found on a typical machine.
+/// Three dozen more models, as someone signed in to several providers sees: more than a
+/// menu has room for in a small window.
+pub fn many_models() -> Vec<runola_core::notes::opencode::Model> {
+    let makers = ["anthropic", "openai", "google", "mistral", "openrouter", "groq"];
+    let names = ["Aster", "Birch", "Cobalt", "Dune", "Ember", "Fjord"];
+    makers
+        .iter()
+        .flat_map(|maker| {
+            names.iter().enumerate().map(move |(i, name)| runola_core::notes::opencode::Model {
+                provider: (*maker).into(),
+                id: format!("{}-{}", name.to_lowercase(), i + 1),
+                name: format!("{name} {}", i + 1),
+                context: Some(200_000),
+            })
+        })
+        .collect()
+}
+
 pub fn notes() -> crate::app::NotesDraft {
     use runola_core::notes::local::{LocalModel, Preset, Server};
     use runola_core::notes::opencode::{Catalog, Model};
