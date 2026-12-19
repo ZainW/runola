@@ -7,6 +7,8 @@ use runola_core::notes::plans::Plan;
 
 use crate::app::{App, NotesTab, NotesVia, Page, Panel, SettingsDraft, Stage};
 use crate::engine::Engine;
+use crate::palette::ChoiceOption;
+use crate::ui::shortcuts::{Now, is_chord};
 
 pub fn toggle_sidebar(s: &mut App, tx: &mut Tx) {
     tx.instant();
@@ -18,14 +20,41 @@ pub fn toggle_transcript(s: &mut App, tx: &mut Tx) {
     s.toggle_panel(Panel::Transcript);
 }
 
+/// Puts `panel` away if it is floating over the card, as a narrow window lets only one do.
+fn put_away_floating(s: &mut App, panel: Panel) {
+    if s.floating() == Some(panel) {
+        s.peek = None;
+    }
+}
+
 /// Shows the sidebar and puts the caret in its filter.
 pub fn focus_filter(s: &mut App, tx: &mut Tx) {
     tx.instant();
+    // A transcript floating over the card would keep the field's words for itself.
+    put_away_floating(s, Panel::Transcript);
     if !s.showing(Panel::Sidebar) {
         s.show_panel(Panel::Sidebar);
     }
-    tx.focus("filter/input", true);
-    tx.select_all_text("filter/input");
+    tx.focus("filter", true);
+    let end = s.filter.text.len();
+    s.filter.set_selection(0, end);
+}
+
+/// ⌘F: with a meeting that has a transcript open, finds in it: the transcript shows, and the
+/// caret goes to its find box with what is there selected. With none open, or one without a
+/// transcript to look in, it is the sidebar's filter.
+pub fn find_in_meeting(s: &mut App, tx: &mut Tx) {
+    if !s.open().is_some_and(|m| !m.transcript.is_empty()) {
+        return focus_filter(s, tx);
+    }
+    tx.instant();
+    put_away_floating(s, Panel::Sidebar);
+    if !s.showing(Panel::Transcript) {
+        s.show_panel(Panel::Transcript);
+    }
+    tx.focus("transcript-find", true);
+    let end = s.find.text.len();
+    s.find.set_selection(0, end);
 }
 
 pub fn new_meeting(s: &mut App, tx: &mut Tx) {
@@ -34,6 +63,50 @@ pub fn new_meeting(s: &mut App, tx: &mut Tx) {
     s.start();
     if s.live.is_some() {
         tx.focus("pad", true);
+    }
+}
+
+/// Writes the time so far, `[13:32] `, at the start of a new line of the notepad, or of the
+/// line the caret is on when that is empty, and leaves the caret after it to keep typing.
+pub fn mark_moment(s: &mut App, tx: &mut Tx) {
+    if !can_mark(s) {
+        return;
+    }
+    tx.instant();
+    let marker = runola_core::doc::marked_at(u64::from(s.elapsed()) * 1000);
+    mark_into(&mut s.pad, &marker);
+    tx.focus("pad", true);
+}
+
+/// Whether the notepad can take a marker now: the recording meeting is the one in sight, nothing
+/// is over it (a sheet, the palette, a name being typed), and the keyboard is in the notepad or
+/// in no text field. Otherwise ⇧⌘M would write into a page that can't be seen, or take the
+/// typing from the field that has it.
+fn can_mark(s: &App) -> bool {
+    let Some(live) = &s.live else { return false };
+    s.selected.as_deref() == Some(live.id.as_str())
+        && s.settings.is_none()
+        && s.onboarding.is_none()
+        && !s.whats_new
+        && !s.shortcuts
+        && s.palette.is_none()
+        && s.person_rename.is_none()
+        && s.renaming.is_none()
+        && s.editing.is_none()
+        && !(s.title.focused || s.filter.focused || s.find.focused)
+}
+
+/// Puts `marker` where [`mark_moment`] says, with the caret after it.
+fn mark_into(pad: &mut TextEdit, marker: &str) {
+    let at = pad.focus.min(pad.text.len());
+    let start = pad.text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = pad.text[at..].find('\n').map_or(pad.text.len(), |i| at + i);
+    if pad.text[start..end].trim().is_empty() {
+        pad.set_selection(start, end);
+        pad.insert(marker);
+    } else {
+        pad.set_caret(end);
+        pad.insert(&format!("\n{marker}"));
     }
 }
 
@@ -136,11 +209,31 @@ pub fn copy_notes(s: &mut App, tx: &mut Tx) {
     s.say("Notes copied");
 }
 
+/// Copies the open meeting's finished notes as plain text to paste into an email or a chat:
+/// no times citing the transcript, no bold, no notes of your own, action items not done.
+pub fn copy_notes_plain(s: &mut App, tx: &mut Tx) {
+    let Some(m) = s.open() else { return };
+    let items = crate::overview::items_of(m).items;
+    let done = crate::overview::done_in(s, m, &items);
+    let names: Vec<&str> = m.speakers.values().map(String::as_str).collect();
+    let Some(recap) = m.export(false).recap(m.length_ms(), &names, Some(&done)) else { return };
+    tx.copy(recap);
+    s.say("Copied as plain text");
+}
+
 /// Copies the notes and then the transcript, as one Markdown document.
 pub fn copy_notes_and_transcript(s: &mut App, tx: &mut Tx) {
     let Some(m) = s.open() else { return };
     tx.copy(m.export(true).markdown());
     s.say("Notes and transcript copied");
+}
+
+/// Copies the open meeting's transcript as plain lines.
+pub fn copy_transcript(s: &mut App, tx: &mut Tx) {
+    if let Some(text) = s.transcript_text() {
+        tx.copy(text);
+        s.say("Transcript copied");
+    }
 }
 
 /// Saves the open meeting's notes and transcript as a Markdown file, where you choose. Without
@@ -203,8 +296,48 @@ pub fn discard_note_edits(s: &mut App, tx: &mut Tx) {
 /// Does `replace`, which writes the meeting's notes afresh, after asking first if you edited
 /// them by hand. The menu opens from `anchor`.
 pub fn unless_edited(s: &mut App, tx: &mut Tx, id: &str, anchor: &str, replace: impl Fn(&mut App, &str) + 'static) {
+    unless_edited_as(s, tx, id, anchor, false, replace);
+}
+
+/// Whether a choice is to be offered as rows in the palette: where there are no pop-up menus
+/// to open (Linux has none), a menu would answer nothing at once.
+fn rows() -> bool {
+    !rune::popup_menu_supported()
+}
+
+/// [`unless_edited`], asking in the palette's rows when `rows`.
+fn unless_edited_as(
+    s: &mut App,
+    tx: &mut Tx,
+    id: &str,
+    anchor: &str,
+    rows: bool,
+    replace: impl Fn(&mut App, &str) + 'static,
+) {
+    // What is typed in the editor saves a moment after it is typed. It counts as an edit now.
+    if s.editing.as_ref().is_some_and(|e| e.id == id) {
+        s.save_edited_notes();
+    }
     if !s.meeting(id).is_some_and(|m| m.edited) {
         return replace(s, id);
+    }
+    if rows {
+        let (id, options) = (id.to_string(), vec![("replace", "Replace my edits"), ("keep", "Keep my edits")]);
+        let options = options
+            .into_iter()
+            .map(|(id, label)| ChoiceOption { id: id.into(), label: label.into(), checked: false })
+            .collect();
+        return crate::palette::open_choice(
+            s,
+            tx,
+            "You edited these notes. Writing them again replaces your edits.",
+            options,
+            move |s: &mut App, _: &mut Tx, picked: &str| {
+                if picked == "replace" {
+                    replace(s, &id);
+                }
+            },
+        );
     }
     let menu = PopupMenu::new()
         .item(
@@ -229,6 +362,51 @@ pub fn show_in_folder(s: &mut App, _: &mut Tx) {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     if let Err(e) = std::process::Command::new(opener).arg(&dir).spawn() {
         s.say(format!("Couldn’t open {}: {e}", dir.display()));
+    }
+}
+
+/// Whether meeting `id` is at rest: there, with no write-up reading its folder, and not the
+/// one being recorded.
+fn at_rest(s: &App, id: &str) -> bool {
+    s.meeting(id).is_some_and(|m| !m.working()) && !s.is_recording(id)
+}
+
+/// Whether meeting `id` can be written up from the start: at rest, finished, with its audio.
+fn can_write_up_again(s: &App, id: &str) -> bool {
+    at_rest(s, id) && s.meeting(id).is_some_and(|m| m.stage == Stage::Done && m.audio_removed.is_none())
+}
+
+/// Writes meeting `id` up from scratch, after asking first if you edited its notes.
+pub fn write_up_again_of(s: &mut App, tx: &mut Tx, id: &str) {
+    unless_edited(s, tx, id, "more", App::write_up_again);
+}
+
+/// Writes the meeting that is open as the palette's command is pressed up again, asking in
+/// the palette's rows where menus can't open.
+pub fn write_up_again(s: &mut App, tx: &mut Tx) {
+    if let Some(id) = s.selected.clone() {
+        unless_edited_as(s, tx, &id, "more", rows(), App::write_up_again);
+    }
+}
+
+/// Keeps meeting `id` from assistants, or lets them see it again.
+pub fn toggle_keep_of(s: &mut App, id: &str) {
+    if let Some(kept) = s.meeting(id).map(|m| m.kept) {
+        s.keep_from_assistants(id, !kept);
+    }
+}
+
+/// [`toggle_keep_of`] the meeting that is open as it is pressed.
+pub fn toggle_keep(s: &mut App, _: &mut Tx) {
+    if let Some(id) = s.selected.clone() {
+        toggle_keep_of(s, &id);
+    }
+}
+
+/// Moves the open meeting to the Trash.
+pub fn trash_open(s: &mut App, _: &mut Tx) {
+    if let Some(id) = s.open().map(|m| m.id.clone()) {
+        s.trash(&id);
     }
 }
 
@@ -265,6 +443,7 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         .separator()
         .item(PopupItem::new("copy-notes", "Copy Notes").enabled(has_notes))
         .item(PopupItem::new("copy-both", "Copy Notes and Transcript").enabled(has_notes || has_transcript))
+        .item(PopupItem::new("copy-plain", "Copy as Plain Text").enabled(has_notes))
         .item(PopupItem::new("copy-transcript", "Copy Transcript").enabled(has_transcript))
         .item(PopupItem::new("save", "Save as Markdown…").enabled(has_notes || has_transcript))
         .item(PopupItem::new("folder", "Show in Folder").enabled(m.dir.is_some()))
@@ -276,22 +455,24 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         .item(PopupItem::new("keep", "Keep from Assistants").checked(kept))
         .separator()
         .item(PopupItem::new("trash", "Move to Trash").enabled(idle));
+    // The menu is for this meeting. If another is open by the time something is picked, the
+    // things that act on whichever is open do nothing, and the rest act on this one if they
+    // still apply to it.
     tx.popup_menu(menu, anchor, move |s: &mut App, picked, tx| match picked {
+        Some(_)
+            if s.selected.as_deref() != Some(id.as_str())
+                && !matches!(picked, Some("again" | "template" | "keep" | "trash")) => {}
         Some("rename") => rename_open(s, tx),
         Some("copy-notes") => copy_notes(s, tx),
         Some("copy-both") => copy_notes_and_transcript(s, tx),
+        Some("copy-plain") => copy_notes_plain(s, tx),
         Some("save") => save_markdown(s, tx),
         Some("folder") => show_in_folder(s, tx),
-        Some("copy-transcript") => {
-            if let Some(text) = s.transcript_text() {
-                tx.copy(text);
-                s.say("Transcript copied");
-            }
-        }
-        Some("again") => unless_edited(s, tx, &id, "more", App::write_up_again),
-        Some("template") => pick_meeting_template(s, tx),
-        Some("keep") => s.keep_from_assistants(&id, !kept),
-        Some("trash") => s.trash(&id),
+        Some("copy-transcript") => copy_transcript(s, tx),
+        Some("again") if can_write_up_again(s, &id) => write_up_again_of(s, tx, &id),
+        Some("template") if at_rest(s, &id) => pick_meeting_template_of(s, tx, &id),
+        Some("keep") if s.meeting(&id).is_some() => toggle_keep_of(s, &id),
+        Some("trash") if at_rest(s, &id) => s.trash(&id),
         _ => {}
     });
 }
@@ -552,9 +733,23 @@ pub fn pick_template(s: &mut App, tx: &mut Tx) {
 const SETTINGS_TEMPLATE: &str = "runola:settings-template";
 
 /// Offers the kinds of meeting this one's notes can be written for. Choosing writes them again.
-fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
-    let Some(m) = s.open() else { return };
+///
+/// This is the palette's command, so where menus can't open the kinds are rows of the palette.
+pub fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
+    if let Some(id) = s.selected.clone() {
+        pick_template_as(s, tx, &id, rows());
+    }
+}
+
+/// [`pick_meeting_template`] for meeting `id`, as the meeting's menu opens it.
+pub fn pick_meeting_template_of(s: &mut App, tx: &mut Tx, id: &str) {
+    pick_template_as(s, tx, id, false);
+}
+
+fn pick_template_as(s: &mut App, tx: &mut Tx, id: &str, rows: bool) {
+    let Some(m) = s.meeting(id) else { return };
     let (id, chosen) = (m.id.clone(), m.template.clone());
+    let chosen_by = chosen.clone();
     let dir = runola_core::notes::templates::dir();
     let all = runola_core::notes::templates::all(dir.as_deref());
     let default = match &s.engine {
@@ -569,11 +764,32 @@ fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
         menu =
             menu.item(PopupItem::new(t.id.clone(), t.name.clone()).checked(chosen.as_deref() == Some(t.id.as_str())));
     }
-    tx.popup_menu(menu, "more", move |s: &mut App, picked, tx| {
-        let Some(picked) = picked else { return };
+    let choose = move |s: &mut App, tx: &mut Tx, picked: &str| {
         let template = (picked != SETTINGS_TEMPLATE).then(|| picked.to_string());
         if template != chosen {
-            unless_edited(s, tx, &id, "more", move |s: &mut App, id: &str| s.set_template(id, template.clone()));
+            unless_edited_as(s, tx, &id, "more", rows, move |s: &mut App, id: &str| {
+                s.set_template(id, template.clone())
+            });
+        }
+    };
+    if rows {
+        let mut list = vec![ChoiceOption {
+            id: SETTINGS_TEMPLATE.into(),
+            label: format!("As in Settings ({default_name})"),
+            checked: chosen_by.is_none(),
+        }];
+        for t in &all {
+            list.push(ChoiceOption {
+                id: t.id.clone(),
+                label: t.name.clone(),
+                checked: chosen_by.as_deref() == Some(t.id.as_str()),
+            });
+        }
+        return crate::palette::open_choice(s, tx, "Notes for…", list, choose);
+    }
+    tx.popup_menu(menu, "more", move |s: &mut App, picked, tx| {
+        if let Some(picked) = picked {
+            choose(s, tx, picked);
         }
     });
 }
@@ -705,18 +921,6 @@ pub fn pick_from_list(s: &mut App, id: &str) -> bool {
     s.floating() != Some(Panel::Transcript)
 }
 
-/// Whether `key` (lowercase, with ⌘ or Ctrl held) is one of the window's shortcuts.
-fn is_shortcut(key: &str, shift: bool, editing: bool, undo: bool) -> bool {
-    match key {
-        "k" | "f" | "l" | "n" | "o" | "," | "\\" | "1" | "2" => true,
-        "r" | "c" => shift,
-        "e" => !editing,
-        // Only while the toast offers to undo; otherwise ⌘Z is the field's.
-        "z" => undo && !shift,
-        _ => false,
-    }
-}
-
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.onboarding.is_some() {
         tx.instant();
@@ -731,6 +935,14 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.whats_new {
         if ev.key == Key::Escape {
             crate::ui::whats_new::close(s, tx);
+            return true;
+        }
+        return false;
+    }
+    // And the shortcuts sheet.
+    if s.shortcuts {
+        if ev.key == Key::Escape {
+            crate::ui::shortcuts::close(s, tx);
             return true;
         }
         return false;
@@ -787,16 +999,33 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    // `?` is for the sheet of keys, when no field is taking the typing and nothing is over the page.
+    if matches!(&ev.key, Key::Text(t) if t == "?")
+        && !(ev.mods.ctrl || ev.mods.cmd || ev.mods.alt)
+        && s.settings.is_none()
+        && s.palette.is_none()
+        && !s.person_rename.as_ref().is_some_and(|r| r.confirming)
+    {
+        if !tx.key_repeat() {
+            crate::ui::shortcuts::open(s, tx);
+        }
+        return true;
+    }
     // ⌘ with a character arrives as `Command`; Ctrl with one as `Text` carrying the modifier.
     let key = match &ev.key {
         Key::Command(c) => c.to_string(),
         Key::Text(t) if ev.mods.ctrl => t.to_lowercase(),
         _ => return false,
     };
-    if !is_shortcut(&key, ev.mods.shift, s.editing.is_some(), s.undo.is_some()) {
+    let now = Now { editing: s.editing.is_some(), undo: s.undo.is_some(), recording: s.live.is_some() };
+    if !is_chord(&key, ev.mods.shift, now) {
         return false;
     }
     if tx.key_repeat() {
+        return true;
+    }
+    // ⇧⌘M does nothing where the notepad can't take it, and closes nothing on the way.
+    if key == "m" && !can_mark(s) {
         return true;
     }
     // A shortcut the palette's field doesn't take still arrives here, open or not: ⌘K closes
@@ -809,7 +1038,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     match key.as_str() {
         "k" => crate::palette::open(s, tx),
-        "f" => focus_filter(s, tx),
+        "f" if ev.mods.shift => focus_filter(s, tx),
+        "f" => find_in_meeting(s, tx),
         "l" => toggle_transcript(s, tx),
         "n" => new_meeting(s, tx),
         "o" => import_recording(s, tx),
@@ -822,6 +1052,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "\\" => toggle_sidebar(s, tx),
         "1" => set_tab(s, tx, NotesTab::Notes),
         "2" => set_tab(s, tx, NotesTab::Mine),
+        "m" if ev.mods.shift => mark_moment(s, tx),
         "e" if s.editing.is_none() => edit_notes(s, tx),
         "z" if s.undo.is_some() && !ev.mods.shift => {
             tx.instant();
@@ -834,18 +1065,302 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::app::Panel;
+    use crate::ui::shortcuts::{TABLE, is_chord};
+    use rune::Mods;
+
+    /// A recording of meeting `id`, `base` seconds in.
+    fn live(id: &str, base: f64) -> crate::app::Live {
+        crate::app::Live {
+            id: id.into(),
+            base,
+            since: 0.0,
+            mic: 0.0,
+            system: 0.0,
+            source: None,
+            problems: Vec::new(),
+            call_ended: false,
+            started_by: None,
+            rough: None,
+            rough_away: None,
+        }
+    }
+
+    /// What `on_key` makes of ⌘ and `key`, on a window in the state given.
+    fn pressed(key: char, shift: bool, now: Now) -> bool {
+        let Now { editing, undo, recording } = now;
+        let mut app = App::default();
+        if recording {
+            app.live = Some(live("x", 0.0));
+        }
+        if editing {
+            let (edit, saved) = (TextEdit::new("notes"), "notes".to_string());
+            app.editing =
+                Some(crate::app::NotesEdit { id: "x".into(), edit, before: saved.clone(), saved, was_edited: false });
+        }
+        if undo {
+            app.undo = Some(crate::overview::Undo::Tick {
+                id: "x".into(),
+                index: 0,
+                owner: None,
+                text: String::new(),
+                done: true,
+            });
+        }
+        let mods = Mods { cmd: true, ctrl: true, shift, ..Mods::default() };
+        let ev = KeyEvent { key: Key::Command(key), mods };
+        on_key(&mut app, &ev, &mut Tx::default())
+    }
+
+    #[test]
+    fn a_command_key_the_window_handles_is_in_the_table_of_shortcuts() {
+        let keys = ('a'..='z').chain('0'..='9').chain(",.;/\\[]-=`'".chars());
+        for key in keys {
+            for (shift, editing, undo, recording) in [
+                (false, false, false, false),
+                (true, false, false, false),
+                (false, true, true, false),
+                (true, false, true, true),
+                (false, false, false, true),
+            ] {
+                let now = Now { editing, undo, recording };
+                if pressed(key, shift, now) {
+                    assert!(
+                        is_chord(&key.to_string(), shift, now),
+                        "on_key handles ⌘{key} (shift {shift}) but the table of shortcuts lacks it"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The window as it lies after ⌘F: a wide window, with the sidebar and transcript put away.
+    fn after_command_f(open: Option<&str>, shift: bool) -> App {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.laid_out_at(1400.0);
+        if let Some(id) = open {
+            app.select(id);
+        }
+        app.transcript_visible = false;
+        app.sidebar_visible = false;
+        let mods = Mods { cmd: true, ctrl: true, shift, ..Mods::default() };
+        assert!(on_key(&mut app, &KeyEvent { key: Key::Command('f'), mods }, &mut Tx::default()));
+        app
+    }
+
+    #[test]
+    fn command_f_finds_in_the_transcript_of_the_meeting_being_read() {
+        let app = after_command_f(Some("roadmap"), false);
+        assert!(app.showing(Panel::Transcript), "the transcript opens for the find box");
+        assert!(!app.showing(Panel::Sidebar), "the sidebar's filter isn't the one asked for");
+    }
+
+    #[test]
+    fn command_f_filters_the_list_with_no_meeting_open_or_none_with_a_transcript() {
+        for open in [None, Some("retro")] {
+            let app = after_command_f(open, false);
+            assert!(app.showing(Panel::Sidebar), "{open:?}");
+            assert!(!app.showing(Panel::Transcript), "{open:?}");
+        }
+    }
+
+    #[test]
+    fn in_a_narrow_window_each_find_puts_the_other_panel_away_before_taking_the_keyboard() {
+        let press = |app: &mut App, shift: bool| {
+            let mods = Mods { cmd: true, ctrl: true, shift, ..Mods::default() };
+            assert!(on_key(app, &KeyEvent { key: Key::Command('f'), mods }, &mut Tx::default()));
+        };
+        // The sidebar beside the card, the transcript floating over it when called up.
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.laid_out_at(850.0);
+        app.select("roadmap");
+        app.transcript_visible = false;
+        press(&mut app, false);
+        assert_eq!(app.floating(), Some(Panel::Transcript));
+        press(&mut app, true);
+        assert_eq!(app.floating(), None, "its autofocused box would take the filter's typing");
+        assert!(app.showing(Panel::Sidebar) && !app.showing(Panel::Transcript));
+        press(&mut app, false);
+        assert_eq!(app.floating(), Some(Panel::Transcript));
+        // The transcript beside the card, the sidebar floating over it when called up.
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.laid_out_at(850.0);
+        app.select("roadmap");
+        app.sidebar_visible = false;
+        press(&mut app, true);
+        assert_eq!(app.floating(), Some(Panel::Sidebar));
+        press(&mut app, false);
+        assert_eq!(app.floating(), None, "its autofocused field would take the find's typing");
+        assert!(app.showing(Panel::Transcript) && !app.showing(Panel::Sidebar));
+    }
+
+    #[test]
+    fn command_shift_f_always_filters_the_list() {
+        let app = after_command_f(Some("roadmap"), true);
+        assert!(app.showing(Panel::Sidebar));
+        assert!(!app.showing(Panel::Transcript));
+    }
+
+    #[test]
+    fn copying_as_plain_text_says_so_for_finished_notes_and_does_nothing_without() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        copy_notes_plain(&mut app, &mut Tx::default());
+        assert_eq!(app.toast.as_ref().map(|(message, _)| message.as_str()), Some("Copied as plain text"));
+        app.toast = None;
+        app.select("retro");
+        copy_notes_plain(&mut app, &mut Tx::default());
+        assert!(app.toast.is_none(), "a meeting not written up has no notes to copy");
+    }
+
+    #[test]
+    fn what_is_typed_in_the_editor_counts_as_an_edit_before_it_is_saved() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        let replaced = std::rc::Rc::new(std::cell::Cell::new(false));
+        let again = |app: &mut App| {
+            let seen = replaced.clone();
+            unless_edited(app, &mut Tx::default(), "roadmap", "more", move |_: &mut App, _: &str| seen.set(true));
+        };
+        // Nothing edited: it goes ahead.
+        again(&mut app);
+        assert!(replaced.replace(false));
+        // Typed, and not saved yet: it asks first instead.
+        app.edit_notes();
+        app.editing.as_mut().unwrap().edit.insert("my own words");
+        assert!(!app.meeting("roadmap").unwrap().edited, "the save lags the typing");
+        again(&mut app);
+        assert!(!replaced.get(), "writing again would have lost what was just typed");
+        assert!(app.meeting("roadmap").unwrap().edited);
+    }
+
+    #[test]
+    fn a_menu_for_one_meeting_acts_on_that_one_even_when_another_is_open() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("dana");
+        assert!(at_rest(&app, "roadmap") && at_rest(&app, "dana") && !at_rest(&app, "gone"));
+        assert!(can_write_up_again(&app, "roadmap"));
+        assert!(!can_write_up_again(&app, "retro"), "not written up");
+        toggle_keep_of(&mut app, "roadmap");
+        assert!(app.meeting("roadmap").unwrap().kept && !app.meeting("dana").unwrap().kept);
+        app.meeting_mut("roadmap").unwrap().stage = Stage::Writing;
+        assert!(!at_rest(&app, "roadmap") && !can_write_up_again(&app, "roadmap"));
+    }
+
+    #[test]
+    fn every_command_key_in_the_table_is_handled() {
+        for e in TABLE {
+            let Some(c) = e.chord else { continue };
+            let key = c.key.chars().next().unwrap();
+            let shift = c.shift == crate::ui::shortcuts::Shift::Held;
+            let now = Now {
+                undo: c.when == crate::ui::shortcuts::When::Undoable,
+                recording: c.when == crate::ui::shortcuts::When::Recording,
+                editing: false,
+            };
+            assert!(pressed(key, shift, now), "{} is listed, but on_key lets ⌘{key} through", e.label);
+        }
+    }
+
     #[test]
     fn the_shortcuts_are_known_so_the_palette_closes_before_them() {
+        let idle = Now::default();
         for key in ["k", "f", "l", "n", "o", ",", "\\", "1", "2", "e"] {
-            assert!(super::is_shortcut(key, false, false, false), "{key}");
+            assert!(is_chord(key, false, idle), "{key}");
         }
-        assert!(super::is_shortcut("r", true, false, false) && super::is_shortcut("c", true, false, false));
+        assert!(is_chord("r", true, idle) && is_chord("c", true, idle));
         // ⌘C, ⌘V and ⌘A are the field's; ⌘E is the editor's while editing; ⌘Z is the field's
         // unless the toast offers to undo.
         for key in ["c", "v", "a", "r", "x", "z"] {
-            assert!(!super::is_shortcut(key, false, false, false), "{key}");
+            assert!(!is_chord(key, false, idle), "{key}");
         }
-        assert!(!super::is_shortcut("e", false, true, false));
-        assert!(super::is_shortcut("z", false, false, true) && !super::is_shortcut("z", true, false, true));
+        assert!(!is_chord("e", false, Now { editing: true, ..idle }));
+        let undo = Now { undo: true, ..idle };
+        assert!(is_chord("z", false, undo) && !is_chord("z", true, undo));
+        // ⇧⌘M marks a moment, which only a recording has.
+        let recording = Now { recording: true, ..idle };
+        assert!(is_chord("m", true, recording) && !is_chord("m", true, idle) && !is_chord("m", false, recording));
+    }
+
+    /// A notepad with `text`, the caret at the `|`.
+    fn pad(text: &str) -> TextEdit {
+        let caret = text.find('|').unwrap();
+        let mut pad = TextEdit::new(text.replace('|', ""));
+        pad.set_caret(caret);
+        pad
+    }
+
+    #[test]
+    fn a_marker_starts_a_new_line_after_the_one_being_written_and_leaves_the_caret_after_it() {
+        let mut p = pad("- pricing??\n- laun|ch date\n- last");
+        mark_into(&mut p, "[13:32] ");
+        assert_eq!(p.text, "- pricing??\n- launch date\n[13:32] \n- last");
+        assert_eq!(p.focus, "- pricing??\n- launch date\n[13:32] ".len());
+        p.insert("SSO?");
+        assert_eq!(p.text, "- pricing??\n- launch date\n[13:32] SSO?\n- last");
+        let mut end = pad("hello|");
+        mark_into(&mut end, "[00:05] ");
+        assert_eq!(end.text, "hello\n[00:05] ");
+    }
+
+    #[test]
+    fn a_marker_takes_the_line_the_caret_is_on_when_it_is_empty() {
+        let mut p = pad("- pricing??\n|\n- last");
+        mark_into(&mut p, "[13:32] ");
+        assert_eq!(p.text, "- pricing??\n[13:32] \n- last");
+        assert_eq!(p.focus, "- pricing??\n[13:32] ".len());
+        let mut empty = pad("|");
+        mark_into(&mut empty, "[00:05] ");
+        assert_eq!((empty.text.as_str(), empty.focus), ("[00:05] ", 8));
+        let mut trailing = pad("one\n|");
+        mark_into(&mut trailing, "[00:05] ");
+        assert_eq!(trailing.text, "one\n[00:05] ");
+    }
+
+    #[test]
+    fn marking_a_moment_does_nothing_where_the_notepad_cant_take_it() {
+        type Cover = fn(&mut App);
+        let blocked: [(&str, Cover); 6] = [
+            ("the palette", |a| a.palette = Some(crate::palette::Palette::new(a))),
+            ("What's new", |a| a.whats_new = true),
+            ("the shortcuts", |a| a.shortcuts = true),
+            ("the title", |a| a.title.focused = true),
+            ("the sidebar filter", |a| a.filter.focused = true),
+            ("the find box", |a| a.find.focused = true),
+        ];
+        for (what, cover) in blocked {
+            let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+            app.select("roadmap");
+            app.live = Some(live("roadmap", 812.0));
+            app.pad = pad("- pricing??|");
+            cover(&mut app);
+            let mods = Mods { cmd: true, ctrl: true, shift: true, ..Mods::default() };
+            on_key(&mut app, &KeyEvent { key: Key::Command('m'), mods }, &mut Tx::default());
+            assert_eq!(app.pad.text, "- pricing??", "{what} has the keyboard");
+            assert_eq!(app.palette.is_some(), what == "the palette", "{what}: nothing is closed on the way");
+        }
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        app.live = Some(live("roadmap", 812.0));
+        app.pad = pad("- pricing??|");
+        app.pad.focused = true;
+        mark_moment(&mut app, &mut Tx::default());
+        assert_eq!(app.pad.text, "- pricing??\n[13:32] ", "the notepad itself takes it");
+    }
+
+    #[test]
+    fn marking_a_moment_writes_the_time_so_far_in_the_recording_notepad_only() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        mark_moment(&mut app, &mut Tx::default());
+        assert!(app.pad.text.is_empty(), "nothing is being recorded");
+        app.live = Some(live("roadmap", 812.0));
+        app.pad = pad("- pricing??|");
+        mark_moment(&mut app, &mut Tx::default());
+        assert_eq!(app.pad.text, "- pricing??\n[13:32] ");
+        app.select("dana");
+        mark_moment(&mut app, &mut Tx::default());
+        assert_eq!(app.pad.text, "- pricing??\n[13:32] ", "the notepad isn't in sight");
     }
 }

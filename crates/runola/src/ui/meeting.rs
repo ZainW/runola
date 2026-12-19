@@ -25,18 +25,16 @@ const NOTES_MEASURE: f32 = 560.0;
 pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let body = match m.stage {
         Stage::Recording => pad(s, p, k),
-        Stage::Transcribing | Stage::Writing => col()
-            .w_full()
-            .gap(22.0)
-            .child(writing_up(s, p, k, m))
-            .child(own_notes(p, &m.notes, "No notes taken. The notes will be written from the transcript alone.")),
+        Stage::Transcribing | Stage::Writing => col().w_full().gap(22.0).child(writing_up(s, p, k, m)).child(
+            own_notes(p, None, &m.notes, "No notes taken. The notes will be written from the transcript alone."),
+        ),
         Stage::Unfinished => {
             let none = if m.transcribed {
                 "No notes taken. The notes will be written from the transcript alone."
             } else {
                 "No notes taken. Once it’s transcribed, the notes are written from the transcript alone."
             };
-            col().w_full().gap(22.0).child(unfinished(s, p, m)).child(own_notes(p, &m.notes, none))
+            col().w_full().gap(22.0).child(unfinished(s, p, m)).child(own_notes(p, None, &m.notes, none))
         }
         Stage::Done => match s.tab {
             NotesTab::Notes if s.editing.as_ref().is_some_and(|e| e.id == m.id) => notes_editor(s, p, k),
@@ -48,6 +46,7 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             )),
             NotesTab::Mine => own_notes(
                 p,
+                Some(m),
                 &m.notes,
                 "You didn’t take notes in this meeting. The notes were written from the transcript alone.",
             ),
@@ -488,6 +487,15 @@ fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
         );
     }
     let editing = s.editing.as_ref().is_some_and(|e| e.id == m.id);
+    if m.stage == Stage::Recording && s.is_recording(&m.id) {
+        r = r.child(el().grow(1.0)).child(
+            ChromeButton::new("mark-moment", "Mark moment")
+                .style(Chrome::Text)
+                .hint(keys("⇧⌘M"))
+                .build(p)
+                .on_press_tx(actions::mark_moment),
+        );
+    }
     if done && s.tab == NotesTab::Notes && !editing && !m.markdown.trim().is_empty() {
         r = r.child(el().grow(1.0)).child(
             ChromeButton::new("edit-notes", "Edit")
@@ -863,17 +871,58 @@ fn item_times(p: &Pal, index: usize, moments: &[Moment]) -> El {
     r
 }
 
-/// Your own notes, or `none` when you took none.
-fn own_notes(p: &Pal, notes: &str, none: &str) -> El {
+/// Your own notes, or `none` when you took none. With `finished` (the meeting, once its
+/// recording can be played), a line that starts with the time it was written, as Mark moment
+/// leaves it (`[13:32] pricing??`), shows that time in front, going to it as a point's time does.
+fn own_notes(p: &Pal, finished: Option<&Meeting>, notes: &str, none: &str) -> El {
     let lines: Vec<&str> = notes.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() {
         return text(none.to_string()).font(ui(13.0, 400.0)).color(p.secondary).wrap().max_w(420.0);
     }
     let mut c = col().key("own-notes").w_full().max_w(NOTES_MEASURE).gap(2.0);
-    for line in lines {
-        c = c.child(text(line.to_string()).font(serif(16.0, 400.0).lines(1.6)).color(p.text).wrap().selectable(true));
+    for (i, line) in lines.into_iter().enumerate() {
+        let said = |words: &str| {
+            text(words.to_string()).font(serif(16.0, 400.0).lines(1.6)).color(p.text).wrap().selectable(true)
+        };
+        // A time past the end of the recording is only text.
+        let marked = finished.and_then(|m| {
+            let (ms, rest) = runola_core::doc::marker(line)?;
+            m.length_ms().is_some_and(|end| ms <= end).then_some((ms, rest))
+        });
+        c = c.child(match marked {
+            Some((ms, rest)) => marked_line(p, i, ms, said(rest)),
+            None => said(line),
+        });
     }
     c
+}
+
+/// A line of your own notes with the moment it was written in front: the same quiet mono time
+/// the finished notes' points end with, and one Tab stop.
+fn marked_line(p: &Pal, i: usize, ms: u64, words: El) -> El {
+    let label = clock((ms / 1000) as u32);
+    let go = format!("Go to {label}");
+    row()
+        .w_full()
+        .gap(6.0)
+        .items_start()
+        .child(
+            el().key(format!("mine-{i}-at"))
+                .role("button")
+                .label(go.clone())
+                .help(go)
+                .focusable(true)
+                .keyboard_focus_only()
+                .px(5.0)
+                .py(3.0)
+                .mt(5.0)
+                .ml(-5.0)
+                .radius(5.0)
+                .hover(p.hover)
+                .child(text(label).font(mono(11.5, 400.0)).color(p.secondary).single_line())
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| transcript::show_moment(s, tx, ms)),
+        )
+        .child(words.grow(1.0).shrink().min_w(0.0))
 }
 
 /// A boxed status line with an explanation under it, and `under` that if there is one.

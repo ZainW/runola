@@ -87,6 +87,12 @@ const LABEL: usize = 7;
 
 /// Reads the action items out of finished notes: see [`parse`].
 pub fn read(markdown: &str, names: &[&str]) -> Found {
+    read_within(markdown, names, None)
+}
+
+/// [`read`] for a meeting `length_ms` long: a bracket of times that are all past its end isn't
+/// a citation, so it stays in the item's words, as the finished notes keep it.
+pub fn read_within(markdown: &str, names: &[&str], length_ms: Option<u64>) -> Found {
     let lines: Vec<&str> = markdown.lines().collect();
     let mut found = Found::default();
     let items = &mut found.items;
@@ -192,7 +198,7 @@ pub fn read(markdown: &str, names: &[&str]) -> Found {
                     open.push((indent, Open::Owner(owner)));
                     continue;
                 }
-                let mut item = split(body, names);
+                let mut item = split(body, names, length_ms);
                 item.ticked = ticked;
                 if item.owner.is_none() {
                     item.owner = given;
@@ -209,14 +215,14 @@ pub fn read(markdown: &str, names: &[&str]) -> Found {
     found.sections = sections;
     // An item wrapped onto more lines has its times at the end of the last one.
     for item in &mut found.items {
-        let (markdown, more) = cut_times(&item.markdown);
+        let (markdown, more) = cut_times(&item.markdown, length_ms);
         if !more.is_empty() {
             item.text = unbold(&markdown).trim().to_string();
             item.markdown = markdown;
             item.at.extend(more);
         }
         for detail in &mut item.detail {
-            *detail = cut_times(detail).0;
+            *detail = cut_times(detail, length_ms).0;
         }
     }
     found
@@ -286,9 +292,9 @@ fn push_words(onto: &mut String, words: &str) {
 }
 
 /// Splits an item into its owner and what is to be done.
-fn split(body: &str, names: &[&str]) -> Item {
+fn split(body: &str, names: &[&str], length_ms: Option<u64>) -> Item {
     // Cut first, so an owner written before the times is still found: `… (owner: Priya) [12:20]`.
-    let (body, at) = cut_times(body);
+    let (body, at) = cut_times(body, length_ms);
     let body = body.as_str();
     let plain = unbold(body).trim().to_string();
     let (owner, rest) = match leading_owner(&plain, names) {
@@ -305,14 +311,24 @@ fn split(body: &str, names: &[&str]) -> Item {
 /// Cuts the transcript times a point ends with, `[12:20]` or `[12:20, 14:05]`, from its
 /// Markdown, returning what is left and the times in milliseconds. A bold run may close after
 /// them (`**Ship Friday [12:20]**`). Brackets that aren't times are left alone.
-fn cut_times(markdown: &str) -> (String, Vec<u64>) {
-    let mut rest = markdown.trim_end().to_string();
+fn cut_times(markdown: &str, length_ms: Option<u64>) -> (String, Vec<u64>) {
+    // Punctuation after the times, as in `ship it [12:20].`, stays where it is.
+    let trimmed = markdown.trim_end();
+    let words = trimmed.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    let (mut rest, punctuation) = match words.ends_with([']', '*']) {
+        true => (words.to_string(), &trimmed[words.len()..]),
+        false => (trimmed.to_string(), ""),
+    };
     let mut times = Vec::new();
     loop {
         let bold = rest.ends_with("**") && rest.matches("**").count().is_multiple_of(2);
         let inside = if bold { rest[..rest.len() - 2].trim_end() } else { rest.as_str() };
         let Some(open) = inside.strip_suffix(']').and_then(|t| t.rfind('[')) else { break };
         let Some(group) = clock_list(&inside[open + 1..inside.len() - 1]) else { break };
+        let group: Vec<u64> = group.into_iter().filter(|ms| length_ms.is_none_or(|end| *ms <= end)).collect();
+        if group.is_empty() {
+            break;
+        }
         let mut kept = inside[..open].trim_end().to_string();
         if bold {
             match kept.strip_suffix("**") {
@@ -324,6 +340,10 @@ fn cut_times(markdown: &str) -> (String, Vec<u64>) {
         times.splice(0..0, group);
         rest = kept;
     }
+    if times.is_empty() {
+        return (markdown.trim_end().to_string(), times);
+    }
+    rest.push_str(punctuation);
     (rest, times)
 }
 

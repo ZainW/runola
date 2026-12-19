@@ -13,6 +13,7 @@ pub mod onboarding;
 pub mod palette;
 pub mod people;
 pub mod settings;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod theme;
 pub mod transcript;
@@ -129,6 +130,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.whats_new && s.onboarding.is_none() {
         root = root.children(whats_new::sheet(p));
+    }
+    if s.shortcuts && s.onboarding.is_none() {
+        root = root.children(shortcuts::sheet(s, p, k));
     }
     if let Some(palette) = &s.palette {
         for layer in palette::layers(s, p, k, palette) {

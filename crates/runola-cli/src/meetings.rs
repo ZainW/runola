@@ -729,10 +729,22 @@ struct ExportJson {
 }
 
 /// A meeting's notes, and its transcript if asked, in `format`: printed, or written to `output`.
-pub fn export(query: &str, format: Format, transcript: bool, output: Option<&std::path::Path>) -> Result<()> {
+pub fn export(
+    query: &str,
+    format: Format,
+    transcript: bool,
+    clean: bool,
+    output: Option<&std::path::Path>,
+) -> Result<()> {
+    if clean && format == Format::Json {
+        bail!("--clean writes plain text, so it can't be combined with --format json");
+    }
+    if clean && transcript {
+        bail!("--clean leaves the transcript out, so it can't be combined with --transcript");
+    }
     let (_, library) = open_library()?;
     let meeting = find(&library, query)?;
-    let out = exported(&meeting, format, transcript)?;
+    let out = if clean { recap(&meeting)? } else { exported(&meeting, format, transcript)? };
     match output {
         Some(path) => {
             std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
@@ -745,6 +757,17 @@ pub fn export(query: &str, format: Format, transcript: bool, output: Option<&std
         },
     }
     Ok(())
+}
+
+/// The finished notes as a recap to paste: see [`runola_core::export::Export::recap`].
+fn recap(meeting: &Meeting) -> Result<String> {
+    let export = runola_core::export::Export::of(meeting, false)?;
+    let items = meeting.action_items()?;
+    let done = runola_core::action_items::done(&items, &meeting.action_marks()?);
+    let length = Some(meeting.meta.duration_ms).filter(|ms| *ms > 0);
+    export
+        .recap(length, &meeting.named(), Some(&done))
+        .with_context(|| format!("“{}” has no finished notes yet. `runola write-up` writes them.", meeting.meta.title))
 }
 
 fn exported(meeting: &Meeting, format: Format, transcript: bool) -> Result<String> {

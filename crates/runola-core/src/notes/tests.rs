@@ -142,6 +142,14 @@ fn sends_notes_and_named_transcript_and_returns_the_markdown() {
 }
 
 #[test]
+fn the_prompt_says_what_a_time_at_the_start_of_the_persons_line_means() {
+    assert!(SYSTEM_PROMPT.contains("A time in square brackets at the start of one of the person's lines"));
+    assert!(SYSTEM_PROMPT.contains("is when they wrote that line"));
+    assert!(SYSTEM_PROMPT.contains("Look at the transcript around that time"));
+    assert!(SYSTEM_PROMPT.contains("Never copy a bare time marker into the notes as a point"));
+}
+
+#[test]
 fn a_keyless_endpoint_here_gets_no_authorization() {
     let (_tmp, meeting) = meeting_with("", vec![segment("s1", 0, "Hello.")]);
     let (base, sent) = provider(vec![streamed(&["## Hello\n", "- said hello"], "stop")]);
