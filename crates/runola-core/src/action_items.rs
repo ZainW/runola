@@ -751,17 +751,11 @@ impl Meeting {
 
     /// What [`FILE`] says, nothing when there is no such file.
     pub fn action_marks(&self) -> Result<Vec<Mark>> {
-        let Some(path) = self.content_file(FILE) else { return Ok(Vec::new()) };
-        match fs::read_to_string(&path) {
-            Ok(json) => serde_json::from_str::<Marks>(&json)
-                .with_context(|| format!("parsing {}", path.display()))
-                .map(|marks| marks.items)
-                .map_err(|e| self.file_error("action items", e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e)
-                .with_context(|| format!("reading {}", path.display()))
-                .map_err(|e| self.file_error("action items", e)),
-        }
+        let Some(json) = self.read_inside_string(FILE, "action items")? else { return Ok(Vec::new()) };
+        serde_json::from_str::<Marks>(&json)
+            .with_context(|| format!("parsing {}", self.dir().join(FILE).display()))
+            .map(|marks| marks.items)
+            .map_err(|e| self.file_error("action items", e))
     }
 
     /// Marks the action item at `index`, for `owner`, which says `text`, done or not. If the

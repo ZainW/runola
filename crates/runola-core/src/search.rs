@@ -253,18 +253,12 @@ fn read_file(dir: &std::path::Path, name: &str) -> Result<Option<Vec<u8>>> {
 
 impl Files {
     fn read(meeting: &Meeting) -> Files {
-        let read = |name: &str, kind: &str| -> Result<Option<Vec<u8>>> {
-            let Some(path) = meeting.content_file(name) else { return Ok(None) };
-            match std::fs::read(&path) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e)
-                    .with_context(|| format!("reading {}", path.display()))
-                    .map_err(|e| meeting.file_error(kind, e)),
-            }
-        };
         Files {
-            bytes: [read(SEARCHED[0], "notes"), read(SEARCHED[1], "finished notes"), read(SEARCHED[2], "transcript")],
+            bytes: [
+                meeting.read_inside_bytes(SEARCHED[0], "notes"),
+                meeting.read_inside_bytes(SEARCHED[1], "finished notes"),
+                meeting.read_inside_bytes(SEARCHED[2], "transcript"),
+            ],
         }
     }
 
@@ -364,11 +358,12 @@ pub fn read_for_search(dir: &std::path::Path, needle: Option<&Needle>) -> Option
 /// that was nearly all of their time.
 pub fn might_contain(meeting: &Meeting, needle: &str) -> bool {
     SEARCHED.iter().enumerate().any(|(i, file)| {
-        let Some(path) = meeting.content_file(file) else { return false };
-        match std::fs::read(path) {
-            Ok(bytes) => bytes_might_contain(&bytes, needle, i == 2),
+        let kind = ["notes", "finished notes", "transcript"][i];
+        match meeting.read_inside_bytes(file, kind) {
+            Ok(Some(bytes)) => bytes_might_contain(&bytes, needle, i == 2),
             // Not there is nothing to find; unreadable is for the real search to report.
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            Ok(None) => false,
+            Err(_) => true,
         }
     })
 }

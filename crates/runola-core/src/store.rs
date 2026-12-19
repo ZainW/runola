@@ -20,6 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -285,9 +286,9 @@ impl Library {
                 // A meeting still being put together (see [`Library::stage`]) isn't one yet.
                 .filter(|dir| !dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(STAGING)))
                 .filter(|dir| follow_folder_links || real_entry(&root_canon, dir))
-                .filter(|dir| dir.join(META).is_file())
-                .filter_map(|dir| match Meeting::load_with(dir, follow_folder_links) {
-                    Ok(meeting) => Some(meeting),
+                .filter_map(|dir| match Meeting::load_inner(dir, follow_folder_links) {
+                    Ok(Some(meeting)) => Some(meeting),
+                    Ok(None) => None,
                     Err(e) => {
                         if follow_folder_links {
                             log::warn!("skipping {}: {e:#}", dir.display());
@@ -354,14 +355,14 @@ impl Library {
         }
         let exact = self.root.join(query);
         if follow_folder_links {
-            if exact.is_dir() && exact.join(META).is_file() {
-                return Meeting::load_with(exact, true).map(Some);
+            if exact.is_dir() {
+                return Meeting::load_inner(exact, true);
             }
             return Ok(None);
         }
         let root_canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
-        if real_entry(&root_canon, &exact) && exact.join(META).is_file() {
-            return Meeting::load_with(exact, false).map(Some);
+        if real_entry(&root_canon, &exact) {
+            return Meeting::load_inner(exact, false);
         }
         Ok(None)
     }
@@ -375,6 +376,44 @@ fn real_entry(root_canon: &Path, dir: &Path) -> bool {
         return false;
     }
     fs::canonicalize(dir).is_ok_and(|real| real.parent() == Some(root_canon))
+}
+
+/// Opens a file directly inside a meeting folder for reading. When `follow_links` is false
+/// (an assistant read), a symbolic link is not a file: on Unix it is opened with `O_NOFOLLOW`
+/// so the check cannot be raced, and on other platforms a link is refused after checking.
+fn open_inside(dir: &Path, name: &str, follow_links: bool) -> Result<Option<fs::File>> {
+    let path = dir.join(name);
+    let context = || format!("reading {}", path.display());
+    #[cfg(not(unix))]
+    if !follow_links {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(context),
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if !follow_links {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if !follow_links && e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) if !follow_links => return Err(e.into()),
+        Err(e) => return Err(e).with_context(context),
+    };
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => Ok(Some(file)),
+        Ok(_) => Ok(None),
+        Err(e) if !follow_links => Err(e.into()),
+        Err(e) => Err(e).with_context(context),
+    }
 }
 
 /// Picks the meeting `query` means from `meetings` (newest first): `last`, a uid, a folder
@@ -485,31 +524,49 @@ impl Meeting {
 
     fn load_with(dir: impl Into<PathBuf>, follow_links: bool) -> Result<Self> {
         let dir = dir.into();
+        match Self::load_inner(dir.clone(), follow_links)? {
+            Some(meeting) => Ok(meeting),
+            None if follow_links => Err(anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound))
+                .context(format!("reading {}", dir.join(META).display()))),
+            None => bail!("the meeting's details can't be read"),
+        }
+    }
+
+    fn load_inner(dir: impl Into<PathBuf>, follow_links: bool) -> Result<Option<Self>> {
+        let dir = dir.into();
         let path = dir.join(META);
-        let missing = || {
-            let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            anyhow::anyhow!("Meeting \"{id}\": its details can't be read")
+        let unreadable = || anyhow::anyhow!("the meeting's details can't be read");
+        let mut file = match open_inside(&dir, META, follow_links) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(None),
+            Err(e) if follow_links => return Err(e),
+            Err(_) => return Err(unreadable()),
         };
-        let json = if follow_links {
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?
-        } else {
-            fs::read_to_string(&path).map_err(|_| missing())?
-        };
-        let meta = if follow_links {
-            serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?
-        } else {
-            serde_json::from_str(&json).map_err(|_| missing())?
+        let mut json = String::new();
+        if let Err(e) = file.read_to_string(&mut json) {
+            return Err(if follow_links {
+                anyhow::Error::from(e).context(format!("reading {}", path.display()))
+            } else {
+                unreadable()
+            });
+        }
+        let meta = match serde_json::from_str(&json) {
+            Ok(meta) => meta,
+            Err(e) if follow_links => {
+                return Err(anyhow::Error::from(e).context(format!("parsing {}", path.display())));
+            }
+            Err(_) => return Err(unreadable()),
         };
         let mut meeting = Self { dir, meta, follow_links };
         // A rewrite never changes these files until the replacement is ready. A crash in
         // that final swap leaves a rollback record for the next reader that can claim it.
-        if meeting.dir.join(ROLLBACK).is_file()
+        if meeting.has_inside(ROLLBACK)
             && let Ok(_claim) = meeting.claim()
         {
             let _notes = meeting.hold("notes")?;
             meeting.rollback_rewrite()?;
         }
-        Ok(meeting)
+        Ok(Some(meeting))
     }
 
     /// Why a content file couldn't be read: for assistants, the meeting and the kind of file,
@@ -526,16 +583,39 @@ impl Meeting {
         &self.dir
     }
 
-    /// The path to a content file in this meeting's folder, when the meeting has it. A symlink
-    /// is not one when this meeting was loaded for assistants.
-    pub fn content_file(&self, name: &str) -> Option<PathBuf> {
-        let path = self.dir.join(name);
-        let there = if self.follow_links {
-            path.is_file()
-        } else {
-            fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+    /// Opens a file inside this meeting's folder for reading, without following a link when
+    /// this meeting was loaded for assistants ([`open_inside`]).
+    fn open_content(&self, name: &str) -> Result<Option<fs::File>> {
+        open_inside(&self.dir, name, self.follow_links)
+    }
+
+    fn has_inside(&self, name: &str) -> bool {
+        self.open_content(name).is_ok_and(|file| file.is_some())
+    }
+
+    pub(crate) fn read_inside_bytes(&self, name: &str, kind: &str) -> Result<Option<Vec<u8>>> {
+        let Some(mut file) = self.open_content(name).map_err(|e| self.file_error(kind, e))? else {
+            return Ok(None);
         };
-        there.then_some(path)
+        let mut bytes = Vec::new();
+        match file.read_to_end(&mut bytes) {
+            Ok(_) => Ok(Some(bytes)),
+            Err(e) if self.follow_links => {
+                Err(anyhow::Error::from(e).context(format!("reading {}", self.dir.join(name).display())))
+            }
+            Err(e) => Err(self.file_error(kind, e.into())),
+        }
+    }
+
+    pub(crate) fn read_inside_string(&self, name: &str, kind: &str) -> Result<Option<String>> {
+        let Some(bytes) = self.read_inside_bytes(name, kind)? else { return Ok(None) };
+        String::from_utf8(bytes).map(Some).map_err(|e| {
+            if self.follow_links {
+                anyhow::Error::from(e).context(format!("reading {}", self.dir.join(name).display()))
+            } else {
+                self.file_error(kind, e.into())
+            }
+        })
     }
 
     /// Reads `meeting.json` again.
@@ -620,11 +700,11 @@ impl Meeting {
     /// Whether the audio is noted as removed though every track that heard anything is still
     /// here: a removal cut off before it deleted anything.
     pub fn removal_unfinished(&self) -> bool {
-        let there = |heard: bool, path: PathBuf| !heard || path.is_file();
+        let there = |heard: bool, name: &str| !heard || self.has_inside(name);
         self.meta.audio_removed.is_some()
             && (self.meta.mic.has_audio() || self.meta.system.has_audio())
-            && there(self.meta.mic.has_audio(), self.mic_track())
-            && there(self.meta.system.has_audio(), self.system_track())
+            && there(self.meta.mic.has_audio(), MIC_TRACK)
+            && there(self.meta.system.has_audio(), SYSTEM_TRACK)
     }
 
     /// Takes back the note that the audio went, after [`Self::removal_unfinished`].
@@ -646,10 +726,9 @@ impl Meeting {
         }
         let _held = self.hold_meta()?;
         let path = self.dir.join(META);
-        let mut meta = match fs::read_to_string(&path) {
-            Ok(json) => serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.meta.clone(),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        let mut meta = match self.read_inside_string(META, "details")? {
+            Some(json) => serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?,
+            None => self.meta.clone(),
         };
         change(&mut meta);
         write_atomic(&path, &serde_json::to_string_pretty(&meta)?)?;
@@ -749,10 +828,7 @@ impl Meeting {
     }
 
     pub fn notes(&self) -> Result<String> {
-        match self.content_file(NOTES) {
-            Some(path) => read_optional(&path).map_err(|e| self.file_error("notes", e)),
-            None => Ok(String::new()),
-        }
+        Ok(self.read_inside_string(NOTES, "notes")?.unwrap_or_default())
     }
 
     pub fn set_notes(&self, markdown: &str) -> Result<()> {
@@ -760,8 +836,7 @@ impl Meeting {
     }
 
     pub fn enhanced(&self) -> Result<Option<String>> {
-        let Some(path) = self.content_file(ENHANCED) else { return Ok(None) };
-        Ok(Some(read_optional(&path).map_err(|e| self.file_error("finished notes", e))?))
+        self.read_inside_string(ENHANCED, "finished notes")
     }
 
     /// Saves finished notes. They were written with the speaker names this was loaded with,
@@ -803,12 +878,7 @@ impl Meeting {
 
     /// Which version of the finished notes is on disk: a hash of the file, `None` for none.
     pub fn enhanced_revision(&self) -> Result<Option<u64>> {
-        let Some(path) = self.content_file(ENHANCED) else { return Ok(None) };
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Some(fnv1a(&bytes))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+        Ok(self.read_inside_bytes(ENHANCED, "finished notes")?.map(|bytes| fnv1a(&bytes)))
     }
 
     /// Saves finished notes changed by hand. `edited` is false when putting back the notes
@@ -869,21 +939,18 @@ impl Meeting {
     }
 
     pub fn has_transcript(&self) -> bool {
-        self.content_file(TRANSCRIPT).is_some()
+        self.has_inside(TRANSCRIPT)
     }
 
     pub fn has_enhanced(&self) -> bool {
-        self.content_file(ENHANCED).is_some()
+        self.has_inside(ENHANCED)
     }
 
     pub fn transcript(&self) -> Result<Option<Transcript>> {
-        let Some(path) = self.content_file(TRANSCRIPT) else { return Ok(None) };
-        let json = fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))
-            .map_err(|e| self.file_error("transcript", e))?;
+        let Some(json) = self.read_inside_string(TRANSCRIPT, "transcript")? else { return Ok(None) };
         Ok(Some(
             serde_json::from_str(&json)
-                .with_context(|| format!("parsing {}", path.display()))
+                .with_context(|| format!("parsing {}", self.dir.join(TRANSCRIPT).display()))
                 .map_err(|e| self.file_error("transcript", e))?,
         ))
     }
@@ -1012,7 +1079,10 @@ impl Meeting {
         self.save_rollback()?;
         let outcome = (|| {
             for name in [TRANSCRIPT, ENHANCED] {
-                write_atomic(&self.dir.join(name), &fs::read_to_string(staged.dir.join(name))?)?;
+                let Some(text) = staged.read_inside_string(name, "write-up")? else {
+                    bail!("the write-up's {name} is missing");
+                };
+                write_atomic(&self.dir.join(name), &text)?;
             }
             for name in [ENHANCED_NEW, NOTES_PARTS] {
                 remove_if_there(&self.dir.join(name))?;
@@ -1030,25 +1100,23 @@ impl Meeting {
     }
 
     fn save_rollback(&self) -> Result<()> {
-        let files = WRITE_UP_FILES
-            .map(|name| match fs::read(self.dir.join(name)) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            })
-            .into_iter()
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let meta = serde_json::from_slice(&fs::read(self.dir.join(META))?)?;
+        let mut files = Vec::with_capacity(WRITE_UP_FILES.len());
+        for name in WRITE_UP_FILES {
+            files.push(self.read_inside_bytes(name, "write-up files")?);
+        }
+        let Some(meta_bytes) = self.read_inside_bytes(META, "details")? else {
+            bail!("the meeting's details can't be read");
+        };
+        let meta = serde_json::from_slice(&meta_bytes)?;
         let backup = WriteUpBackup { meta, files };
         crate::fsx::write_atomic(&self.dir.join(ROLLBACK), &serde_json::to_vec(&backup)?, true)
     }
 
     fn rollback_rewrite(&mut self) -> Result<()> {
-        let path = self.dir.join(ROLLBACK);
-        if !path.is_file() {
+        let Some(bytes) = self.read_inside_bytes(ROLLBACK, "rollback record")? else {
             return Ok(());
-        }
-        let backup: WriteUpBackup = serde_json::from_slice(&fs::read(&path)?)?;
+        };
+        let backup: WriteUpBackup = serde_json::from_slice(&bytes)?;
         for (name, bytes) in WRITE_UP_FILES.into_iter().zip(backup.files) {
             match bytes {
                 Some(bytes) => crate::fsx::write_atomic(&self.dir.join(name), &bytes, false)?,
@@ -1056,7 +1124,7 @@ impl Meeting {
             }
         }
         self.modify(|meta| copy_write_up(meta, &backup.meta))?;
-        remove_if_there(&path)?;
+        remove_if_there(&self.dir.join(ROLLBACK))?;
         crate::fsx::sync_dir(&self.dir)
     }
 }
@@ -1100,8 +1168,8 @@ struct PartDone {
 
 impl Partials for Meeting {
     fn load(&self, track: Track, engine: &str, diarize: bool, audio: &str) -> Option<Vec<Utterance>> {
-        let path = self.partial_path(track);
-        let json = fs::read_to_string(&path).ok()?;
+        let name = format!("{}.{PARTIAL}.json", track.file().trim_end_matches(".ogg"));
+        let json = self.read_inside_string(&name, "partial transcript").ok().flatten()?;
         match serde_json::from_str::<Partial>(&json) {
             // Made by another engine, or for a call where the track was a room, or from other
             // audio: not this one.
@@ -1111,7 +1179,7 @@ impl Partials for Meeting {
                 && partial.audio.as_deref() == Some(audio))
             .then_some(partial.utterances),
             Err(e) => {
-                log::warn!("ignoring {}: {e}", path.display());
+                log::warn!("ignoring the partial transcript: {e}");
                 None
             }
         }
@@ -1130,7 +1198,8 @@ impl Partials for Meeting {
     }
 
     fn load_part(&self, track: Track, part: usize, key: &str) -> Option<Vec<Utterance>> {
-        let json = fs::read_to_string(self.part_path(track, part)).ok()?;
+        let name = format!("{}.part{part}.{PARTIAL}.json", track.file().trim_end_matches(".ogg"));
+        let json = self.read_inside_string(&name, "partial transcript").ok().flatten()?;
         serde_json::from_str::<PartDone>(&json).ok().filter(|done| done.key == key).map(|done| done.utterances)
     }
 
@@ -1265,14 +1334,6 @@ fn free_dir(parent: &Path, name: &str, own: Option<&Path>) -> Result<PathBuf> {
         }
     }
     bail!("too many meetings named \"{name}\"");
-}
-
-fn read_optional(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-    }
 }
 
 /// Replaces a file whole, durably: see [`crate::fsx::write_atomic`]. Meeting files keep the
