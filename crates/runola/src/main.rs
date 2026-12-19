@@ -31,6 +31,7 @@ use rune::{AppSpec, Chrome, TextEdit, Tx, Waker};
 use app::{App, Live, NotesTab, Stage};
 use engine::Engine;
 use runola_core::config::{Config, SttEngine};
+use runola_core::control::{self, CallError};
 use runola_core::notes::Writing;
 use runola_core::pipeline::Step;
 use runola_core::stt::Progress;
@@ -1549,6 +1550,22 @@ pub fn restart_args() -> Vec<std::ffi::OsString> {
     if SERVICE.load(Ordering::Relaxed) { vec!["service".into()] } else { Vec::new() }
 }
 
+fn command_result(result: Result<control::Reply, CallError>) -> std::process::ExitCode {
+    match result {
+        Ok(reply) => {
+            // A refused command (e.g. starting twice) doesn't fail a hotkey script.
+            if let Some(why) = reply.error {
+                eprintln!("runola: {why}");
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("runola: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
     // Before an update can replace it.
     runola_core::update::remember_exe();
@@ -1580,17 +1597,9 @@ fn main() -> std::process::ExitCode {
             (true, _) => runola_core::control::Request::Ping,
             (false, command) => command.unwrap_or(desktop::Command::Show).request(),
         };
-        match (command, runola_core::control::call(&request)) {
-            // Someone answered: a second Runola would only fight over the microphone.
-            (_, Ok(reply)) => {
-                // `--start` while recording, or `--stop` with nothing to stop, has nothing to
-                // do. It says so, but a hotkey's script isn't failed for it, as before.
-                if let Some(why) = reply.error {
-                    eprintln!("runola: {why}");
-                }
-                return std::process::ExitCode::SUCCESS;
-            }
-            (Some(desktop::Command::Toggle | desktop::Command::Start), Err(_)) => {
+        match (command, control::call(&request)) {
+            (_, result @ Ok(_)) | (Some(_), result @ Err(CallError::Failed(_))) => return command_result(result),
+            (Some(desktop::Command::Toggle | desktop::Command::Start), Err(CallError::NotRunning)) => {
                 START_RECORDING.store(true, Ordering::Relaxed)
             }
             (Some(command), Err(_)) => {
@@ -1679,10 +1688,9 @@ fn main() -> std::process::ExitCode {
         desktop::install(app.handle());
         if let Err(e) = desktop::listen() {
             if desktop::another_is_running(&e) {
-                // It started a moment before this one did. Opened from the apps, show that one
-                // instead; started as the service, there is nothing to show.
+                // Only this losing instance waits for the winner to start answering.
                 if !service {
-                    let _ = runola_core::control::call(&runola_core::control::Request::Show { meeting: None });
+                    return command_result(desktop::forward_to_winner(command.unwrap_or(desktop::Command::Show)));
                 }
                 return std::process::ExitCode::SUCCESS;
             }

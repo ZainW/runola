@@ -139,6 +139,21 @@ pub fn another_is_running(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
 }
 
+/// The other process has the lock, but may not have bound its socket yet. Only retry
+/// a failed connection: once a toggle reaches the socket, repeating it could stop it.
+pub fn forward_to_winner(command: Command) -> Result<Reply, control::CallError> {
+    let request = command.request();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match control::call(&request) {
+            Err(control::CallError::NotRunning) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// How long a request may wait for the app to get to it.
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 
