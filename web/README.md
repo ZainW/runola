@@ -50,6 +50,9 @@ one-point border, `-crop 1276x810+602+178` of the 2480-pixel render). The palett
 wide at any window size, so there is no narrow render of it; on a phone it scrolls inside its
 frame. All are AVIF (`avifenc -q 62`).
 
+The terminal figure on the home page is text, not a screenshot. It is what `runola-cli` printed
+for the same made-up meeting; run the commands again and paste when their output changes.
+
 ## Fonts
 
 Inter, Geist Mono and Charter, the faces the app bundles, as `woff2`. Charter is subset to

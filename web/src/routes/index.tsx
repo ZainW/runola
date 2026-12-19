@@ -1,7 +1,7 @@
 import * as stylex from '@stylexjs/stylex'
 import { createFileRoute } from '@tanstack/react-router'
 import { Chapter } from '../components/Chapter'
-import { EngineTable, MeetingFolder, NotesPair } from '../components/figures'
+import { EngineTable, MeetingFolder, NotesPair, Terminal } from '../components/figures'
 import { AskShot, TranscriptShot, WindowShot, windowPreloads } from '../components/Shot'
 import { ButtonLink, Code, TextLink } from '../components/ui'
 import { getRelease, type Release } from '../release'
@@ -258,6 +258,29 @@ function Home() {
           one Ogg file and is written up the same way.
         </p>
         <p>There’s no account and nothing to export. To back up a meeting, copy its folder.</p>
+      </Chapter>
+
+      <Chapter
+        id="terminal"
+        title="It also runs from a terminal, and inside your assistant"
+        layout="text"
+        figure={<Terminal />}
+      >
+        <p>
+          The app is also the command <Code>runola</Code>. It records, imports, searches, asks, lists action items and
+          exports, and the commands that read take <Code>--json</Code> for a script.
+        </p>
+        <p>
+          Claude Code, Claude Desktop, Codex, Cursor, VS Code and OpenCode can read your meetings through a server
+          that runs on your computer, with no port and no account. It is off until you turn it on. Assistants can
+          only read until you allow more, and they can never delete a meeting, hear audio, see file paths or read
+          your keys.
+        </p>
+        <p>
+          <TextLink alone to="/assistants">
+            Set up your assistant
+          </TextLink>
+        </p>
       </Chapter>
 
       <Chapter id="get" title="Runs on Linux and macOS" layout="text">

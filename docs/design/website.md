@@ -128,6 +128,8 @@ Headings are weight 400: Charter carries a title by size, not by boldness.
   4:5 crop of the wide render, or, for a scene listed in `HAS_NARROW` in `components/Shot.tsx`,
   the app rendered 420 points wide. `AskShot` is the ⌘K palette at its own 640 points; below
   that width it scrolls inside its frame instead of shrinking.
+- `Terminal` in `components/figures.tsx`: commands and what they print, as text. A typed line
+  has a `$` and medium weight, so it isn't told from output by colour alone.
 - `SiteHeader`, `SiteFooter`, `SkipLink`: once, in the root route. Below 700 px the header's
   links move into its Menu panel; a new link goes in `SECTIONS` or `PAGES` in
   `components/Site.tsx` so both get it.
