@@ -1010,6 +1010,7 @@ pub struct App {
     pub search_worker: Option<Worker>,
     pub search_entries: Option<Arc<[search::Entry]>>,
     pub pending_filter: Option<Pending>,
+    pub filter_failed_for: Option<String>,
     pub search_first: Option<Meeting>,
     pub search_opened: Option<String>,
     pub meetings_changed: bool,
@@ -1123,6 +1124,7 @@ impl Default for App {
             search_worker: None,
             search_entries: None,
             pending_filter: None,
+            filter_failed_for: None,
             search_first: None,
             search_opened: None,
             meetings_changed: true,
@@ -1234,7 +1236,11 @@ impl App {
     }
 
     pub fn filter_searching(&self) -> bool {
-        !self.filter.text.trim().is_empty() && !self.filter_current()
+        !self.filter.text.trim().is_empty() && !self.filter_current() && !self.filter_failed()
+    }
+
+    pub fn filter_failed(&self) -> bool {
+        self.filter_failed_for.as_deref() == Some(self.filter.text.trim().to_lowercase().as_str())
     }
 
     pub fn sidebar_people(&self, meeting: &Meeting) -> String {
@@ -1262,9 +1268,12 @@ impl App {
         if self.pending_filter.as_ref().is_some_and(|pending| pending.text != text) {
             self.pending_filter = None;
         }
-        if self.filtered_for.as_deref() == Some(text.as_str()) {
+        if self.filtered_for.as_deref() == Some(text.as_str())
+            || self.filter_failed_for.as_deref() == Some(text.as_str())
+        {
             return false;
         }
+        self.filter_failed_for = None;
         let results = if text.is_empty() {
             Results::default()
         } else if self.engine.is_none() {
@@ -1272,7 +1281,13 @@ impl App {
         } else if let Some(pending) = &self.pending_filter {
             let Some(results) = pending.take() else { return false };
             self.pending_filter = None;
-            results
+            match results {
+                Ok(results) => results,
+                Err(_) => {
+                    self.filter_failed_for = Some(text);
+                    return false;
+                }
+            }
         } else {
             self.pending_filter = Some(self.request_search(text, Surface::Sidebar));
             return false;
@@ -1305,6 +1320,9 @@ impl App {
                 .filter_map(|m| Some(search::Entry { id: m.id.clone(), title: m.title.clone(), dir: m.dir.clone()? }))
                 .collect()
         });
+        if self.search_worker.as_ref().is_some_and(|worker| !worker.alive()) {
+            self.search_worker = None;
+        }
         let worker = self.search_worker.get_or_insert_with(|| {
             Worker::start(self.engine.as_ref().expect("only the real library needs a worker").waker())
         });
@@ -1316,6 +1334,7 @@ impl App {
         self.meetings_changed = true;
         self.filtered_for = None;
         self.pending_filter = None;
+        self.filter_failed_for = None;
         self.search_entries = None;
         self.search_first = None;
         if let Some(palette) = &mut self.palette {
@@ -2905,7 +2924,7 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(5);
         let palette = loop {
             if let Some(result) = pending.take() {
-                break result;
+                break result.unwrap();
             }
             ready.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
         };

@@ -2,9 +2,10 @@
 //! touch the window's meeting details, apart from preparing the one the filter can open.
 
 use std::collections::{HashMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use rune::Waker;
 use runola_core::jobs::Cancel;
@@ -18,6 +19,8 @@ const CACHE_BYTES: usize = 24 * 1024 * 1024;
 const CACHE_MEETINGS: usize = 128;
 const BATCH: usize = 48;
 
+pub const STOPPED: &str = "Search stopped working. Try again.";
+
 #[derive(Clone, Copy)]
 pub enum Surface {
     Sidebar,
@@ -25,6 +28,13 @@ pub enum Surface {
 }
 
 impl Surface {
+    fn slot(self) -> usize {
+        match self {
+            Self::Sidebar => 0,
+            Self::Palette => 1,
+        }
+    }
+
     fn limits(self) -> (usize, usize) {
         match self {
             Self::Sidebar => (1, usize::MAX),
@@ -51,12 +61,15 @@ pub struct Pending {
     result: Receiver<Results>,
 }
 
+#[derive(Debug)]
+pub struct Interrupted;
+
 impl Pending {
-    pub fn take(&self) -> Option<Results> {
+    pub fn take(&self) -> Option<Result<Results, Interrupted>> {
         match self.result.try_recv() {
-            Ok(results) => Some(results),
+            Ok(results) => Some(Ok(results)),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Results::default()),
+            Err(TryRecvError::Disconnected) => Some(Err(Interrupted)),
         }
     }
 }
@@ -67,43 +80,145 @@ impl Drop for Pending {
     }
 }
 
-enum Work {
-    Search { entries: Arc<[Entry]>, text: String, surface: Surface, cancel: Cancel, reply: Sender<Results> },
-    Clear,
+struct Query {
+    entries: Arc<[Entry]>,
+    text: String,
+    surface: Surface,
+    cancel: Cancel,
+    reply: Sender<Results>,
 }
 
-pub struct Worker(Sender<Work>);
+#[derive(Default)]
+struct Queue {
+    queries: [Option<Query>; 2],
+    next: usize,
+    clear: bool,
+    stopped: bool,
+    #[cfg(test)]
+    fail_next: bool,
+}
+
+impl Queue {
+    fn replace(&mut self, query: Query) {
+        let slot = query.surface.slot();
+        if let Some(old) = self.queries[slot].replace(query) {
+            old.cancel.cancel();
+        }
+    }
+
+    fn pop(&mut self) -> Option<Query> {
+        for slot in [self.next, 1 - self.next] {
+            if let Some(query) = self.queries[slot].take() {
+                self.next = 1 - slot;
+                return Some(query);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct Inbox {
+    queue: Mutex<Queue>,
+    available: Condvar,
+}
+
+impl Inbox {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stop(&self) {
+        let mut queue = self.lock();
+        queue.stopped = true;
+        queue.queries = Default::default();
+        self.available.notify_one();
+    }
+
+    fn run(&self, wake: &Waker) {
+        let mut cache = Cache::default();
+        loop {
+            let mut queue = self
+                .available
+                .wait_while(self.lock(), |q| !q.stopped && !q.clear && q.queries.iter().all(Option::is_none))
+                .unwrap_or_else(|e| e.into_inner());
+            if queue.stopped {
+                break;
+            }
+            let clear = std::mem::take(&mut queue.clear);
+            let query = queue.pop();
+            #[cfg(test)]
+            let fail = query.is_some() && std::mem::take(&mut queue.fail_next);
+            drop(queue);
+            if clear {
+                cache = Cache::default();
+            }
+            let Some(query) = query else { continue };
+            let results = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(test)]
+                assert!(!fail, "search worker failed in the test");
+                let needle = Needle::new(&query.text);
+                cache.search(&query.entries, &needle, query.surface, &query.cancel)
+            }));
+            let Ok(results) = results else {
+                self.stop();
+                drop(query);
+                wake();
+                break;
+            };
+            if !query.cancel.is_cancelled() && query.reply.send(results).is_ok() {
+                wake();
+            }
+        }
+    }
+}
+
+pub struct Worker(Arc<Inbox>);
 
 impl Worker {
     pub fn start(wake: Waker) -> Self {
-        let (tx, rx) = channel();
+        let inbox = Arc::new(Inbox::default());
+        let work = inbox.clone();
         std::thread::spawn(move || {
-            let mut cache = Cache::default();
-            while let Ok(work) = rx.recv() {
-                match work {
-                    Work::Search { entries, text, surface, cancel, reply } => {
-                        let needle = Needle::new(&text);
-                        let results = cache.search(&entries, &needle, surface, &cancel);
-                        if !cancel.is_cancelled() && reply.send(results).is_ok() {
-                            wake();
-                        }
-                    }
-                    Work::Clear => cache = Cache::default(),
-                }
+            if catch_unwind(AssertUnwindSafe(|| work.run(&wake))).is_err() {
+                work.stop();
+                wake();
             }
         });
-        Self(tx)
+        Self(inbox)
+    }
+
+    pub fn alive(&self) -> bool {
+        !self.0.lock().stopped
     }
 
     pub fn request(&self, entries: Arc<[Entry]>, text: String, surface: Surface) -> Pending {
         let (reply, result) = channel();
         let cancel = Cancel::default();
-        let _ = self.0.send(Work::Search { entries, text: text.clone(), surface, cancel: cancel.clone(), reply });
+        let mut queue = self.0.lock();
+        if !queue.stopped {
+            queue.replace(Query { entries, text: text.clone(), surface, cancel: cancel.clone(), reply });
+            self.0.available.notify_one();
+        }
         Pending { text, cancel, result }
     }
 
     pub fn clear(&self) {
-        let _ = self.0.send(Work::Clear);
+        let mut queue = self.0.lock();
+        queue.queries = Default::default();
+        queue.clear = true;
+        self.0.available.notify_one();
+    }
+
+    #[cfg(test)]
+    pub fn fail_next(&self) {
+        self.0.lock().fail_next = true;
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.stop();
     }
 }
 
@@ -316,5 +431,29 @@ impl Content<'_> {
             Some(Match { place, snippet: Some(snippet?), line, at_seconds, people: None })
         }));
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_search_surface_keeps_only_its_latest_queued_request() {
+        let mut queue = Queue::default();
+        let mut request = |text: &str, surface| {
+            let (reply, _) = channel();
+            let cancel = Cancel::default();
+            queue.replace(Query { entries: Arc::new([]), text: text.into(), surface, cancel: cancel.clone(), reply });
+            cancel
+        };
+        let old_sidebar = request("de", Surface::Sidebar);
+        let old_palette = request("hamb", Surface::Palette);
+        request("design", Surface::Sidebar);
+        request("hamburg", Surface::Palette);
+        assert!(old_sidebar.is_cancelled() && old_palette.is_cancelled());
+        assert_eq!(queue.pop().unwrap().text, "design");
+        assert_eq!(queue.pop().unwrap().text, "hamburg");
+        assert!(queue.pop().is_none());
     }
 }

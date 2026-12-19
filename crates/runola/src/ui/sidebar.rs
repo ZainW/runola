@@ -29,6 +29,11 @@ pub fn sidebar(s: &App, p: &Pal, k: &Kit, dark: bool) -> El {
         c = c.child(pages(s, p));
     }
     c = c.child(row().key("filter-row").pl(10.0).pr(10.0).pt(4.0).center_y().child(filter_box(s, p, k)));
+    if s.filter_failed() {
+        c = c.child(
+            text(crate::search::STOPPED).font(ui(11.5, MEDIUM)).color(p.secondary).px(12.0).py(6.0).role("status"),
+        );
+    }
     c = c.child(list(s, p));
     c.child(footer(s, p, dark))
 }
@@ -264,6 +269,9 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
 fn list(s: &App, p: &Pal) -> El {
     let meetings = s.visible();
     if meetings.is_empty() {
+        if s.filter_failed() {
+            return el().key("library").grow(1.0);
+        }
         let line = if s.meetings.is_empty() || s.filter.text.trim().is_empty() {
             "No meetings yet. Start one, or join a call and Runola will offer to record it.".to_string()
         } else if !s.filter_current() {

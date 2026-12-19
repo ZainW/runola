@@ -22,6 +22,7 @@ pub struct Palette {
     pub found: Vec<(String, Match)>,
     pub searched_for: Option<String>,
     shown_for: String,
+    failed_for: Option<String>,
     pending: Option<Pending>,
     /// Enter pressed before this text's results arrive.
     enter_when_ready: Option<(String, Item, bool)>,
@@ -260,6 +261,7 @@ impl Palette {
             found: Vec::new(),
             searched_for: None,
             shown_for: String::new(),
+            failed_for: None,
             pending: None,
             enter_when_ready: None,
             typing: Typing::default(),
@@ -275,16 +277,21 @@ impl Palette {
     }
 
     pub fn searching(&self) -> bool {
-        !self.query.text.trim().is_empty() && !self.current()
+        !self.query.text.trim().is_empty() && !self.current() && !self.search_failed()
+    }
+
+    pub fn search_failed(&self) -> bool {
+        self.failed_for.as_deref() == Some(self.query.text.trim().to_lowercase().as_str())
     }
 
     pub fn shown_query(&self) -> &str {
-        if self.searching() { &self.shown_for } else { self.query.text.trim() }
+        if !self.query.text.trim().is_empty() && !self.current() { &self.shown_for } else { self.query.text.trim() }
     }
 
     pub fn invalidate_search(&mut self) {
         self.pending = None;
         self.searched_for = None;
+        self.failed_for = None;
     }
 
     pub fn hit(&self, item: &Item) -> Option<&(String, Match)> {
@@ -459,7 +466,7 @@ pub fn back_or_close(s: &mut App, tx: &mut Tx) {
 
 pub fn activate(s: &mut App, tx: &mut Tx, item: &Item, dark: bool) {
     let Some(palette) = &s.palette else { return };
-    if !items(s).contains(item) {
+    if palette.search_failed() || !items(s).contains(item) {
         return;
     }
     if palette.searching() {
@@ -781,7 +788,7 @@ fn search(s: &mut App, tx: &mut Tx) -> bool {
     if palette.pending.as_ref().is_some_and(|pending| pending.text != text) {
         palette.pending = None;
     }
-    if palette.searched_for.as_deref() == Some(text.as_str()) {
+    if palette.searched_for.as_deref() == Some(text.as_str()) || palette.search_failed() {
         return false;
     }
     if palette.pending.is_none()
@@ -807,13 +814,23 @@ pub fn search_now(s: &mut App) -> bool {
     } else if let Some(pending) = &palette.pending {
         let Some(results) = pending.take() else { return false };
         palette.pending = None;
-        results.hits
+        match results {
+            Ok(results) => results.hits,
+            Err(_) => {
+                palette.failed_for = Some(text);
+                palette.selected = None;
+                palette.enter_when_ready = None;
+                return true;
+            }
+        }
     } else {
+        palette.failed_for = None;
         let pending = s.request_search(text, Surface::Palette);
         s.palette.as_mut().expect("search was requested by an open palette").pending = Some(pending);
         return false;
     };
     palette.found = found;
+    palette.failed_for = None;
     palette.searched_for = Some(text);
     let typed = palette.query.text.trim();
     let same = palette.shown_for.to_lowercase() == typed.to_lowercase();
@@ -952,6 +969,47 @@ mod tests {
         assert_eq!(picked_row(&app), picked);
         assert_eq!(app.visible().iter().map(|m| m.id.clone()).collect::<Vec<_>>(), visible);
         assert_eq!(app.palette.as_ref().unwrap().shown_query(), "hamburg");
+    }
+
+    #[test]
+    fn the_palette_reports_a_crashed_search_and_the_next_query_starts_a_worker() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let meeting = library.create("Pricing call", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        let (wake, ready) = channel();
+        let engine = crate::engine::Engine::on_library(
+            library,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        let worker = search::Worker::start(engine.waker());
+        worker.fail_next();
+        let mut app = App {
+            meetings: engine.meetings().unwrap(),
+            engine: Some(engine),
+            search_worker: Some(worker),
+            ..App::default()
+        };
+        app.palette = Some(Palette::new(&app));
+        let settle = |app: &mut App| {
+            assert!(!search_now(app));
+            let until = Instant::now() + Duration::from_secs(5);
+            while !search_now(app) {
+                ready.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
+            }
+        };
+        app.palette.as_mut().unwrap().query = TextEdit::new("pric");
+        settle(&mut app);
+        assert!(app.palette.as_ref().unwrap().search_failed());
+        app.palette.as_mut().unwrap().query = TextEdit::new("pricing");
+        settle(&mut app);
+        let palette = app.palette.as_ref().unwrap();
+        assert!(!palette.search_failed());
+        assert_eq!(palette.found[0].0, meeting.id());
     }
 
     #[test]

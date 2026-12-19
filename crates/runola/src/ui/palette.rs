@@ -141,6 +141,9 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
     let dark = p.dark;
     let mut list = col().key("palette-results").w_full().px(6.0).py(6.0);
     let searched = !typed.is_empty() && palette.current();
+    if palette.search_failed() {
+        list = list.child(line(p, &I::WARNING, plain(p, crate::search::STOPPED), None, Some(keys("↩"))).role("status"));
+    }
     if searched && palette.found.is_empty() && palette.question().is_none() {
         list = list.child(
             text(format!("No meeting mentions “{typed}”"))
