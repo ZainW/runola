@@ -395,7 +395,7 @@ fn library(s: &mut App) {
 /// Some action items already ticked off, here and in a meeting's notes.
 fn ticked(s: &mut App) {
     library(s);
-    s.experimental = runola_core::config::Experimental { action_items: true, people: true };
+    s.experimental = runola_core::config::Experimental { action_items: true, people: true, ..Default::default() };
     s.mark_item("roadmap", 1, Some("Marcus"), "dry-run the migration script on staging", true);
     s.mark_item("dana", 2, Some("Me"), "book a follow-up for December", true);
     s.mark_item("kickoff", 0, Some("Dana K."), "send the pilot agreement to legal", true);
@@ -714,6 +714,29 @@ fn scene_marking(s: &mut App) {
     s.pad = TextEdit::new("Hamburg needs SAML\n[13:32] they won’t sign without it");
     let end = s.pad.text.len();
     s.pad.set_caret(end);
+}
+
+/// The notepad during a call with spellcheck turned on.
+fn scene_pad_spelling(s: &mut App) {
+    scene_marking(s);
+    s.experimental.spellcheck = true;
+    s.pad = TextEdit::new(
+        "Hamburg needs SAML\n[13:32] they won’t recieve it without a signature\nmail priya@example.com or see https://example.com/pricng",
+    );
+}
+
+/// A notepad of 5,000 words, for timing what typing into a long one costs.
+fn scene_marking_long(s: &mut App) {
+    scene_during(s);
+    let words =
+        ["pricing", "they", "recieve", "the", "hamburg", "needs", "wrong", "notes", "[13:32]", "SAML", "next", "week"];
+    let text: Vec<String> = (0..5000)
+        .map(|i| words[(i * 7 + i / 11) % words.len()].to_string())
+        .collect::<Vec<_>>()
+        .chunks(12)
+        .map(|c| c.join(" "))
+        .collect();
+    s.pad = TextEdit::new(text.join("\n"));
 }
 
 /// My notes of a finished meeting, two of its lines written at a marked moment.
@@ -1251,6 +1274,8 @@ const SCENES: &[Scene] = &[
     ("during", scene_during),
     ("marking", scene_marking),
     ("marked", scene_marked),
+    ("pad-long", scene_marking_long),
+    ("pad-spelling", scene_pad_spelling),
     ("live", scene_live),
     ("live-models", scene_live_models),
     ("live-skipped", scene_live_skipped),

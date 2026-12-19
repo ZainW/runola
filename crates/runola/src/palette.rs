@@ -1450,7 +1450,7 @@ mod tests {
         let mut app = app();
         app.select("roadmap");
         app.meeting_mut("roadmap").unwrap().dir = Some(std::env::temp_dir());
-        app.experimental = runola_core::config::Experimental { action_items: true, people: true };
+        app.experimental = runola_core::config::Experimental { action_items: true, people: true, ..Default::default() };
         for (words, command) in [
             ("delete", Command::Trash),
             ("remove", Command::Trash),

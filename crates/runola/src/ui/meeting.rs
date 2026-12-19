@@ -527,6 +527,11 @@ fn pad(s: &App, p: &Pal, k: &Kit) -> El {
         .color(p.text)
         .placeholder("Write as much or as little as you like. Runola fills in the rest when the call ends.", p.tertiary)
         .caret(p.text, k.selection())
+        // Only your own notes, and only when Settings → Experimental says so: the finished notes'
+        // editor, the title and the fields in Settings are Markdown, names and keys. Rune leaves
+        // out URLs, addresses, words in capitals and anything with a digit, so a `[13:32]` marker
+        // is safe; with no dictionary installed nothing is marked.
+        .spellcheck(s.experimental.spellcheck)
         .on_edit(|s: &mut App| &mut s.pad)
         // In a notepad, Return starts a new line; Rune's fields submit on it by default.
         .on_submit(|s: &mut App, _: &mut Tx| s.pad.insert("\n"))
