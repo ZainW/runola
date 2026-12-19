@@ -5,6 +5,7 @@
 use std::sync::mpsc::SyncSender;
 
 use runola_core::control::{Job, Origin, Problem, Recording, Reply, Status};
+use runola_core::pipeline::{MEETING_CHANGED, MeetingJob};
 
 use crate::app::{App, Meeting, Stage};
 use crate::desktop;
@@ -159,21 +160,19 @@ impl App {
             Ok(id) => id,
             Err(why) => return Reply::error(why),
         };
-        if let Err(why) = self.meeting_uid_matches(&id, uid) {
-            return Reply::error(why);
-        }
+        let target = match self.requested_write_up(&id, uid, origin) {
+            Ok(target) => target,
+            Err(why) => return Reply::error(why),
+        };
         if let Some(refused) = self.busy(&id) {
             return refused;
         }
-        let assistant = origin.as_ref().is_some_and(|o| o.assistant);
         let done = self.meeting(&id).is_some_and(|m| m.stage == Stage::Done);
-        match (again, done, assistant) {
-            (true, _, true) => self.write_up_again_from_assistant(&id),
-            (true, _, false) => self.write_up_again(&id),
+        match (again, done) {
+            (true, _) => self.write_up_again_with(target),
             // Nothing is left to do.
-            (false, true, _) => return Reply::meeting(id),
-            (false, false, true) => self.write_up_from_assistant(&id),
-            (false, false, false) => self.write_up(&id),
+            (false, true) => return Reply::meeting(id),
+            (false, false) => self.write_up_with(target, false),
         }
         let started = self.meeting(&id).is_some_and(Meeting::working);
         if !started {
@@ -198,22 +197,28 @@ impl App {
             Ok(id) => id,
             Err(why) => return Reply::error(why),
         };
-        if let Err(why) = self.meeting_uid_matches(&id, uid) {
-            return Reply::error(why);
-        }
+        let target = match self.requested_write_up(&id, uid, origin) {
+            Ok(target) => target,
+            Err(why) => return Reply::error(why),
+        };
         if let Some(refused) = self.busy(&id) {
             return refused;
         }
         if self.meeting(&id).is_some_and(|m| m.stage != Stage::Done) {
             return Reply::error("it has no notes yet: write it up instead");
         }
-        if origin.as_ref().is_some_and(|o| o.assistant) {
-            self.rewrite_notes_from_assistant(&id);
-        } else {
-            self.rewrite_notes(&id);
-        }
+        self.rewrite_notes_with(target);
         let started = self.meeting(&id).is_some_and(Meeting::working);
         Reply { started, ..Reply::meeting(id) }
+    }
+
+    fn requested_write_up(&self, id: &str, uid: &str, origin: Option<Origin>) -> Result<MeetingJob, String> {
+        let row = self.meeting(id).ok_or(MEETING_CHANGED)?;
+        let uid = if uid.is_empty() { &row.uid } else { uid };
+        if uid != row.uid || self.meeting_uid_matches(id, uid).is_err() {
+            return Err(MEETING_CHANGED.into());
+        }
+        Ok(MeetingJob::new(id, uid, origin.is_some_and(|origin| origin.assistant)))
     }
 
     #[allow(dead_code)]
