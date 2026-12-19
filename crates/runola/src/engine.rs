@@ -192,6 +192,13 @@ pub enum Update {
     },
     /// A meeting moved to the trash is back in the library, or couldn't be brought back.
     Restored(String, Result<(), String>),
+    /// A try at saving a meeting's unsaved notes ended, for the text of this revision: saved,
+    /// or why not, and whether the meeting's folder is gone.
+    NotesSaved {
+        uid: String,
+        revision: u64,
+        outcome: Result<(), (String, bool)>,
+    },
 }
 
 /// A recording in progress.
@@ -843,6 +850,20 @@ impl Engine {
             return Err(e);
         }
         Ok(meeting.id())
+    }
+
+    /// Saves notes on a thread of its own, so a folder that is slow or gone holds nothing up.
+    /// The answer comes back as [`Update::NotesSaved`], with the `revision` it was asked for.
+    pub fn save_notes_in_background(&self, uid: String, id: String, text: String, revision: u64) {
+        let (library, tx, waker) = (self.library.clone(), self.updates_tx.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let outcome = library.find(&id).and_then(|m| m.set_notes(&text)).map_err(|e| {
+                let gone = !library.root().join(&id).exists();
+                (format!("{e:#}"), gone)
+            });
+            let _ = tx.send(Update::NotesSaved { uid, revision, outcome });
+            waker();
+        });
     }
 
     pub fn save_notes(&self, id: &str, notes: &str) -> Result<()> {

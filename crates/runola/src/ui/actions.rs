@@ -528,9 +528,7 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
 /// Tries to save the notes kept in buffer `uid` now.
 pub fn retry_unsaved(s: &mut App, tx: &mut Tx, uid: &str) {
     tx.instant();
-    if let Some(id) = s.unsaved.get(uid).map(|u| u.id.clone()) {
-        let _ = s.save_unsaved_notes(&id);
-    }
+    s.retry_unsaved_now(uid);
 }
 
 /// Copies what is in buffer `uid`, so it can be put anywhere.

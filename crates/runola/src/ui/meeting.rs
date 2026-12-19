@@ -64,7 +64,7 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .pt(30.0)
         .pb(48.0)
         .child(back(s, p))
-        .children(s.unsaved_of(m).map(|u| unsaved_banner(p, &m.uid, u)))
+        .children(s.unsaved_of(m).map(|u| unsaved_banner(p, k, &m.uid, u)))
         .child(header(s, p, k, m))
         .child(tab_bar(s, p, m))
         .child(el().w_full().pt(22.0).child(body));
@@ -1078,7 +1078,7 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
 /// here, apart from the meeting, and retried, until they can be saved, or you copy or discard
 /// them. When the meeting's folder is gone it can't be retried, so they can be saved as a new
 /// meeting instead.
-pub(crate) fn unsaved_banner(p: &Pal, uid: &str, u: &Unsaved) -> El {
+pub(crate) fn unsaved_banner(p: &Pal, k: &Kit, uid: &str, u: &Unsaved) -> El {
     let lead = icon(&I::WARNING, 15.0).color(p.amber);
     let (title, detail) = if u.gone {
         (
@@ -1100,6 +1100,18 @@ pub(crate) fn unsaved_banner(p: &Pal, uid: &str, u: &Unsaved) -> El {
                 let id = id.clone();
                 move |s: &mut App, tx: &mut Tx| actions::save_unsaved_as_new(s, tx, &id)
             })
+        } else if u.trying {
+            // The try is under way, off the window's thread: it says so where the button was.
+            row()
+                .key("retry-notes-save")
+                .role("status")
+                .label("Trying to save your notes")
+                .h(30.0)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(13.0).build(k))
+                .child(text("Trying…").font(ui(12.5, MEDIUM)).color(p.secondary).single_line())
         } else {
             action_button(p, "retry-notes-save", None, "Try again", false, true).on_press({
                 let id = id.clone();
@@ -1163,7 +1175,7 @@ fn discard_question(p: &Pal, uid: &str) -> El {
 
 /// The page for notes that couldn't be saved and whose meeting isn't in the library any more:
 /// what Home's waiting row opens. The notes are here to read, with the same ways out.
-pub fn unsaved_page(s: &App, p: &Pal, uid: &str) -> El {
+pub fn unsaved_page(s: &App, p: &Pal, k: &Kit, uid: &str) -> El {
     let Some(u) = s.unsaved.get(uid) else {
         return el().w_full().pt(84.0).center().child(message(
             p,
@@ -1183,7 +1195,7 @@ pub fn unsaved_page(s: &App, p: &Pal, uid: &str) -> El {
         .child(
             text(format!("Notes from {title}")).font(serif(26.0, SEMIBOLD)).color(p.text).wrap().max_w(NOTES_MEASURE),
         )
-        .child(unsaved_banner(p, uid, &shown))
+        .child(unsaved_banner(p, k, uid, &shown))
         .child(el().w_full().pt(6.0).child(own_notes(p, None, &u.text, "")));
     page.h_full().min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
 }

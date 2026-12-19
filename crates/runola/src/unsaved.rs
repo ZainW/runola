@@ -8,6 +8,17 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+/// How long to wait, in seconds, after the nth failed try in a row before the next: 2, 5, 15,
+/// then every 30.
+pub fn backoff(failed: u32) -> f64 {
+    match failed {
+        0 | 1 => 2.0,
+        2 => 5.0,
+        3 => 15.0,
+        _ => 30.0,
+    }
+}
+
 /// One meeting's notes that aren't on disk.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Unsaved {
@@ -140,6 +151,11 @@ mod tests {
         // A name that could climb out of the folder is cleaned, and nothing is written for none.
         assert!(keep(dir.path(), "../..", &u).is_err());
         assert!(!dir.path().join("..").join("unsaved-.json").exists());
+    }
+
+    #[test]
+    fn tries_back_off_two_five_fifteen_then_every_thirty() {
+        assert_eq!([1, 2, 3, 4, 9].map(backoff), [2.0, 5.0, 15.0, 30.0, 30.0]);
     }
 
     #[test]

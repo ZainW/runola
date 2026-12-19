@@ -295,9 +295,14 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     s.on_call = detected.on_call;
     // Typing is saved about once a second, so a crash loses almost nothing.
     // Notes that couldn't be saved are tried again at the same pace.
-    if (s.live.is_some() && s.pad.text != s.pad_saved || s.any_unsaved_notes()) && clock.fract() < 0.12 {
+    if (s.live.is_some() && s.pad.text != s.pad_saved || s.has_unsaved_live_pad()) && clock.fract() < 0.12 {
         s.save_pad();
     }
+    let trying = s.unsaved.values().filter(|u| u.trying).count();
+    if let Some(at) = s.drive_unsaved(clock) {
+        tx.wake_at(at);
+    }
+    changed |= s.unsaved.values().filter(|u| u.trying).count() != trying;
     for update in updates {
         changed = true;
         s.apply(update);
@@ -514,6 +519,15 @@ fn scene_notes_unsaved(s: &mut App) {
             false,
         ),
     );
+}
+
+/// A try at saving them under way, off the window's thread.
+fn scene_notes_unsaved_trying(s: &mut App) {
+    scene_notes_unsaved(s);
+    let uid = s.meeting("roadmap").expect("the roadmap meeting is in the library").uid.clone();
+    if let Some(u) = s.unsaved.get_mut(&uid) {
+        u.trying = true;
+    }
 }
 
 /// The same, with the meeting's folder gone.
@@ -1330,6 +1344,7 @@ const SCENES: &[Scene] = &[
     ("after", scene_after),
     ("notes-unsaved", scene_notes_unsaved),
     ("notes-unsaved-gone", scene_notes_unsaved_gone),
+    ("notes-unsaved-trying", scene_notes_unsaved_trying),
     ("home-unsaved", scene_home_unsaved),
     ("kept-recording", scene_kept_recording),
     ("menu-more", scene_menu_more),
@@ -1556,6 +1571,7 @@ fn main() -> std::process::ExitCode {
             let _ = s.save_edited_notes();
             window_state::save(s);
             s.stop();
+            s.flush_unsaved();
             // What still can't be saved is left where the next launch will find it.
             s.keep_recovery_files();
             desktop::finish_notifications();
