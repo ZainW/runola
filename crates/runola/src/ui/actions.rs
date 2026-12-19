@@ -525,6 +525,45 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
     });
 }
 
+/// Tries to save the notes kept in buffer `uid` now.
+pub fn retry_unsaved(s: &mut App, tx: &mut Tx, uid: &str) {
+    tx.instant();
+    if let Some(id) = s.unsaved.get(uid).map(|u| u.id.clone()) {
+        let _ = s.save_unsaved_notes(&id);
+    }
+}
+
+/// Copies what is in buffer `uid`, so it can be put anywhere.
+pub fn copy_unsaved(s: &mut App, tx: &mut Tx, uid: &str) {
+    if let Some(text) = s.unsaved.get(uid).map(|u| u.text.clone()) {
+        tx.copy(text);
+        s.say("Notes copied");
+    }
+}
+
+/// Puts the question before discarding buffer `uid` on the page, or takes it away.
+pub fn ask_discard_unsaved(s: &mut App, tx: &mut Tx, uid: &str, asking: bool) {
+    tx.instant();
+    if let Some(u) = s.unsaved.get_mut(uid) {
+        u.asking_discard = asking;
+    }
+}
+
+/// Throws buffer `uid` away, after it was asked.
+pub fn discard_unsaved(s: &mut App, tx: &mut Tx, uid: &str) {
+    tx.instant();
+    s.drop_unsaved(uid);
+    if s.view == crate::app::View::Unsaved(uid.to_string()) {
+        s.show_view(crate::app::View::Meetings);
+    }
+}
+
+/// Makes a meeting of the notes in buffer `uid`, whose own meeting is gone.
+pub fn save_unsaved_as_new(s: &mut App, tx: &mut Tx, uid: &str) {
+    tx.instant();
+    s.save_unsaved_as_new(uid);
+}
+
 /// Records the call Runola just noticed.
 pub fn record_offer(s: &mut App, tx: &mut Tx) {
     new_meeting(s, tx);

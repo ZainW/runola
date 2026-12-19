@@ -833,6 +833,18 @@ impl Engine {
         }
     }
 
+    /// Makes a meeting of notes whose own meeting is gone: the title it had, starting now, with
+    /// the text as its notes. Returns its folder name.
+    pub fn save_as_new_meeting(&self, title: &str, text: &str) -> Result<String> {
+        let title = Some(title.trim()).filter(|t| !t.is_empty()).unwrap_or(DEFAULT_TITLE);
+        let meeting = self.library.create(title, ZonedDateTime::now())?;
+        if let Err(e) = meeting.set_notes(text) {
+            let _ = std::fs::remove_dir_all(meeting.dir());
+            return Err(e);
+        }
+        Ok(meeting.id())
+    }
+
     pub fn save_notes(&self, id: &str, notes: &str) -> Result<()> {
         self.find(id)?.set_notes(notes)
     }
@@ -1186,7 +1198,6 @@ fn summary(m: &store::Meeting, now: &ZonedDateTime) -> Meeting {
         dir: Some(m.dir().to_path_buf()),
         loaded: false,
         kept: m.meta.keep_from_assistants,
-        unsaved_notes: None,
         keep_audio: m.meta.keep_audio,
         template: m.meta.template.clone(),
         edited: m.meta.notes_edited,

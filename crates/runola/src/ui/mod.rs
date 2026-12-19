@@ -376,6 +376,7 @@ fn card(s: &App, p: &Pal, k: &Kit) -> El {
         (None, crate::app::View::ActionItems, _) => action_items::page(s, p),
         (None, crate::app::View::People, _) => people::list(s, p),
         (None, crate::app::View::Person(key), _) => people::page(s, p, k, key),
+        (None, crate::app::View::Unsaved(uid), _) => meeting::unsaved_page(s, p, uid),
         (None, crate::app::View::Meetings, Some(import)) => import::card(p, k, import),
         (None, crate::app::View::Meetings, None) => home::home(s, p, k),
     };

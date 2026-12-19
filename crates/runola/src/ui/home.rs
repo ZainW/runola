@@ -30,8 +30,17 @@ pub fn home(s: &App, p: &Pal, k: &Kit) -> El {
         return page(c.child(empty_library(p)));
     }
     let waiting: Vec<&Meeting> = s.meetings.iter().filter(|m| waits(m)).collect();
-    if !waiting.is_empty() {
+    // Notes you typed that the disk wouldn't take, whose meeting isn't in the library now.
+    let kept: Vec<(&String, &crate::unsaved::Unsaved)> =
+        s.unsaved.iter().filter(|(uid, _)| !s.meetings.iter().any(|m| &m.uid == *uid)).collect();
+    if !waiting.is_empty() || !kept.is_empty() {
         let mut list = list_card(p, "waiting-list");
+        for (uid, u) in &kept {
+            list = list.child(unsaved_row(p, uid, u));
+            if !waiting.is_empty() {
+                list = list.child(rule(p));
+            }
+        }
         for (i, m) in waiting.iter().take(LISTED).enumerate() {
             if i > 0 {
                 list = list.child(rule(p));
@@ -404,6 +413,38 @@ fn detection(s: &App, p: &Pal) -> El {
 }
 
 /// A meeting without notes: what happened, and the button that tries again.
+/// Notes you typed that couldn't be saved, whose meeting is gone from the library: opens them.
+fn unsaved_row(p: &Pal, uid: &str, u: &crate::unsaved::Unsaved) -> El {
+    let title = if u.title.is_empty() { "a meeting" } else { u.title.as_str() };
+    let words = col()
+        .gap(3.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(text(format!("Notes from {title} that couldn’t be saved")).font(ui(13.0, MEDIUM)).color(p.text).wrap())
+        .child(text("Kept here until you save, copy or discard them").font(ui(12.0, 400.0)).color(p.amber).wrap());
+    let uid = uid.to_string();
+    row()
+        .key(format!("waiting-unsaved-{uid}"))
+        .role("button")
+        .label(format!("Open the notes from {title} that couldn’t be saved"))
+        .focusable(true)
+        .keyboard_focus_only()
+        .w_full()
+        .gap(10.0)
+        .pl(12.0)
+        .pr(8.0)
+        .py(9.0)
+        .center_y()
+        .hover(p.hover)
+        .child(el().w(14.0).center().child(icon(&I::WARNING, 13.0).color(p.amber)))
+        .child(words)
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            tx.instant();
+            s.show_view(View::Unsaved(uid.clone()));
+        })
+}
+
 fn waiting_row(p: &Pal, k: &Kit, m: &Meeting) -> El {
     let lead = if m.working() { Spinner::new().size(13.0).build(k) } else { icon(&I::WARNING, 13.0).color(p.amber) };
     let why = match (m.stage, m.problem.as_deref()) {
