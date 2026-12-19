@@ -169,7 +169,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // Edited notes are saved about once a second, as the notepad is.
     if s.editing.as_ref().is_some_and(|e| e.edit.text != e.saved) {
         if clock.fract() < 0.12 {
-            s.save_edited_notes();
+            let _ = s.save_edited_notes();
         } else {
             tx.wake_at(clock.ceil());
         }
@@ -1522,7 +1522,7 @@ fn main() -> std::process::ExitCode {
         // Closing the window mid-call must not lose the recording.
         .on_quit(|s: &mut App, _: &mut Tx| {
             s.save_pad();
-            s.save_edited_notes();
+            let _ = s.save_edited_notes();
             window_state::save(s);
             s.stop();
         });

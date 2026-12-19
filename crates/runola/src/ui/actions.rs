@@ -284,8 +284,9 @@ pub fn edit_notes(s: &mut App, tx: &mut Tx) {
 
 pub fn finish_editing_notes(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    s.finish_editing_notes();
-    tx.blur();
+    if s.finish_editing_notes().is_ok() {
+        tx.blur();
+    }
 }
 
 pub fn discard_note_edits(s: &mut App, tx: &mut Tx) {
@@ -309,10 +310,11 @@ fn unless_edited_as(
     replace: impl Fn(&mut App, &str) + 'static,
 ) {
     // What is typed in the editor saves a moment after it is typed. It counts as an edit now.
-    if s.editing.as_ref().is_some_and(|e| e.id == id) {
-        s.save_edited_notes();
+    // If it can't be saved the reason is said, and nothing is replaced.
+    if s.editing.as_ref().is_some_and(|e| e.id == id) && s.save_edited_notes().is_err() {
+        return;
     }
-    if !s.meeting(id).is_some_and(|m| m.edited) {
+    if !s.has_note_edits(id) {
         return replace(s, id);
     }
     if rows {

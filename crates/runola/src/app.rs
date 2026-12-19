@@ -1243,8 +1243,9 @@ impl App {
 
     pub fn select_with_details(&mut self, id: &str, prepared: Option<Meeting>) {
         self.commit_title();
-        if self.editing.as_ref().is_some_and(|e| e.id != id) {
-            self.finish_editing_notes();
+        if self.editing.as_ref().is_some_and(|e| e.id != id) && self.finish_editing_notes().is_err() {
+            // What was typed can't be saved, and leaving would drop it from view: stay.
+            return;
         }
         if self.selected.as_deref() != Some(id) {
             // The player belongs to the meeting on screen.
@@ -1423,7 +1424,7 @@ impl App {
             return Err("Stop recording first, then choose where meetings are kept.".into());
         }
         self.commit_title();
-        self.finish_editing_notes();
+        let _ = self.finish_editing_notes();
         if self.editing.is_some() {
             return Err("Your note edits couldn’t be saved, so the folder stays as it is for now.".into());
         }
@@ -1860,8 +1861,8 @@ impl App {
     /// Opens the import's card, in place of the open meeting or the page across the library.
     pub fn show_import(&mut self) {
         self.commit_title();
-        if self.editing.is_some() {
-            self.finish_editing_notes();
+        if self.editing.is_some() && self.finish_editing_notes().is_err() {
+            return;
         }
         self.close_player();
         self.release_pages(None);
@@ -2071,7 +2072,9 @@ impl App {
     pub fn write_up_again(&mut self, id: &str) {
         let Some(m) = self.meeting(id).filter(|m| !m.working()) else { return };
         let replacing = m.stage == Stage::Done;
-        self.stop_editing(id);
+        if !self.stop_editing(id) {
+            return;
+        }
         if let Some(engine) = &self.engine {
             if !engine.write_up_again(id) {
                 return;
@@ -2330,7 +2333,9 @@ impl App {
     /// Writes the open meeting's notes again from the transcript as it is now named, keeping
     /// the transcript itself.
     pub fn rewrite_notes(&mut self, id: &str) {
-        self.stop_editing(id);
+        if !self.stop_editing(id) {
+            return;
+        }
         let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
         if m.working() || m.stage != Stage::Done {
             return;
@@ -2355,35 +2360,52 @@ impl App {
         self.editing = Some(NotesEdit { id: m.id.clone(), edit, saved, before, was_edited });
     }
 
-    /// Saves the notes being edited if they changed since they were last saved.
-    pub fn save_edited_notes(&mut self) {
-        let Some(editing) = &self.editing else { return };
+    /// Saves the notes being edited if they changed since they were last saved. When it can't,
+    /// the reason is said and returned, and the editor keeps its text.
+    pub fn save_edited_notes(&mut self) -> Result<(), String> {
+        let Some(editing) = &self.editing else { return Ok(()) };
         if editing.edit.text == editing.saved {
-            return;
+            return Ok(());
         }
         let (id, text) = (editing.id.clone(), editing.edit.text.clone());
         if let Err(e) = self.set_markdown(&id, &text, true) {
-            return self.say(format!("Couldn’t save the notes: {e:#}"));
+            let why = format!("{e:#}");
+            self.say(format!("Couldn’t save the notes: {why}"));
+            return Err(why);
         }
         if let Some(editing) = &mut self.editing {
             editing.saved = text;
         }
+        Ok(())
     }
 
-    /// Saves the notes being edited and stops editing them.
-    pub fn finish_editing_notes(&mut self) {
-        self.save_edited_notes();
+    /// Saves the notes being edited and stops editing them. If they can't be saved the editor
+    /// stays open with what was typed.
+    pub fn finish_editing_notes(&mut self) -> Result<(), String> {
+        let saved = self.save_edited_notes();
         if self.editing.as_ref().is_none_or(|e| e.edit.text == e.saved) {
             self.editing = None;
         }
+        saved
     }
 
-    /// Saves and closes the editor if it holds this meeting's notes, which are about to be replaced.
-    fn stop_editing(&mut self, id: &str) {
+    /// Whether meeting `id`'s finished notes were changed by hand: saved so, or typed in the
+    /// editor and not saved yet.
+    pub fn has_note_edits(&self, id: &str) -> bool {
+        self.meeting(id).is_some_and(|m| m.edited)
+            || self.editing.as_ref().is_some_and(|e| e.id == id && e.edit.text != e.before)
+    }
+
+    /// Saves and closes the editor if it holds this meeting's notes, which are about to be
+    /// replaced. False, with the reason said, when they can't be saved: nothing is replaced then.
+    pub(crate) fn stop_editing(&mut self, id: &str) -> bool {
         if self.editing.as_ref().is_some_and(|e| e.id == id) {
-            self.save_edited_notes();
+            if self.save_edited_notes().is_err() {
+                return false;
+            }
             self.editing = None;
         }
+        true
     }
 
     /// Stops editing and puts the notes back as they were before.
@@ -2521,6 +2543,54 @@ mod tests {
             rough: None,
             rough_away: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_of_edited_notes_is_still_an_edit_that_nothing_may_discard() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, mut app, first, second) = library_with_two_meetings();
+        let folder = dir.path().join("Runola").join(&first);
+        let set = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        // Finished notes, on disk and on screen.
+        app.engine.as_ref().unwrap().save_enhanced(&first, "## Pricing\n- $12 a seat", false).unwrap();
+        app.select(&first);
+        app.meeting_mut(&first).unwrap().stage = Stage::Done;
+        app.meeting_mut(&first).unwrap().markdown = "## Pricing\n- $12 a seat".into();
+        app.edit_notes();
+        app.editing.as_mut().unwrap().edit = TextEdit::new("## Pricing\n- $15 a seat");
+        set(0o555);
+        if std::fs::write(folder.join("probe"), "").is_ok() {
+            set(0o755);
+            return; // running as someone who can write anywhere
+        }
+        assert!(app.save_edited_notes().is_err());
+        assert!(!app.meeting(&first).unwrap().edited, "nothing reached the disk");
+        assert!(app.has_note_edits(&first), "but the editor holds an edit");
+        // Write up again asks (here: stops), and never replaces them.
+        let replaced = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = replaced.clone();
+        crate::ui::actions::unless_edited(&mut app, &mut rune::Tx::default(), &first, "more", move |_, _| {
+            seen.set(true)
+        });
+        assert!(!replaced.get(), "the replacement didn't run over an edit that wasn't saved");
+        assert_eq!(app.editing.as_ref().unwrap().edit.text, "## Pricing\n- $15 a seat");
+        app.write_up_again(&first);
+        app.rewrite_notes(&first);
+        assert!(app.editing.is_some() && !app.meeting(&first).unwrap().working(), "neither started");
+        // Leaving for another meeting stays put.
+        app.select(&second);
+        assert_eq!(app.selected.as_deref(), Some(first.as_str()));
+        assert!(app.finish_editing_notes().is_err() && app.editing.is_some());
+        // Once the disk takes it, it is an edit like any, and asks.
+        set(0o755);
+        app.save_edited_notes().unwrap();
+        assert!(app.meeting(&first).unwrap().edited);
+        crate::ui::actions::unless_edited(&mut app, &mut rune::Tx::default(), &first, "more", {
+            let seen = replaced.clone();
+            move |_, _| seen.set(true)
+        });
+        assert!(!replaced.get(), "it asks first");
     }
 
     #[cfg(unix)]
@@ -3082,7 +3152,7 @@ mod tests {
         app.select("roadmap");
         app.edit_notes();
         app.editing.as_mut().unwrap().edit = TextEdit::new("- **Ship** on Friday [12:34, 59:00]\n- Added by hand");
-        app.finish_editing_notes();
+        app.finish_editing_notes().unwrap();
         let m = app.open().unwrap();
         assert!(m.markdown.contains("[12:34, 59:00]"), "the Markdown is kept as typed");
         let blocks: Vec<_> = m.doc.blocks().collect();
@@ -3101,7 +3171,7 @@ mod tests {
         assert_eq!((editing.id.as_str(), editing.edit.text.as_str()), ("roadmap", written.as_str()));
 
         app.editing.as_mut().unwrap().edit = TextEdit::new("## Decided\n- **Ship** on Friday");
-        app.save_edited_notes();
+        app.save_edited_notes().unwrap();
         let m = app.open().unwrap();
         assert!(m.edited && m.markdown.starts_with("## Decided"));
         assert_eq!(m.doc.sections[0].heading, "Decided", "the page shows the edit");
