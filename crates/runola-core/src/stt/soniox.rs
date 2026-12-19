@@ -156,6 +156,8 @@ enum Repeat {
 
 pub struct Soniox {
     agent: Agent,
+    /// Create and delete requests must finish even if the read-only requests are interrupted.
+    writes: Agent,
     base_url: String,
     api_key: String,
     model: String,
@@ -170,18 +172,19 @@ pub struct Soniox {
     /// What was made for each track transcribed and not yet deleted, because the transcript
     /// isn't known to be kept yet: deleted by [`Engine::release`].
     owed: std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<String>>>,
+    created: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Soniox {
     pub fn new(api_key: impl Into<String>) -> Self {
-        let agent = Agent::config_builder()
+        let config = Agent::config_builder()
             .http_status_as_error(false)
             .user_agent(concat!("runola/", env!("CARGO_PKG_VERSION")))
             .timeout_connect(Some(Duration::from_secs(15)))
-            .build()
-            .into();
+            .build();
         Self {
-            agent,
+            agent: Agent::new_with_config(config.clone()),
+            writes: Agent::new_with_config(config),
             base_url: DEFAULT_BASE_URL.to_owned(),
             api_key: api_key.into(),
             model: DEFAULT_MODEL.to_owned(),
@@ -193,6 +196,7 @@ impl Soniox {
             journal: None,
             timeouts: TIMEOUTS,
             owed: Default::default(),
+            created: Default::default(),
         }
     }
 
@@ -239,6 +243,20 @@ impl Soniox {
     pub(crate) fn interrupt_on_cancel(&self) -> Result<crate::jobs::Interrupt<'_>> {
         let agent = self.agent.clone();
         self.cancel.on_cancel(move || agent.shutdown())
+    }
+
+    /// Retry any deletion that didn't make it through. Don't report a clean stop until Soniox
+    /// confirms; if it's unreachable the journal keeps those ids for the next cleanup pass.
+    pub(crate) fn clean_up_cancelled(&self) -> Result<()> {
+        let mut paths: Vec<_> = self.created.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        paths.sort_by_key(|path| !path.starts_with("transcriptions/"));
+        for path in paths {
+            self.delete(&path);
+        }
+        if !self.created.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            bail!("The write-up stopped, but Soniox did not confirm deletion. Runola will retry it.");
+        }
+        Ok(())
     }
 
     /// Notes what is created at Soniox in `path` until it is deleted, so it is deleted later if
@@ -317,7 +335,7 @@ impl Soniox {
                 .chain(file.take(size))
                 .chain(std::io::Cursor::new(tail.clone().into_bytes()));
             let mut body = Sending { body, sent: 0, length, said: &furthest, report };
-            self.agent
+            self.writes
                 .post(self.url("files"))
                 .config()
                 .timeout_per_write(Some(self.timeouts.upload_stall))
@@ -345,7 +363,7 @@ impl Soniox {
         }
         let doing = "starting Soniox transcription";
         let response = self.send(doing, Repeat::IfNotTaken, || {
-            self.agent
+            self.writes
                 .post(self.url("transcriptions"))
                 .config()
                 .timeout_global(Some(self.timeouts.quick))
@@ -454,15 +472,8 @@ impl Soniox {
     /// Removes something created at Soniox, once, quickly. Gone already counts as removed.
     /// What can't be removed now stays noted for [`Soniox::clean_up_earlier`].
     fn delete(&self, path: &str) -> bool {
-        // A stopped job still has to delete audio already sent, even if its request pool closed.
-        let cleanup;
-        let agent = if self.cancel.is_cancelled() {
-            cleanup = Agent::new_with_config(self.agent.config().clone());
-            &cleanup
-        } else {
-            &self.agent
-        };
-        let outcome = agent
+        let outcome = self
+            .writes
             .delete(self.url(path))
             .config()
             .timeout_global(Some(self.timeouts.quick))
@@ -484,6 +495,7 @@ impl Soniox {
             }
         };
         if removed {
+            self.created.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
             self.forget(path);
         } else {
             in_use().remove(&self.key(path));
@@ -532,6 +544,7 @@ impl Soniox {
 
     /// Notes something Soniox created, before anything else is done with it.
     fn note(&self, path: &str) {
+        self.created.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned());
         in_use().insert(self.key(path));
         let Some(journal) = &self.journal else { return };
         let entry = Pending {

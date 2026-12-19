@@ -813,9 +813,8 @@ pub fn import(file: &std::path::Path, title: Option<String>, template: Option<&s
 }
 
 /// Writes a meeting up here, stopping on Ctrl-C. Ctrl-C is counted rather than left to end
-/// the program once [`listen_for_ctrl_c`] is listening, so the write-up is told to stop; if it
-/// can't at once (a part being transcribed on this machine runs to its end), Runola goes,
-/// leaving what was done for `runola write-up` to carry on from.
+/// the program once [`listen_for_ctrl_c`] is listening. The first interrupt gives the write-up
+/// time to stop safely, including finding out what Soniox accepted and deleting it.
 fn write_up_until_ctrl_c(config: &Config, meeting: &mut Meeting) -> Result<()> {
     use runola_core::jobs::{Cancel, Cancelled};
     let cancel = Cancel::default();
@@ -832,8 +831,7 @@ fn write_up_until_ctrl_c(config: &Config, meeting: &mut Meeting) -> Result<()> {
             std::thread::sleep(Duration::from_millis(100));
         }
         stop.cancel();
-        let asked = Instant::now();
-        while asked.elapsed() < Duration::from_secs(2) {
+        while INTERRUPTS.load(Ordering::Relaxed) <= pressed + 1 {
             if done.load(Ordering::Relaxed) {
                 return;
             }

@@ -346,7 +346,10 @@ fn transcribe_into(
             let _interrupt = soniox.interrupt_on_cancel()?;
             let outcome =
                 stt::transcribe(&soniox, &tracks, partials, &mut |progress| on_step(Step::Transcribing(progress)));
-            cancel.check()?;
+            if let Err(stopped) = cancel.check() {
+                soniox.clean_up_cancelled()?;
+                return Err(stopped);
+            }
             outcome
         }
         SttEngine::Local => transcribe_here(&config.stt.local, &tracks, partials, on_step, cancel),
@@ -873,51 +876,88 @@ mod tests {
     }
 
     #[test]
-    fn stopping_transcription_or_notes_drops_the_request_and_leaves_the_recording_safe() {
+    fn stopping_notes_drops_the_request_and_leaves_the_recording_and_transcript_safe() {
         use std::time::Duration;
-        for stop_at_notes in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut meeting = recorded_meeting(&library);
+        let captured = std::fs::read(meeting.mic_track()).unwrap();
+        let cancel = Cancel::default();
+        let stop = cancel.clone();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let stalled = format!("http://{}/v1", server.server_addr());
+        let (held, done) = std::sync::mpsc::channel();
+        let service = std::thread::spawn(move || {
+            // Other tests may hold both cloud slots while this write-up is queued.
+            let mut request = server.recv_timeout(Duration::from_secs(120)).unwrap().unwrap();
+            assert_eq!(request.url(), "/v1/chat/completions");
+            std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+            stop.cancel();
+            // Hold up the response until the job has stopped on its own.
+            done.recv_timeout(Duration::from_secs(5)).expect("cancelling closes the request");
+        });
+        let base = services();
+        let mut stopped = config(&base);
+        stopped.notes.base_url = stalled;
+        assert!(write_up_with(&stopped, &mut meeting, &mut |_| {}, &cancel).unwrap_err().is::<Cancelled>());
+        held.send(()).unwrap();
+        service.join().unwrap();
+
+        meeting.reload().unwrap();
+        assert!(meeting.meta.write_up_stopped && meeting.meta.failed.is_none());
+        assert_eq!(meeting.meta.status, Status::Transcribed);
+        assert!(!should_resume(&meeting), "the stopped job waits for the user, even after reopening Runola");
+        assert_eq!(std::fs::read(meeting.mic_track()).unwrap(), captured);
+
+        let mut steps = Vec::new();
+        write_up(&config(&base), &mut meeting, &mut |step| steps.push(step)).unwrap();
+        assert_eq!(meeting.meta.status, Status::Enhanced);
+        assert!(!meeting.meta.write_up_stopped);
+        assert_eq!(kinds(&steps), ["writing"], "the kept transcript wasn't redone");
+    }
+
+    #[test]
+    fn stopping_a_soniox_create_waits_for_the_id_and_deletes_everything_created() {
+        use std::time::Duration;
+        for stop_at_transcription in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let library = Library::open(tmp.path()).unwrap();
             let mut meeting = recorded_meeting(&library);
-            let captured = std::fs::read(meeting.mic_track()).unwrap();
             let cancel = Cancel::default();
             let stop = cancel.clone();
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-            let stalled = format!("http://{}/v1", server.server_addr());
-            let (held, done) = std::sync::mpsc::channel();
-            let service = std::thread::spawn(move || {
-                // Other tests may hold both cloud slots while this write-up is queued.
-                let mut request = server.recv_timeout(Duration::from_secs(120)).unwrap().unwrap();
-                assert_eq!(request.url(), if stop_at_notes { "/v1/chat/completions" } else { "/v1/files" });
-                std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
-                stop.cancel();
-                // Hold up the response until the job has stopped on its own.
-                done.recv_timeout(Duration::from_secs(5)).expect("cancelling closes the request");
+            let base = format!("http://{}/v1", server.server_addr());
+            let server = std::thread::spawn(move || {
+                let next = || {
+                    let mut request = server.recv_timeout(Duration::from_secs(120)).unwrap().unwrap();
+                    std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+                    request
+                };
+                let upload = next();
+                assert_eq!((upload.method(), upload.url()), (&tiny_http::Method::Post, "/v1/files"));
+                if !stop_at_transcription {
+                    stop.cancel();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                upload.respond(tiny_http::Response::from_string(r#"{"id":"file"}"#).with_status_code(201)).unwrap();
+                if stop_at_transcription {
+                    let create = next();
+                    assert_eq!((create.method(), create.url()), (&tiny_http::Method::Post, "/v1/transcriptions"));
+                    stop.cancel();
+                    std::thread::sleep(Duration::from_millis(50));
+                    create.respond(tiny_http::Response::from_string(r#"{"id":"job"}"#).with_status_code(201)).unwrap();
+                    let delete = server.recv_timeout(Duration::from_secs(3)).unwrap().expect("the job must be deleted");
+                    assert_eq!((delete.method(), delete.url()), (&tiny_http::Method::Delete, "/v1/transcriptions/job"));
+                    delete.respond(tiny_http::Response::empty(204)).unwrap();
+                }
+                let delete = server.recv_timeout(Duration::from_secs(3)).unwrap().expect("the file must be deleted");
+                assert_eq!((delete.method(), delete.url()), (&tiny_http::Method::Delete, "/v1/files/file"));
+                delete.respond(tiny_http::Response::empty(204)).unwrap();
             });
-            let base = services();
-            let mut stopped = config(&base);
-            if stop_at_notes {
-                stopped.notes.base_url = stalled;
-            } else {
-                stopped.stt.soniox.base_url = stalled;
-            }
-            assert!(write_up_with(&stopped, &mut meeting, &mut |_| {}, &cancel).unwrap_err().is::<Cancelled>());
-            held.send(()).unwrap();
-            service.join().unwrap();
-
-            meeting.reload().unwrap();
+            let error = write_up_with(&config(&base), &mut meeting, &mut |_| {}, &cancel).unwrap_err();
+            server.join().unwrap();
+            assert!(error.is::<Cancelled>(), "{error:#}");
             assert!(meeting.meta.write_up_stopped && meeting.meta.failed.is_none());
-            assert_eq!(meeting.meta.status, if stop_at_notes { Status::Transcribed } else { Status::Recorded });
-            assert!(!should_resume(&meeting), "the stopped job waits for the user, even after reopening Runola");
-            assert_eq!(std::fs::read(meeting.mic_track()).unwrap(), captured);
-
-            let mut steps = Vec::new();
-            write_up(&config(&base), &mut meeting, &mut |step| steps.push(step)).unwrap();
-            assert_eq!(meeting.meta.status, Status::Enhanced);
-            assert!(!meeting.meta.write_up_stopped);
-            if stop_at_notes {
-                assert_eq!(kinds(&steps), ["writing"], "the kept transcript wasn't redone");
-            }
         }
     }
 }
