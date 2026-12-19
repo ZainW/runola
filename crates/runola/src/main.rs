@@ -442,8 +442,23 @@ fn scene_person_renaming(s: &mut App) {
     s.person_rename = Some(overview::PersonRename { key: "dana".into(), edit, confirming: false });
 }
 
+/// A day with all of it: meetings waiting for notes, notes not yet read, and things to do.
 fn scene_home(s: &mut App) {
+    scene_home_no_action_items(s);
+    s.experimental.action_items = true;
+}
+
+/// The same day with the experimental Action items switch off, as it is for most people.
+fn scene_home_no_action_items(s: &mut App) {
     library(s);
+    for id in ["crit", "kickoff"] {
+        s.meeting_mut(id).expect("the meeting is in the library").unread = true;
+    }
+}
+
+/// Nothing recorded or imported yet.
+fn scene_home_empty(s: &mut App) {
+    s.indexed = true;
 }
 
 fn scene_after(s: &mut App) {
@@ -869,7 +884,7 @@ fn scene_whats_new(s: &mut App) {
 
 /// The first-run walkthrough at `step`, over an empty library.
 fn onboarding(s: &mut App, step: app::WalkStep) {
-    scene_home(s);
+    library(s);
     let mut walk = app::Onboarding::from(&runola_core::config::Config::default());
     walk.step = step;
     s.onboarding = Some(walk);
@@ -1089,6 +1104,8 @@ type Scene = (&'static str, fn(&mut App));
 
 const SCENES: &[Scene] = &[
     ("home", scene_home),
+    ("home-no-action-items", scene_home_no_action_items),
+    ("home-empty", scene_home_empty),
     ("during", scene_during),
     ("live", scene_live),
     ("live-models", scene_live_models),

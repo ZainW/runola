@@ -310,6 +310,12 @@ pub fn checkbox(p: &Pal, key: impl Into<String>, label: &str, done: bool) -> El 
         .child(tick)
 }
 
+/// The mark for notes that haven't been read: a 7 pt clay ring. The recording's mark is a
+/// solid dot, so shape tells the two apart where the colours sit close.
+pub fn unread_ring(p: &Pal) -> El {
+    el().size(7.0, 7.0).radius(3.5).border(1.5, p.accent)
+}
+
 /// A hairline rule.
 pub fn rule(p: &Pal) -> El {
     el().w_full().h(1.0).fill(p.line)

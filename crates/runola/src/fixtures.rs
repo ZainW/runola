@@ -71,6 +71,11 @@ fn transcript() -> Vec<Turn> {
 const TODAY: i8 = 10;
 const NOW: (i8, i8) = (15, 0);
 
+/// The made-up meetings' today, for whatever says the date.
+pub fn today() -> jiff::civil::Date {
+    jiff::civil::date(2026, 11, TODAY)
+}
+
 /// When a made-up meeting started, `days_ago` before [`TODAY`], as the card writes it.
 fn date(days_ago: i8, hour: i8, minute: i8) -> String {
     jiff::civil::date(2026, 11, TODAY - days_ago).at(hour, minute, 0, 0).strftime(crate::app::DATE_FORMAT).to_string()

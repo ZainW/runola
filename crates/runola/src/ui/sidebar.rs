@@ -9,7 +9,7 @@ use rune_kit::{Kit, TextInput};
 
 use crate::app::{App, Meeting, Panel, Stage, View};
 use crate::ui::actions;
-use crate::ui::components::{Chrome, ChromeButton, clock, keys, length, level_bar, message};
+use crate::ui::components::{Chrome, ChromeButton, clock, keys, length, level_bar, message, unread_ring};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, shortcut, ui};
@@ -435,7 +435,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
             ),
         )
     } else if m.unread {
-        dot.border(1.5, p.accent)
+        unread_ring(p).mt(5.5)
     } else {
         dot
     };
