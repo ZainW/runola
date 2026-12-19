@@ -220,6 +220,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     changed |= ui::settings::poll(s, tx);
     changed |= ui::onboarding::poll(s, tx);
     changed |= ui::home::poll(s, clock, tx);
+    // A meeting opened while there was no window is read once its page is really shown.
+    changed |= s.read_what_is_in_sight();
     let (updated, say, check_at) = s.updater.poll(clock);
     changed |= updated;
     if let Some(line) = say {

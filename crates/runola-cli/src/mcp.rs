@@ -1116,7 +1116,8 @@ fn recording(server: &Server, config: &Config, policy: &Policy) -> Value {
             }
             None if let Some(failure) = status.start_failed => json!({
                 "recording": false, "running": true, "failed_to_start": true,
-                "meeting": failure.meeting, "reason": failure.message,
+                // Why it failed can name the folder a track couldn't be made in: no paths.
+                "meeting": failure.meeting, "reason": server.no_paths(config, &failure.message),
             }),
             None => json!({"recording": false, "running": true}),
         },

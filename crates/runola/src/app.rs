@@ -972,6 +972,9 @@ pub struct App {
     pub window_memory: crate::window_state::WindowMemory,
     /// What the card shows when no meeting is open.
     pub view: View,
+    /// Whether the window is on screen, said by a test, which has no window to ask. `None`
+    /// asks the desktop.
+    pub window_stand_in: Option<bool>,
     /// Every meeting's action items and people, as last read on the indexer's thread.
     pub overview: runola_core::overview::Overview,
     pub people: Vec<runola_core::people::Person>,
@@ -1141,6 +1144,7 @@ impl Default for App {
             window_focused: false,
             window_memory: Default::default(),
             view: View::Meetings,
+            window_stand_in: None,
             overview: Default::default(),
             people: Vec::new(),
             indexer: None,
@@ -1255,6 +1259,38 @@ impl App {
             || crate::ui::menu::is_open(self)
     }
 
+    /// Whether there is a window on screen to read anything in. Runola also runs with none:
+    /// started at login, or closed to the tray while a write-up finishes. Headless renders
+    /// and tests have no desktop to ask, and count as showing unless a test says otherwise.
+    fn window_on_screen(&self) -> bool {
+        self.window_stand_in.unwrap_or_else(|| {
+            cfg!(test) || crate::HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || crate::desktop::window_showing()
+        })
+    }
+
+    /// Whether meeting `id`'s page is in front of the person: it is the one open, the window is
+    /// showing meetings, and the window is on screen. Being selected is not enough: a recording
+    /// started with no window is selected all the same.
+    pub fn in_sight(&self, id: &str) -> bool {
+        self.selected.as_deref() == Some(id) && self.view == View::Meetings && self.window_on_screen()
+    }
+
+    /// Notes are read when they are shown. Whatever opened the meeting while the window was
+    /// away left them unread; this, asked whenever the app is awake, reads them once the page
+    /// is really there, in memory and on disk together. True when something changed.
+    pub fn read_what_is_in_sight(&mut self) -> bool {
+        let Some(id) = self.selected.clone().filter(|id| self.in_sight(id)) else { return false };
+        let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return false };
+        if !(m.unread && m.stage == Stage::Done) {
+            return false;
+        }
+        m.unread = false;
+        if let Some(engine) = &self.engine {
+            let _ = engine.mark_notes_read(&id);
+        }
+        true
+    }
+
     pub fn open(&self) -> Option<&Meeting> {
         self.selected.as_deref().and_then(|id| self.meeting(id))
     }
@@ -1303,9 +1339,12 @@ impl App {
         self.came_from = None;
         self.find.clear();
         self.renaming = None;
+        // Opening a meeting reads its notes only where there is a window to read them in.
+        let seen = self.in_sight(id);
         let engine = self.engine.as_ref();
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) {
-            if std::mem::take(&mut m.unread)
+            if seen
+                && std::mem::take(&mut m.unread)
                 && let Some(engine) = engine
             {
                 let _ = engine.mark_notes_read(id);
@@ -2166,6 +2205,7 @@ impl App {
                 // Transcribing here once fetches the models.
                 self.models_here = Engine::local_models_present();
                 let open = self.selected.as_deref() == Some(id.as_str());
+                let seen = self.in_sight(&id);
                 let fresh = engine.reload(&id);
                 let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
                 let rewrote = m.rewriting;
@@ -2176,8 +2216,9 @@ impl App {
                         let (day, when) = (m.day, m.when.clone());
                         // What the meeting says on disk, which a failed write-up left as it was.
                         // Written while the meeting is on screen, it was read as it finished.
-                        let unread = fresh.unread && fresh.stage == Stage::Done && !open;
-                        if fresh.unread && open {
+                        // Open behind a window that is closed, it is still news.
+                        let unread = fresh.unread && fresh.stage == Stage::Done && !seen;
+                        if fresh.unread && seen {
                             let _ = engine.mark_notes_read(&id);
                         }
                         *m = Meeting { day, when, unread, ..fresh };
@@ -5025,6 +5066,36 @@ mod tests {
         app.apply(Update::Finished(other.id(), Ok(())));
         assert!(app.meeting(&other.id()).unwrap().unread);
         assert!(launched(&library).meeting(&other.id()).unwrap().unread);
+    }
+
+    #[test]
+    fn a_write_up_that_finishes_behind_a_closed_window_stays_unread_until_it_is_shown() {
+        let (_dir, library, id) = written_up_library();
+        let mut app = launched(&library);
+        // Runola started at login, or closed to the tray: the meeting is selected, as a
+        // recording started with no window is, and nobody is looking at it.
+        app.window_stand_in = Some(false);
+        app.select(&id);
+        assert!(app.meeting(&id).unwrap().unread, "opened with no window, it hasn't been read");
+        library.find(&id).unwrap().set_enhanced("## Notes\n- Newer", "model").unwrap();
+        app.apply(Update::Finished(id.clone(), Ok(())));
+        assert!(app.meeting(&id).unwrap().unread, "finished behind a closed window is news");
+        assert!(library.find(&id).unwrap().meta.notes_unread, "and stays so on disk");
+        assert!(!app.read_what_is_in_sight(), "still no window");
+        assert!(launched(&library).meeting(&id).unwrap().unread, "and across a launch");
+
+        // The window comes back with that meeting on its page: now it is read, both places.
+        app.window_stand_in = Some(true);
+        assert!(app.read_what_is_in_sight());
+        assert!(!app.meeting(&id).unwrap().unread);
+        assert!(!library.find(&id).unwrap().meta.notes_unread);
+        assert!(!app.read_what_is_in_sight(), "once");
+
+        // On another page of the window, the selected meeting isn't what is shown.
+        library.find(&id).unwrap().set_enhanced("## Notes\n- Newest", "model").unwrap();
+        app.view = View::People;
+        app.apply(Update::Finished(id.clone(), Ok(())));
+        assert!(app.meeting(&id).unwrap().unread, "People is showing, not the notes");
     }
 
     #[cfg(target_os = "linux")]

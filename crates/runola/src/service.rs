@@ -337,9 +337,13 @@ impl App {
             return Reply::meeting(id);
         }
         let Some(engine) = &self.engine else { return Reply::meeting(id) };
-        let on_screen = self.selected.as_deref() == Some(id.as_str());
+        let on_screen = self.in_sight(&id);
         match engine.reload(&id) {
             Ok(fresh) => {
+                // Read here is read on disk too, or the next launch would call it news.
+                if fresh.unread && on_screen {
+                    let _ = engine.mark_notes_read(&id);
+                }
                 if let Some(m) = self.meeting_mut(&id) {
                     // What is on disk now, so a write-up the command line finished is unread; one
                     // for the meeting on screen is read as it lands.
