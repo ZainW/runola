@@ -903,6 +903,9 @@ impl Engine {
         // Held while it moves, so nothing here or elsewhere starts writing to the folder as it
         // goes; refused if this Runola is recording it or writing it up.
         let claim = self.find(id)?.claim().context("it is being recorded or written up")?;
+        if !claim.is_cross_process() {
+            anyhow::bail!("it can't be locked against other Runolas: the runtime lock folder isn't usable");
+        }
         if self.player.as_ref().is_some_and(|(playing, _)| playing == id) {
             self.player = None;
         }

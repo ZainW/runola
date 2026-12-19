@@ -160,6 +160,22 @@ fn interactive(sandbox: &Sandbox, args: &[&str], on_prompt: impl FnOnce()) -> (E
 }
 
 #[test]
+fn trash_refuses_without_a_real_cross_process_lock() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
+    let unusable = sandbox.tmp.path().join("not a runtime folder");
+    std::fs::write(&unusable, "not a folder").unwrap();
+    let mut command = sandbox.command(&["trash", &meeting.id(), "--yes"]);
+    command.env("XDG_RUNTIME_DIR", &unusable);
+    let out = command.output().unwrap();
+    assert!(!out.status.success(), "no real lock, no move: {out:?}");
+    let said = stderr(&out);
+    assert!(said.contains("lock") && said.contains("wasn't moved"), "{said}");
+    assert!(meeting.dir().join("meeting.json").is_file(), "the meeting is still there");
+}
+
+#[test]
 fn trash_refuses_when_the_folder_changed_while_deciding() {
     let sandbox = Sandbox::new();
     let library = sandbox.library();

@@ -1077,6 +1077,11 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
     let claim = meeting
         .claim()
         .with_context(|| format!("\"{title}\" is being recorded or written up, so it can't be moved to the trash"))?;
+    if !claim.is_cross_process() {
+        bail!(
+            "Runola can't lock \"{title}\" against other Runolas (its runtime lock folder isn't usable), so it wasn't moved to the trash"
+        );
+    }
     if meeting.reload().is_err() || meeting.id() != folder || meeting.uid() != id {
         bail!("the meeting changed while you were deciding; nothing was moved");
     }

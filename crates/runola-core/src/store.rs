@@ -1070,6 +1070,14 @@ pub struct Claim {
     key: String,
 }
 
+impl Claim {
+    /// Whether this claim is held against other Runola processes, not only inside this one.
+    /// Without a usable runtime lock folder it is only process-local.
+    pub fn is_cross_process(&self) -> bool {
+        self.held.is_some()
+    }
+}
+
 impl Drop for Claim {
     fn drop(&mut self) {
         // The lock goes first and the record of it second, under the same guard, so nobody
