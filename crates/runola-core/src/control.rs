@@ -145,6 +145,9 @@ pub struct Status {
     /// Meetings whose write-up failed, and why, since Runola started.
     #[serde(default)]
     pub problems: Vec<Problem>,
+    /// Meetings whose write-up was stopped, by folder name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<String>,
     /// Whether the window is on screen.
     #[serde(default)]
     pub window: bool,

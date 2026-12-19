@@ -1749,7 +1749,7 @@ impl App {
             m.stage = if replacing { Stage::Done } else { Stage::Unfinished };
             m.problem = if replacing { problem } else { None };
             m.unread = unread;
-            m.write_up_stopped = !replacing;
+            m.write_up_stopped = true;
             m.replacing_write_up = false;
             m.stopping_write_up = false;
             (m.step, m.downloading, m.time_left) = (None, None, TimeLeft::default());
@@ -2245,6 +2245,7 @@ impl App {
         }
         // The notes and transcript on screen stay until the new notes arrive, and stay if they don't.
         m.problem = None;
+        m.write_up_stopped = false;
         m.rewriting = true;
         self.renaming = None;
         match &self.engine {
@@ -2483,6 +2484,10 @@ mod tests {
         assert!(restored.unread);
         assert_eq!(restored.markdown, markdown);
         assert_eq!(app.transcript_text().as_deref(), Some(text.as_str()));
+        let status = app.service_status();
+        assert_eq!(status.stopped, ["roadmap"]);
+        assert!(!status.working.iter().any(|job| job.meeting == "roadmap"));
+        assert!(!status.problems.iter().any(|problem| problem.meeting == "roadmap"));
 
         let before = app.meetings.len();
         app.select("dana");

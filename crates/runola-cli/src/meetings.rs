@@ -271,13 +271,25 @@ fn folder_in(library: &Library, folder: &str) -> Result<Meeting> {
 /// Waits while the service writes a meeting up, showing what it is doing. Ctrl-C (one more
 /// than `interrupts`) stops waiting and leaves the work running.
 fn wait_for(folder: &str, interrupts: usize) -> Result<()> {
+    wait_for_status(folder, interrupts, service::status)
+}
+
+fn wait_for_status(
+    folder: &str,
+    interrupts: usize,
+    mut read: impl FnMut() -> Option<runola_core::control::Status>,
+) -> Result<()> {
     let mut said = String::new();
     loop {
         if INTERRUPTS.load(Ordering::Relaxed) > interrupts {
             eprintln!("\nStill writing it up in Runola. `runola show {}` when it's done.", shell_quote(folder));
             std::process::exit(0);
         }
-        let status = service::status().context("Runola stopped while writing the meeting up")?;
+        let status = read().context("Runola stopped while writing the meeting up")?;
+        if status.stopped.iter().any(|id| id == folder) {
+            eprintln!();
+            return Err(Coded::new(exit::FAILED, "The write-up was stopped in the Runola window.").into());
+        }
         if let Some(problem) = status.problems.iter().find(|p| p.meeting == folder) {
             eprintln!();
             bail!("{} wasn't written up: {}", folder, problem.message);
@@ -1109,6 +1121,16 @@ pub fn watch() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_up_stopped_in_the_window_returns_a_nonzero_exit_code() {
+        let outcome = wait_for_status("meeting", usize::MAX, || {
+            Some(runola_core::control::Status { stopped: vec!["meeting".into()], ..Default::default() })
+        });
+        let error = outcome.unwrap_err().downcast::<Coded>().unwrap();
+        assert_eq!(error.code, exit::FAILED);
+        assert!(error.message.contains("stopped in the Runola window"));
+    }
 
     #[test]
     fn a_meeting_exports_in_each_format() {

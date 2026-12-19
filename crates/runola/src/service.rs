@@ -39,6 +39,12 @@ impl App {
                 .filter(|m| !m.working())
                 .filter_map(|m| Some(Problem { meeting: m.id.clone(), message: m.problem.clone()? }))
                 .collect(),
+            stopped: self
+                .meetings
+                .iter()
+                .filter(|m| m.write_up_stopped && !m.working())
+                .map(|m| m.id.clone())
+                .collect(),
             window: desktop::window_showing(),
         }
     }
