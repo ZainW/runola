@@ -731,7 +731,7 @@ impl Meeting {
 
     /// What [`FILE`] says, nothing when there is no such file.
     pub fn action_marks(&self) -> Result<Vec<Mark>> {
-        let path = self.dir().join(FILE);
+        let Some(path) = self.content_file(FILE) else { return Ok(Vec::new()) };
         match fs::read_to_string(&path) {
             Ok(json) => {
                 Ok(serde_json::from_str::<Marks>(&json).with_context(|| format!("parsing {}", path.display()))?.items)

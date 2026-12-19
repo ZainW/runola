@@ -223,7 +223,7 @@ const SEARCHED: [&str; 3] = ["notes.md", "enhanced.md", "transcript.json"];
 impl Files {
     fn read(meeting: &Meeting) -> Result<Files> {
         let read = |name: &str| -> Result<Option<Vec<u8>>> {
-            let path = meeting.dir().join(name);
+            let Some(path) = meeting.content_file(name) else { return Ok(None) };
             match std::fs::read(&path) {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -265,10 +265,13 @@ impl Files {
 /// properly. Most searches find nothing in most meetings, and parsing every transcript to learn
 /// that was nearly all of their time.
 pub fn might_contain(meeting: &Meeting, needle: &str) -> bool {
-    SEARCHED.iter().enumerate().any(|(i, file)| match std::fs::read(meeting.dir().join(file)) {
-        Ok(bytes) => bytes_might_contain(&bytes, needle, i == 2),
-        // Not there is nothing to find; unreadable is for the real search to report.
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    SEARCHED.iter().enumerate().any(|(i, file)| {
+        let Some(path) = meeting.content_file(file) else { return false };
+        match std::fs::read(path) {
+            Ok(bytes) => bytes_might_contain(&bytes, needle, i == 2),
+            // Not there is nothing to find; unreadable is for the real search to report.
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
     })
 }
 

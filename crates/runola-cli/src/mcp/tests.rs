@@ -238,6 +238,49 @@ fn list_action_items_is_offered_with_read_access() {
 }
 
 #[test]
+fn symlinked_content_files_are_absent_to_assistants() {
+    let world = World::new(true, &[Access::Read]);
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let library = Library::open(&root).unwrap();
+    let sync = library.find("2026-11-10 09.00 Weekly sync").unwrap();
+    let secret = world.tmp.path().join("secret");
+    std::fs::create_dir(&secret).unwrap();
+    std::fs::write(secret.join("notes.md"), "- SYMLINKED_SECRET_NOTES").unwrap();
+    std::fs::write(secret.join("enhanced.md"), "## Notes\n\n## Action items\n- Priya: SYMLINKED_SECRET_ACTION\n")
+        .unwrap();
+    let transcript = Transcript {
+        engine: "test".into(),
+        segments: vec![Segment {
+            speaker: "s1".into(),
+            start_ms: 0,
+            end_ms: 900,
+            text: "SYMLINKED_SECRET_WORDS".into(),
+        }],
+    };
+    std::fs::write(secret.join("transcript.json"), serde_json::to_string(&transcript).unwrap()).unwrap();
+    for name in ["notes.md", "enhanced.md", "transcript.json"] {
+        let target = sync.dir().join(name);
+        if target.exists() {
+            std::fs::remove_file(&target).unwrap();
+        }
+        std::os::unix::fs::symlink(secret.join(name), &target).unwrap();
+    }
+
+    let meeting = text_of(&world.call(None, "read_meeting", json!({"meeting": "last"})));
+    assert!(meeting.contains("(none taken)") && meeting.contains("No finished notes yet."), "{meeting}");
+    let no_transcript = text_of(&world.call(None, "read_transcript", json!({"meeting": "last"})));
+    assert!(no_transcript.contains("hasn't been transcribed yet"), "{no_transcript}");
+    for reply in [
+        world.call(None, "list_action_items", json!({"status": "all"})),
+        world.call(None, "search_meetings", json!({"query": "SYMLINKED_SECRET"})),
+        world.call(None, "read_meeting", json!({"meeting": "last"})),
+    ] {
+        let said = reply.to_string();
+        assert!(!said.contains("SYMLINKED_SECRET"), "{said}");
+    }
+}
+
+#[test]
 fn a_symlinked_meeting_folder_does_not_exist_to_assistants() {
     let world = World::new(true, &[Access::Read]);
     let outside = Library::open(world.tmp.path().join("Outside")).unwrap();

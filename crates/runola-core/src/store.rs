@@ -193,7 +193,7 @@ impl Library {
         let title = clean_title(title);
         let dir = free_dir(&self.root, &folder_name(&started_at, &title), None)?;
         fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let meeting = Meeting { dir, meta: Meta::new(title, started_at) };
+        let meeting = Meeting { dir, meta: Meta::new(title, started_at), follow_links: true };
         meeting.save()?;
         Ok(meeting)
     }
@@ -236,7 +236,7 @@ impl Library {
                 Ok(()) => {
                     staged.dir = None;
                     let _ = crate::fsx::sync_dir(&self.root);
-                    return Ok(Meeting { dir, meta });
+                    return Ok(Meeting { dir, meta, follow_links: true });
                 }
                 Err(e) if dir.exists() => last = Some(e),
                 Err(e) => return Err(e).with_context(|| format!("moving the new meeting to {}", dir.display())),
@@ -279,7 +279,7 @@ impl Library {
                 .filter(|dir| !dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(STAGING)))
                 .filter(|dir| follow_folder_links || real_entry(&root_canon, dir))
                 .filter(|dir| dir.join(META).is_file())
-                .filter_map(|dir| match Meeting::load(dir) {
+                .filter_map(|dir| match Meeting::load_with(dir, follow_folder_links) {
                     Ok(meeting) => Some(meeting),
                     Err(e) => {
                         log::warn!("skipping {}: {e:#}", dir.display());
@@ -344,13 +344,13 @@ impl Library {
         let exact = self.root.join(query);
         if follow_folder_links {
             if exact.is_dir() && exact.join(META).is_file() {
-                return Meeting::load(exact).map(Some);
+                return Meeting::load_with(exact, true).map(Some);
             }
             return Ok(None);
         }
         let root_canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
         if real_entry(&root_canon, &exact) && exact.join(META).is_file() {
-            return Meeting::load(exact).map(Some);
+            return Meeting::load_with(exact, false).map(Some);
         }
         Ok(None)
     }
@@ -457,24 +457,44 @@ thread_local! {
 pub struct Meeting {
     dir: PathBuf,
     pub meta: Meta,
+    /// Whether a linked content file counts as the meeting's own. Assistants read with this off,
+    /// so a symlink to another meeting's notes or transcript is simply not there.
+    follow_links: bool,
 }
 
 impl Meeting {
     pub fn load(dir: impl Into<PathBuf>) -> Result<Self> {
+        Self::load_with(dir, true)
+    }
+
+    fn load_with(dir: impl Into<PathBuf>, follow_links: bool) -> Result<Self> {
         let dir = dir.into();
         let path = dir.join(META);
         let json = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let meta = serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?;
-        Ok(Self { dir, meta })
+        Ok(Self { dir, meta, follow_links })
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    /// The path to a content file in this meeting's folder, when the meeting has it. A symlink
+    /// is not one when this meeting was loaded for assistants.
+    pub fn content_file(&self, name: &str) -> Option<PathBuf> {
+        let path = self.dir.join(name);
+        let there = if self.follow_links {
+            path.is_file()
+        } else {
+            fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+        };
+        there.then_some(path)
+    }
+
     /// Reads `meeting.json` again.
     pub fn reload(&mut self) -> Result<()> {
-        *self = Meeting::load(&self.dir)?;
+        let mut fresh = Meeting::load_with(&self.dir, self.follow_links)?;
+        std::mem::swap(self, &mut fresh);
         Ok(())
     }
 
@@ -682,7 +702,10 @@ impl Meeting {
     }
 
     pub fn notes(&self) -> Result<String> {
-        read_optional(&self.dir.join(NOTES))
+        match self.content_file(NOTES) {
+            Some(path) => read_optional(&path),
+            None => Ok(String::new()),
+        }
     }
 
     pub fn set_notes(&self, markdown: &str) -> Result<()> {
@@ -690,10 +713,7 @@ impl Meeting {
     }
 
     pub fn enhanced(&self) -> Result<Option<String>> {
-        let path = self.dir.join(ENHANCED);
-        if !path.is_file() {
-            return Ok(None);
-        }
+        let Some(path) = self.content_file(ENHANCED) else { return Ok(None) };
         Ok(Some(read_optional(&path)?))
     }
 
@@ -736,10 +756,11 @@ impl Meeting {
 
     /// Which version of the finished notes is on disk: a hash of the file, `None` for none.
     pub fn enhanced_revision(&self) -> Result<Option<u64>> {
-        match fs::read(self.dir.join(ENHANCED)) {
+        let Some(path) = self.content_file(ENHANCED) else { return Ok(None) };
+        match fs::read(&path) {
             Ok(bytes) => Ok(Some(fnv1a(&bytes))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading {}", self.dir.join(ENHANCED).display())),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
 
@@ -801,18 +822,15 @@ impl Meeting {
     }
 
     pub fn has_transcript(&self) -> bool {
-        self.dir.join(TRANSCRIPT).is_file()
+        self.content_file(TRANSCRIPT).is_some()
     }
 
     pub fn has_enhanced(&self) -> bool {
-        self.dir.join(ENHANCED).is_file()
+        self.content_file(ENHANCED).is_some()
     }
 
     pub fn transcript(&self) -> Result<Option<Transcript>> {
-        let path = self.dir.join(TRANSCRIPT);
-        if !path.is_file() {
-            return Ok(None);
-        }
+        let Some(path) = self.content_file(TRANSCRIPT) else { return Ok(None) };
         let json = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         Ok(Some(serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?))
     }
