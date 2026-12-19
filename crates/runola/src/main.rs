@@ -55,15 +55,9 @@ fn setup(s: &mut App, waker: Waker) {
     s.updater.start(waker.clone(), config.as_ref().is_none_or(|config| config.updates.automatic));
     s.keep_audio = config.as_ref().map(|config| config.capture.keep_audio).unwrap_or_default();
     s.experimental = config.map(|config| config.experimental).unwrap_or_default();
-    match Engine::open(waker.clone()).and_then(|engine| Ok((engine.meetings()?, engine))) {
+    match Engine::open(waker.clone()).and_then(|engine| Ok((engine.initial_meetings()?, engine))) {
         Ok((meetings, engine)) => {
             s.meetings = meetings;
-            // A write-up cut off by quitting, or a recording cut off by a crash, carries on.
-            for id in engine.resume() {
-                if let Some(m) = s.meeting_mut(&id) {
-                    (m.stage, m.problem) = (Stage::Transcribing, None);
-                }
-            }
             s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.speed = engine.speed();
             s.engine = Some(engine);

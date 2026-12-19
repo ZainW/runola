@@ -351,8 +351,12 @@ impl Engine {
 
     /// Every meeting, newest first, without its notes or transcript.
     pub fn meetings(&self) -> Result<Vec<Meeting>> {
+        Ok(Self::summaries(&self.library.meetings()?))
+    }
+
+    fn summaries(meetings: &[store::Meeting]) -> Vec<Meeting> {
         let now = ZonedDateTime::now();
-        Ok(self.library.meetings()?.iter().map(|m| summary(m, &now)).collect())
+        meetings.iter().map(|m| summary(m, &now)).collect()
     }
 
     fn find(&self, id: &str) -> Result<store::Meeting> {
@@ -654,35 +658,35 @@ impl Engine {
         self.in_background_as(id, job, true)
     }
 
-    /// Writes up, one after another, the meetings left unfinished last time: a write-up cut
-    /// off by quitting, a recording cut off by a crash, a failure that may have passed. Not
-    /// those another Runola is working on, nor those that failed for a reason that needs you,
-    /// such as a missing key. Returns the ones it took on.
-    pub fn resume(&self) -> Vec<String> {
+    /// Reads the library once for both the sidebar and the write-ups left unfinished last time.
+    pub fn initial_meetings(&self) -> Result<Vec<Meeting>> {
+        let meetings = self.library.meetings()?;
         // Whatever an earlier run couldn't delete from Soniox is deleted now, out of the way.
         std::thread::spawn(|| {
             if let Ok(config) = Config::load() {
                 pipeline::clean_up_remote(&config);
             }
         });
-        self.resume_with(|meeting, on_step, cancel| pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel))
+        Ok(self.resume_with(&meetings, |meeting, on_step, cancel| {
+            pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel)
+        }))
     }
 
-    fn resume_with(&self, job: Job) -> Vec<String> {
-        let Ok(meetings) = self.library.meetings() else { return Vec::new() };
-        let mut waiting: Vec<(String, bool)> = meetings
-            .iter()
-            .filter(|m| pipeline::should_resume(m))
-            .map(|m| (m.id(), runola_core::jobs::job_is_assistant(m.dir())))
-            .collect();
-        // Oldest first: the order they were recorded in.
-        waiting.reverse();
-        let queued: Vec<_> =
-            waiting.into_iter().filter_map(|(id, assistant)| Some((self.take_on_as(&id, assistant)?, id))).collect();
-        if queued.is_empty() {
-            return Vec::new();
+    fn resume_with(&self, meetings: &[store::Meeting], job: Job) -> Vec<Meeting> {
+        let mut rows = Self::summaries(meetings);
+        let mut queued = Vec::new();
+        // The sidebar is newest first, but write-ups resume in the order they were recorded.
+        for (meeting, row) in meetings.iter().zip(&mut rows).rev() {
+            if pipeline::should_resume(meeting)
+                && let Some(cancel) = self.take_on_as(&row.id, runola_core::jobs::job_is_assistant(meeting.dir()))
+            {
+                (row.stage, row.problem) = (Stage::Transcribing, None);
+                queued.push((cancel, row.id.clone()));
+            }
         }
-        let ids = queued.iter().map(|(_, id)| id.clone()).collect();
+        if queued.is_empty() {
+            return rows;
+        }
         let (root, tx, waker, working) =
             (self.library.root().to_path_buf(), self.updates_tx.clone(), self.waker.clone(), self.working.clone());
         // One at a time: on this machine each write-up wants every core and gigabytes of memory.
@@ -691,7 +695,7 @@ impl Engine {
                 run(&root, &id, job, &tx, &waker, &working, &cancel);
             }
         });
-        ids
+        rows
     }
 
     /// Marks a meeting as this process's to write up, unless it already is.
@@ -1418,6 +1422,10 @@ mod tests {
         Ok(())
     }
 
+    fn resuming(rows: &[Meeting]) -> Vec<String> {
+        rows.iter().rev().filter(|m| m.stage == Stage::Transcribing).map(|m| m.id.clone()).collect()
+    }
+
     fn finished(engine: &Engine, how_many: usize) -> Vec<String> {
         let started = Instant::now();
         let mut ids = Vec::new();
@@ -1451,7 +1459,14 @@ mod tests {
 
         let engine = Engine::on(library, Arc::new(|| {}));
         let gate = GATE.lock().unwrap();
-        let queued = engine.resume_with(note_it);
+        let rows = engine.resume_with(&engine.library.meetings().unwrap(), note_it);
+        assert_eq!(
+            rows.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(),
+            ["No key", "Done", "Cut short", "Half done", "Recorded"]
+        );
+        assert_eq!(rows[0].problem.as_deref(), Some("needs an API key"));
+        assert_eq!(rows[1].stage, Stage::Done);
+        let queued = resuming(&rows);
         assert_eq!(queued.len(), 3, "{queued:?}");
         assert!(!engine.in_background(&first.id(), note_it), "a meeting waiting its turn isn't started twice");
         drop(gate);
@@ -1502,13 +1517,11 @@ mod tests {
         let queued = make("Queued", "2026-11-10T09:02:00[UTC]");
         let engine = Engine::on(library.clone(), Arc::new(|| {}));
         let gate = GATE.lock().unwrap();
-        assert_eq!(
-            engine.resume_with(|_, _, _| {
-                let _gate = GATE.lock().unwrap();
-                Ok(())
-            }),
-            [first.clone(), queued.clone()]
-        );
+        let rows = engine.resume_with(&library.meetings().unwrap(), |_, _, _| {
+            let _gate = GATE.lock().unwrap();
+            Ok(())
+        });
+        assert_eq!(resuming(&rows), [first.clone(), queued.clone()]);
         assert!(engine.stop_write_up(&queued));
         assert!(
             engine.updates().into_iter().any(|update| matches!(update, Update::WriteUpStopped(id) if id == queued))
@@ -1574,7 +1587,7 @@ mod tests {
         std::fs::remove_file(m.dir().join("notes.md")).unwrap();
         std::os::unix::fs::symlink(&outside, m.dir().join("notes.md")).unwrap();
         let engine = Engine::on(library.clone(), Arc::new(|| {}));
-        let queued = engine.resume_with(note_resume_meeting);
+        let queued = resuming(&engine.resume_with(&library.meetings().unwrap(), note_resume_meeting));
         assert_eq!(queued, vec![m.id()]);
         assert_eq!(finished(&engine, 1), queued);
         assert_eq!(resumed_notes(&m.id()).unwrap(), "", "resumed as an assistant's job");
@@ -1619,7 +1632,7 @@ mod tests {
         std::fs::remove_file(m.dir().join("notes.md")).unwrap();
         std::os::unix::fs::symlink(&outside, m.dir().join("notes.md")).unwrap();
         let engine = Engine::on(library.clone(), Arc::new(|| {}));
-        let queued = engine.resume_with(note_resume_meeting);
+        let queued = resuming(&engine.resume_with(&library.meetings().unwrap(), note_resume_meeting));
         assert_eq!(queued, vec![m.id()]);
         assert_eq!(finished(&engine, 1), queued);
         assert_eq!(resumed_notes(&m.id()).unwrap(), "SECRET", "the person's retry stays a person's");
