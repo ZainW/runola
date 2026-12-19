@@ -428,9 +428,21 @@ def show(a, b=None, *, comparable=True):
         return f"{fmt(s['median'])} ({fmt(s['min'])}–{fmt(s['max'])})"
     print("| measurement | N | median (min–max) |" + (" N | after | delta |" if b else ""))
     print("|---|---:|---:|" + ("---:|---:|---:|" if b else ""))
-    for key in dict.fromkeys([*a, *(b or {})]):
+    # Preserve the raw keys so older GPU-waiting baselines still match.
+    labels = {
+        "warm cache first commit ms": "launch: Wayland first complete frame ms",
+        "warm cache dma-buf commit ms": "Wayland GPU takes over ms",
+        "cold cache first commit ms": "Wayland cold cache first complete frame ms",
+        "cold cache dma-buf commit ms": "Wayland cold cache GPU takes over ms",
+        "CPU painter start 600 pixels ms": "launch: CPU painter first complete frame ms (headless)",
+    }
+    keys = dict.fromkeys([*a, *(b or {})])
+    for key in sorted(keys, key=lambda k: not labels.get(k, "").startswith("launch:")):
         x = a.get(key, {})
-        line = f"| {key} | {x.get('n', 0)} | {spread(x)} |"
+        label = labels.get(key, key)
+        if key not in labels and re.search(r"\bstart \d+ pixels ms$", key):
+            label = "headless, waits for GPU: " + key
+        line = f"| {label} | {x.get('n', 0)} | {spread(x)} |"
         if b:
             y = b.get(key, {})
             verdict = "not measured"

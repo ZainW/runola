@@ -386,6 +386,9 @@ fn waits(m: &Meeting) -> bool {
 
 /// The one thing to do from here, or the way back to the recording under way.
 fn start(s: &App, p: &Pal) -> El {
+    if s.starting.is_some() {
+        return row().child(action_button(p, "home-start", None, "Starting recording…", false, false));
+    }
     if let Some(id) = s.live.as_ref().map(|l| l.id.clone()) {
         return row().child(
             action_button(p, "home-recording", Some(&I::DISC), "Back to the recording", true, true).on_press(

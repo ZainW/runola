@@ -775,6 +775,7 @@ pub struct Onboarding {
     pub model: runola_core::config::LocalModel,
     pub language: String,
     pub soniox_key: TextEdit,
+    pub loading_key: bool,
     /// Who writes the notes, and with which model.
     pub notes: WalkNotes,
     /// Why saving failed, if it did.
@@ -879,8 +880,20 @@ impl Onboarding {
             model: config.stt.local.model,
             language: config.stt.local.language.clone(),
             soniox_key: TextEdit::new(config.stt.soniox.api_key.clone()),
+            loading_key: false,
             notes: WalkNotes::from(config),
             problem: None,
+        }
+    }
+
+    /// A slow keyring mustn't replace what was typed while it answered.
+    pub fn finish_loading(&mut self, saved: Option<runola_core::config::Config>) {
+        self.loading_key = false;
+        if let Some(config) = saved {
+            self.notes.picked |= !config.notes_unconfigured();
+            if self.soniox_key.text.is_empty() {
+                self.soniox_key = TextEdit::new(config.stt.soniox.api_key);
+            }
         }
     }
 
@@ -942,6 +955,7 @@ impl Import {
 
 pub struct App {
     pub engine: Option<Engine>,
+    pub startup: Option<crate::Startup>,
     /// Why there is no engine although this is not a headless run: the settings or the library
     /// couldn't be opened. Recording is then refused, never pretended.
     pub unavailable: Option<String>,
@@ -982,6 +996,7 @@ pub struct App {
     /// The page a meeting was opened from, and the row to come back to.
     pub came_from: Option<(View, String)>,
     pub live: Option<Live>,
+    pub starting: Option<runola_core::jobs::Cancel>,
     pub playback: Option<Playback>,
     /// The recording being imported, or the one that just failed to, until dismissed. Its card
     /// shows while no meeting is open.
@@ -1113,6 +1128,7 @@ impl Default for App {
     fn default() -> Self {
         App {
             engine: None,
+            startup: None,
             unavailable: None,
             transcribes_here: false,
             models_here: false,
@@ -1137,6 +1153,7 @@ impl Default for App {
             undo: None,
             came_from: None,
             live: None,
+            starting: None,
             playback: None,
             import: None,
             dropping: false,
@@ -1437,14 +1454,18 @@ impl App {
         self.live.as_ref().is_some_and(|l| l.id == id)
     }
 
+    pub fn recording_or_starting(&self) -> bool {
+        self.live.is_some() || self.starting.is_some()
+    }
+
     /// Keeps meetings in `dir` from now on and lists the ones there. Nothing changes if Runola
     /// can't use it, and the reason is given.
     pub fn move_library(&mut self, dir: &std::path::Path) -> Result<(), String> {
-        let Some(engine) = &mut self.engine else { return Ok(()) };
+        let Some(engine) = &self.engine else { return Ok(()) };
         if engine.library_root() == dir {
             return Ok(());
         }
-        if self.live.is_some() {
+        if self.recording_or_starting() {
             return Err("Stop recording first, then choose where meetings are kept.".into());
         }
         self.commit_title();
@@ -1553,7 +1574,7 @@ impl App {
         let Some((id, length)) = self.open().filter(|m| m.playable()).map(|m| (m.id.clone(), m.seconds as f64)) else {
             return;
         };
-        if self.live.is_some() {
+        if self.recording_or_starting() {
             return self.say("Playback waits until the recording stops, or it would record itself.");
         }
         let resumed = self.playback.as_ref().filter(|p| p.id == id).map(|p| p.position);
@@ -1575,7 +1596,7 @@ impl App {
         let Some((id, length)) = self.open().filter(|m| m.playable()).map(|m| (m.id.clone(), m.seconds as f64)) else {
             return;
         };
-        if self.live.is_some() {
+        if self.recording_or_starting() {
             return self.say("Playback waits until the recording stops, or it would record itself.");
         }
         let position = at.clamp(0.0, length);
@@ -1689,7 +1710,7 @@ impl App {
 
     /// Starts a new meeting and opens its notepad.
     pub fn start(&mut self) {
-        if self.live.is_some() {
+        if self.recording_or_starting() {
             return;
         }
         if let Some(why) = self.unavailable.clone() {
@@ -1706,6 +1727,35 @@ impl App {
             },
             None => crate::fixtures::blank(format!("new-{}", self.meetings.len())),
         };
+        self.started(meeting, source);
+    }
+
+    pub fn start_from_hotkey(&mut self) {
+        let (Some(engine), Some(cancel)) = (&self.engine, self.starting.clone()) else { return };
+        let connect = engine.connect(cancel.clone());
+        if let Some(now) = crate::desktop::in_background(connect, move |s, result| {
+            s.starting = None;
+            match result {
+                Ok(started) => {
+                    let Some(engine) = &mut s.engine else { return };
+                    let meeting = engine.attach(started, !cancel.is_cancelled());
+                    s.close_player();
+                    // A control request may have refreshed the sidebar while we connected.
+                    s.meetings.retain(|m| m.uid != meeting.uid);
+                    s.started(meeting, None);
+                    if cancel.is_cancelled() {
+                        s.stop();
+                    }
+                }
+                Err(e) if !cancel.is_cancelled() => s.say(format!("Couldn’t start recording: {e:#}")),
+                Err(_) => {}
+            }
+        }) {
+            now(self);
+        }
+    }
+
+    fn started(&mut self, meeting: Meeting, source: Option<String>) {
         let id = meeting.id.clone();
         self.pad_owner = Some(unsaved::Owner::from(&meeting));
         self.meetings.insert(0, meeting);
@@ -1733,6 +1783,10 @@ impl App {
 
     /// Stops recording and begins writing up.
     pub fn stop(&mut self) {
+        if let Some(cancel) = &self.starting {
+            cancel.cancel();
+            return;
+        }
         self.save_pad();
         let Some(live) = self.live.take() else { return };
         crate::desktop::withdraw(crate::desktop::Command::Stop);
@@ -1883,7 +1937,7 @@ impl App {
     /// Says whether it started; when it didn't, a toast said why.
     pub fn import(&mut self, file: std::path::PathBuf) -> bool {
         let import = Import::of(&file);
-        if self.live.is_some() {
+        if self.recording_or_starting() {
             self.say("Stop recording first, then import.");
             return false;
         }
@@ -1946,7 +2000,7 @@ impl App {
         let tray = crate::desktop::menu_bar::showing();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let tray = false;
-        tray || self.live.is_some()
+        tray || self.recording_or_starting()
             || self.meetings.iter().any(Meeting::working)
             || self.import.as_ref().is_some_and(Import::running)
     }
@@ -1954,6 +2008,11 @@ impl App {
     /// Lands news from a write-up running in the background.
     pub fn apply(&mut self, update: Update) {
         match update {
+            Update::Watching(watcher) => {
+                if let Some(engine) = &mut self.engine {
+                    engine.watcher = Some(watcher);
+                }
+            }
             Update::Restored(id, outcome) => {
                 let Some(undo) = self.restoring.take_if(|undo| undo.meeting.id == id) else { return };
                 match outcome {

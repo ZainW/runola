@@ -30,6 +30,7 @@ use rune::{AppSpec, Chrome, TextEdit, Tx, Waker};
 
 use app::{App, Live, NotesTab, Stage};
 use engine::Engine;
+use runola_core::config::{Config, SttEngine};
 use runola_core::notes::Writing;
 use runola_core::pipeline::Step;
 use runola_core::stt::Progress;
@@ -48,47 +49,47 @@ type Press = fn(&mut App, &mut Tx);
 
 static SERVICE: AtomicBool = AtomicBool::new(false);
 
+struct Startup {
+    read_keys: bool,
+}
+
 fn setup(s: &mut App, waker: Waker) {
     if HEADLESS.load(Ordering::Relaxed) {
         return;
     }
-    let config = runola_core::config::Config::load_file().ok();
-    s.updater.start(waker.clone(), config.as_ref().is_none_or(|config| config.updates.automatic));
-    s.keep_audio = config.as_ref().map(|config| config.capture.keep_audio).unwrap_or_default();
-    s.experimental = config.map(|config| config.experimental).unwrap_or_default();
-    match Engine::open(waker.clone()).and_then(|engine| Ok((engine.meetings()?, engine))) {
-        Ok((meetings, engine)) => {
+    let config = Config::for_launch();
+    s.updater.start(waker.clone(), config.as_ref().map_or(true, |config| config.updates.automatic));
+    match config.and_then(|config| {
+        let mut engine = Engine::from_config(waker.clone(), &config)?;
+        Ok((engine.initial_meetings()?, engine, config))
+    }) {
+        Ok((meetings, engine, config)) => {
+            s.keep_audio = config.capture.keep_audio;
+            s.experimental = config.experimental.clone();
             s.meetings = meetings;
-            // A write-up cut off by quitting, or a recording cut off by a crash, carries on.
-            for id in engine.resume() {
-                if let Some(m) = s.meeting_mut(&id) {
-                    (m.stage, m.problem) = (Stage::Transcribing, None);
-                }
-            }
             s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.speed = engine.speed();
-            s.engine = Some(engine);
-            s.transcribes_here = Engine::transcribes_here();
+            if START_RECORDING.swap(false, Ordering::Relaxed) {
+                s.starting = Some(Default::default());
+            }
+            s.transcribes_here = config.stt.engine == SttEngine::Local;
+            s.startup = Some(Startup {
+                // A key still in the file needs moving even when its provider isn't selected.
+                read_keys: !config.onboarded
+                    || (!s.transcribes_here && runola_core::keys::Secret::Soniox.from_env().is_none())
+                    || !config.stt.soniox.api_key.is_empty()
+                    || !config.notes.api_key.is_empty(),
+            });
             s.models_here = Engine::local_models_present();
-            // The first time, before anything else is asked of you: where meetings are kept and
-            // where they are transcribed.
-            match runola_core::config::Config::load_file() {
-                Ok(config) if !config.onboarded => {
-                    let walk = app::Onboarding::from(&config).looking();
-                    s.onboarding = Some(match &s.engine {
-                        Some(engine) => walk.kept_in(engine.library_root()),
-                        None => walk,
-                    });
-                    // Everything is new to someone just starting.
-                    ui::whats_new::seen();
-                }
-                // After an update with something worth stopping for, once.
-                _ => s.whats_new = ui::whats_new::due(),
+            if config.onboarded {
+                s.whats_new = ui::whats_new::due();
+            } else {
+                let mut walk = app::Onboarding::from(&config).kept_in(engine.library_root());
+                walk.loading_key = true;
+                s.onboarding = Some(walk);
+                ui::whats_new::seen();
             }
-            #[cfg(target_os = "linux")]
-            {
-                s.tray = desktop::Tray::start();
-            }
+            s.engine = Some(engine);
         }
         Err(e) => {
             let why = format!("Couldn’t open your meetings: {e:#}");
@@ -101,12 +102,48 @@ fn setup(s: &mut App, waker: Waker) {
     if let Some(state) = s.window_memory.restored.take() {
         window_state::restore(s, &state);
     }
-    if s.engine.is_some() && START_RECORDING.swap(false, Ordering::Relaxed) {
-        s.start();
+    if SERVICE.load(Ordering::Relaxed)
+        && let Some(startup) = s.startup.take()
+    {
+        startup.run(s);
+    }
+}
+
+impl Startup {
+    fn run(self, s: &mut App) {
+        let Some(engine) = &mut s.engine else { return };
+        engine.watch_calls();
+        engine.resume();
+        s.start_from_hotkey();
+        #[cfg(target_os = "linux")]
+        desktop::start_tray(s);
+        if self.read_keys
+            && let Some(now) = desktop::in_background(Config::load_file, Self::keys_loaded)
+        {
+            now(s);
+        }
+    }
+
+    fn keys_loaded(s: &mut App, saved: anyhow::Result<Config>) {
+        if let Ok(config) = &saved
+            && config.stt.engine == SttEngine::Soniox
+            && runola_core::keys::Secret::Soniox.from_env().is_none()
+        {
+            s.transcribes_here = config.stt_engine() == SttEngine::Local;
+        }
+        if s.onboarding.as_ref().is_some_and(|walk| walk.loading_key)
+            && let Some(mut walk) = s.onboarding.take()
+        {
+            walk.finish_loading(saved.ok());
+            s.onboarding = Some(walk.looking());
+        }
     }
 }
 
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    if let Some(startup) = s.startup.take() {
+        tx.after_presented(move |s: &mut App, _, _| startup.run(s));
+    }
     s.now = clock;
     let mut changed = ui::menu::tidy(s, tx);
     // A menu scene presses its button on its first frame; Rune opens the menu once the
@@ -268,7 +305,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // Read when a call starts, so turning offers off anywhere counts at once.
     let offers = || runola_core::config::Config::peek().map_or(true, |config| config.capture.offer_to_record);
-    if let Some(app) = detected.started.filter(|_| s.live.is_none() && offers()) {
+    if let Some(app) = detected.started.filter(|_| !s.recording_or_starting() && offers()) {
         // Arriving on its own, it still drops in, so it is noticed.
         tx.animated();
         s.offer_call(app);

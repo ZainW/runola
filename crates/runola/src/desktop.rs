@@ -59,9 +59,18 @@ static HANDLE: OnceLock<AppHandle<App>> = OnceLock::new();
 /// Remembers the app, so commands from outside can reach it.
 pub fn install(handle: AppHandle<App>) {
     let _ = HANDLE.set(handle);
-    // Ready before launch ends, so a button pressed while Runola wasn't running still lands.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // On macOS a button pressed while Runola wasn't running can launch it.
+    #[cfg(target_os = "macos")]
     notifications::setup();
+}
+
+#[cfg(target_os = "linux")]
+pub fn start_tray(s: &mut App) {
+    // Rune connects on its own thread. The tray waits for D-Bus to answer.
+    notifications::setup();
+    if let Some(now) = in_background(Tray::start, |s, tray| s.tray = tray) {
+        now(s);
+    }
 }
 
 /// Takes back an offer to run `command` that no longer applies, such as Record once the call
@@ -94,7 +103,7 @@ pub fn run(command: Command) {
         Command::Show => handle.open(),
         Command::Quit => handle.request_quit(),
         Command::Toggle | Command::Start | Command::Stop => handle.update(move |s: &mut App, _| {
-            let recording = s.live.is_some();
+            let recording = s.recording_or_starting();
             match command {
                 Command::Start | Command::Toggle if !recording => s.start(),
                 Command::Stop | Command::Toggle if recording => s.stop(),
@@ -137,7 +146,7 @@ fn answer(request: Request) -> Reply {
             reply
         }
         Request::Status => ask(handle, |s| Reply { status: Some(s.service_status()), ..Reply::ok() }),
-        Request::Toggle { origin } => ask(handle, move |s| match s.live.is_some() {
+        Request::Toggle { origin } => ask(handle, move |s| match s.recording_or_starting() {
             true => s.service_stop(origin),
             false => s.service_start(None, origin),
         }),

@@ -113,7 +113,7 @@ fn mark_into(pad: &mut TextEdit, marker: &str) {
 /// Asks for a recording made elsewhere and makes a meeting of it.
 pub fn import_recording(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    if s.live.is_some() {
+    if s.recording_or_starting() {
         return s.say("Stop recording first, then import.");
     }
     // The desktop portal matches its patterns by case, and cameras save `.MOV`.
@@ -891,7 +891,7 @@ pub fn check_for_updates(s: &mut App, _: &mut Tx) {
 /// meeting would be cut off.
 pub fn restart_to_update(s: &mut App, tx: &mut Tx) {
     let Some(staged) = s.updater.ready().cloned() else { return };
-    if s.live.is_some() {
+    if s.recording_or_starting() {
         return s.say("Stop recording first, then restart to update.");
     }
     if s.engine.is_none() {
@@ -1178,7 +1178,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let Some(key) = chord_key(ev) else { return false };
-    let now = Now { editing: s.editing.is_some(), undo: s.undo.is_some(), recording: s.live.is_some() };
+    let now = Now { editing: s.editing.is_some(), undo: s.undo.is_some(), recording: s.recording_or_starting() };
     if !is_chord(&key, ev.mods.shift, now) {
         return false;
     }

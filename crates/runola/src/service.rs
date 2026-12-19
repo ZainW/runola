@@ -54,6 +54,9 @@ impl App {
     }
 
     pub fn service_start(&mut self, title: Option<String>, origin: Option<Origin>) -> Reply {
+        if self.starting.is_some() {
+            return Reply::error("Runola is already starting a recording");
+        }
         if let Some(live) = &self.live {
             let title = self.meeting(&live.id).map(|m| m.title.clone()).unwrap_or_default();
             return Reply::error(format!("Runola is already recording \"{title}\""));
@@ -86,6 +89,10 @@ impl App {
     }
 
     pub fn service_stop(&mut self, origin: Option<Origin>) -> Reply {
+        if self.starting.is_some() {
+            self.stop();
+            return Reply::ok();
+        }
         let Some(id) = self.live.as_ref().map(|live| live.id.clone()) else {
             return Reply::error("nothing is being recorded");
         };
@@ -398,6 +405,18 @@ impl App {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_stop_while_the_hotkey_is_connecting_cancels_that_recording() {
+        let cancel = runola_core::jobs::Cancel::default();
+        let mut s = App { starting: Some(cancel.clone()), ..App::default() };
+        assert!(s.outlives_its_window());
+        assert!(s.service_status().recording.is_none(), "the microphone isn't ready yet");
+        assert!(!s.service_start(None, None).ok);
+        assert!(s.service_stop(None).ok);
+        assert!(cancel.is_cancelled());
+        assert!(s.live.is_none());
+    }
 
     #[test]
     fn a_meeting_trashed_by_the_command_line_is_refused_when_busy_and_then_dropped() {
