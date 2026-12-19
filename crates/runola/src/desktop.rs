@@ -534,16 +534,54 @@ mod tray {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod notifications {
     use std::hash::{BuildHasher, RandomState};
+    #[cfg(target_os = "linux")]
+    use std::sync::Mutex;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(target_os = "linux")]
+    use std::time::{Duration, Instant};
 
     use rune_notify::Notification;
 
     use super::{App, Command, HANDLE};
 
-    #[cfg(target_os = "linux")]
-    static PENDING: std::sync::Mutex<Vec<(Option<Command>, Notification)>> = std::sync::Mutex::new(Vec::new());
     static POSTED: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(target_os = "linux")]
+    static PENDING: Mutex<Pending> = Mutex::new(Pending { offer: None, alert: None, timer_running: false });
+    #[cfg(target_os = "linux")]
+    const WAIT_FOR_DAEMON: Duration = Duration::from_secs(3);
+
+    #[cfg(target_os = "linux")]
+    struct Pending {
+        offer: Option<QueuedNote>,
+        alert: Option<QueuedNote>,
+        timer_running: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    struct QueuedNote {
+        note: Notification,
+        offer: Option<Command>,
+        deadline: Instant,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Pending {
+        fn expire(&mut self, now: Instant) -> Option<Instant> {
+            for slot in [&mut self.offer, &mut self.alert] {
+                slot.take_if(|queued| queued.deadline <= now);
+            }
+            self.offer.iter().chain(self.alert.iter()).map(|queued| queued.deadline).min()
+        }
+
+        fn flush(&mut self) {
+            self.expire(Instant::now());
+            for slot in [&mut self.offer, &mut self.alert] {
+                slot.take_if(|queued| rune_notify::post(&queued.note));
+            }
+        }
+    }
 
     pub(super) enum Button<'a> {
         Show(&'a str),
@@ -561,9 +599,31 @@ mod notifications {
         {
             let id = "com.zain.runola";
             let _ = rune_notify::register(&rune_notify::Identity::new(id, "Runola").icon_name(id));
-            rune_notify::prepare();
+            rune_notify::on_permission_change(permission_changed);
         }
         rune_notify::on_click(clicked);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn permission_changed(permission: rune_notify::Permission) {
+        if permission == rune_notify::Permission::Allowed {
+            PENDING.lock().unwrap().flush();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn expire_pending() {
+        loop {
+            let deadline = {
+                let mut pending = PENDING.lock().unwrap();
+                let Some(deadline) = pending.expire(Instant::now()) else {
+                    pending.timer_running = false;
+                    return;
+                };
+                deadline
+            };
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
     }
 
     fn clicked(click: rune_notify::Click) {
@@ -600,7 +660,7 @@ mod notifications {
         #[cfg(target_os = "linux")]
         {
             let mut pending = PENDING.lock().unwrap();
-            pending.retain(|(offer, _)| *offer != Some(command));
+            pending.offer.take_if(|queued| queued.offer == Some(command));
             rune_notify::remove(&[&id]);
         }
         #[cfg(target_os = "macos")]
@@ -630,27 +690,42 @@ mod notifications {
             note = note.action(id, label);
             #[cfg(target_os = "linux")]
             {
-                note = note.expires_after(super::Duration::from_secs(20));
+                note = note.expires_after(Duration::from_secs(20));
             }
         }
         #[cfg(target_os = "macos")]
         let _ = rune_notify::post(&note);
         #[cfg(target_os = "linux")]
         {
-            // Rune drops posts before the D-Bus probe finishes. Wait for its answer, while
-            // letting a withdrawal cancel an offer even before it has reached the daemon.
-            PENDING.lock().unwrap().push((offer, note));
-            rune_notify::permission(|permission| {
-                let mut pending = PENDING.lock().unwrap();
-                if permission == rune_notify::Permission::Allowed {
-                    for (_, note) in pending.drain(..) {
-                        let _ = rune_notify::post(&note);
-                    }
-                } else {
-                    pending.clear();
-                }
-            });
+            let mut pending = PENDING.lock().unwrap();
+            let slot = if offer.is_some() { &mut pending.offer } else { &mut pending.alert };
+            *slot = Some(QueuedNote { note, offer, deadline: Instant::now() + WAIT_FOR_DAEMON });
+            pending.flush();
+            if !pending.timer_running && (pending.offer.is_some() || pending.alert.is_some()) {
+                pending.timer_running =
+                    std::thread::Builder::new().name("runola-notification-expiry".into()).spawn(expire_pending).is_ok();
+            }
         }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn waiting_notifications_expire_on_their_own_deadlines() {
+        let first = Instant::now() + WAIT_FOR_DAEMON;
+        let second = first + Duration::from_secs(1);
+        let mut pending = Pending {
+            offer: Some(QueuedNote {
+                note: Notification::new("offer-start", "Call started"),
+                offer: Some(Command::Start),
+                deadline: first,
+            }),
+            alert: Some(QueuedNote { note: Notification::new("alert", "Alert"), offer: None, deadline: second }),
+            timer_running: false,
+        };
+        assert_eq!(pending.expire(first), Some(second));
+        assert!(pending.offer.is_none() && pending.alert.is_some());
+        assert_eq!(pending.expire(second), None);
+        assert!(pending.alert.is_none());
     }
 }
 
@@ -671,6 +746,7 @@ mod notification_tests {
     const PATH: &str = "/org/freedesktop/Notifications";
     const WAIT: Duration = Duration::from_secs(5);
     const ID: u32 = 42;
+    const ALERT_ID: u32 = 43;
 
     #[derive(Debug, PartialEq)]
     enum Call {
@@ -703,8 +779,9 @@ mod notification_tests {
                     assert_eq!(hints.get("desktop-entry").and_then(|value| value.as_str()), Some("com.zain.runola"));
                     assert_eq!(hints.get("urgency"), Some(&1u8.into()));
                     let expires = args.read_i32()?;
+                    let id = if actions.len() == 2 { ALERT_ID } else { ID };
                     self.0.send(Call::Notify { replaces, title, body, actions, expires }).unwrap();
-                    Ok(EncodedBody::encode(&(ID,))?)
+                    Ok(EncodedBody::encode(&(id,))?)
                 }
                 "CloseNotification" => {
                     self.0.send(Call::Close(args.read_u32()?)).unwrap();
@@ -733,19 +810,30 @@ mod notification_tests {
         install(handle.clone());
         woken.recv_timeout(WAIT).unwrap();
 
-        notify("No daemon", "Example body", None);
         let (ready, permission) = channel();
         rune_notify::permission(move |status| ready.send(status).unwrap());
         assert_eq!(permission.recv_timeout(WAIT).unwrap(), Permission::Unavailable);
 
+        let mut app = App::default();
+        app.offer_call("Dismissed call".into());
+        app.take_offer();
+        app.offer_call("Earlier call".into());
+        app.offer_call("Firefox".into());
+        notify("Earlier alert", "Example body", None);
+        notify("Latest alert", "Example body", None);
+
         let (sent, calls) = channel();
         assert!(bus.serve_at(PATH, Daemon(sent)));
         let pump = |deadline| {
-            assert!(rune_dbus::poll_until(&mut [PollSource::read(bus.as_fd())], Some(deadline)).unwrap());
+            assert!(
+                rune_dbus::poll_until(&mut [PollSource::read(bus.as_fd())], Some(deadline)).unwrap(),
+                "timed out waiting for a notification daemon call"
+            );
             bus.pump_incoming().unwrap();
         };
         let (ready, permission) = channel();
         rune_notify::on_permission_change(move |status| {
+            notifications::permission_changed(status);
             let _ = ready.send(status);
         });
         let next_call = || {
@@ -757,9 +845,12 @@ mod notification_tests {
                 pump(deadline);
             }
         };
+        let deadline = Instant::now() + WAIT;
         assert_eq!(bus.request_name(NAME, 0, WAIT).unwrap(), 1);
         assert_eq!(next_call(), Call::Capabilities);
-        assert_eq!(permission.recv_timeout(WAIT).unwrap(), Permission::Allowed);
+        while permission.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap()
+            != Permission::Allowed
+        {}
 
         let button = |title: &str, body: &str, label: &str, replacement| {
             let Call::Notify { replaces, title: posted, body: message, actions, expires } = next_call() else {
@@ -780,12 +871,21 @@ mod notification_tests {
             while woken.try_recv().is_ok() {}
             handle.shared.core.take_window().window.is_some()
         };
-        let mut app = App::default();
         let offer = |app: &mut App, caller: &str, replaces| {
             app.offer_call(caller.into());
             button(&format!("{caller} is on a call"), "Record it with Runola?", "Record", replaces)
         };
-        let first = offer(&mut app, "Firefox", 0);
+        let first = button("Firefox is on a call", "Record it with Runola?", "Record", 0);
+        assert_eq!(
+            next_call(),
+            Call::Notify {
+                replaces: 0,
+                title: "Latest alert".into(),
+                body: "Example body".into(),
+                actions: vec!["default".into(), String::new()],
+                expires: -1,
+            },
+        );
         let current = offer(&mut app, "Firefox", ID);
         assert_ne!(first, current, "a new call gets a new button even for the same app");
         invoke(&first);
@@ -831,7 +931,7 @@ mod notification_tests {
                 expires: -1
             },
         );
-        bus.emit_signal(None, PATH, NAME, "ActionInvoked", &(ID, "default")).unwrap();
+        bus.emit_signal(None, PATH, NAME, "ActionInvoked", &(ALERT_ID, "default")).unwrap();
         woken.recv_timeout(WAIT).unwrap();
         assert!(handle.shared.core.take_window().window.is_some(), "clicking the body requests the window");
 
