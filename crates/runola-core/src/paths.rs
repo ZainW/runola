@@ -1,9 +1,10 @@
 //! Where Runola keeps what isn't a meeting: the control socket and locks (in a private runtime
-//! folder) and the assistants' activity log (in the state folder).
+//! folder), and the assistants' activity log and window state (in the state folder).
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 /// A folder only this user can enter, for the control socket and locks. Never a shared `/tmp`:
 /// anyone could make a socket there first and hear what was meant for Runola.
@@ -32,6 +33,41 @@ pub fn state_dir() -> Result<PathBuf> {
 
 pub fn socket_path() -> Result<PathBuf> {
     Ok(runtime_dir()?.join("runola.sock"))
+}
+
+pub fn window_state_path() -> Result<PathBuf> {
+    Ok(state_dir()?.join("window.json"))
+}
+
+/// The window's last layout, in logical points.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub size: (f32, f32),
+    pub sidebar_visible: bool,
+    pub transcript_visible: bool,
+    pub transcript_width: f32,
+    pub meeting: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WindowFile {
+    version: u32,
+    #[serde(flatten)]
+    state: WindowState,
+}
+
+impl WindowState {
+    const VERSION: u32 = 1;
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let file: WindowFile = serde_json::from_slice(bytes).ok()?;
+        (file.version == Self::VERSION).then_some(file.state)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let file = WindowFile { version: Self::VERSION, state: self.clone() };
+        crate::fsx::write_atomic(path, &serde_json::to_vec(&file)?, true)
+    }
 }
 
 /// Creates `dir` if needed and makes sure it is this user's alone. A folder someone else owns is

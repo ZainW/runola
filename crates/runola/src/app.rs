@@ -990,6 +990,7 @@ pub struct App {
     pub meetings: Vec<Meeting>,
     pub selected: Option<String>,
     pub window_focused: bool,
+    pub window_memory: crate::window_state::WindowMemory,
     /// What the card shows when no meeting is open.
     pub view: View,
     /// Every meeting's action items and people, as last read on the indexer's thread.
@@ -1127,6 +1128,7 @@ impl Default for App {
             meetings: Vec::new(),
             selected: None,
             window_focused: false,
+            window_memory: Default::default(),
             view: View::Meetings,
             overview: Default::default(),
             people: Vec::new(),
