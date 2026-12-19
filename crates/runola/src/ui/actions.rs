@@ -58,16 +58,31 @@ pub fn new_meeting(s: &mut App, tx: &mut Tx) {
 /// Writes the time so far, `[13:32] `, at the start of a new line of the notepad, or of the
 /// line the caret is on when that is empty, and leaves the caret after it to keep typing.
 pub fn mark_moment(s: &mut App, tx: &mut Tx) {
-    let Some(live) = &s.live else { return };
-    // The notepad is the recording meeting's page; marking one that isn't in sight would
-    // change what can't be seen.
-    if s.selected.as_deref() != Some(live.id.as_str()) {
+    if !can_mark(s) {
         return;
     }
     tx.instant();
     let marker = runola_core::doc::marked_at(u64::from(s.elapsed()) * 1000);
     mark_into(&mut s.pad, &marker);
     tx.focus("pad", true);
+}
+
+/// Whether the notepad can take a marker now: the recording meeting is the one in sight, nothing
+/// is over it (a sheet, the palette, a name being typed), and the keyboard is in the notepad or
+/// in no text field. Otherwise ⇧⌘M would write into a page that can't be seen, or take the
+/// typing from the field that has it.
+fn can_mark(s: &App) -> bool {
+    let Some(live) = &s.live else { return false };
+    s.selected.as_deref() == Some(live.id.as_str())
+        && s.settings.is_none()
+        && s.onboarding.is_none()
+        && !s.whats_new
+        && !s.shortcuts
+        && s.palette.is_none()
+        && s.person_rename.is_none()
+        && s.renaming.is_none()
+        && s.editing.is_none()
+        && !(s.title.focused || s.filter.focused || s.find.focused)
 }
 
 /// Puts `marker` where [`mark_moment`] says, with the caret after it.
@@ -928,6 +943,10 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.key_repeat() {
         return true;
     }
+    // ⇧⌘M does nothing where the notepad can't take it, and closes nothing on the way.
+    if key == "m" && !can_mark(s) {
+        return true;
+    }
     // A shortcut the palette's field doesn't take still arrives here, open or not: ⌘K closes
     // the palette, and anything else closes it first, so nothing changes behind it.
     if s.palette.is_some() {
@@ -1186,6 +1205,36 @@ mod tests {
         let mut trailing = pad("one\n|");
         mark_into(&mut trailing, "[00:05] ");
         assert_eq!(trailing.text, "one\n[00:05] ");
+    }
+
+    #[test]
+    fn marking_a_moment_does_nothing_where_the_notepad_cant_take_it() {
+        let blocked: [(&str, fn(&mut App)); 6] = [
+            ("the palette", |a| a.palette = Some(crate::palette::Palette::new(a))),
+            ("What's new", |a| a.whats_new = true),
+            ("the shortcuts", |a| a.shortcuts = true),
+            ("the title", |a| a.title.focused = true),
+            ("the sidebar filter", |a| a.filter.focused = true),
+            ("the find box", |a| a.find.focused = true),
+        ];
+        for (what, cover) in blocked {
+            let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+            app.select("roadmap");
+            app.live = Some(live("roadmap", 812.0));
+            app.pad = pad("- pricing??|");
+            cover(&mut app);
+            let mods = Mods { cmd: true, ctrl: true, shift: true, ..Mods::default() };
+            on_key(&mut app, &KeyEvent { key: Key::Command('m'), mods }, &mut Tx::default());
+            assert_eq!(app.pad.text, "- pricing??", "{what} has the keyboard");
+            assert_eq!(app.palette.is_some(), what == "the palette", "{what}: nothing is closed on the way");
+        }
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        app.live = Some(live("roadmap", 812.0));
+        app.pad = pad("- pricing??|");
+        app.pad.focused = true;
+        mark_moment(&mut app, &mut Tx::default());
+        assert_eq!(app.pad.text, "- pricing??\n[13:32] ", "the notepad itself takes it");
     }
 
     #[test]
