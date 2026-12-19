@@ -434,3 +434,6 @@ fn sidebar_handle() -> El {
         },
     )
 }
+
+#[cfg(test)]
+mod first_frame_tests;
