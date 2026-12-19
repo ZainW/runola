@@ -226,6 +226,12 @@ def measured(opts, cmd, name, session=None):
     return output, {name + " " + key: value for key, value in usage.items()}
 
 
+def attribution(opts, binary):
+    env = dict(opts["env"], RUNOLA_PERF="items")
+    out = sp.check_output(test(binary, "attribution"), cwd=opts["cwd"], env=env, text=True)
+    return json.loads(re.search(r"perf (\{.*\})", out)[1])
+
+
 def mcp(p):
     def ask(method, params):
         request = dict(jsonrpc="2.0", id=1, method=method, params=params)
@@ -356,12 +362,12 @@ def size(opts):
     return rows
 
 
-GROUPS = ("size", "window", "recording", "backend", "pipeline", "capture")
+GROUPS = ("size", "window", "recording", "backend", "pipeline", "capture", "attribution")
 
 
 def run(opts, binary, groups, n, report):
     root = opts["cwd"]
-    if set(groups).intersection(("window", "recording", "backend")):
+    if set(groups).intersection(("window", "recording", "backend", "attribution")):
         opts["env"]["RUNOLA_LIBRARY"] = str(root / "600")
         (root / "config/runola").mkdir()
         (root / "config/runola/config.toml").write_text('[assistants]\nenabled = true\naccess = ["read"]\n')
@@ -393,6 +399,8 @@ def run(opts, binary, groups, n, report):
             measure("recording", window, binary, "recording")
         if "backend" in groups:
             measure("backend", backend)
+        if "attribution" in groups:
+            measure("attribution", attribution, binary)
         if "pipeline" in groups:
             measure("pipeline", pipeline, binary, speech)
     if "capture" in groups:

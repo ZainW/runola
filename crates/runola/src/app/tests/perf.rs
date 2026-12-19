@@ -48,6 +48,41 @@ fn mode() -> &'static str {
     MODE.get_or_init(|| std::env::var("RUNOLA_PERF").unwrap())
 }
 
+/// Take these counters outside the frame run: inspecting all the text changes the cache state.
+#[test]
+#[ignore = "needs the generated library from scripts/perf.sh"]
+fn attribution() {
+    use runola_core::overview::Show;
+    sandbox();
+    let mut s = open();
+    let median = |f: &dyn Fn() -> usize| {
+        let mut times = [0.; 11];
+        for t in &mut times {
+            let start = Instant::now();
+            std::hint::black_box(f());
+            *t = start.elapsed().as_secs_f64() * 1000.;
+        }
+        times[2..].sort_by(f64::total_cmp);
+        times[6]
+    };
+    let all = s.overview.items(Show::All, false);
+    assert!(s.lingering.is_empty() && all.len() == 1800);
+    let shown = median(&|| s.shown_items(Show::Open, s.overview.items(Show::All, false)).len());
+    let lingers = median(&|| all.iter().filter(|at| s.lingers(**at)).count());
+    s.filter = TextEdit::new("pilot");
+    assert!(s.refilter() && !s.hits.is_empty());
+    let said: usize = s.meetings.iter().flat_map(|m| &m.said).map(|v| v.text.len()).sum();
+    let turns: usize = s.meetings.iter().flat_map(|m| &m.transcript).map(|v| v.text.len()).sum();
+    println!(
+        "perf {}",
+        json!({
+            "items filter and sort ms":shown, "items check lingering once each ms":lingers,
+            "pilot meetings loaded":s.meetings.iter().filter(|m| m.loaded).count(),
+            "pilot source text MiB":said as f64 / 1048576., "pilot turn text MiB":turns as f64 / 1048576.,
+        })
+    );
+}
+
 fn open() -> App {
     let start = Instant::now();
     let engine = Engine::open(Arc::new(|| {})).unwrap();
