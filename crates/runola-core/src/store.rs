@@ -403,25 +403,37 @@ fn real_entry(root_canon: &Path, dir: &Path) -> bool {
 
 /// Opens a file directly inside a meeting folder for reading. When `follow_links` is false
 /// (an assistant read), a symbolic link is not a file: on Unix it is opened with `O_NOFOLLOW`
-/// so the check cannot be raced, and on other platforms a link is refused after checking.
+/// so the check cannot be raced. Reading never blocks on a FIFO: Unix opens with `O_NONBLOCK`
+/// and checks the opened file with `fstat`, and elsewhere a non-regular file is refused before
+/// opening. Anything that isn't a regular file is an error, so a FIFO counts as unreadable
+/// rather than hanging or looking absent.
 fn open_inside(dir: &Path, name: &str, follow_links: bool) -> Result<Option<fs::File>> {
     let path = dir.join(name);
     let context = || format!("reading {}", path.display());
     #[cfg(not(unix))]
-    if !follow_links {
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => return Ok(None),
+    {
+        let checked = if follow_links { fs::metadata(&path) } else { fs::symlink_metadata(&path) };
+        match checked {
+            Ok(meta) if !follow_links && meta.file_type().is_symlink() => return Ok(None),
+            Ok(meta) if !meta.is_file() => {
+                return Err(anyhow::anyhow!("{} is not a regular file", path.display()));
+            }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if !follow_links => return Err(e.into()),
             Err(e) => return Err(e).with_context(context),
         }
     }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    if !follow_links {
+    {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        let mut flags = libc::O_NONBLOCK;
+        if !follow_links {
+            flags |= libc::O_NOFOLLOW;
+        }
+        options.custom_flags(flags);
     }
     let file = match options.open(&path) {
         Ok(file) => file,
@@ -433,7 +445,7 @@ fn open_inside(dir: &Path, name: &str, follow_links: bool) -> Result<Option<fs::
     };
     match file.metadata() {
         Ok(meta) if meta.is_file() => Ok(Some(file)),
-        Ok(_) => Ok(None),
+        Ok(_) => Err(anyhow::anyhow!("{} is not a regular file", path.display())),
         Err(e) if !follow_links => Err(e.into()),
         Err(e) => Err(e).with_context(context),
     }
