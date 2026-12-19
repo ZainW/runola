@@ -60,16 +60,18 @@ static HANDLE: OnceLock<AppHandle<App>> = OnceLock::new();
 pub fn install(handle: AppHandle<App>) {
     let _ = HANDLE.set(handle);
     // Ready before launch ends, so a button pressed while Runola wasn't running still lands.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     notifications::setup();
 }
 
 /// Takes back an offer to run `command` that no longer applies, such as Record once the call
-/// has ended. Only macOS keeps notifications around to take back.
+/// has ended.
 pub fn withdraw(command: Command) {
-    #[cfg(target_os = "macos")]
-    notifications::withdraw(command);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if HANDLE.get().is_some() {
+        notifications::withdraw(command);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = command;
 }
 
@@ -168,37 +170,15 @@ pub fn window_showing() -> bool {
 }
 
 /// Posts a desktop notification, with one button if `action` is given. Pressing the button runs
-/// the command; on Linux so does pressing the notification, and on macOS that opens Runola.
-/// Does nothing where `notify-send` is missing, or macOS isn't allowed to show them.
+/// the command; pressing the notification opens Runola.
 pub fn notify(summary: &str, body: &str, action: Option<(&str, Command)>) {
     // Only a running app posts notifications; tests and headless renders have no handle.
-    if HANDLE.get().is_none() {
-        return;
-    }
-    if cfg!(target_os = "macos") {
-        #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if HANDLE.get().is_some() {
         notifications::post(summary, body, action);
-        return;
     }
-    if !cfg!(target_os = "linux") {
-        return;
-    }
-    let (summary, body) = (summary.to_string(), body.to_string());
-    let action = action.map(|(label, command)| (label.to_string(), command));
-    let _ = std::thread::Builder::new().name("runola-notify".into()).spawn(move || {
-        let mut send = std::process::Command::new("notify-send");
-        send.args(["--app-name=Runola", "--icon=audio-input-microphone"]);
-        if let Some((label, _)) = &action {
-            // With an action, notify-send waits and prints which one was chosen.
-            send.arg(format!("--action=default={label}")).arg("--expire-time=20000");
-        }
-        let Ok(output) = send.arg(&summary).arg(&body).output() else { return };
-        if let Some((_, command)) = action
-            && String::from_utf8_lossy(&output.stdout).trim() == "default"
-        {
-            run(command);
-        }
-    });
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (summary, body, action);
 }
 
 /// What the tray icon (Linux) or the menu bar item (macOS) shows.
@@ -515,105 +495,51 @@ mod tray {
     }
 }
 
-/// Notifications on macOS, through the User Notifications framework, so they come from Runola
-/// and can carry a button. macOS asks once whether Runola may show them, the first time one is
-/// posted.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod notifications {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use block2::{DynBlock, RcBlock};
-    use objc2::rc::Retained;
-    use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
-    use objc2::{AnyThread, define_class, msg_send};
-    use objc2_foundation::{NSArray, NSBundle, NSError, NSSet, NSString};
-    use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
-        UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
-        UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions, UNNotificationRequest,
-        UNNotificationResponse, UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
-    };
+    use rune_notify::Notification;
 
-    use super::{Command, run};
+    use super::{Command, HANDLE, run};
 
-    define_class!(
-        /// Hears which notification was pressed, and lets them show while Runola is in front.
-        #[unsafe(super(NSObject))]
-        #[name = "RunolaNotificationDelegate"]
-        struct Delegate;
-
-        unsafe impl NSObjectProtocol for Delegate {}
-
-        unsafe impl UNUserNotificationCenterDelegate for Delegate {
-            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
-            fn will_present(
-                &self,
-                _center: &UNUserNotificationCenter,
-                _notification: &UNNotification,
-                done: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
-            ) {
-                done.call((UNNotificationPresentationOptions::Banner
-                    | UNNotificationPresentationOptions::List
-                    | UNNotificationPresentationOptions::Sound,));
-            }
-
-            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
-            fn did_receive(
-                &self,
-                _center: &UNUserNotificationCenter,
-                response: &UNNotificationResponse,
-                done: &DynBlock<dyn Fn()>,
-            ) {
-                // A button's identifier is its command's name; anything else is the notification
-                // itself being pressed, which opens Runola. Dismissing it is told too, and ignored.
-                let pressed = response.actionIdentifier().to_string();
-                if let Some(command) = Command::parse(&pressed) {
-                    run(command);
-                // SAFETY: a constant the framework defines.
-                } else if pressed == unsafe { UNNotificationDefaultActionIdentifier }.to_string() {
-                    run(Command::Show);
-                }
-                done.call(());
-            }
-        }
-    );
-
-    /// The buttons registered so far, by the command each runs.
-    static BUTTONS: Mutex<Vec<(Command, String)>> = Mutex::new(Vec::new());
+    #[cfg(target_os = "linux")]
+    static PENDING: std::sync::Mutex<Vec<(Option<Command>, Notification)>> = std::sync::Mutex::new(Vec::new());
     static POSTED: AtomicU64 = AtomicU64::new(0);
 
-    /// The buttons there are, so their categories are registered before anything is posted:
-    /// one registered just before posting can arrive too late, and the button is missing.
-    const BUTTONS_AT_LAUNCH: [(Command, &str); 3] =
-        [(Command::Start, "Record"), (Command::Stop, "Stop"), (Command::Show, "Show")];
-
-    fn center() -> Option<Retained<UNUserNotificationCenter>> {
-        // Outside an app bundle (`cargo run`) the framework throws, so don't ask it.
-        NSBundle::mainBundle().bundleIdentifier()?;
-        Some(UNUserNotificationCenter::currentNotificationCenter())
-    }
-
     pub(super) fn setup() {
-        let Some(center) = center() else { return };
-        let delegate: Retained<Delegate> = {
-            let this = Delegate::alloc().set_ivars(());
-            // SAFETY: NSObject's plain initializer.
-            unsafe { msg_send![super(this), init] }
-        };
-        center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        // The center holds its delegate weakly, and this one is wanted for good.
-        std::mem::forget(delegate);
-        for (command, label) in BUTTONS_AT_LAUNCH {
-            register(&center, command, label);
+        #[cfg(target_os = "linux")]
+        {
+            let id = "com.zain.runola";
+            let _ = rune_notify::register(&rune_notify::Identity::new(id, "Runola").icon_name(id));
+            rune_notify::prepare();
         }
+        rune_notify::on_click(|click| {
+            let command = match click.action() {
+                None => Command::Show,
+                Some(action) => match Command::parse(action) {
+                    Some(command) => command,
+                    None => return,
+                },
+            };
+            if let (Command::Show, Some(token), Some(handle)) = (command, click.activation_token(), HANDLE.get()) {
+                handle.activate(token);
+            } else {
+                run(command);
+            }
+        });
     }
 
     pub(super) fn withdraw(command: Command) {
-        if let Some(center) = center() {
-            let id = NSString::from_str(&offer_id(command));
-            center.removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&[id]));
+        let id = offer_id(command);
+        #[cfg(target_os = "linux")]
+        {
+            let mut pending = PENDING.lock().unwrap();
+            pending.retain(|(offer, _)| *offer != Some(command));
+            rune_notify::remove(&[&id]);
         }
+        #[cfg(target_os = "macos")]
+        rune_notify::remove(&[&id]);
     }
 
     /// Offers to start or stop are one of a kind: a newer one replaces the one before, and
@@ -622,70 +548,205 @@ mod notifications {
         format!("offer-{}", command.name())
     }
 
-    /// Makes sure macOS knows the button for `command`, which lives in a category of its name.
-    fn register(center: &UNUserNotificationCenter, command: Command, label: &str) {
-        let mut buttons = BUTTONS.lock().unwrap_or_else(|e| e.into_inner());
-        if buttons.iter().any(|(known, shown)| *known == command && shown == label) {
-            return;
+    pub(super) fn post(summary: &str, body: &str, action: Option<(&str, Command)>) {
+        let offer = action.map(|(_, command)| command).filter(|c| matches!(c, Command::Start | Command::Stop));
+        let id = offer
+            .map(offer_id)
+            .unwrap_or_else(|| format!("note-{}-{}", std::process::id(), POSTED.fetch_add(1, Ordering::Relaxed)));
+        let mut note = Notification::new(id, summary).body(body).sound(true);
+        if let Some((label, command)) = action {
+            note = note.action(command.name(), label);
+            #[cfg(target_os = "linux")]
+            {
+                note = note.expires_after(super::Duration::from_secs(20));
+            }
         }
-        buttons.retain(|(known, _)| *known != command);
-        buttons.push((command, label.to_string()));
-        let categories: Vec<_> = buttons
-            .iter()
-            .map(|(command, label)| {
-                let name = NSString::from_str(command.name());
-                let button = UNNotificationAction::actionWithIdentifier_title_options(
-                    &name,
-                    &NSString::from_str(label),
-                    UNNotificationActionOptions::empty(),
-                );
-                UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
-                    &name,
-                    &NSArray::from_retained_slice(&[button]),
-                    &NSArray::new(),
-                    UNNotificationCategoryOptions::empty(),
-                )
-            })
-            .collect();
-        center.setNotificationCategories(&NSSet::from_retained_slice(&categories));
+        #[cfg(target_os = "macos")]
+        let _ = rune_notify::post(&note);
+        #[cfg(target_os = "linux")]
+        {
+            // Rune drops posts before the D-Bus probe finishes. Wait for its answer, while
+            // letting a withdrawal cancel an offer even before it has reached the daemon.
+            PENDING.lock().unwrap().push((offer, note));
+            rune_notify::permission(|permission| {
+                let mut pending = PENDING.lock().unwrap();
+                if permission == rune_notify::Permission::Allowed {
+                    for (_, note) in pending.drain(..) {
+                        let _ = rune_notify::post(&note);
+                    }
+                } else {
+                    pending.clear();
+                }
+            });
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod notification_tests {
+    use std::sync::Arc;
+    use std::sync::mpsc::{Sender, channel};
+    use std::time::Instant;
+
+    use rune_dbus::{
+        CallContext, Connection, DbusDecode, Decoder, EncodedBody, Interface, MethodError, PollSource, VarDict,
+    };
+    use rune_notify::Permission;
+
+    use super::*;
+
+    const NAME: &str = "org.freedesktop.Notifications";
+    const PATH: &str = "/org/freedesktop/Notifications";
+    const WAIT: Duration = Duration::from_secs(5);
+    const ID: u32 = 42;
+
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Capabilities,
+        Notify { replaces: u32, title: String, body: String, actions: Vec<String>, expires: i32 },
+        Close(u32),
     }
 
-    pub(super) fn post(summary: &str, body: &str, action: Option<(&str, Command)>) {
-        let Some(center) = center() else {
-            log::info!("not in an app bundle, so no notification: {summary}");
-            return;
-        };
-        if let Some((label, command)) = action {
-            register(&center, command, label);
+    struct Daemon(Sender<Call>);
+
+    impl Interface for Daemon {
+        fn name(&self) -> &'static str {
+            NAME
         }
-        let (summary, body) = (summary.to_string(), body.to_string());
-        let category = action.map(|(_, command)| command.name());
-        let offer = action.map(|(_, command)| command).filter(|c| matches!(c, Command::Start | Command::Stop));
-        let poster = center.clone();
-        // Asking again once decided returns at once, without asking the person.
-        let then = RcBlock::new(move |allowed: Bool, _error: *mut NSError| {
-            if !allowed.as_bool() {
-                return;
+
+        fn call(&self, _: &CallContext<'_>, member: &str, args: &mut Decoder<'_>) -> Result<EncodedBody, MethodError> {
+            match member {
+                "GetCapabilities" => {
+                    self.0.send(Call::Capabilities).unwrap();
+                    Ok(EncodedBody::encode(&(vec!["actions", "body"],))?)
+                }
+                "Notify" => {
+                    assert_eq!(args.read_str()?, "Runola");
+                    let replaces = args.read_u32()?;
+                    assert_eq!(args.read_str()?, "com.zain.runola");
+                    let title = args.read_str()?.to_owned();
+                    let body = args.read_str()?.to_owned();
+                    let actions = Vec::<String>::decode(args)?;
+                    let hints = VarDict::decode(args)?;
+                    assert_eq!(hints.get("desktop-entry").and_then(|value| value.as_str()), Some("com.zain.runola"));
+                    assert_eq!(hints.get("urgency"), Some(&1u8.into()));
+                    let expires = args.read_i32()?;
+                    self.0.send(Call::Notify { replaces, title, body, actions, expires }).unwrap();
+                    Ok(EncodedBody::encode(&(ID,))?)
+                }
+                "CloseNotification" => {
+                    self.0.send(Call::Close(args.read_u32()?)).unwrap();
+                    Ok(EncodedBody::encode(&())?)
+                }
+                _ => Err(MethodError::unknown_method(member)),
             }
-            let content = UNMutableNotificationContent::new();
-            content.setTitle(&NSString::from_str(&summary));
-            content.setBody(&NSString::from_str(&body));
-            content.setSound(Some(&UNNotificationSound::defaultSound()));
-            if let Some(category) = category {
-                content.setCategoryIdentifier(&NSString::from_str(category));
-            }
-            let id = match offer {
-                Some(command) => offer_id(command),
-                None => format!("note-{}", POSTED.fetch_add(1, Ordering::Relaxed)),
-            };
-            let request =
-                UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&id), &content, None);
-            poster.addNotificationRequest_withCompletionHandler(&request, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a private D-Bus session: scripts/real-test.sh --notifications-only"]
+    fn notifications_use_the_private_session() {
+        let private = std::env::var("RUNOLA_TEST_NOTIFY_BUS").expect("run scripts/real-test.sh --notifications-only");
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+        assert!(private.starts_with("unix:abstract=runola-notify-") && address.split(',').next() == Some(&private));
+        let bus = Connection::session().unwrap();
+        assert!(!bus.name_has_owner(NAME, WAIT).unwrap());
+
+        let spec = rune::AppSpec::new("Runola", (400.0, 400.0), App::default, crate::ui::view);
+        let handle = rune::App::new(spec).handle();
+        let (wake, woken) = channel();
+        handle.shared.core.connect(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        install(handle.clone());
+        woken.recv_timeout(WAIT).unwrap();
+
+        notify("No daemon", "Example body", None);
+        let (ready, permission) = channel();
+        rune_notify::permission(move |status| ready.send(status).unwrap());
+        assert_eq!(permission.recv_timeout(WAIT).unwrap(), Permission::Unavailable);
+
+        let (sent, calls) = channel();
+        assert!(bus.serve_at(PATH, Daemon(sent)));
+        let pump = |deadline| {
+            assert!(rune_dbus::poll_until(&mut [PollSource::read(bus.as_fd())], Some(deadline)).unwrap());
+            bus.pump_incoming().unwrap();
+        };
+        let (ready, permission) = channel();
+        rune_notify::on_permission_change(move |status| {
+            let _ = ready.send(status);
         });
-        center.requestAuthorizationWithOptions_completionHandler(
-            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-            &then,
+        let next_call = || {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                if let Ok(call) = calls.try_recv() {
+                    return call;
+                }
+                pump(deadline);
+            }
+        };
+        assert_eq!(bus.request_name(NAME, 0, WAIT).unwrap(), 1);
+        assert_eq!(next_call(), Call::Capabilities);
+        assert_eq!(permission.recv_timeout(WAIT).unwrap(), Permission::Allowed);
+
+        let offer = |title: &str, replaces| {
+            notify(title, "Example body", Some(("Record", Command::Start)));
+            assert_eq!(
+                next_call(),
+                Call::Notify {
+                    replaces,
+                    title: title.into(),
+                    body: "Example body".into(),
+                    actions: ["default", "", "start", "Record"].map(String::from).into(),
+                    expires: 20_000
+                },
+            );
+        };
+        offer("First call", 0);
+        offer("New call", ID);
+        bus.emit_signal(None, PATH, NAME, "ActionInvoked", &(ID, "start")).unwrap();
+        woken.recv_timeout(WAIT).unwrap();
+        let mut app = App::default();
+        for update in handle.shared.take_updates() {
+            update(&mut app, &mut rune::Tx::default());
+        }
+        assert!(app.live.is_some(), "Record runs the Start command");
+        assert_eq!(next_call(), Call::Close(ID));
+
+        offer("Another call", 0);
+        withdraw(Command::Start);
+        assert_eq!(next_call(), Call::Close(ID));
+
+        notify("Recording alert", "Example body", None);
+        assert_eq!(
+            next_call(),
+            Call::Notify {
+                replaces: 0,
+                title: "Recording alert".into(),
+                body: "Example body".into(),
+                actions: vec!["default".into(), String::new()],
+                expires: -1
+            },
         );
+        bus.emit_signal(None, PATH, NAME, "ActionInvoked", &(ID, "default")).unwrap();
+        woken.recv_timeout(WAIT).unwrap();
+        assert!(handle.shared.core.take_window().window.is_some(), "clicking the body requests the window");
+
+        let file = std::path::Path::new("/private/folder/meeting.wav");
+        app.import = Some(crate::app::Import::of(file));
+        let error = format!("reading {}: permission denied", file.display());
+        app.apply(crate::engine::Update::Imported(Err(error.clone())));
+        assert_eq!(
+            next_call(),
+            Call::Notify {
+                replaces: 0,
+                title: "meeting.wav wasn’t imported".into(),
+                body: "Open Runola for details.".into(),
+                actions: ["default", "", "show", "Show"].map(String::from).into(),
+                expires: 20_000,
+            },
+        );
+        assert_eq!(app.import.unwrap().failed.as_deref(), Some(error.as_str()));
     }
 }
 

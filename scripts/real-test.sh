@@ -7,6 +7,36 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+notifications() (
+    mkdir -p target
+    config=$(mktemp "$PWD/target/notify-bus.XXXXXX")
+    trap 'rm -f "$config"' EXIT
+    # No service directories: the private bus must never activate a real notification daemon.
+    export RUNOLA_TEST_NOTIFY_BUS="unix:abstract=runola-notify-${config##*.}"
+    cat > "$config" <<XML
+<busconfig>
+    <type>session</type>
+    <listen>$RUNOLA_TEST_NOTIFY_BUS</listen>
+    <auth>EXTERNAL</auth>
+    <policy context="default">
+        <allow send_destination="*"/>
+        <allow receive_sender="*"/>
+        <allow own="*"/>
+    </policy>
+</busconfig>
+XML
+    unset FLATPAK_ID
+    dbus-run-session --config-file="$config" -- cargo test "$@" -p runola -- \
+        --ignored --nocapture notifications_use_the_private_session
+)
+
+if [[ ${1:-} == --notifications-only ]]; then
+    shift
+    notifications "$@"
+    exit
+fi
+notifications "$@"
+
 # Requires a logind session allowed to acquire idle/sleep inhibitors.
 cargo test "$@" -p runola-core -- --ignored --nocapture the_lock_is_held_while_recording_and_let_go_after
 

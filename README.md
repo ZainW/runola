@@ -45,8 +45,10 @@ has to run as the app bundle for macOS to ask at all, so use the script rather t
 If system audio isn't allowed, only your side is recorded, and after five seconds the recording
 says so and where to turn it on: System Settings → Privacy & Security → Screen & System Audio
 Recording, then quit and reopen Runola.
-The menu bar item has the same commands as the Linux tray, and Runola offers to record when a
-meeting app opens the microphone (the first offer asks to send notifications).
+The menu bar item has the same commands as the Linux tray. Runola offers to record when a
+meeting app opens the microphone. On macOS the first offer asks to send notifications. On
+Linux the offer uses your desktop’s notification service. Press **Record** to start recording or
+click the notification itself to open Runola.
 
 ### Without building
 
