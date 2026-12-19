@@ -130,7 +130,6 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         dir: None,
         loaded: true,
         kept: false,
-        unsaved_notes: None,
         keep_audio: false,
         recording_problems: Vec::new(),
         template: None,

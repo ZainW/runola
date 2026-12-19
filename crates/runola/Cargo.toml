@@ -17,6 +17,7 @@ runola-cli = { path = "../runola-cli", default-features = false }
 jiff = "1.1"
 anyhow.workspace = true
 log = "0.4"
+serde_json.workspace = true
 
 [features]
 default = ["local"]
@@ -43,6 +44,5 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 rune-dbus = { git = "https://github.com/anomalyco/rune", rev = "1ad86917d43fc2a11374c03b6a57a5375ebcc883" }
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile = "3"
 tiny_http = "0.12"

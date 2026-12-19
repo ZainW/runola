@@ -525,6 +525,43 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
     });
 }
 
+/// Tries to save the notes kept in buffer `uid` now.
+pub fn retry_unsaved(s: &mut App, tx: &mut Tx, uid: &str) {
+    tx.instant();
+    s.retry_unsaved_now(uid);
+}
+
+/// Copies what is in buffer `uid`, so it can be put anywhere.
+pub fn copy_unsaved(s: &mut App, tx: &mut Tx, uid: &str) {
+    if let Some(text) = s.unsaved.get(uid).map(|u| u.text.clone()) {
+        tx.copy(text);
+        s.say("Notes copied");
+    }
+}
+
+/// Puts the question before discarding buffer `uid` on the page, or takes it away.
+pub fn ask_discard_unsaved(s: &mut App, tx: &mut Tx, uid: &str, asking: bool) {
+    tx.instant();
+    if let Some(u) = s.unsaved.get_mut(uid) {
+        u.asking_discard = asking;
+    }
+}
+
+/// Throws buffer `uid` away, after it was asked.
+pub fn discard_unsaved(s: &mut App, tx: &mut Tx, uid: &str) {
+    tx.instant();
+    s.drop_unsaved(uid);
+    if s.view == crate::app::View::Unsaved(uid.to_string()) {
+        s.show_view(crate::app::View::Meetings);
+    }
+}
+
+/// Makes a meeting of the notes in buffer `uid`, whose own meeting is gone.
+pub fn save_unsaved_as_new(s: &mut App, tx: &mut Tx, uid: &str) {
+    tx.instant();
+    s.save_unsaved_as_new(uid);
+}
+
 /// Records the call Runola just noticed.
 pub fn record_offer(s: &mut App, tx: &mut Tx) {
     new_meeting(s, tx);
@@ -875,6 +912,28 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
     // still saves the folder already moved to.
     let library = draft.library.clone();
     let moved = library != draft.library_was;
+    // Notes that couldn't be saved can't be saved into another folder either: say so first.
+    let changing = s.engine.as_ref().is_some_and(|engine| engine.library_root() != library.as_path());
+    if changing && !s.unsaved.is_empty() && !std::mem::take(&mut s.library_move_confirmed) {
+        let titles: Vec<String> = s
+            .unsaved
+            .values()
+            .map(|u| if u.title.is_empty() { "a meeting".to_string() } else { u.title.clone() })
+            .collect();
+        s.confirm = Some(crate::ui::confirm::Confirm::new(
+            "Change the meetings folder?",
+            format!(
+                "The notes you typed in {} couldn’t be saved yet. They stay in Runola, on Home, but they can’t be saved into the new folder. Copy or discard them there.",
+                crate::ui::confirm::list(&titles)
+            ),
+            "Change folder",
+            |s: &mut App, tx: &mut Tx| {
+                s.library_move_confirmed = true;
+                close_settings(s, tx);
+            },
+        ));
+        return;
+    }
     if let Err(why) = s.move_library(&library) {
         if let Some(draft) = &mut s.settings {
             draft.problem = Some(why);
@@ -970,6 +1029,18 @@ pub fn pick_from_list(s: &mut App, id: &str) -> bool {
     s.floating() != Some(Panel::Transcript)
 }
 
+/// ⌘Z while the toast offers Undo: the toast is drawn above a sheet, and its key works there.
+fn undo_chord(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.undo.is_none() || ev.mods.shift || chord_key(ev).as_deref() != Some("z") {
+        return false;
+    }
+    if !tx.key_repeat() {
+        tx.instant();
+        s.undo();
+    }
+    true
+}
+
 /// What the keys do while something modal is open, which is only what that thing needs: `None`
 /// when nothing is, and the window's shortcuts go on. A menu, a sheet or the palette's choice
 /// answers its own keys (the kit's menu takes arrows, Enter, Space, typeahead and Tab itself)
@@ -981,6 +1052,14 @@ fn modal_keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     if crate::ui::menu::is_open(s) {
         return Some(escape && crate::ui::menu::dismiss(s, tx));
     }
+    // A question over the window is above any sheet under it.
+    if s.confirm.is_some() {
+        if escape {
+            crate::ui::confirm::cancel(s, tx);
+            return Some(true);
+        }
+        return Some(false);
+    }
     if s.onboarding.is_some() {
         // The walkthrough is modal: shortcuts wait until it is done; its key field still types.
         if escape {
@@ -991,6 +1070,9 @@ fn modal_keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         return Some(false);
     }
     if s.whats_new || s.shortcuts {
+        if undo_chord(s, ev, tx) {
+            return Some(true);
+        }
         if escape {
             if s.whats_new {
                 crate::ui::whats_new::close(s, tx);
@@ -1002,6 +1084,9 @@ fn modal_keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         return Some(false);
     }
     if s.settings.is_some() {
+        if undo_chord(s, ev, tx) {
+            return Some(true);
+        }
         if escape {
             tx.instant();
             // A question asked inside the sheet goes first.
@@ -1395,6 +1480,57 @@ mod tests {
         app.shortcuts = true;
         assert!(on_key(&mut app, &KeyEvent { key: Key::Escape, mods: Mods::default() }, &mut Tx::default()));
         assert!(!app.shortcuts);
+    }
+
+    #[test]
+    fn command_z_undoes_from_the_toast_while_a_sheet_is_open() {
+        let tick = || crate::overview::Undo::Tick {
+            id: "roadmap".into(),
+            index: 0,
+            owner: None,
+            text: "confirm the margin".into(),
+            done: false,
+        };
+        let z = KeyEvent { key: Key::Command('z'), mods: Mods { cmd: true, ctrl: true, ..Mods::default() } };
+        for cover in
+            [|a: &mut App| a.whats_new = true, |a: &mut App| a.shortcuts = true, |a: &mut App| crate::scene_settings(a)]
+        {
+            let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+            cover(&mut app);
+            app.say_undoably("Marked done", tick());
+            assert!(on_key(&mut app, &z, &mut Tx::default()), "the toast's key works over a sheet");
+            assert!(app.undo.is_none() && app.toast.is_none(), "and it undid");
+        }
+        // With nothing to undo, it is the field's, and the sheet's key stays unhandled.
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.shortcuts = true;
+        assert!(!on_key(&mut app, &z, &mut Tx::default()));
+    }
+
+    #[test]
+    fn an_undo_for_a_meeting_that_was_removed_goes_with_it() {
+        let tick = |id: &str| crate::overview::Undo::Tick {
+            id: id.into(),
+            index: 0,
+            owner: None,
+            text: "send it".into(),
+            done: true,
+        };
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.say_undoably("Marked done", tick("dana"));
+        app.removed_from_library("roadmap");
+        assert!(app.undo.is_some(), "another meeting's removal leaves it");
+        app.removed_from_library("dana");
+        assert!(app.undo.is_none() && app.toast.is_none(), "this one's takes it and its toast");
+        // A rename that reached two meetings still undoes the other.
+        let changed = |id: &str| runola_core::people::Changed { id: id.into(), ..Default::default() };
+        let rename =
+            crate::overview::Undo::Rename { to: "Priya".into(), changed: vec![changed("crit"), changed("kickoff")] };
+        app.say_undoably("Renamed", rename);
+        app.removed_from_library("crit");
+        assert!(matches!(&app.undo, Some(crate::overview::Undo::Rename { changed, .. }) if changed.len() == 1));
+        app.removed_from_library("kickoff");
+        assert!(app.undo.is_none());
     }
 
     #[test]

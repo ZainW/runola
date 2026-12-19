@@ -18,6 +18,7 @@ mod recording_alerts;
 mod search;
 mod service;
 mod ui;
+mod unsaved;
 mod updates;
 mod window_state;
 
@@ -66,6 +67,9 @@ fn setup(s: &mut App, waker: Waker) {
             s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.speed = engine.speed();
             s.engine = Some(engine);
+            // Notes a Runola that quit couldn't save are back, to be saved or dealt with.
+            s.state_dir = runola_core::paths::state_dir().ok();
+            s.restore_unsaved_notes();
             s.transcribes_here = Engine::transcribes_here();
             s.models_here = Engine::local_models_present();
             // The first time, before anything else is asked of you: where meetings are kept and
@@ -291,9 +295,14 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     s.on_call = detected.on_call;
     // Typing is saved about once a second, so a crash loses almost nothing.
     // Notes that couldn't be saved are tried again at the same pace.
-    if (s.live.is_some() && s.pad.text != s.pad_saved || s.has_unsaved_notes()) && clock.fract() < 0.12 {
+    if (s.live.is_some() && s.pad.text != s.pad_saved || s.has_unsaved_live_pad()) && clock.fract() < 0.12 {
         s.save_pad();
     }
+    let trying = s.unsaved.values().filter(|u| u.trying).count();
+    if let Some(at) = s.drive_unsaved(clock) {
+        tx.wake_at(at);
+    }
+    changed |= s.unsaved.values().filter(|u| u.trying).count() != trying;
     for update in updates {
         changed = true;
         s.apply(update);
@@ -499,8 +508,56 @@ fn scene_kept_recording(s: &mut App) {
 /// Notes typed during the call that the disk wouldn't take.
 fn scene_notes_unsaved(s: &mut App) {
     scene_after(s);
-    s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").unsaved_notes =
-        Some("writing /home/me/Runola/Q1 roadmap/notes.md: No space left on device (os error 28)".into());
+    let uid = s.meeting("roadmap").expect("the roadmap meeting is in the library").uid.clone();
+    s.unsaved.insert(
+        uid,
+        unsaved::Unsaved::new(
+            "roadmap",
+            "Q1 roadmap review",
+            "pricing — $12/seat? annual only\npriya → finance, thursday",
+            "writing /home/me/Runola/Q1 roadmap/notes.md: No space left on device (os error 28)",
+            false,
+        ),
+    );
+}
+
+/// A try at saving them under way, off the window's thread.
+fn scene_notes_unsaved_trying(s: &mut App) {
+    scene_notes_unsaved(s);
+    let uid = s.meeting("roadmap").expect("the roadmap meeting is in the library").uid.clone();
+    if let Some(u) = s.unsaved.get_mut(&uid) {
+        u.trying = true;
+    }
+}
+
+/// Moving a meeting to the trash while notes of it can't be saved: the question first.
+fn scene_confirm_unsaved_trash(s: &mut App) {
+    scene_notes_unsaved(s);
+    s.trash("roadmap");
+}
+
+/// The same, with the meeting's folder gone.
+fn scene_notes_unsaved_gone(s: &mut App) {
+    scene_notes_unsaved(s);
+    let uid = s.meeting("roadmap").expect("the roadmap meeting is in the library").uid.clone();
+    if let Some(u) = s.unsaved.get_mut(&uid) {
+        u.gone = true;
+    }
+}
+
+/// Notes whose meeting is no longer in the library, waiting on Home.
+fn scene_home_unsaved(s: &mut App) {
+    scene_home(s);
+    s.unsaved.insert(
+        "gone-1".into(),
+        unsaved::Unsaved::new(
+            "2026-11-12 Planning",
+            "Planning sync",
+            "ship friday\nSAML first",
+            "writing /home/me/Runola/Planning/notes.md: No such file or directory (os error 2)",
+            true,
+        ),
+    );
 }
 
 fn scene_after(s: &mut App) {
@@ -1292,6 +1349,10 @@ const SCENES: &[Scene] = &[
     ("restored-sidebar", scene_restored_sidebar),
     ("after", scene_after),
     ("notes-unsaved", scene_notes_unsaved),
+    ("notes-unsaved-gone", scene_notes_unsaved_gone),
+    ("confirm-unsaved-trash", scene_confirm_unsaved_trash),
+    ("notes-unsaved-trying", scene_notes_unsaved_trying),
+    ("home-unsaved", scene_home_unsaved),
     ("kept-recording", scene_kept_recording),
     ("menu-more", scene_menu_more),
     ("menu-model", scene_menu_model),
@@ -1517,6 +1578,9 @@ fn main() -> std::process::ExitCode {
             let _ = s.save_edited_notes();
             window_state::save(s);
             s.stop();
+            s.flush_unsaved();
+            // What still can't be saved is left where the next launch will find it.
+            s.keep_recovery_files();
             desktop::finish_notifications();
         });
     if !headless {

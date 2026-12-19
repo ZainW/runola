@@ -13,45 +13,50 @@ use runola_core::time_left;
 use crate::app::{App, Meeting, NotesTab, Page, Panel, Renaming, SILENT, Stage, Voice, WRITTEN_ELSEWHERE};
 use crate::doc::{Block, Doc, Kind};
 use crate::ui::components::{
-    Chrome, ChromeButton, action_button, chip, clock, keys, length, level_bar, message, rule, voice_disc,
+    Chrome, ChromeButton, action_button, chip, clock, destructive_button, keys, length, level_bar, message, rule,
+    voice_disc,
 };
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{BOLD, MEDIUM, Pal, READING_WIDTH, SEMIBOLD, mono, serif, shortcut, ui};
 use crate::ui::{actions, transcript};
+use crate::unsaved::Unsaved;
 
 const NOTES_MEASURE: f32 = 560.0;
 
 pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
-    let body = match m.stage {
-        Stage::Recording => pad(s, p, k),
-        Stage::Transcribing | Stage::Writing => col().w_full().gap(22.0).child(writing_up(s, p, k, m)).child(
-            own_notes(p, None, &m.notes, "No notes taken. The notes will be written from the transcript alone."),
-        ),
-        Stage::Unfinished => {
-            let none = if m.transcribed {
-                "No notes taken. The notes will be written from the transcript alone."
-            } else {
-                "No notes taken. Once it’s transcribed, the notes are written from the transcript alone."
-            };
-            col().w_full().gap(22.0).child(unfinished(s, p, m)).child(own_notes(p, None, &m.notes, none))
-        }
-        Stage::Done => match s.tab {
-            NotesTab::Notes if s.editing.as_ref().is_some_and(|e| e.id == m.id) => notes_editor(s, p, k),
-            NotesTab::Notes if !m.doc.is_empty() => enhanced(s, p, m),
-            NotesTab::Notes => el().w_full().pt(24.0).center().child(message(
-                p,
-                Some(&I::PEN),
-                &["The notes came back empty. Your own notes and the transcript are still here."],
-            )),
-            NotesTab::Mine => own_notes(
-                p,
-                Some(m),
-                &m.notes,
-                "You didn’t take notes in this meeting. The notes were written from the transcript alone.",
+    // What you typed, from the buffer if the disk wouldn't take it.
+    let mine = s.unsaved_of(m).map_or(m.notes.as_str(), |u| u.text.as_str());
+    let body =
+        match m.stage {
+            Stage::Recording => pad(s, p, k),
+            Stage::Transcribing | Stage::Writing => col().w_full().gap(22.0).child(writing_up(s, p, k, m)).child(
+                own_notes(p, None, mine, "No notes taken. The notes will be written from the transcript alone."),
             ),
-        },
-    };
+            Stage::Unfinished => {
+                let none = if m.transcribed {
+                    "No notes taken. The notes will be written from the transcript alone."
+                } else {
+                    "No notes taken. Once it’s transcribed, the notes are written from the transcript alone."
+                };
+                col().w_full().gap(22.0).child(unfinished(s, p, m)).child(own_notes(p, None, mine, none))
+            }
+            Stage::Done => match s.tab {
+                NotesTab::Notes if s.editing.as_ref().is_some_and(|e| e.id == m.id) => notes_editor(s, p, k),
+                NotesTab::Notes if !m.doc.is_empty() => enhanced(s, p, m),
+                NotesTab::Notes => el().w_full().pt(24.0).center().child(message(
+                    p,
+                    Some(&I::PEN),
+                    &["The notes came back empty. Your own notes and the transcript are still here."],
+                )),
+                NotesTab::Mine => own_notes(
+                    p,
+                    Some(m),
+                    mine,
+                    "You didn’t take notes in this meeting. The notes were written from the transcript alone.",
+                ),
+            },
+        };
     let page = col()
         .key("page-rows")
         .w_full()
@@ -59,7 +64,7 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .pt(30.0)
         .pb(48.0)
         .child(back(s, p))
-        .children(m.unsaved_notes.as_deref().map(|why| unsaved_notes(p, why)))
+        .children(s.unsaved_of(m).map(|u| unsaved_banner(p, k, &m.uid, u)))
         .child(header(s, p, k, m))
         .child(tab_bar(s, p, m))
         .child(el().w_full().pt(22.0).child(body));
@@ -1070,22 +1075,129 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
 }
 
 /// Said where the notes are while the ones you typed can't be written to disk: they are kept
-/// here, and retried, until they can be.
-fn unsaved_notes(p: &Pal, why: &str) -> El {
+/// here, apart from the meeting, and retried, until they can be saved, or you copy or discard
+/// them. When the meeting's folder is gone it can't be retried, so they can be saved as a new
+/// meeting instead.
+pub(crate) fn unsaved_banner(p: &Pal, k: &Kit, uid: &str, u: &Unsaved) -> El {
     let lead = icon(&I::WARNING, 15.0).color(p.amber);
-    el().w_full().pt(22.0).pb(16.0).child(status_box(
+    let (title, detail) = if u.gone {
+        (
+            "Your notes couldn’t be saved: the meeting’s folder is gone.".to_string(),
+            "They are kept here. Save them as a new meeting, copy them, or discard them.",
+        )
+    } else {
+        (
+            format!("Your notes couldn’t be saved: {}", sentence(&why_unsaved(&u.why))),
+            "They are kept here until they can be.",
+        )
+    };
+    let under = if u.asking_discard {
+        discard_question(p, uid)
+    } else {
+        let id = uid.to_string();
+        let first = if u.gone {
+            action_button(p, "save-unsaved-as-new", None, "Save as a new meeting", false, true).on_press({
+                let id = id.clone();
+                move |s: &mut App, tx: &mut Tx| actions::save_unsaved_as_new(s, tx, &id)
+            })
+        } else if u.trying {
+            // The try is under way, off the window's thread: it says so where the button was.
+            row()
+                .key("retry-notes-save")
+                .role("status")
+                .label("Trying to save your notes")
+                .h(30.0)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(13.0).build(k))
+                .child(text("Trying…").font(ui(12.5, MEDIUM)).color(p.secondary).single_line())
+        } else {
+            action_button(p, "retry-notes-save", None, "Try again", false, true).on_press({
+                let id = id.clone();
+                move |s: &mut App, tx: &mut Tx| actions::retry_unsaved(s, tx, &id)
+            })
+        };
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(first)
+            .child(action_button(p, "copy-unsaved-notes", None, "Copy notes", false, true).on_press({
+                let id = id.clone();
+                move |s: &mut App, tx: &mut Tx| actions::copy_unsaved(s, tx, &id)
+            }))
+            .child(el().grow(1.0))
+            .child(
+                ChromeButton::new("discard-unsaved-notes", "Discard…")
+                    .style(Chrome::Text)
+                    .build(p)
+                    .on_press(move |s: &mut App, tx: &mut Tx| actions::ask_discard_unsaved(s, tx, &id, true)),
+            )
+    };
+    el().key(format!("unsaved-{uid}")).w_full().pt(22.0).pb(16.0).child(status_box(
         p,
         "unsaved-notes",
         lead,
-        format!("Your notes couldn’t be saved: {}", sentence(&why_unsaved(why))),
-        "They are kept here until they can be.".into(),
-        Some(action_button(p, "retry-notes-save", None, "Try again", false, true).on_press(
-            |s: &mut App, tx: &mut Tx| {
-                tx.instant();
-                s.save_pad();
-            },
-        )),
+        title,
+        detail.into(),
+        Some(under),
     ))
+}
+
+/// The one question before notes that were never saved are thrown away.
+fn discard_question(p: &Pal, uid: &str) -> El {
+    let (yes, no) = (uid.to_string(), uid.to_string());
+    col()
+        .key("discard-unsaved-question")
+        .role("alertdialog")
+        .label("Discard these notes?")
+        .w_full()
+        .gap(8.0)
+        .child(text("Discard these notes? They were never saved.").font(ui(12.5, MEDIUM)).color(p.text).wrap())
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    destructive_button(p, "confirm-discard-unsaved", "Discard")
+                        .on_press(move |s: &mut App, tx: &mut Tx| actions::discard_unsaved(s, tx, &yes)),
+                )
+                .child(
+                    ChromeButton::new("cancel-discard-unsaved", "Cancel")
+                        .style(Chrome::Text)
+                        .build(p)
+                        .on_press(move |s: &mut App, tx: &mut Tx| actions::ask_discard_unsaved(s, tx, &no, false)),
+                ),
+        )
+}
+
+/// The page for notes that couldn't be saved and whose meeting isn't in the library any more:
+/// what Home's waiting row opens. The notes are here to read, with the same ways out.
+pub fn unsaved_page(s: &App, p: &Pal, k: &Kit, uid: &str) -> El {
+    let Some(u) = s.unsaved.get(uid) else {
+        return el().w_full().pt(84.0).center().child(message(
+            p,
+            Some(&I::NOTES),
+            &["Those notes are no longer waiting."],
+        ));
+    };
+    let title = if u.title.is_empty() { "a meeting".to_string() } else { u.title.clone() };
+    // Its meeting isn't in the library, so there is no folder to try again.
+    let shown = Unsaved { gone: true, ..u.clone() };
+    let page = col()
+        .key("unsaved-page")
+        .w_full()
+        .px(36.0)
+        .pt(60.0)
+        .pb(48.0)
+        .child(
+            text(format!("Notes from {title}")).font(serif(26.0, SEMIBOLD)).color(p.text).wrap().max_w(NOTES_MEASURE),
+        )
+        .child(unsaved_banner(p, k, uid, &shown))
+        .child(el().w_full().pt(6.0).child(own_notes(p, None, &u.text, "")));
+    page.h_full().min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
 }
 
 /// A failed write in words: what stopped it, without the file's path or the system's error
