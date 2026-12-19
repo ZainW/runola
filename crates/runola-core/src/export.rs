@@ -117,7 +117,7 @@ impl Export {
         if notes.is_empty() {
             return None;
         }
-        let found = action_items::read(notes, names);
+        let found = action_items::read_within(notes, names, length_ms);
         let lines: Vec<&str> = notes.lines().collect();
         let part = |range: std::ops::Range<usize>| doc::parse(&lines[range].join("\n"), length_ms);
         let mut out = format!("{}\n{}\n", self.title.trim(), self.when());
@@ -146,6 +146,18 @@ impl Export {
                 write_heading(&mut out, title.as_deref().unwrap_or("Action items").trim_end_matches(':'));
                 for item in &open {
                     out.push_str(&format!("• {}\n", item.line().trim()));
+                    for detail in item.detail.iter().filter(|d| !d.trim().is_empty()) {
+                        out.push_str(&format!("  – {}\n", detail.trim()));
+                    }
+                }
+                // What the section says after its list, as a closing line.
+                for line in &lines[section.clone()] {
+                    if let Some(words) = closing_words(line) {
+                        let said = part_of(&words, length_ms);
+                        if !said.is_empty() {
+                            out.push_str(&format!("{said}\n"));
+                        }
+                    }
                 }
             }
             from = section.end;
@@ -169,6 +181,25 @@ impl Export {
             m => format!("{} · {m} min", self.date),
         }
     }
+}
+
+/// A line of an action items section that is neither a point, a heading, a label nor wrapped
+/// from the line above: a closing remark. `None` for the rest.
+fn closing_words(line: &str) -> Option<String> {
+    let text = line.trim();
+    let plain = text.replace("**", "");
+    let plain = plain.trim();
+    let bullet = text.starts_with(['-', '*', '+', '#', '[', '>', '|'])
+        || text.bytes().take_while(u8::is_ascii_digit).count() > 0 && text.contains(['.', ')']);
+    let label = plain.ends_with(':') || (text.starts_with("**") && text.ends_with("**"));
+    let rule = text.len() >= 3 && text.chars().all(|c| matches!(c, '-' | '*' | '_' | ' '));
+    let wrapped = line.starts_with([' ', '\t']);
+    (!text.is_empty() && !bullet && !label && !rule && !wrapped).then(|| text.to_string())
+}
+
+/// `words` read as notes of a meeting `length_ms` long, as one line: without times or bold.
+fn part_of(words: &str, length_ms: Option<u64>) -> String {
+    doc::parse(words, length_ms).blocks().map(|b| block_text(&b.runs)).collect::<Vec<_>>().join(" ")
 }
 
 /// What a block's runs say, without the bold that marked your own words.
@@ -275,6 +306,33 @@ mod tests {
         let all = written().recap(None, &[], Some(&[true, true, true])).unwrap();
         assert!(!all.contains("Action items"), "a section with nothing left says nothing: {all}");
         assert!(all.contains("Risks"), "{all}");
+    }
+
+    #[test]
+    fn a_recap_keeps_what_is_not_a_citation_and_drops_what_is() {
+        let recap = |notes: &str, length: Option<u64>| {
+            Export { notes: notes.into(), ..export(false) }.recap(length, &[], None).unwrap()
+        };
+        // Code is literal.
+        let code = recap("## Config\n- Rename `interval[00:12]` first [00:42]\n", None);
+        assert!(code.contains("• Rename `interval[00:12]` first\n"), "{code}");
+        // Punctuation after a citation doesn't keep it.
+        let after = recap("## Action items\n- Priya: ship it [00:05].\n- Me: call [00:07]!\n", None);
+        assert!(after.contains("• Priya: ship it.\n") && after.contains("• Me: call!\n"), "{after}");
+        // A time past the end of the meeting is text, in an action item as in a point.
+        let past = recap("## Action items\n- Priya: join the call [12:20]\n- Me: ship it [00:05]\n", Some(600_000));
+        assert!(past.contains("• Priya: join the call [12:20]\n") && past.contains("• Me: ship it\n"), "{past}");
+        let point = recap("## Plan\n- Join the call [12:20]\n", Some(600_000));
+        assert!(point.contains("• Join the call [12:20]\n"), "{point}");
+        // Details under an item, and a closing line after the list, are said.
+        let notes = "## Action items\n- Priya: confirm the margin [00:05]\n  - with finance, by Thursday\n  - **ask** about SSO [00:42]\n- Me: send the timeline\n\nThanks all, that is the list. [00:09]\n\n## Risks\n- Slip\n";
+        let said = recap(notes, None);
+        assert!(
+            said.contains(
+                "• Priya: confirm the margin\n  – with finance, by Thursday\n  – ask about SSO\n• Me: send the timeline\nThanks all, that is the list.\n\nRisks\n"
+            ),
+            "{said}"
+        );
     }
 
     #[test]

@@ -127,7 +127,7 @@ fn cites(text: &str, length_ms: Option<u64>, wrapped: bool) -> (String, Vec<u64>
     let mut out = String::with_capacity(text.len());
     let mut times = Vec::new();
     let mut rest = text;
-    while let Some(open) = rest.find('[') {
+    while let Some(open) = find_open(rest) {
         let after = &rest[open + 1..];
         // A tag is short; looking no further than that, or past the next `[`, keeps a line of
         // stray brackets from being read over and over.
@@ -160,6 +160,22 @@ fn cites(text: &str, length_ms: Option<u64>, wrapped: bool) -> (String, Vec<u64>
         return (text.to_string(), Vec::new());
     }
     (out.to_string(), times)
+}
+
+/// Where the next `[` is that isn't inside a code span: `` `interval[00:12]` `` is code, and
+/// code is literal. A backtick with no partner isn't a span.
+fn find_open(text: &str) -> Option<usize> {
+    let mut at = 0;
+    while let Some(i) = text[at..].find(['[', '`']).map(|i| at + i) {
+        if text.as_bytes()[i] == b'[' {
+            return Some(i);
+        }
+        match text[i + 1..].find('`') {
+            Some(close) => at = i + 1 + close + 1,
+            None => at = i + 1,
+        }
+    }
+    None
 }
 
 /// The longest tag read, in bytes: three times past an hour with their separators fit.
@@ -398,6 +414,17 @@ mod tests {
         // A heading that cites keeps only its words.
         let doc = parse("## **Pricing** [12:20]\n- Twelve a seat\n", None);
         assert_eq!(doc.sections[0].heading, "Pricing");
+    }
+
+    #[test]
+    fn a_code_span_is_literal_and_keeps_its_brackets() {
+        assert_eq!(
+            only("- Rename `interval[00:12]` in the config [12:20]"),
+            cited(point(vec![added("Rename `interval[00:12]` in the config")]), &[740_000])
+        );
+        assert_eq!(only("- Use `a[00:12]`").runs, [added("Use `a[00:12]`")]);
+        // A backtick with no partner opens nothing.
+        assert_eq!(only("- It’s a ` mark [12:20]"), cited(point(vec![added("It’s a ` mark")]), &[740_000]));
     }
 
     #[test]
