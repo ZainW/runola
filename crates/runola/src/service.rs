@@ -155,9 +155,10 @@ impl App {
         }
     }
 
-    /// Whether the command line may move this meeting to the trash: the window refuses while
-    /// it is being edited, recorded, played or written up.
-    pub fn service_can_trash(&mut self, query: &str) -> Reply {
+    /// Moves a meeting to the trash for the command line, in this running Runola and under its
+    /// claim. Refuses while the meeting is being edited, recorded, played or written up, or has
+    /// unsaved notes.
+    pub fn service_trash(&mut self, query: &str) -> Reply {
         let id = match self.known(query) {
             Ok(id) => id,
             Err(why) => return Reply::error(why),
@@ -168,13 +169,22 @@ impl App {
         if self.meeting(&id).is_some_and(Meeting::working) {
             return Reply::error("it is being written up; wait until that finishes");
         }
-        if self.editing.as_ref().is_some_and(|e| e.id == id) {
-            return Reply::error("it is open for editing; finish or cancel the notes edit first");
-        }
         if self.playback.as_ref().is_some_and(|p| p.id == id) {
             return Reply::error("it is open in the player; close it first");
         }
-        Reply::meeting(id)
+        if self.editing.as_ref().is_some_and(|e| e.id == id) {
+            return Reply::error("it is open for editing; finish or cancel the notes edit first");
+        }
+        if has_unsaved_notes(self, &id) {
+            return Reply::error("it has unsaved notes; save or discard them first");
+        }
+        if self.engine.as_ref().is_some_and(|engine| engine.busy_elsewhere(&id)) {
+            return Reply::error("it is being written up elsewhere (the command line, or an assistant)");
+        }
+        match self.trash_from_terminal(&id) {
+            Ok(()) => Reply::meeting(id),
+            Err(why) => Reply::error(why),
+        }
     }
 
     /// A meeting changed on disk: shows it as it now is, unless the window is busy with it. A
@@ -280,18 +290,23 @@ impl App {
     }
 }
 
+/// Whether the meeting has notes saved in memory that haven't reached disk yet. This is the
+/// one place to swap for `App::has_unsaved_notes(&self, id: &str)` when that lands.
+fn has_unsaved_notes(app: &App, id: &str) -> bool {
+    app.meeting(id).is_some_and(|m| m.unsaved_notes.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
 
     #[test]
-    fn a_meeting_trashed_by_the_command_line_is_dropped_from_the_window() {
+    fn a_meeting_trashed_by_the_command_line_is_refused_when_busy_and_then_dropped() {
         let tmp = tempfile::tempdir().unwrap();
         let library = runola_core::store::Library::open(tmp.path()).unwrap();
         let meeting = library.create("Pricing call", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
         meeting.set_notes("- mine").unwrap();
-        let root = library.root().to_path_buf();
         let engine = crate::engine::Engine::on_library(library, Arc::new(|| {}));
         let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
         let id = app.meetings[0].id.clone();
@@ -305,14 +320,25 @@ mod tests {
             before: "- mine".into(),
             was_edited: false,
         });
-        let refused = app.service_can_trash(&id);
+        let refused = app.service_trash(&id);
         assert!(!refused.ok && refused.error.as_deref().unwrap_or_default().contains("editing"), "{refused:?}");
         app.editing = None;
-        assert!(app.service_can_trash(&id).ok);
+        app.meeting_mut(&id).unwrap().unsaved_notes = Some("couldn't save".into());
+        let refused = app.service_trash(&id);
+        assert!(!refused.ok && refused.error.as_deref().unwrap_or_default().contains("unsaved notes"), "{refused:?}");
+        app.meeting_mut(&id).unwrap().unsaved_notes = None;
+        app.playback = Some(crate::app::Playback { id: id.clone(), position: 0.0, playing: true });
+        let refused = app.service_trash(&id);
+        assert!(!refused.ok && refused.error.as_deref().unwrap_or_default().contains("player"), "{refused:?}");
+        app.playback = None;
 
-        std::fs::remove_dir_all(root.join(&id)).unwrap();
-        assert!(app.service_changed(&id).ok);
+        let done = app.service_trash(&id);
+        assert!(done.ok, "{done:?}");
+        assert_eq!(done.meeting.as_deref(), Some(id.as_str()));
         assert!(app.meeting(&id).is_none(), "gone from the list");
         assert!(app.selected.is_none(), "and Home is open");
+        assert_eq!(app.toast.as_ref().map(|(said, _)| said.as_str()), Some("Moved to the trash from a terminal"));
+        assert!(app.undo.is_none(), "no Undo toast for a trash from the terminal");
+        assert!(!tmp.path().join(&id).exists(), "the folder left the library");
     }
 }

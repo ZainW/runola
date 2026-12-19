@@ -2178,6 +2178,16 @@ impl App {
         self.invalidate_search();
     }
 
+    /// Moves a meeting to the trash because the command line asked: no Undo in the window,
+    /// just a toast. The meeting's own menu uses [`App::trash`], which offers Undo.
+    pub fn trash_from_terminal(&mut self, id: &str) -> Result<(), String> {
+        let Some(engine) = self.engine.as_mut() else { return Err("Runola has no library open".into()) };
+        engine.trash(id).map_err(|e| format!("{e:#}"))?;
+        self.removed_from_library(id);
+        self.say("Moved to the trash from a terminal");
+        Ok(())
+    }
+
     /// Moves a meeting to the trash. Not while it is being recorded or written up.
     pub fn trash(&mut self, id: &str) {
         let Some(m) = self.meeting(id) else { return };

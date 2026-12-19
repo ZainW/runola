@@ -1110,15 +1110,52 @@ struct TrashJson {
     in_trash: Option<String>,
 }
 
-/// Asks a running window whether it may let the command line move this meeting to the trash.
-fn window_can_trash(folder: &str, title: &str) -> Result<()> {
-    if !crate::service::status().is_some_and(|status| status.window) {
-        return Ok(());
+/// What the control socket told us about a running Runola.
+enum RunningService {
+    /// The socket doesn't exist, or connecting to it was refused.
+    NotRunning,
+    /// A Runola answered its status.
+    Running,
+    /// Something answered, but not in a way this version understands.
+    Unclear(String),
+}
+
+/// Whether anything is running on the control socket. Only a connection that isn't there or is
+/// refused means nothing is running; a timeout, an error or an unrecognised answer is not safe to
+/// act alone on.
+fn running_service() -> RunningService {
+    use runola_core::control::CallError;
+    match runola_core::control::call(&Request::Status) {
+        Err(CallError::NotRunning) => RunningService::NotRunning,
+        Err(CallError::Failed(e)) => {
+            RunningService::Unclear(format!("Runola is running but didn't answer ({e}); nothing was moved"))
+        }
+        Ok(reply) if !reply.ok => RunningService::Unclear(format!(
+            "Runola is running but didn't answer ({}); nothing was moved",
+            reply.error.unwrap_or_else(|| "it refused the status check".into())
+        )),
+        Ok(reply) => match reply.status {
+            Some(_) => RunningService::Running,
+            None => RunningService::Unclear("Runola is running but didn't answer clearly; nothing was moved".into()),
+        },
     }
-    match crate::service::call(&Request::CanTrash { meeting: folder.to_string() }) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(runola_core::store::Busy(format!("\"{title}\" can't be moved to the trash: {e:#}")).into()),
+}
+
+fn print_moved(
+    id: String,
+    folder: String,
+    title: String,
+    dir: &std::path::Path,
+    in_trash: Option<String>,
+    json: bool,
+) -> Result<()> {
+    if json {
+        let out = TrashJson { moved: true, id, folder, title, path: dir.display().to_string(), in_trash };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("Moved \"{title}\" to the trash.");
     }
+    Ok(())
 }
 
 pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
@@ -1127,13 +1164,6 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
     let (id, folder, title) = (meeting.uid(), meeting.id(), meeting.meta.title.clone());
     if std::fs::symlink_metadata(meeting.dir()).is_ok_and(|meta| meta.file_type().is_symlink()) {
         bail!("\"{title}\" is a link, not a folder in the library, so it wasn't moved");
-    }
-    window_can_trash(&folder, &title)?;
-    if meeting.claimed_elsewhere() {
-        return Err(runola_core::store::Busy(format!(
-            "\"{title}\" is being recorded or written up, so it can't be moved to the trash"
-        ))
-        .into());
     }
     if !yes {
         if !term::interactive() {
@@ -1154,8 +1184,46 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
             }
             return Ok(());
         }
-        window_can_trash(&folder, &title)?;
     }
+
+    // If any Runola is answering on the control socket (with or without a window), it owns the
+    // move: it knows what is being edited, recorded, played, written up or left unsaved, and it
+    // holds the meeting under its claim while the folder moves.
+    match running_service() {
+        RunningService::Unclear(why) => return Err(runola_core::store::Busy(why).into()),
+        RunningService::Running => {
+            use runola_core::control::CallError;
+            let reply = match runola_core::control::call(&Request::Trash { meeting: folder.clone() }) {
+                Ok(reply) => reply,
+                Err(CallError::Failed(e)) => {
+                    return Err(runola_core::store::Busy(format!(
+                        "Runola is running but didn't answer ({e}); nothing was moved"
+                    ))
+                    .into());
+                }
+                Err(CallError::NotRunning) => {
+                    return Err(runola_core::store::Busy(
+                        "Runola is running but didn't answer; nothing was moved".into(),
+                    )
+                    .into());
+                }
+            };
+            if !reply.ok {
+                let why = reply.error.unwrap_or_else(|| "Runola refused".into());
+                return Err(runola_core::store::Busy(format!("\"{title}\" can't be moved to the trash: {why}")).into());
+            }
+            if reply.meeting.as_deref() != Some(folder.as_str()) {
+                return Err(runola_core::store::Busy(format!(
+                    "Runola is running but didn't answer clearly about \"{title}\"; nothing was moved"
+                ))
+                .into());
+            }
+            let dir = std::fs::canonicalize(meeting.dir()).unwrap_or_else(|_| meeting.dir().to_path_buf());
+            return print_moved(id, folder, title, &dir, None, json);
+        }
+        RunningService::NotRunning => {}
+    }
+
     let claim = meeting
         .claim()
         .with_context(|| format!("\"{title}\" is being recorded or written up, so it can't be moved to the trash"))?;
@@ -1175,20 +1243,7 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
     drop(claim);
     let in_trash = moved?;
     crate::service::changed(&folder);
-    if json {
-        let out = TrashJson {
-            moved: true,
-            id,
-            folder,
-            title,
-            path: dir.display().to_string(),
-            in_trash: in_trash.map(|path| path.display().to_string()),
-        };
-        println!("{}", serde_json::to_string_pretty(&out)?);
-    } else {
-        println!("Moved \"{title}\" to the trash.");
-    }
-    Ok(())
+    print_moved(id, folder, title, &dir, in_trash.map(|path| path.display().to_string()), json)
 }
 
 pub fn open(query: &str) -> Result<()> {

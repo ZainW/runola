@@ -248,7 +248,10 @@ struct FakeService {
 }
 
 impl FakeService {
-    fn start(sandbox: &Sandbox, allow_trash: bool) -> FakeService {
+    fn start(
+        sandbox: &Sandbox,
+        handler: impl Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + 'static,
+    ) -> FakeService {
         let dir = sandbox.run.join("runola");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("runola.sock");
@@ -263,7 +266,7 @@ impl FakeService {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        use std::io::{BufRead, BufReader};
+                        use std::io::{BufRead, BufReader, Write};
                         let mut reader = BufReader::new(stream.try_clone().unwrap());
                         let mut line = String::new();
                         if reader.read_line(&mut line).is_err() {
@@ -271,24 +274,9 @@ impl FakeService {
                         }
                         let request: serde_json::Value = serde_json::from_str(&line).unwrap();
                         seen.lock().unwrap().push(request.clone());
-                        let reply = match request["op"].as_str().unwrap_or_default() {
-                            "status" => serde_json::json!({
-                                "ok": true,
-                                "status": {
-                                    "version": "test", "recording": null, "working": [], "problems": [],
-                                    "stopped": [], "window": true,
-                                },
-                            }),
-                            "can_trash" if !allow_trash => serde_json::json!({
-                                "ok": false,
-                                "error": "it is open for editing; finish or cancel the notes edit first",
-                            }),
-                            "can_trash" => serde_json::json!({"ok": true, "meeting": request["meeting"]}),
-                            _ => serde_json::json!({"ok": true}),
-                        };
+                        let Some(reply) = handler(&request) else { continue };
                         let mut stream = stream;
-                        use std::io::Write;
-                        writeln!(stream, "{reply}").unwrap();
+                        let _ = writeln!(stream, "{reply}");
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -314,39 +302,97 @@ impl Drop for FakeService {
     }
 }
 
+fn status_reply(window: bool) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "status": {
+            "version": "test", "recording": null, "working": [], "problems": [],
+            "stopped": [], "window": window,
+        },
+    })
+}
+
 #[test]
-fn trash_asks_a_running_window_and_is_refused_while_it_is_edited() {
+fn trash_asks_a_running_service_even_without_a_window_and_is_refused_while_edited() {
     let sandbox = Sandbox::new();
     let library = sandbox.library();
     let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
-    let service = FakeService::start(&sandbox, false);
+    let folder = meeting.id();
+    let service = FakeService::start(&sandbox, move |request| match request["op"].as_str().unwrap_or_default() {
+        "status" => Some(status_reply(false)),
+        "trash" => Some(serde_json::json!({
+            "ok": false,
+            "error": "it is open for editing; finish or cancel the notes edit first",
+        })),
+        _ => Some(serde_json::json!({"ok": true})),
+    });
     let out = sandbox.run(&["trash", &meeting.id(), "--yes"]);
     assert_eq!(out.status.code(), Some(5), "busy is exit 5\nstdout: {}\nstderr: {}", stdout(&out), stderr(&out));
     assert!(stderr(&out).contains("it is open for editing"), "{}", stderr(&out));
     assert!(meeting.dir().join("meeting.json").is_file(), "the meeting was not moved");
     let requests = service.requests();
     assert!(
-        requests.iter().any(|r| r["op"] == "can_trash" && r["meeting"] == meeting.id()),
-        "the CLI asked the window: {requests:?}"
+        requests.iter().any(|r| r["op"] == "trash" && r["meeting"] == folder),
+        "the CLI asked the running service even with no window showing: {requests:?}"
     );
     assert!(!requests.iter().any(|r| r["op"] == "changed"), "{requests:?}");
 }
 
 #[test]
-fn trash_tells_a_running_window_when_it_moved_a_meeting() {
+fn trash_lets_a_running_service_move_the_meeting() {
     let sandbox = Sandbox::new();
     let library = sandbox.library();
     let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
-    let service = FakeService::start(&sandbox, true);
+    let folder = meeting.id();
+    let dir = meeting.dir().to_path_buf();
+    let service = FakeService::start(&sandbox, move |request| match request["op"].as_str().unwrap_or_default() {
+        "status" => Some(status_reply(false)),
+        "trash" => {
+            std::fs::remove_dir_all(&dir).unwrap();
+            Some(serde_json::json!({"ok": true, "meeting": request["meeting"]}))
+        }
+        _ => Some(serde_json::json!({"ok": true})),
+    });
     let out = sandbox.run(&["trash", &meeting.id(), "--yes"]);
     assert_success(&out);
-    assert!(!meeting.dir().exists(), "the meeting moved");
+    assert!(stdout(&out).contains("Moved \"Pricing call\" to the trash."), "{}", stdout(&out));
+    assert!(!meeting.dir().exists(), "the service moved the folder");
     let requests = service.requests();
-    assert!(requests.iter().any(|r| r["op"] == "can_trash"), "{requests:?}");
-    assert!(
-        requests.iter().any(|r| r["op"] == "changed" && r["meeting"] == meeting.id()),
-        "the window is told what was removed: {requests:?}"
-    );
+    assert!(requests.iter().any(|r| r["op"] == "trash" && r["meeting"] == folder), "{requests:?}");
+    assert!(!requests.iter().any(|r| r["op"] == "changed"), "no extra changed notice: {requests:?}");
+}
+
+#[test]
+fn trash_refuses_when_the_running_service_gives_an_unclear_status() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+    let service = FakeService::start(&sandbox, |request| match request["op"].as_str().unwrap_or_default() {
+        "status" => Some(serde_json::json!({"ok": true})),
+        _ => Some(serde_json::json!({"ok": true})),
+    });
+    let out = sandbox.run(&["trash", &meeting.id(), "--yes"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(stderr(&out).contains("Runola is running but didn't answer"), "{}", stderr(&out));
+    assert!(meeting.dir().join("meeting.json").is_file(), "nothing was moved");
+    assert!(!service.requests().iter().any(|r| r["op"] == "trash"));
+}
+
+#[test]
+fn trash_refuses_when_the_running_service_does_not_answer_the_request() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+    let service = FakeService::start(&sandbox, |request| match request["op"].as_str().unwrap_or_default() {
+        "status" => Some(status_reply(false)),
+        "trash" => None,
+        _ => Some(serde_json::json!({"ok": true})),
+    });
+    let out = sandbox.run(&["trash", &meeting.id(), "--yes"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(stderr(&out).contains("Runola is running but didn't answer"), "{}", stderr(&out));
+    assert!(meeting.dir().join("meeting.json").is_file(), "nothing was moved");
+    assert!(service.requests().iter().any(|r| r["op"] == "trash"));
 }
 
 #[test]
@@ -475,7 +521,7 @@ fn declining_trash_with_json_says_nothing_was_moved_and_exits_zero() {
 }
 
 #[test]
-fn trash_refuses_without_a_real_cross_process_lock() {
+fn trash_refuses_when_the_runtime_folder_is_unusable() {
     let sandbox = Sandbox::new();
     let library = sandbox.library();
     let meeting = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
@@ -484,9 +530,9 @@ fn trash_refuses_without_a_real_cross_process_lock() {
     let mut command = sandbox.command(&["trash", &meeting.id(), "--yes"]);
     command.env("XDG_RUNTIME_DIR", &unusable);
     let out = command.output().unwrap();
-    assert!(!out.status.success(), "no real lock, no move: {out:?}");
+    assert_eq!(out.status.code(), Some(5), "not safe to act alone: {} {}", stdout(&out), stderr(&out));
     let said = stderr(&out);
-    assert!(said.contains("lock") && said.contains("wasn't moved"), "{said}");
+    assert!(said.contains("Runola is running but didn't answer"), "{said}");
     assert!(meeting.dir().join("meeting.json").is_file(), "the meeting is still there");
 }
 

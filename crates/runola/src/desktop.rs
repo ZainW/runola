@@ -147,7 +147,7 @@ fn answer(request: Request) -> Reply {
         Request::RewriteNotes { meeting } => ask(handle, move |s| s.service_rewrite(&meeting)),
         Request::SetTitle { meeting, title } => ask(handle, move |s| s.service_retitle(&meeting, &title)),
         Request::Changed { meeting } => ask(handle, move |s| s.service_changed(&meeting)),
-        Request::CanTrash { meeting } => ask(handle, move |s| s.service_can_trash(&meeting)),
+        Request::Trash { meeting } => ask(handle, move |s| s.service_trash(&meeting)),
     }
 }
 

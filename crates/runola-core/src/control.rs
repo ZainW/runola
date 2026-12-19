@@ -81,9 +81,9 @@ pub enum Request {
     Changed {
         meeting: String,
     },
-    /// Asks the window whether the command line may move a meeting to the trash: refuses while
-    /// it is being edited, recorded, played or written up.
-    CanTrash {
+    /// Moves a meeting's folder to the trash, in the running Runola and under its claim. Refuses
+    /// while it is being edited, recorded, played, written up or has unsaved notes.
+    Trash {
         meeting: String,
     },
 }
