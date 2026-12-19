@@ -275,6 +275,7 @@ runola search pricing          # titles, notes and what was said
 runola todo                    # open action items from every meeting (--all, --done, --mine)
 runola ask "what did we agree on pricing?"  # the notes model answers, citing meetings
 runola export last -o notes.md # notes as Markdown (--format txt|json, --transcript)
+runola export last --clean      # a recap to paste in an email: plain text, no times, no bold
 runola speaker last s1 Priya   # name a voice
 runola doctor                  # check everything, and say how to fix what won't work
 ```

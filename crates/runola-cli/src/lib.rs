@@ -183,6 +183,10 @@ enum Command {
         /// Include the transcript.
         #[arg(long)]
         transcript: bool,
+        /// A clean recap to paste into an email or a chat: plain text without the times that
+        /// cite the transcript, the bold or the personal notes, and action items not done.
+        #[arg(long, conflicts_with = "transcript")]
+        clean: bool,
         /// Write to this file instead of printing.
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
@@ -320,8 +324,8 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Show { meeting, notes, mine, transcript, json } => {
             meetings::show(&meeting, meetings::Part::pick(notes, mine, transcript), json.json)
         }
-        Command::Export { meeting, format, transcript, output } => {
-            meetings::export(&meeting, format, transcript, output.as_deref())
+        Command::Export { meeting, format, transcript, clean, output } => {
+            meetings::export(&meeting, format, transcript, clean, output.as_deref())
         }
         Command::WriteUp { meeting, again, template } => meetings::write_up(&meeting, again, template.as_deref()),
         Command::RewriteNotes { meeting, template } => meetings::rewrite_notes(&meeting, template.as_deref()),

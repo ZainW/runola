@@ -9,6 +9,7 @@ pub mod capture;
 pub mod config;
 pub mod control;
 pub mod detect;
+pub mod doc;
 pub mod export;
 pub mod fsx;
 pub mod import;

@@ -148,6 +148,18 @@ pub fn copy_notes(s: &mut App, tx: &mut Tx) {
     s.say("Notes copied");
 }
 
+/// Copies the open meeting's finished notes as plain text to paste into an email or a chat:
+/// no times citing the transcript, no bold, no notes of your own, action items not done.
+pub fn copy_notes_plain(s: &mut App, tx: &mut Tx) {
+    let Some(m) = s.open() else { return };
+    let items = crate::overview::items_of(m).items;
+    let done = crate::overview::done_in(s, m, &items);
+    let names: Vec<&str> = m.speakers.values().map(String::as_str).collect();
+    let Some(recap) = m.export(false).recap(m.length_ms(), &names, Some(&done)) else { return };
+    tx.copy(recap);
+    s.say("Copied as plain text");
+}
+
 /// Copies the notes and then the transcript, as one Markdown document.
 pub fn copy_notes_and_transcript(s: &mut App, tx: &mut Tx) {
     let Some(m) = s.open() else { return };
@@ -306,6 +318,7 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         .separator()
         .item(PopupItem::new("copy-notes", "Copy Notes").enabled(has_notes))
         .item(PopupItem::new("copy-both", "Copy Notes and Transcript").enabled(has_notes || has_transcript))
+        .item(PopupItem::new("copy-plain", "Copy as Plain Text").enabled(has_notes))
         .item(PopupItem::new("copy-transcript", "Copy Transcript").enabled(has_transcript))
         .item(PopupItem::new("save", "Save as Markdown…").enabled(has_notes || has_transcript))
         .item(PopupItem::new("folder", "Show in Folder").enabled(m.dir.is_some()))
@@ -321,6 +334,7 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         Some("rename") => rename_open(s, tx),
         Some("copy-notes") => copy_notes(s, tx),
         Some("copy-both") => copy_notes_and_transcript(s, tx),
+        Some("copy-plain") => copy_notes_plain(s, tx),
         Some("save") => save_markdown(s, tx),
         Some("folder") => show_in_folder(s, tx),
         Some("copy-transcript") => copy_transcript(s, tx),
@@ -958,6 +972,18 @@ mod tests {
         let app = after_command_f(Some("roadmap"), true);
         assert!(app.showing(Panel::Sidebar));
         assert!(!app.showing(Panel::Transcript));
+    }
+
+    #[test]
+    fn copying_as_plain_text_says_so_for_finished_notes_and_does_nothing_without() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        copy_notes_plain(&mut app, &mut Tx::default());
+        assert_eq!(app.toast.as_ref().map(|(message, _)| message.as_str()), Some("Copied as plain text"));
+        app.toast = None;
+        app.select("retro");
+        copy_notes_plain(&mut app, &mut Tx::default());
+        assert!(app.toast.is_none(), "a meeting not written up has no notes to copy");
     }
 
     #[test]

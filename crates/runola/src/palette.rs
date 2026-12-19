@@ -88,6 +88,7 @@ pub enum Command {
     Transcript,
     CopyNotes,
     CopyAll,
+    CopyPlain,
     EditNotes,
     Rename,
     Sidebar,
@@ -109,13 +110,14 @@ pub enum Command {
 }
 
 impl Command {
-    const ALL: [Command; 29] = [
+    const ALL: [Command; 30] = [
         Command::NewMeeting,
         Command::Import,
         Command::Stop,
         Command::Transcript,
         Command::CopyNotes,
         Command::CopyAll,
+        Command::CopyPlain,
         Command::EditNotes,
         Command::Rename,
         Command::Sidebar,
@@ -150,6 +152,7 @@ impl Command {
             Command::Transcript => "Show transcript".into(),
             Command::CopyNotes => "Copy notes".into(),
             Command::CopyAll => "Copy notes and transcript".into(),
+            Command::CopyPlain => "Copy notes as plain text".into(),
             Command::EditNotes => "Edit notes".into(),
             Command::Rename => "Rename meeting".into(),
             Command::Sidebar if s.showing(Panel::Sidebar) => "Hide sidebar".into(),
@@ -182,6 +185,7 @@ impl Command {
             Command::Stop => "end finish",
             Command::Transcript => "toggle",
             Command::CopyNotes | Command::CopyAll => "clipboard export markdown",
+            Command::CopyPlain => "clipboard email slack paste recap summary clean",
             Command::EditNotes => "change",
             Command::Rename => "title",
             Command::Sidebar => "toggle library",
@@ -225,7 +229,7 @@ impl Command {
             Command::Import => &I::IMPORT,
             Command::Stop => &I::STOP,
             Command::Transcript => &I::TRANSCRIPT,
-            Command::CopyNotes | Command::CopyAll => &I::COPY,
+            Command::CopyNotes | Command::CopyAll | Command::CopyPlain => &I::COPY,
             Command::EditNotes | Command::Rename => &I::PEN,
             Command::Sidebar => &I::SIDEBAR,
             Command::Appearance => &I::APPEARANCE,
@@ -254,7 +258,7 @@ impl Command {
             Command::Import => s.live.is_none() && s.import.as_ref().is_none_or(|i| i.failed.is_some()),
             Command::Stop => s.live.is_some(),
             Command::Transcript => open.is_some(),
-            Command::CopyNotes | Command::EditNotes => notes && s.editing.is_none(),
+            Command::CopyNotes | Command::CopyPlain | Command::EditNotes => notes && s.editing.is_none(),
             Command::CopyAll => open.is_some_and(|m| !m.markdown.trim().is_empty() || !m.transcript.is_empty()),
             Command::Rename => open.is_some_and(|m| !m.working()),
             Command::Trash | Command::NotesFor => open.is_some_and(|m| idle(s, m)),
@@ -292,6 +296,7 @@ impl Command {
             Command::Transcript => actions::toggle_transcript(s, tx),
             Command::CopyNotes => actions::copy_notes(s, tx),
             Command::CopyAll => actions::copy_notes_and_transcript(s, tx),
+            Command::CopyPlain => actions::copy_notes_plain(s, tx),
             Command::EditNotes => actions::edit_notes(s, tx),
             Command::Rename => actions::rename_open(s, tx),
             Command::Sidebar => actions::toggle_sidebar(s, tx),
@@ -1054,6 +1059,21 @@ mod tests {
         app.meeting_mut("roadmap").unwrap().kept = true;
         assert_eq!(Command::Keep.title(&app), "Let assistants see");
         assert!(offers(&mut app, "let assistants", Command::Keep));
+    }
+
+    #[test]
+    fn a_recap_to_paste_is_offered_for_finished_notes_only() {
+        let mut app = app();
+        for words in ["plain", "email", "slack"] {
+            assert!(!offers(&mut app, words, Command::CopyPlain), "{words}: no meeting is open");
+        }
+        app.select("roadmap");
+        for words in ["plain text", "email", "paste", "copy notes as"] {
+            assert!(offers(&mut app, words, Command::CopyPlain), "{words}");
+        }
+        assert_eq!(Command::CopyPlain.title(&app), "Copy notes as plain text");
+        app.select("retro");
+        assert!(!offers(&mut app, "plain", Command::CopyPlain), "not written up, so no finished notes");
     }
 
     #[test]

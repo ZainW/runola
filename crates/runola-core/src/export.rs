@@ -5,6 +5,8 @@
 //! read as times anywhere the Markdown is pasted, and lead back to the transcript when it is
 //! included.
 
+use crate::action_items;
+use crate::doc::{self, Doc, Kind};
 use crate::store::Meeting;
 
 /// What a meeting is exported from.
@@ -104,6 +106,54 @@ impl Export {
         out
     }
 
+    /// The finished notes as a recap to paste into an email or a chat: the title and date, the
+    /// headings as plain lines, the points as "• …", with no times, no bold, no transcript and
+    /// none of your own notes. Action items are "• Owner: task", those done left out; `done`
+    /// says which of them are, in the order the notes have them, and without it the ticks in
+    /// the notes decide. `length_ms` and `names` are as for [`doc::parse`] and
+    /// [`action_items::read`]. `None` when there are no finished notes.
+    pub fn recap(&self, length_ms: Option<u64>, names: &[&str], done: Option<&[bool]>) -> Option<String> {
+        let notes = self.notes.trim();
+        if notes.is_empty() {
+            return None;
+        }
+        let found = action_items::read(notes, names);
+        let lines: Vec<&str> = notes.lines().collect();
+        let part = |range: std::ops::Range<usize>| doc::parse(&lines[range].join("\n"), length_ms);
+        let mut out = format!("{}\n{}\n", self.title.trim(), self.when());
+        if found.items.is_empty() {
+            write_doc(&mut out, &part(0..lines.len()));
+            return Some(out);
+        }
+        let open: Vec<&action_items::Item> = found
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(i, item)| !done.and_then(|done| done.get(*i).copied()).unwrap_or(item.ticked))
+            .map(|(_, item)| item)
+            .collect();
+        let mut from = 0;
+        for (n, section) in found.sections.iter().enumerate() {
+            write_doc(&mut out, &part(from..section.start.max(from)));
+            if n == 0 && !open.is_empty() {
+                let title = part(section.start..section.start + 1).sections.into_iter().next().map(|s| {
+                    if s.heading.is_empty() {
+                        s.blocks.first().map(|b| block_text(&b.runs)).unwrap_or_default()
+                    } else {
+                        s.heading
+                    }
+                });
+                write_heading(&mut out, title.as_deref().unwrap_or("Action items").trim_end_matches(':'));
+                for item in &open {
+                    out.push_str(&format!("• {}\n", item.line().trim()));
+                }
+            }
+            from = section.end;
+        }
+        write_doc(&mut out, &part(from.min(lines.len())..lines.len()));
+        Some(out)
+    }
+
     /// A file name for it: the title, without characters file systems refuse.
     pub fn file_name(&self, extension: &str) -> String {
         let name: String =
@@ -117,6 +167,38 @@ impl Export {
             0 => self.date.clone(),
             m if m >= 60 => format!("{} · {} h {} min", self.date, m / 60, m % 60),
             m => format!("{} · {m} min", self.date),
+        }
+    }
+}
+
+/// What a block's runs say, without the bold that marked your own words.
+fn block_text(runs: &[doc::Run]) -> String {
+    runs.iter().map(|r| r.text.as_str()).collect::<String>().trim().to_string()
+}
+
+/// A heading as a plain line, with a blank one before it.
+fn write_heading(out: &mut String, heading: &str) {
+    if !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str(&format!("{heading}\n"));
+}
+
+/// The sections of `doc` as plain lines: headings, then "• " points and paragraphs.
+fn write_doc(out: &mut String, doc: &Doc) {
+    for section in &doc.sections {
+        let heading = section.heading.trim();
+        if !heading.is_empty() {
+            write_heading(out, heading);
+        } else if !section.blocks.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        for block in &section.blocks {
+            let text = block_text(&block.runs);
+            match block.kind {
+                Kind::Bullet => out.push_str(&format!("• {text}\n")),
+                Kind::Paragraph => out.push_str(&format!("{text}\n")),
+            }
         }
     }
 }
@@ -163,6 +245,41 @@ mod tests {
             export(true).text(),
             "Pricing call\nTue 10 Nov 2026 · 14:00 · 47 min\n\nPricing\n- $12 per seat, annual only [00:42]\n\nTranscript\n[00:42] Priya: Twelve a seat.\n[1:02:05] You: Agreed.\n"
         );
+    }
+
+    /// Notes as a model writes them: times in and beside bold, a bracket that isn't a time, a
+    /// ticked action item and an open one.
+    fn written() -> Export {
+        Export {
+            notes: "## Pricing\n- **$12 per seat [00:42]**, annual only\n- Monthly comes later if churn looks fine [12:20, 14:05]\n- Footnote [1] and a call at [99:00] stay\n\nThe call ended on time.\n\n## Action items\n- [x] Priya: confirm the margin [02:51]\n- **Marcus**: dry-run it on staging [12:34]\n- Me: send the SSO timeline\n\n## Risks\n- Launch slips a week\n".into(),
+            ..export(true)
+        }
+    }
+
+    #[test]
+    fn a_recap_reads_as_plain_text_to_paste() {
+        let want = "Pricing call\nTue 10 Nov 2026 · 14:00 · 47 min\n\nPricing\n• $12 per seat, annual only\n• Monthly comes later if churn looks fine\n• Footnote [1] and a call at [99:00] stay\nThe call ended on time.\n\nAction items\n• Marcus: dry-run it on staging\n• Me: send the SSO timeline\n\nRisks\n• Launch slips a week\n";
+        assert_eq!(written().recap(Some(3_000_000), &[], None).unwrap(), want);
+        let recap = written().recap(None, &[], None).unwrap();
+        assert!(!recap.contains("Transcript") && !recap.contains("12/seat"), "no transcript, no notes of your own");
+        assert!(!recap.contains("**") && !recap.contains("[00:42]") && !recap.contains("[12:20"), "{recap}");
+    }
+
+    #[test]
+    fn a_recap_leaves_out_what_is_ticked_in_the_notes_or_marked_done_beside_them() {
+        let by_notes = written().recap(None, &[], None).unwrap();
+        assert!(!by_notes.contains("confirm the margin") && by_notes.contains("dry-run"), "{by_notes}");
+        // Marked done beside the notes: the library's word wins over the ticks in the notes.
+        let marked = written().recap(None, &[], Some(&[false, true, false])).unwrap();
+        assert!(marked.contains("confirm the margin") && !marked.contains("dry-run"), "{marked}");
+        let all = written().recap(None, &[], Some(&[true, true, true])).unwrap();
+        assert!(!all.contains("Action items"), "a section with nothing left says nothing: {all}");
+        assert!(all.contains("Risks"), "{all}");
+    }
+
+    #[test]
+    fn a_meeting_without_finished_notes_has_no_recap() {
+        assert_eq!(Export { notes: "  \n".into(), ..export(true) }.recap(None, &[], None), None);
     }
 
     #[test]
