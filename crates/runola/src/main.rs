@@ -75,7 +75,7 @@ fn setup(s: &mut App, waker: Waker) {
             s.startup = Some(Startup {
                 // A key still in the file needs moving even when its provider isn't selected.
                 read_keys: !config.onboarded
-                    || !s.transcribes_here
+                    || (!s.transcribes_here && runola_core::keys::Secret::Soniox.from_env().is_none())
                     || !config.stt.soniox.api_key.is_empty()
                     || !config.notes.api_key.is_empty(),
             });

@@ -762,6 +762,17 @@ impl Journal {
     }
 }
 
+/// A successful cleanup leaves an empty journal. Don't unlock the keyring for it.
+pub fn cleanup_pending() -> bool {
+    match journal_path().and_then(|path| Journal::read(&path)) {
+        Ok(journal) => !journal.entries.is_empty(),
+        Err(e) => {
+            log::warn!("{e:#}; leaving any pending Soniox uploads for a later cleanup");
+            false
+        }
+    }
+}
+
 /// Where what is created at Soniox is noted until deleted: in Runola's private state folder.
 pub fn journal_path() -> Result<PathBuf> {
     // Tests never touch the real state folder.

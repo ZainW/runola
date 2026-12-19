@@ -426,7 +426,14 @@ impl Engine {
 
     fn start_in(library: &Library, cancel: &Cancel) -> Result<Started> {
         cancel.check()?;
-        let config = Config::load().ok();
+        // Only a live transcript with Soniox selected depends on whether a key exists.
+        let config = Config::peek().ok().and_then(|file| {
+            if file.stt.local.live && file.stt.engine == runola_core::config::SttEngine::Soniox {
+                Config::load().ok()
+            } else {
+                Some(file)
+            }
+        });
         cancel.check()?;
         let now = ZonedDateTime::now();
         let on_disk = library.create(DEFAULT_TITLE, now.clone())?;
@@ -733,13 +740,13 @@ impl Engine {
         self.resume_with(|meeting, on_step, cancel| {
             pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel)
         });
-        if runola_core::stt::soniox::journal_path().is_ok_and(|path| path.exists()) {
-            std::thread::spawn(|| {
-                if let Ok(config) = Config::load() {
-                    pipeline::clean_up_remote(&config);
-                }
-            });
-        }
+        std::thread::spawn(|| {
+            if runola_core::stt::soniox::cleanup_pending()
+                && let Ok(config) = Config::load()
+            {
+                pipeline::clean_up_remote(&config);
+            }
+        });
     }
 
     fn resume_with(&mut self, job: Job) {
