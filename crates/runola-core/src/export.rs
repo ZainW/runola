@@ -135,28 +135,32 @@ impl Export {
         let mut from = 0;
         for (n, section) in found.sections.iter().enumerate() {
             write_doc(&mut out, &part(from..section.start.max(from)));
-            if n == 0 && !open.is_empty() {
-                let title = part(section.start..section.start + 1).sections.into_iter().next().map(|s| {
-                    if s.heading.is_empty() {
-                        s.blocks.first().map(|b| block_text(&b.runs)).unwrap_or_default()
-                    } else {
-                        s.heading
-                    }
-                });
-                write_heading(&mut out, title.as_deref().unwrap_or("Action items").trim_end_matches(':'));
-                for item in &open {
-                    out.push_str(&format!("• {}\n", item.line().trim()));
-                    for detail in item.detail.iter().filter(|d| !d.trim().is_empty()) {
-                        out.push_str(&format!("  – {}\n", detail.trim()));
-                    }
-                }
-                // What the section says after its list, as a closing line.
-                for line in &lines[section.clone()] {
-                    if let Some(words) = closing_words(line) {
-                        let said = part_of(&words, length_ms);
-                        if !said.is_empty() {
-                            out.push_str(&format!("{said}\n"));
+            if n == 0 {
+                // What the section says that isn't a point: a closing line, a paragraph between
+                // items. It stays when every item is done.
+                let said: Vec<String> = lines[section.clone()]
+                    .iter()
+                    .filter_map(|line| closing_words(line))
+                    .map(|words| part_of(&words, length_ms))
+                    .filter(|said| !said.is_empty())
+                    .collect();
+                if !open.is_empty() || !said.is_empty() {
+                    let title = part(section.start..section.start + 1).sections.into_iter().next().map(|s| {
+                        if s.heading.is_empty() {
+                            s.blocks.first().map(|b| block_text(&b.runs)).unwrap_or_default()
+                        } else {
+                            s.heading
                         }
+                    });
+                    write_heading(&mut out, title.as_deref().unwrap_or("Action items").trim_end_matches(':'));
+                    for item in &open {
+                        out.push_str(&format!("• {}\n", item.line().trim()));
+                        for detail in item.detail.iter().filter(|d| !d.trim().is_empty()) {
+                            out.push_str(&format!("  – {}\n", detail.trim()));
+                        }
+                    }
+                    for said in said {
+                        out.push_str(&format!("{said}\n"));
                     }
                 }
             }
@@ -306,6 +310,25 @@ mod tests {
         let all = written().recap(None, &[], Some(&[true, true, true])).unwrap();
         assert!(!all.contains("Action items"), "a section with nothing left says nothing: {all}");
         assert!(all.contains("Risks"), "{all}");
+    }
+
+    #[test]
+    fn a_recap_keeps_the_words_of_a_section_whose_items_are_all_done() {
+        let recap = |notes: &str| Export { notes: notes.into(), ..export(false) }.recap(None, &[], None).unwrap();
+        // Every item ticked: the closing line and a paragraph between items stay, under the heading.
+        let closing =
+            recap("## Action items\n- [x] Priya: a\n\nBetween.\n\n- [x] Me: b\n\nThat is all.\n\n## Risks\n- Slip\n");
+        assert!(closing.contains("Action items\nBetween.\nThat is all.\n\nRisks"), "{closing}");
+        assert!(!closing.contains("Priya") && !closing.contains("Me: b"), "{closing}");
+        // Nothing but ticked items: no section, no heading.
+        let none = recap("## Action items\n- [x] Priya: a\n- [x] Me: b\n\n## Risks\n- Slip\n");
+        assert!(!none.contains("Action items") && none.contains("Risks"), "{none}");
+        // Open items keep their details and the closing line, as before.
+        let open = recap("## Action items\n- Priya: a\n  - detail\n- [x] Me: b\n\nBye.\n");
+        assert!(open.contains("• Priya: a\n  – detail\nBye.\n") && !open.contains("Me: b"), "{open}");
+        // No items at all, only words: the heading stays.
+        let words = recap("## Action items\nNone this week.\n\n## Risks\n- Slip\n");
+        assert!(words.contains("Action items\nNone this week."), "{words}");
     }
 
     #[test]
