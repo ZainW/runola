@@ -1,7 +1,7 @@
 //! Writing a meeting up: from audio on disk to a transcript to finished notes. Each step
 //! saves its result, so a failure part-way can be picked up from where it stopped.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::capture;
 use crate::config::{Config, SttEngine};
@@ -94,8 +94,7 @@ pub fn write_up_with(
     write_up_claimed_saving_failure(config, meeting, &claim, on_step, cancel)
 }
 
-/// Throws away a meeting's transcript and notes and writes it up afresh, holding it the whole
-/// time, so nobody else can start on the cleared meeting in between.
+/// Writes a replacement off to the side, keeping the previous write-up until it is ready.
 pub fn write_up_again(
     config: &Config,
     meeting: &mut Meeting,
@@ -105,8 +104,18 @@ pub fn write_up_again(
     let claim = meeting.claim()?;
     meeting.reload()?;
     cancel.check()?;
-    meeting.forget_write_up()?;
-    write_up_claimed_saving_failure(config, meeting, &claim, on_step, cancel)
+    let before = meeting.enhanced_revision()?;
+    let (stage, mut staged) = meeting.stage_rewrite(&claim)?;
+    recover_if_recording(meeting)?;
+    let transcript = transcribe_into(config, meeting, &staged, on_step, cancel)?;
+    cancel.check()?;
+    staged.set_transcript(&transcript)?;
+    let writer = write_notes_to(config, &mut staged, on_step, cancel)?;
+    cancel.check()?;
+    meeting.publish_rewrite(&staged, before, &claim)?;
+    drop(stage);
+    name_from_notes(meeting, &claim, &writer, cancel);
+    Ok(())
 }
 
 fn write_up_claimed_saving_failure(
@@ -146,6 +155,20 @@ fn write_up_claimed(
     cancel: &Cancel,
 ) -> Result<()> {
     cancel.check()?;
+    recover_if_recording(meeting)?;
+    if meeting.transcript()?.is_none() {
+        let transcript = transcribe_with(config, meeting, on_step, cancel)?;
+        cancel.check()?;
+        meeting.set_transcript(&transcript)?;
+    }
+    if meeting.enhanced()?.is_none() {
+        cancel.check()?;
+        notes(config, meeting, claim, on_step, cancel)?;
+    }
+    Ok(())
+}
+
+fn recover_if_recording(meeting: &mut Meeting) -> Result<()> {
     if meeting.meta.status == Status::Recording {
         // The recording was cut short. Measure what made it to disk and carry on.
         let recording = capture::recover(meeting.dir())?;
@@ -156,15 +179,6 @@ fn write_up_claimed(
             meta.problems.extend(recording.problems);
             meta.status = Status::Recorded;
         })?;
-    }
-    if meeting.transcript()?.is_none() {
-        let transcript = transcribe_with(config, meeting, on_step, cancel)?;
-        cancel.check()?;
-        meeting.set_transcript(&transcript)?;
-    }
-    if meeting.enhanced()?.is_none() {
-        cancel.check()?;
-        notes(config, meeting, claim, on_step, cancel)?;
     }
     Ok(())
 }
@@ -241,6 +255,17 @@ fn notes(
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<()> {
+    let writer = write_notes_to(config, meeting, on_step, cancel)?;
+    name_from_notes(meeting, claim, &writer, cancel);
+    Ok(())
+}
+
+fn write_notes_to(
+    config: &Config,
+    meeting: &mut Meeting,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<crate::notes::Writer> {
     // What the finished notes were before: if they change while these are written (edited by
     // hand, say), the edit wins.
     let before = meeting.enhanced_revision()?;
@@ -255,16 +280,24 @@ fn notes(
         result?
     };
     meeting.set_enhanced_unless_changed(&notes, writer.model(), before)?;
+    Ok(writer)
+}
+
+fn name_from_notes(meeting: &mut Meeting, claim: &Claim, writer: &crate::notes::Writer, cancel: &Cancel) {
     if meeting.meta.title == DEFAULT_TITLE {
         // Only a nicety: the notes are saved either way, and the meeting keeps its old name.
-        let named = jobs::admit(kind, cancel).and_then(|_slot| writer.title(&notes));
+        let kind = if writer.runs_here() { Kind::Local } else { Kind::Cloud };
+        let named = (|| {
+            let _slot = jobs::admit(kind, cancel)?;
+            let notes = meeting.enhanced()?.context("there are no finished notes to name the meeting")?;
+            writer.title(&notes)
+        })();
         match named.and_then(|title| meeting.retitle_claimed(&title, claim)) {
             Ok(()) => {}
             Err(e) if e.is::<Cancelled>() => {}
             Err(e) => log::warn!("couldn't name the meeting from its notes: {e:#}"),
         }
     }
-    Ok(())
 }
 
 /// Transcribes a recorded meeting with the engine the settings choose, leaving out a track
@@ -277,6 +310,16 @@ pub fn transcribe(config: &Config, meeting: &Meeting, on_step: &mut dyn FnMut(St
 fn transcribe_with(
     config: &Config,
     meeting: &Meeting,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<stt::Transcript> {
+    transcribe_into(config, meeting, meeting, on_step, cancel)
+}
+
+fn transcribe_into(
+    config: &Config,
+    meeting: &Meeting,
+    partials: &dyn Partials,
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<stt::Transcript> {
@@ -302,11 +345,11 @@ fn transcribe_with(
             soniox.clean_up_earlier();
             let _interrupt = soniox.interrupt_on_cancel()?;
             let outcome =
-                stt::transcribe(&soniox, &tracks, meeting, &mut |progress| on_step(Step::Transcribing(progress)));
+                stt::transcribe(&soniox, &tracks, partials, &mut |progress| on_step(Step::Transcribing(progress)));
             cancel.check()?;
             outcome
         }
-        SttEngine::Local => transcribe_here(&config.stt.local, &tracks, meeting, on_step, cancel),
+        SttEngine::Local => transcribe_here(&config.stt.local, &tracks, partials, on_step, cancel),
     }
 }
 
@@ -784,6 +827,49 @@ mod tests {
         .unwrap();
         assert!(!claimed_meanwhile.is_empty() && claimed_meanwhile.iter().all(|got| !got), "{claimed_meanwhile:?}");
         assert_eq!(meeting.meta.status, Status::Enhanced);
+    }
+
+    #[test]
+    fn stopping_or_failing_a_rewrite_keeps_the_old_transcript_notes_and_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut meeting = recorded_meeting(&library);
+        let base = services();
+        let original = stt::Transcript { engine: "previous".into(), segments: Vec::new() };
+        meeting.set_transcript(&original).unwrap();
+        meeting.rename_speaker("s1", "Priya").unwrap();
+        meeting.set_enhanced("Previous notes", "previous").unwrap();
+        let alternate = meeting.dir().join("enhanced.new.md");
+        std::fs::write(&alternate, "Alternate notes").unwrap();
+        let check = |m: &Meeting| {
+            let read = Meeting::load(m.dir()).unwrap();
+            assert_eq!(read.meta.status, Status::Enhanced);
+            assert_eq!(read.transcript().unwrap().unwrap().engine, "previous");
+            assert_eq!(read.enhanced().unwrap().as_deref(), Some("Previous notes"));
+            assert_eq!(read.speaker_name("s1"), "Priya");
+            assert_eq!(std::fs::read_to_string(&alternate).unwrap(), "Alternate notes");
+        };
+        let cancel = Cancel::default();
+        let check_during = meeting.clone();
+        let error = write_up_again(
+            &config(&base),
+            &mut meeting,
+            &mut |step| {
+                if matches!(step, Step::Writing(_)) {
+                    check(&check_during);
+                    cancel.cancel();
+                }
+            },
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(error.is::<Cancelled>());
+        check(&meeting);
+
+        let mut broken = config(&base);
+        broken.notes.base_url = format!("{base}/missing");
+        assert!(write_up_again(&broken, &mut meeting, &mut |_| {}, &Cancel::never()).is_err());
+        check(&meeting);
     }
 
     #[test]

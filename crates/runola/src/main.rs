@@ -837,6 +837,11 @@ fn scene_write_up_stopped(s: &mut App) {
     s.stop_write_up();
 }
 
+fn scene_rewriting_from_scratch(s: &mut App) {
+    scene_after(s);
+    s.write_up_again("roadmap");
+}
+
 fn scene_restored_window(s: &mut App) {
     library(s);
     window_state::restore(
@@ -1120,6 +1125,7 @@ const SCENES: &[Scene] = &[
     ("call-ended-away", scene_call_ended_away),
     ("working", scene_working),
     ("write-up-stopped", scene_write_up_stopped),
+    ("rewriting-from-scratch", scene_rewriting_from_scratch),
     ("restored-window", scene_restored_window),
     ("after", scene_after),
     ("mine", scene_mine),

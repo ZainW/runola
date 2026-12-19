@@ -891,16 +891,11 @@ impl Engine {
         self.find(id)?.set_template(template)
     }
 
-    /// Throws away a meeting's transcript and finished notes, so it can be written up again.
-    pub fn forget_write_up(&self, id: &str) -> Result<()> {
-        let mut on_disk = self.find(id)?;
-        // Not while someone else is writing it up: their transcript would land on the clean slate.
-        let claim = on_disk.claim()?;
-        // Read again now it is ours: its audio may have gone since it was loaded.
-        on_disk.reload()?;
-        on_disk.forget_write_up()?;
-        drop(claim);
-        Ok(())
+    /// Writes a replacement, keeping the current write-up until the new one is ready.
+    pub fn write_up_again(&self, id: &str) -> bool {
+        self.in_background(id, |meeting, on_step, cancel| {
+            pipeline::write_up_again(&Config::load()?, meeting, on_step, cancel)
+        })
     }
 
     /// Whether another Runola (the command line, an assistant) is recording or writing this
@@ -1174,6 +1169,7 @@ fn summary(m: &store::Meeting, now: &ZonedDateTime) -> Meeting {
         unread: false,
         problem,
         write_up_stopped: m.meta.write_up_stopped,
+        replacing_write_up: false,
         stopping_write_up: false,
         transcribed: matches!(m.meta.status, Status::Transcribed | Status::Enhanced),
         here_once: false,
@@ -1576,10 +1572,10 @@ mod tests {
     fn write_up_again_never_clears_a_meeting_whose_audio_went_after_it_was_listed() {
         let (_tmp, library) = library();
         let m = old_meeting(&library, "Old", "2026-01-05T09:00:00[UTC]");
-        let engine = Engine::on(library.clone(), Arc::new(|| {}));
         // The window listed it with audio; then a sweep took it.
         sweep_in(&library, KeepAudio::Days30, None, &Mutex::new(None), None, &Mutex::default()).unwrap();
-        assert!(engine.forget_write_up(&m.id()).is_err());
+        let mut fresh = m.clone();
+        assert!(pipeline::write_up_again(&Config::default(), &mut fresh, &mut |_| {}, &Cancel::never()).is_err());
         let read = store::Meeting::load(m.dir()).unwrap();
         assert!(read.transcript().unwrap().is_some() && read.enhanced().unwrap().is_some());
     }
