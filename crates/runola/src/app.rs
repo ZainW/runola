@@ -1011,7 +1011,7 @@ pub struct App {
     pub search_entries: Option<Arc<[search::Entry]>>,
     pub pending_filter: Option<Pending>,
     pub filter_failed_for: Option<String>,
-    pub search_first: Option<Meeting>,
+    pub pending_search_open: Option<(String, Pending<Option<Meeting>>)>,
     pub search_opened: Option<String>,
     pub meetings_changed: bool,
     pub find: TextEdit,
@@ -1125,7 +1125,7 @@ impl Default for App {
             search_entries: None,
             pending_filter: None,
             filter_failed_for: None,
-            search_first: None,
+            pending_search_open: None,
             search_opened: None,
             meetings_changed: true,
             find: TextEdit::new(""),
@@ -1307,7 +1307,6 @@ impl App {
                 (id, found.snippet)
             })
             .collect();
-        self.search_first = results.first;
         self.filter_rows_for = text.clone();
         self.filtered_for = Some(text);
         true
@@ -1320,13 +1319,17 @@ impl App {
                 .filter_map(|m| Some(search::Entry { id: m.id.clone(), title: m.title.clone(), dir: m.dir.clone()? }))
                 .collect()
         });
+        let entries = entries.clone();
+        self.search_worker().request(entries, text, surface)
+    }
+
+    pub fn search_worker(&mut self) -> &Worker {
         if self.search_worker.as_ref().is_some_and(|worker| !worker.alive()) {
             self.search_worker = None;
         }
-        let worker = self.search_worker.get_or_insert_with(|| {
+        self.search_worker.get_or_insert_with(|| {
             Worker::start(self.engine.as_ref().expect("only the real library needs a worker").waker())
-        });
-        worker.request(entries.clone(), text, surface)
+        })
     }
 
     /// A mutation cancels both searches before they can put the old text back on screen.
@@ -1336,7 +1339,7 @@ impl App {
         self.pending_filter = None;
         self.filter_failed_for = None;
         self.search_entries = None;
-        self.search_first = None;
+        self.pending_search_open = None;
         if let Some(palette) = &mut self.palette {
             palette.invalidate_search();
         }
@@ -2276,6 +2279,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    fn wait_for_search_open(app: &mut App, ready: &std::sync::mpsc::Receiver<()>) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while app.pending_search_open.is_some() && !crate::palette::poll_top_hit(app) {
+            ready.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
+        }
+    }
+
     #[test]
     fn skips_stay_inside_the_recording() {
         assert_eq!(skip_to(100.0, -15.0, 600.0), 85.0);
@@ -2930,6 +2940,8 @@ mod tests {
         };
         assert_eq!(palette.hits[0].1.at_seconds, Some(2));
         crate::palette::open_top_hit(&mut app);
+        assert!(app.open().is_none(), "the result is applied before the page is read");
+        wait_for_search_open(&mut app, &ready);
         assert_eq!(app.open().unwrap().transcript[1].at, 2);
         assert!(!app.meeting(&older.id()).unwrap().loaded);
 
@@ -2942,6 +2954,9 @@ mod tests {
         settle(&mut app);
         assert!(app.hits.contains_key(&recent.id()), "the search sees newly saved notes");
         assert!(app.hits.contains_key(&older.id()));
+        app.select(&older.id());
+        crate::palette::open_top_hit(&mut app);
+        assert!(app.pending_search_open.is_none(), "a selected meeting needs no new page read");
     }
 
     #[test]
@@ -2969,6 +2984,7 @@ mod tests {
             ready.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
         }
         crate::palette::open_top_hit(&mut app);
+        wait_for_search_open(&mut app, &ready);
         let opened = app.open().expect("the readable notes matched the filter");
         assert_eq!(opened.notes, "price at twelve dollars");
         assert!(opened.problem.as_ref().unwrap().contains("transcript.json"));
@@ -3248,7 +3264,8 @@ mod tests {
             if app.refilter() {
                 crate::palette::open_top_hit(app);
             }
-            app.filter_current()
+            crate::palette::poll_top_hit(app);
+            app.filter_current() && app.pending_search_open.is_none()
         };
         let palette = |app: &mut App| {
             app.palette.as_ref().is_some_and(crate::palette::Palette::current) || crate::palette::search_now(app)

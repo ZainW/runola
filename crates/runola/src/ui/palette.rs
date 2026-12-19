@@ -187,14 +187,21 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
             }
         };
         let picked = item.clone();
-        let mut r = el()
-            .key(palette::row_key(at))
-            .role("option")
-            .w_full()
-            // Inside the list's 6 pt inset of a 12 pt panel.
-            .radius(6.0)
-            .child(content)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| palette::activate(s, tx, &picked, dark));
+        let ask_for = (picked == Item::Ask).then(|| typed.to_lowercase());
+        let mut r =
+            el().key(palette::row_key(at))
+                .role("option")
+                .w_full()
+                // Inside the list's 6 pt inset of a 12 pt panel.
+                .radius(6.0)
+                .child(content)
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    if ask_for.as_ref().is_none_or(|text| {
+                        s.palette.as_ref().is_some_and(|p| p.query.text.trim().to_lowercase() == *text)
+                    }) {
+                        palette::activate(s, tx, &picked, dark);
+                    }
+                });
         r = if selected { r.fill(p.selected) } else { r.hover(p.hover) };
         list = list.child(r);
     }

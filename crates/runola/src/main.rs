@@ -163,6 +163,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_overview(meetings_changed, tx);
     // Land library changes before taking search results that they may have made stale.
     let was_searching = s.pending_filter.is_some();
+    changed |= palette::poll_top_hit(s);
     match s.search_due(clock) {
         Ok(()) if s.refilter() => {
             changed = true;

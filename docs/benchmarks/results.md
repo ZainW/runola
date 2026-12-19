@@ -119,3 +119,23 @@
 | sidebar typing `pricing` after the first searches | ms in window update, worst keystroke | 0.69 (0.57–1.32) | 0.29 (0.26–0.45) |
 | palette typing `pricing` from cold | ms in window update, worst keystroke | 30.70 (26.84–42.96) | 0.2067 (0.1326–0.2575) |
 | whole search test process | peak RSS, MiB | 277.24 (272.29–290.60) | 64.66 (64.12–64.97) |
+
+#### Search worker follow-up
+
+Five fresh, interleaved runs per build of the same `first_search` test and library. Logical
+reads are Linux `/proc/<pid>/io` `rchar`, including reads served from the page cache; they are
+not physical disk traffic. The new test also waits for the details of a meeting that the sidebar
+auto-opens. The 24 MiB text cache is unchanged; each surface can reuse up to 1 MiB of recent results.
+
+| measurement | | synchronous (`6ca21ca`) | original worker (`8dee6eb`) | follow-up |
+|---|---|---|---|---|
+| first sidebar search for `pricing` | ms in window update | 37.85 (36.60–42.08) | 0.180 (0.172–0.188) | 0.308 (0.208–0.371) |
+| first sidebar search for `pricing` | ms until results applied | 37.85 (36.60–42.08) | 22.49 (21.64–23.93) | 27.60 (25.10–31.19) |
+| palette typing `pricing` from cold | ms in window update, worst keystroke | 28.41 (27.71–29.71) | 0.150 (0.137–0.210) | 0.149 (0.127–0.203) |
+| whole search test | s | 0.19 (0.19–0.20) | 1.15 (1.15–1.19) | 0.31 (0.30–0.33) |
+| whole search test | logical reads, MB | 377.43 (377.43–377.43) | 4871.11 (4871.11–4871.11) | 876.55 (876.55–876.55) |
+| whole search test | peak RSS, MiB | 273.54 (268.84–276.03) | 63.38 (62.63–64.52) | 64.61 (63.40–64.85) |
+
+The fixed pool and narrower searches cut total time and reads relative to the first worker.
+The synchronous version still does less total work on this sequence because it retains the
+whole library's text once read. The follow-up keeps that text bounded and may have to read it again.

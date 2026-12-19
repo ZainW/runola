@@ -288,6 +288,10 @@ impl Palette {
         if !self.query.text.trim().is_empty() && !self.current() { &self.shown_for } else { self.query.text.trim() }
     }
 
+    fn same_query(&self) -> bool {
+        self.shown_for.to_lowercase() == self.query.text.trim().to_lowercase()
+    }
+
     pub fn invalidate_search(&mut self) {
         self.pending = None;
         self.searched_for = None;
@@ -406,7 +410,7 @@ pub fn what_enter_does(s: &mut App) -> Enter {
     if let Some(asking) = &palette.ask {
         return if asking.done { Enter::AskAgain } else { Enter::Nothing };
     }
-    let picked = picked.filter(|item| *item != Item::Ask || palette.shown_for == typed);
+    let picked = picked.filter(|item| *item != Item::Ask || palette.same_query());
     if !palette.current() {
         search_now(s);
     }
@@ -434,7 +438,7 @@ pub fn enter(s: &mut App, tx: &mut Tx, dark: bool) {
                 && palette.ask.is_none()
                 && let Some(picked) = picked
                 // An Ask from another query is an entirely different question.
-                && (picked != Item::Ask || palette.shown_for == palette.query.text.trim())
+                && (picked != Item::Ask || palette.same_query())
             {
                 palette.enter_when_ready = Some((palette.query.text.clone(), picked, dark));
             }
@@ -471,7 +475,7 @@ pub fn activate(s: &mut App, tx: &mut Tx, item: &Item, dark: bool) {
     }
     if palette.searching() {
         let typed = palette.query.text.clone();
-        if *item == Item::Ask && palette.shown_for != typed.trim() {
+        if *item == Item::Ask && !palette.same_query() {
             return;
         }
         search_now(s);
@@ -565,7 +569,6 @@ pub fn jump_to_moment(s: &mut App, id: &str, at_ms: Option<u64>) {
 /// yourself stays; so does what is open when the list changes under the same words (a meeting
 /// trashed, a recording thrown away).
 pub fn open_top_hit(s: &mut App) {
-    let prepared = s.search_first.take();
     let words = s.filter.text.trim().to_lowercase();
     if words == s.auto_for {
         return;
@@ -576,10 +579,43 @@ pub fn open_top_hit(s: &mut App) {
         return;
     }
     let Some(id) = s.visible().first().map(|m| m.id.clone()) else { return };
-    if s.selected.as_deref() != Some(id.as_str()) {
-        if s.engine.is_some() && prepared.is_none() && s.meeting(&id).is_some_and(|m| !m.loaded) {
-            return;
+    if s.selected.as_deref() != Some(id.as_str())
+        && s.engine.is_some()
+        && let Some(dir) = s.meeting(&id).filter(|m| !m.loaded).and_then(|m| m.dir.clone())
+    {
+        let pending = s.search_worker().details(dir, words);
+        s.pending_search_open = Some((id, pending));
+        return;
+    }
+    select_top_hit(s, id, None);
+}
+
+pub fn poll_top_hit(s: &mut App) -> bool {
+    let Some((_, pending)) = &s.pending_search_open else { return false };
+    if pending.text != s.filter.text.trim().to_lowercase()
+        || !s.filter_current()
+        || (s.selected.is_some() && s.selected != s.auto_opened)
+    {
+        s.pending_search_open = None;
+        return false;
+    }
+    let Some(result) = pending.take() else { return false };
+    let (id, pending) = s.pending_search_open.take().expect("the sidebar requested details");
+    match result {
+        Ok(Some(meeting)) if s.meeting(&id).is_some_and(|m| m.uid == meeting.uid) => {
+            select_top_hit(s, id, Some(meeting));
+            true
         }
+        Ok(_) => false,
+        Err(_) => {
+            s.filter_failed_for = Some(pending.text.clone());
+            true
+        }
+    }
+}
+
+fn select_top_hit(s: &mut App, id: String, prepared: Option<crate::app::Meeting>) {
+    if s.selected.as_deref() != Some(id.as_str()) {
         let line = s.hit_lines.get(&id).copied();
         s.select_with_details(&id, prepared);
         show_hit(s, &id, line, false, s.engine.is_some());
@@ -724,11 +760,10 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     if let Some(palette) = &mut s.palette
         && palette.current()
         && let Some((_, picked, dark)) = palette.enter_when_ready.take()
+        && items(s).contains(&picked)
     {
-        if items(s).contains(&picked) {
-            activate(s, tx, &picked, dark);
-            changed = true;
-        }
+        activate(s, tx, &picked, dark);
+        changed = true;
     }
     let now = s.now;
     let Some(palette) = &mut s.palette else { return changed };
@@ -833,7 +868,7 @@ pub fn search_now(s: &mut App) -> bool {
     palette.failed_for = None;
     palette.searched_for = Some(text);
     let typed = palette.query.text.trim();
-    let same = palette.shown_for.to_lowercase() == typed.to_lowercase();
+    let same = palette.same_query();
     palette.shown_for = typed.to_string();
     let picked = palette.selected.take();
     let rows = items(s);
@@ -1070,7 +1105,9 @@ mod tests {
             typed(&mut fresh, &word[..end]);
             assert_eq!(app.palette.as_ref().unwrap().found, fresh.palette.as_ref().unwrap().found, "{}", &word[..end]);
         }
-        assert!(app.palette.as_ref().unwrap().found.iter().all(|(id, _)| id == "roadmap"));
+        let ids: std::collections::BTreeSet<_> =
+            app.palette.as_ref().unwrap().found.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["roadmap"].into_iter().collect());
     }
 
     #[test]

@@ -275,6 +275,15 @@ pub struct SearchTexts {
     pub problem: Option<String>,
 }
 
+fn read_note(dir: &std::path::Path, file: Result<Option<Vec<u8>>>, name: &str) -> Result<String> {
+    String::from_utf8(file?.unwrap_or_default()).with_context(|| format!("reading {}", dir.join(name).display()))
+}
+
+/// The sidebar can stop at a notes hit without reading the transcript again.
+pub fn notes_for_search(dir: &std::path::Path) -> [String; 2] {
+    [SEARCHED[0], SEARCHED[1]].map(|name| read_note(dir, read_file(dir, name), name).unwrap_or_default())
+}
+
 /// With no needle, the window needs the files to open the meeting. In either case, read what
 /// is available even if one file can't be read, and keep the error for the meeting page.
 pub fn read_for_search(dir: &std::path::Path, needle: Option<&Needle>) -> Option<SearchTexts> {
@@ -287,11 +296,8 @@ pub fn read_for_search(dir: &std::path::Path, needle: Option<&Needle>) -> Option
         return None;
     }
     let [notes, enhanced, transcript] = files;
-    let text = |file: Result<Option<Vec<u8>>>, name: &str| -> Result<String> {
-        String::from_utf8(file?.unwrap_or_default()).with_context(|| format!("reading {}", dir.join(name).display()))
-    };
-    let notes = text(notes, SEARCHED[0]);
-    let enhanced = text(enhanced, SEARCHED[1]);
+    let notes = read_note(dir, notes, SEARCHED[0]);
+    let enhanced = read_note(dir, enhanced, SEARCHED[1]);
     let transcript = transcript.and_then(|file| {
         file.map(|bytes| {
             serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", dir.join(SEARCHED[2]).display()))
