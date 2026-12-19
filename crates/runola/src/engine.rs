@@ -230,6 +230,9 @@ pub struct Stopped {
 struct WriteUp {
     cancel: Arc<Cancel>,
     running: bool,
+    /// The meeting is being written up because an assistant asked, so its files are read
+    /// without following links out of its folder.
+    assistant: bool,
 }
 
 pub struct Engine {
@@ -641,6 +644,24 @@ impl Engine {
         });
     }
 
+    /// Writes a meeting up, from scratch (`again`), or only its notes (`notes_only`) because
+    /// an assistant asked. The worker loads the meeting as an assistant reads it, so linked
+    /// files inside it are absent or refused throughout the pipeline.
+    pub fn write_up_as_assistant(&self, id: &str, again: bool, notes_only: bool) -> bool {
+        let job: Job = match (notes_only, again) {
+            (true, _) => {
+                |meeting, on_step, cancel| pipeline::write_notes_with(&Config::load()?, meeting, on_step, cancel)
+            }
+            (false, true) => {
+                |meeting, on_step, cancel| pipeline::write_up_again(&Config::load()?, meeting, on_step, cancel)
+            }
+            (false, false) => {
+                |meeting, on_step, cancel| pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel)
+            }
+        };
+        self.in_background_as(id, job, true)
+    }
+
     /// Writes up, one after another, the meetings left unfinished last time: a write-up cut
     /// off by quitting, a recording cut off by a crash, a failure that may have passed. Not
     /// those another Runola is working on, nor those that failed for a reason that needs you,
@@ -678,13 +699,21 @@ impl Engine {
 
     /// Marks a meeting as this process's to write up, unless it already is.
     fn take_on(&self, id: &str) -> Option<Arc<Cancel>> {
+        self.take_on_as(id, false)
+    }
+
+    fn take_on_as(&self, id: &str, assistant: bool) -> Option<Arc<Cancel>> {
         let mut working = self.working.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Entry::Vacant(slot) = working.entry(id.to_owned()) else { return None };
-        Some(slot.insert(WriteUp::default()).cancel.clone())
+        Some(slot.insert(WriteUp { assistant, ..WriteUp::default() }).cancel.clone())
     }
 
     fn in_background(&self, id: &str, job: Job) -> bool {
-        let Some(cancel) = self.take_on(id) else { return false };
+        self.in_background_as(id, job, false)
+    }
+
+    fn in_background_as(&self, id: &str, job: Job, assistant: bool) -> bool {
+        let Some(cancel) = self.take_on_as(id, assistant) else { return false };
         let (root, tx, waker, working) =
             (self.library.root().to_path_buf(), self.updates_tx.clone(), self.waker.clone(), self.working.clone());
         let id = id.to_string();
@@ -1078,14 +1107,18 @@ fn run(
     working: &Mutex<HashMap<String, WriteUp>>,
     cancel: &Arc<Cancel>,
 ) {
-    {
+    let assistant = {
         let mut working = working.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = working.get_mut(id).filter(|work| Arc::ptr_eq(&work.cancel, cancel)) else { return };
         work.running = true;
-    }
+        work.assistant
+    };
     let mut now = id.to_string();
     let outcome = (|| -> Result<()> {
-        let mut meeting = store::Meeting::load(root.join(id))?;
+        let mut meeting = match assistant {
+            true => store::Meeting::load_for_assistants(root.join(id))?,
+            false => store::Meeting::load(root.join(id))?,
+        };
         let done = job(
             &mut meeting,
             &mut |step| {

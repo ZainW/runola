@@ -468,6 +468,37 @@ fn mcp_errors_never_show_paths_and_list_action_items_reports_unreadable() {
 }
 
 #[test]
+fn mcp_write_up_and_rewrite_ask_the_service_as_an_assistant() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+    let folder = meeting.id();
+    enable_assistants(&sandbox, "read,write_up");
+    let service = FakeService::start(&sandbox, move |request| match request["op"].as_str().unwrap_or_default() {
+        "status" => Some(status_reply(true)),
+        "write_up" | "rewrite_notes" => {
+            Some(serde_json::json!({"ok": true, "meeting": request["meeting"], "started": false}))
+        }
+        _ => Some(serde_json::json!({"ok": true})),
+    });
+    let calls = vec![
+        (2, "write_up_meeting", serde_json::json!({"meeting": folder})),
+        (3, "rewrite_notes", serde_json::json!({"meeting": folder})),
+    ];
+    let (_replies, out, err) = mcp_session(&sandbox, &calls);
+    assert!(err.is_empty(), "{err}");
+    let requests = service.requests();
+    for op in ["write_up", "rewrite_notes"] {
+        let sent = requests
+            .iter()
+            .find(|r| r["op"] == op)
+            .unwrap_or_else(|| panic!("{op} wasn't sent to the service; {out}\n{requests:?}"));
+        assert_eq!(sent["origin"]["assistant"], true, "{sent}");
+        assert!(sent["origin"]["by"].as_str().is_some_and(|by| !by.is_empty()), "{sent}");
+    }
+}
+
+#[test]
 fn keep_refuses_when_the_recording_is_already_gone() {
     let sandbox = Sandbox::new();
     let library = sandbox.library();

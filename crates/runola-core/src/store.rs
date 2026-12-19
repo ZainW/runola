@@ -553,6 +553,12 @@ impl Meeting {
         Self::load_with(dir, true)
     }
 
+    /// A meeting as an assistant's write-up reads it: a linked folder file is absent, never
+    /// followed out of the library.
+    pub fn load_for_assistants(dir: impl Into<PathBuf>) -> Result<Self> {
+        Self::load_with(dir, false)
+    }
+
     fn load_with(dir: impl Into<PathBuf>, follow_links: bool) -> Result<Self> {
         let dir = dir.into();
         match Self::load_inner(dir.clone(), follow_links)? {
@@ -612,6 +618,40 @@ impl Meeting {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The path to a recording track for the transcriber. A person's linked track is followed
+    /// (the path handed on is the real file, so opening it with no-follow still works). For an
+    /// assistant a link, FIFO or anything but a readable regular file is refused before any
+    /// upload.
+    pub(crate) fn recording_track(&self, name: &str) -> Result<PathBuf> {
+        let path = self.dir.join(name);
+        if self.follow_links {
+            return Ok(fs::canonicalize(&path).unwrap_or(path));
+        }
+        match open_inside(&self.dir, name, false) {
+            Ok(Some(_file)) => Ok(path),
+            Ok(None) => Err(self.file_error("recording", anyhow::anyhow!("its recording can't be read"))),
+            Err(e) => Err(self.file_error("recording", e)),
+        }
+    }
+
+    /// For recovering a cut-short recording for an assistant: linked or non-regular tracks are
+    /// refused before anything opens them.
+    pub(crate) fn refuse_linked_tracks(&self) -> Result<()> {
+        if self.follow_links {
+            return Ok(());
+        }
+        for name in [MIC_TRACK, SYSTEM_TRACK] {
+            let path = self.dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+                Ok(_) => return Err(self.file_error("recording", anyhow::anyhow!("its recording can't be read"))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(self.file_error("recording", e.into())),
+            }
+        }
+        Ok(())
     }
 
     /// Opens a file inside this meeting's folder for reading, without following a link when

@@ -102,7 +102,12 @@ impl App {
         }
     }
 
+    #[allow(dead_code)]
     pub fn service_write_up(&mut self, query: &str, again: bool) -> Reply {
+        self.service_write_up_as(query, again, None)
+    }
+
+    pub fn service_write_up_as(&mut self, query: &str, again: bool, origin: Option<Origin>) -> Reply {
         let id = match self.known(query) {
             Ok(id) => id,
             Err(why) => return Reply::error(why),
@@ -110,12 +115,15 @@ impl App {
         if let Some(refused) = self.busy(&id) {
             return refused;
         }
+        let assistant = origin.as_ref().is_some_and(|o| o.assistant);
         let done = self.meeting(&id).is_some_and(|m| m.stage == Stage::Done);
-        match (again, done) {
-            (true, _) => self.write_up_again(&id),
+        match (again, done, assistant) {
+            (true, _, true) => self.write_up_again_from_assistant(&id),
+            (true, _, false) => self.write_up_again(&id),
             // Nothing is left to do.
-            (false, true) => return Reply::meeting(id),
-            (false, false) => self.write_up(&id),
+            (false, true, _) => return Reply::meeting(id),
+            (false, false, true) => self.write_up_from_assistant(&id),
+            (false, false, false) => self.write_up(&id),
         }
         let started = self.meeting(&id).is_some_and(Meeting::working);
         if !started {
@@ -125,7 +133,12 @@ impl App {
         Reply { started, ..Reply::meeting(id) }
     }
 
+    #[allow(dead_code)]
     pub fn service_rewrite(&mut self, query: &str) -> Reply {
+        self.service_rewrite_as(query, None)
+    }
+
+    pub fn service_rewrite_as(&mut self, query: &str, origin: Option<Origin>) -> Reply {
         let id = match self.known(query) {
             Ok(id) => id,
             Err(why) => return Reply::error(why),
@@ -136,7 +149,11 @@ impl App {
         if self.meeting(&id).is_some_and(|m| m.stage != Stage::Done) {
             return Reply::error("it has no notes yet: write it up instead");
         }
-        self.rewrite_notes(&id);
+        if origin.as_ref().is_some_and(|o| o.assistant) {
+            self.rewrite_notes_from_assistant(&id);
+        } else {
+            self.rewrite_notes(&id);
+        }
         let started = self.meeting(&id).is_some_and(Meeting::working);
         Reply { started, ..Reply::meeting(id) }
     }

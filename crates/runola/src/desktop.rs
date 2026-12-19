@@ -143,8 +143,10 @@ fn answer(request: Request) -> Reply {
         }),
         Request::Start { title, origin } => ask(handle, move |s| s.service_start(title, origin)),
         Request::Stop { origin } => ask(handle, move |s| s.service_stop(origin)),
-        Request::WriteUp { meeting, again } => ask(handle, move |s| s.service_write_up(&meeting, again)),
-        Request::RewriteNotes { meeting } => ask(handle, move |s| s.service_rewrite(&meeting)),
+        Request::WriteUp { meeting, again, origin } => {
+            ask(handle, move |s| s.service_write_up_as(&meeting, again, origin))
+        }
+        Request::RewriteNotes { meeting, origin } => ask(handle, move |s| s.service_rewrite_as(&meeting, origin)),
         Request::SetTitle { meeting, title } => ask(handle, move |s| s.service_retitle(&meeting, &title)),
         Request::Changed { meeting } => ask(handle, move |s| s.service_changed(&meeting)),
         Request::Trash { meeting } => ask(handle, move |s| s.service_trash(&meeting)),

@@ -1784,15 +1784,21 @@ impl App {
     /// Starts (or retries) writing up a meeting that has audio but no notes. Asking again while
     /// it is under way does nothing.
     pub fn write_up(&mut self, id: &str) {
-        self.write_up_with(id, false);
+        self.write_up_with(id, false, false);
     }
 
     /// [`App::write_up`], transcribing on this computer this once. Settings stay as they are.
     pub fn write_up_here(&mut self, id: &str) {
-        self.write_up_with(id, true);
+        self.write_up_with(id, true, false);
     }
 
-    fn write_up_with(&mut self, id: &str, here: bool) {
+    /// Writes a meeting up because an assistant asked, so the worker opens only files inside
+    /// the meeting and never follows a link out of it.
+    pub fn write_up_from_assistant(&mut self, id: &str) {
+        self.write_up_with(id, false, true);
+    }
+
+    fn write_up_with(&mut self, id: &str, here: bool, assistant: bool) {
         // The write-up reads the notes from disk, so what is only in memory is saved first.
         if self.meeting(id).is_some_and(|m| m.unsaved_notes.is_some())
             && let Err(why) = self.save_unsaved_notes(id)
@@ -1812,6 +1818,9 @@ impl App {
         match &self.engine {
             Some(engine) if here => {
                 engine.write_up_here(id);
+            }
+            Some(engine) if assistant => {
+                engine.write_up_as_assistant(id, false, false);
             }
             Some(engine) => {
                 engine.write_up(id);
@@ -2101,13 +2110,26 @@ impl App {
 
     /// Writes a finished meeting up from scratch: a new transcript, then new notes.
     pub fn write_up_again(&mut self, id: &str) {
+        self.write_up_again_with(id, false);
+    }
+
+    /// Writes a finished meeting up again because an assistant asked, reading no linked files.
+    pub fn write_up_again_from_assistant(&mut self, id: &str) {
+        self.write_up_again_with(id, true);
+    }
+
+    fn write_up_again_with(&mut self, id: &str, assistant: bool) {
         let Some(m) = self.meeting(id).filter(|m| !m.working()) else { return };
         let replacing = m.stage == Stage::Done;
         if !self.stop_editing(id) {
             return;
         }
         if let Some(engine) = &self.engine {
-            if !engine.write_up_again(id) {
+            let started = match assistant {
+                true => engine.write_up_as_assistant(id, true, false),
+                false => engine.write_up_again(id),
+            };
+            if !started {
                 return;
             }
         } else {
@@ -2390,6 +2412,15 @@ impl App {
     /// Writes the open meeting's notes again from the transcript as it is now named, keeping
     /// the transcript itself.
     pub fn rewrite_notes(&mut self, id: &str) {
+        self.rewrite_notes_with(id, false);
+    }
+
+    /// Rewrites an assistant-requested meeting's notes, reading only files inside its folder.
+    pub fn rewrite_notes_from_assistant(&mut self, id: &str) {
+        self.rewrite_notes_with(id, true);
+    }
+
+    fn rewrite_notes_with(&mut self, id: &str, assistant: bool) {
         if !self.stop_editing(id) {
             return;
         }
@@ -2403,6 +2434,9 @@ impl App {
         m.rewriting = true;
         self.renaming = None;
         match &self.engine {
+            Some(engine) if assistant => {
+                engine.write_up_as_assistant(id, false, true);
+            }
             Some(engine) => engine.rewrite_notes(id),
             None => self.stage_ends = Some(self.now + 1.6),
         }

@@ -833,9 +833,10 @@ impl Server {
                 }
                 if self.running() {
                     let folder = m.id();
+                    let origin = Some(Origin::assistant(self.client()));
                     let request = match name {
-                        "rewrite_notes" => Request::RewriteNotes { meeting: folder.clone() },
-                        _ => Request::WriteUp { meeting: folder.clone(), again },
+                        "rewrite_notes" => Request::RewriteNotes { meeting: folder.clone(), origin },
+                        _ => Request::WriteUp { meeting: folder.clone(), again, origin },
                     };
                     // Nothing left to do is done, whatever went wrong some earlier time.
                     if crate::service::call(&request)?.started && !progress.wait_for_service(&folder)? {

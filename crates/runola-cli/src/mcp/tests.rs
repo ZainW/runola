@@ -709,6 +709,78 @@ fn writing_world(meanwhile: impl Fn(&World) + Send + 'static) -> World {
     world
 }
 
+/// A stand-in for Soniox and the notes provider that counts any upload it receives.
+fn counting_uploads() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let uploads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = uploads.clone();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", server.server_addr());
+    std::thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            let _ = request.as_reader().read_to_end(&mut Vec::new());
+            let line = format!("{} {}", request.method(), request.url());
+            let (code, reply) = match line.as_str() {
+                "POST /v1/files" => {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (201, json!({"id": "f"}))
+                }
+                "POST /v1/transcriptions" => (201, json!({"id": "t", "status": "queued"})),
+                "GET /v1/transcriptions/t" => (200, json!({"id": "t", "status": "completed"})),
+                "GET /v1/transcriptions/t/transcript" => (
+                    200,
+                    json!({"id": "t", "text": "Ship it.", "tokens": [
+                        {"text": "Ship", "start_ms": 100, "end_ms": 300, "confidence": 0.9, "speaker": "1"},
+                    ]}),
+                ),
+                "POST /v1/chat/completions" => {
+                    (200, json!({"choices": [{"message": {"content": "## Notes\n- done"}}]}))
+                }
+                _ if line.starts_with("DELETE ") => (204, json!(null)),
+                _ => (404, json!({"message": line})),
+            };
+            let text = if code == 204 { String::new() } else { reply.to_string() };
+            let _ = request.respond(tiny_http::Response::from_string(text).with_status_code(code));
+        }
+    });
+    (base, uploads)
+}
+
+#[test]
+#[cfg(unix)]
+fn an_assistant_write_up_refuses_a_linked_recording_before_uploading_it() {
+    let world = World::new(true, &[Access::Read, Access::WriteUp]);
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let library = Library::open(&root).unwrap();
+    let mut linked = library.create("Linked recording", "2026-11-12T09:00:00[UTC]".parse().unwrap()).unwrap();
+    linked.set_notes("- notes").unwrap();
+    let outside = world.tmp.path().join("outside.ogg");
+    std::fs::write(&outside, b"SECRET AUDIO OUTSIDE THE LIBRARY").unwrap();
+    std::os::unix::fs::symlink(&outside, linked.dir().join("mic.ogg")).unwrap();
+    linked
+        .modify(|meta| {
+            meta.status = runola_core::store::Status::Recorded;
+            meta.mic = runola_core::store::TrackStats { peak: 0.4 };
+        })
+        .unwrap();
+
+    let (base, uploads) = counting_uploads();
+    let mut settings = world.config.lock().unwrap();
+    settings.stt.engine = SttEngine::Soniox;
+    settings.stt.soniox.api_key = "s".into();
+    settings.stt.soniox.base_url = base.clone();
+    settings.notes.provider = Some(runola_core::config::NotesProvider::Endpoint);
+    settings.notes.api_key = "n".into();
+    settings.notes.base_url = base;
+    drop(settings);
+
+    let reply = world.call(None, "write_up_meeting", json!({"meeting": linked.id()}));
+    assert!(failed(&reply), "{reply}");
+    let said = text_of(&reply);
+    assert!(said.contains("its recording can't be read"), "{said}");
+    assert!(!said.contains("SECRET AUDIO OUTSIDE THE LIBRARY"), "{said}");
+    assert_eq!(uploads.load(std::sync::atomic::Ordering::Relaxed), 0, "nothing was uploaded");
+}
+
 #[test]
 fn a_meeting_kept_from_assistants_while_it_is_written_up_is_not_shown_after() {
     let world = writing_world(|w| {
