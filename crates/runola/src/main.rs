@@ -606,6 +606,23 @@ fn scene_rewrite_failed(s: &mut App) {
     m.problem = Some("Couldn’t write the notes again: the notes model needs an API key. Add one in Settings.".into());
 }
 
+/// The notepad during a recording, after Mark moment wrote a time and some words with it.
+fn scene_marking(s: &mut App) {
+    scene_during(s);
+    s.pad = TextEdit::new("Hamburg needs SAML\n[13:32] they won’t sign without it");
+    let end = s.pad.text.len();
+    s.pad.set_caret(end);
+}
+
+/// My notes of a finished meeting, two of its lines written at a marked moment.
+fn scene_marked(s: &mut App) {
+    scene_after(s);
+    s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").notes =
+        "Pricing for Hamburg\n[13:32] SSO is a hard requirement?\n[1:02:05] a time past the end stays text\n[16:40]"
+            .into();
+    s.tab = NotesTab::Mine;
+}
+
 fn scene_during(s: &mut App) {
     library(s);
     let m = s.meeting_mut("roadmap").expect("the roadmap meeting is in the library");
@@ -1078,6 +1095,8 @@ type Scene = (&'static str, fn(&mut App));
 const SCENES: &[Scene] = &[
     ("home", scene_home),
     ("during", scene_during),
+    ("marking", scene_marking),
+    ("marked", scene_marked),
     ("live", scene_live),
     ("live-models", scene_live_models),
     ("live-skipped", scene_live_skipped),

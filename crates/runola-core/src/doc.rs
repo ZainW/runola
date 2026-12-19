@@ -199,6 +199,23 @@ fn clock_list(inner: &str) -> Option<Vec<u64>> {
     (!times.is_empty()).then_some(times)
 }
 
+/// A line of your own notes that starts with the time it was written, `[13:32] `, as Mark
+/// moment leaves it: the time in milliseconds and the words after it. `None` for any other line,
+/// including a bracket that isn't all one time.
+pub fn marker(line: &str) -> Option<(u64, &str)> {
+    let inner = line.trim_start().strip_prefix('[')?;
+    let (time, rest) = inner.split_once(']')?;
+    let time = time.trim();
+    // `[12]` is a footnote and `[12:20, 14:05]` is a point's, neither a moment marked.
+    let ms = time.contains(':').then(|| crate::api::parse_clock(time)).flatten()?;
+    Some((ms, rest.trim()))
+}
+
+/// The marker Mark moment writes at `ms` into the meeting: `[13:32] `.
+pub fn marked_at(ms: u64) -> String {
+    format!("[{}] ", crate::api::clock(ms))
+}
+
 /// Splits a line on `**`: what is inside a pair is yours.
 pub fn runs(text: &str) -> Vec<Run> {
     let parts: Vec<&str> = text.split("**").collect();
@@ -221,6 +238,18 @@ fn unmarked(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_starts_with_a_time_in_brackets_is_a_marked_moment() {
+        assert_eq!(marker("[13:32] pricing??"), Some((812_000, "pricing??")));
+        assert_eq!(marker("  [1:02:05]   launch"), Some((3_725_000, "launch")));
+        assert_eq!(marker("[13:32]"), Some((812_000, "")), "a marker with nothing after it yet");
+        assert_eq!(marker(&marked_at(812_000)), Some((812_000, "")));
+        for plain in ["pricing [13:32]", "[1] footnote", "[12:20, 14:05] cited", "[soon] later", "[] x", "- [13:32] x"]
+        {
+            assert_eq!(marker(plain), None, "{plain}");
+        }
+    }
 
     fn yours(text: &str) -> Run {
         Run { text: text.into(), yours: true }

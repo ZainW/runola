@@ -7,6 +7,7 @@ use runola_core::notes::plans::Plan;
 
 use crate::app::{App, NotesTab, NotesVia, Page, Panel, SettingsDraft, Stage};
 use crate::engine::Engine;
+use crate::ui::shortcuts::{Now, is_chord};
 
 pub fn toggle_sidebar(s: &mut App, tx: &mut Tx) {
     tx.instant();
@@ -51,6 +52,35 @@ pub fn new_meeting(s: &mut App, tx: &mut Tx) {
     s.start();
     if s.live.is_some() {
         tx.focus("pad", true);
+    }
+}
+
+/// Writes the time so far, `[13:32] `, at the start of a new line of the notepad, or of the
+/// line the caret is on when that is empty, and leaves the caret after it to keep typing.
+pub fn mark_moment(s: &mut App, tx: &mut Tx) {
+    let Some(live) = &s.live else { return };
+    // The notepad is the recording meeting's page; marking one that isn't in sight would
+    // change what can't be seen.
+    if s.selected.as_deref() != Some(live.id.as_str()) {
+        return;
+    }
+    tx.instant();
+    let marker = runola_core::doc::marked_at(u64::from(s.elapsed()) * 1000);
+    mark_into(&mut s.pad, &marker);
+    tx.focus("pad", true);
+}
+
+/// Puts `marker` where [`mark_moment`] says, with the caret after it.
+fn mark_into(pad: &mut TextEdit, marker: &str) {
+    let at = pad.focus.min(pad.text.len());
+    let start = pad.text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = pad.text[at..].find('\n').map_or(pad.text.len(), |i| at + i);
+    if pad.text[start..end].trim().is_empty() {
+        pad.set_selection(start, end);
+        pad.insert(marker);
+    } else {
+        pad.set_caret(end);
+        pad.insert(&format!("\n{marker}"));
     }
 }
 
@@ -851,7 +881,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if ev.mods.ctrl => t.to_lowercase(),
         _ => return false,
     };
-    if !crate::ui::shortcuts::is_chord(&key, ev.mods.shift, s.editing.is_some(), s.undo.is_some()) {
+    let now = Now { editing: s.editing.is_some(), undo: s.undo.is_some(), recording: s.live.is_some() };
+    if !is_chord(&key, ev.mods.shift, now) {
         return false;
     }
     if tx.key_repeat() {
@@ -881,6 +912,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "\\" => toggle_sidebar(s, tx),
         "1" => set_tab(s, tx, NotesTab::Notes),
         "2" => set_tab(s, tx, NotesTab::Mine),
+        "m" if ev.mods.shift => mark_moment(s, tx),
         "e" if s.editing.is_none() => edit_notes(s, tx),
         "z" if s.undo.is_some() && !ev.mods.shift => {
             tx.instant();
@@ -898,9 +930,30 @@ mod tests {
     use crate::ui::shortcuts::{TABLE, is_chord};
     use rune::Mods;
 
+    /// A recording of meeting `id`, `base` seconds in.
+    fn live(id: &str, base: f64) -> crate::app::Live {
+        crate::app::Live {
+            id: id.into(),
+            base,
+            since: 0.0,
+            mic: 0.0,
+            system: 0.0,
+            source: None,
+            problems: Vec::new(),
+            call_ended: false,
+            started_by: None,
+            rough: None,
+            rough_away: None,
+        }
+    }
+
     /// What `on_key` makes of ⌘ and `key`, on a window in the state given.
-    fn pressed(key: char, shift: bool, editing: bool, undo: bool) -> bool {
+    fn pressed(key: char, shift: bool, now: Now) -> bool {
+        let Now { editing, undo, recording } = now;
         let mut app = App::default();
+        if recording {
+            app.live = Some(live("x", 0.0));
+        }
         if editing {
             let (edit, saved) = (TextEdit::new("notes"), "notes".to_string());
             app.editing =
@@ -924,12 +977,17 @@ mod tests {
     fn a_command_key_the_window_handles_is_in_the_table_of_shortcuts() {
         let keys = ('a'..='z').chain('0'..='9').chain(",.;/\\[]-=`'".chars());
         for key in keys {
-            for (shift, editing, undo) in
-                [(false, false, false), (true, false, false), (false, true, true), (true, false, true)]
-            {
-                if pressed(key, shift, editing, undo) {
+            for (shift, editing, undo, recording) in [
+                (false, false, false, false),
+                (true, false, false, false),
+                (false, true, true, false),
+                (true, false, true, true),
+                (false, false, false, true),
+            ] {
+                let now = Now { editing, undo, recording };
+                if pressed(key, shift, now) {
                     assert!(
-                        is_chord(&key.to_string(), shift, editing, undo),
+                        is_chord(&key.to_string(), shift, now),
                         "on_key handles ⌘{key} (shift {shift}) but the table of shortcuts lacks it"
                     );
                 }
@@ -992,23 +1050,82 @@ mod tests {
             let Some(c) = e.chord else { continue };
             let key = c.key.chars().next().unwrap();
             let shift = c.shift == crate::ui::shortcuts::Shift::Held;
-            let undo = c.when == crate::ui::shortcuts::When::Undoable;
-            assert!(pressed(key, shift, false, undo), "{} is listed, but on_key lets ⌘{key} through", e.label);
+            let now = Now {
+                undo: c.when == crate::ui::shortcuts::When::Undoable,
+                recording: c.when == crate::ui::shortcuts::When::Recording,
+                editing: false,
+            };
+            assert!(pressed(key, shift, now), "{} is listed, but on_key lets ⌘{key} through", e.label);
         }
     }
 
     #[test]
     fn the_shortcuts_are_known_so_the_palette_closes_before_them() {
+        let idle = Now::default();
         for key in ["k", "f", "l", "n", "o", ",", "\\", "1", "2", "e"] {
-            assert!(is_chord(key, false, false, false), "{key}");
+            assert!(is_chord(key, false, idle), "{key}");
         }
-        assert!(is_chord("r", true, false, false) && is_chord("c", true, false, false));
+        assert!(is_chord("r", true, idle) && is_chord("c", true, idle));
         // ⌘C, ⌘V and ⌘A are the field's; ⌘E is the editor's while editing; ⌘Z is the field's
         // unless the toast offers to undo.
         for key in ["c", "v", "a", "r", "x", "z"] {
-            assert!(!is_chord(key, false, false, false), "{key}");
+            assert!(!is_chord(key, false, idle), "{key}");
         }
-        assert!(!is_chord("e", false, true, false));
-        assert!(is_chord("z", false, false, true) && !is_chord("z", true, false, true));
+        assert!(!is_chord("e", false, Now { editing: true, ..idle }));
+        let undo = Now { undo: true, ..idle };
+        assert!(is_chord("z", false, undo) && !is_chord("z", true, undo));
+        // ⇧⌘M marks a moment, which only a recording has.
+        let recording = Now { recording: true, ..idle };
+        assert!(is_chord("m", true, recording) && !is_chord("m", true, idle) && !is_chord("m", false, recording));
+    }
+
+    /// A notepad with `text`, the caret at the `|`.
+    fn pad(text: &str) -> TextEdit {
+        let caret = text.find('|').unwrap();
+        let mut pad = TextEdit::new(text.replace('|', ""));
+        pad.set_caret(caret);
+        pad
+    }
+
+    #[test]
+    fn a_marker_starts_a_new_line_after_the_one_being_written_and_leaves_the_caret_after_it() {
+        let mut p = pad("- pricing??\n- laun|ch date\n- last");
+        mark_into(&mut p, "[13:32] ");
+        assert_eq!(p.text, "- pricing??\n- launch date\n[13:32] \n- last");
+        assert_eq!(p.focus, "- pricing??\n- launch date\n[13:32] ".len());
+        p.insert("SSO?");
+        assert_eq!(p.text, "- pricing??\n- launch date\n[13:32] SSO?\n- last");
+        let mut end = pad("hello|");
+        mark_into(&mut end, "[00:05] ");
+        assert_eq!(end.text, "hello\n[00:05] ");
+    }
+
+    #[test]
+    fn a_marker_takes_the_line_the_caret_is_on_when_it_is_empty() {
+        let mut p = pad("- pricing??\n|\n- last");
+        mark_into(&mut p, "[13:32] ");
+        assert_eq!(p.text, "- pricing??\n[13:32] \n- last");
+        assert_eq!(p.focus, "- pricing??\n[13:32] ".len());
+        let mut empty = pad("|");
+        mark_into(&mut empty, "[00:05] ");
+        assert_eq!((empty.text.as_str(), empty.focus), ("[00:05] ", 8));
+        let mut trailing = pad("one\n|");
+        mark_into(&mut trailing, "[00:05] ");
+        assert_eq!(trailing.text, "one\n[00:05] ");
+    }
+
+    #[test]
+    fn marking_a_moment_writes_the_time_so_far_in_the_recording_notepad_only() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        mark_moment(&mut app, &mut Tx::default());
+        assert!(app.pad.text.is_empty(), "nothing is being recorded");
+        app.live = Some(live("roadmap", 812.0));
+        app.pad = pad("- pricing??|");
+        mark_moment(&mut app, &mut Tx::default());
+        assert_eq!(app.pad.text, "- pricing??\n[13:32] ");
+        app.select("dana");
+        mark_moment(&mut app, &mut Tx::default());
+        assert_eq!(app.pad.text, "- pricing??\n[13:32] ", "the notepad isn't in sight");
     }
 }

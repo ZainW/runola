@@ -187,8 +187,10 @@ The first launch walks through choosing where meetings are kept, the transcripti
 who writes the notes; change them in Settings (Ctrl+,), or use the environment variables below.
 A meeting that fails to write up keeps its recording and can be retried. ⌘K (Ctrl+K on Linux)
 finds meetings, runs commands and asks the notes model about them.
-⌘F (Ctrl+F) finds words in the transcript of the meeting you are reading, or filters the list
-when none is open; ⇧⌘F always filters the list. `?` lists every shortcut.
+⇧⌘M (Ctrl+Shift+M) while recording marks the moment in your notes, `[13:32] `, to come back to:
+the notes are written with what was said around it in mind. ⌘F (Ctrl+F) finds words in the
+transcript of the meeting you are reading, or filters the list when none is open; ⇧⌘F always
+filters the list. `?` lists every shortcut.
 
 Recordings are kept forever unless Settings → Recording (or `runola setup --keep-audio 30d`)
 says 90, 30 or 7 days. After that the running Runola deletes a meeting's audio and keeps its

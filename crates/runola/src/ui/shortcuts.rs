@@ -55,6 +55,16 @@ pub enum When {
     NotEditing,
     /// Only while the toast offers to undo; otherwise ⌘Z is the field's.
     Undoable,
+    /// Only while a meeting is being recorded.
+    Recording,
+}
+
+/// What the window is doing, which decides whether a [`When`] holds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Now {
+    pub editing: bool,
+    pub undo: bool,
+    pub recording: bool,
 }
 
 /// The ⌘ (Ctrl off the Mac) chord that does it, as `on_key` reads one.
@@ -96,11 +106,12 @@ const fn entry(
 
 use Group::{Finding, Meeting, Playback, Recording, Window};
 use Shift::{Any, Held, Off};
-use When::{Always, NotEditing, Undoable};
+use When::{Always, NotEditing, Recording as WhileRecording, Undoable};
 
 pub const TABLE: &[Entry] = &[
     entry(Recording, "Start recording", "⌘N", Some("When nothing is being recorded"), chord("n", Any, Always)),
     entry(Recording, "Stop and write notes", "⇧⌘R", Some("While recording"), chord("r", Held, Always)),
+    entry(Recording, "Mark this moment", "⇧⌘M", Some("While recording"), chord("m", Held, WhileRecording)),
     entry(Recording, "Import a recording", "⌘O", None, chord("o", Any, Always)),
     entry(Meeting, "Notes", "⌘1", Some("In a meeting"), chord("1", Any, Always)),
     entry(Meeting, "My notes", "⌘2", Some("In a meeting"), chord("2", Any, Always)),
@@ -130,7 +141,7 @@ pub fn of(group: Group) -> impl Iterator<Item = &'static Entry> {
 }
 
 /// Whether `key` (lowercase, with ⌘ or Ctrl held) is one of the window's chords right now.
-pub fn is_chord(key: &str, shift: bool, editing: bool, undo: bool) -> bool {
+pub fn is_chord(key: &str, shift: bool, now: Now) -> bool {
     TABLE.iter().filter_map(|e| e.chord).any(|c| {
         c.key == key
             && match c.shift {
@@ -140,8 +151,9 @@ pub fn is_chord(key: &str, shift: bool, editing: bool, undo: bool) -> bool {
             }
             && match c.when {
                 When::Always => true,
-                When::NotEditing => !editing,
-                When::Undoable => undo,
+                When::NotEditing => !now.editing,
+                When::Undoable => now.undo,
+                When::Recording => now.recording,
             }
     })
 }
