@@ -851,7 +851,7 @@ fn scene_restored_window(s: &mut App) {
             sidebar_visible: false,
             transcript_visible: true,
             transcript_width: 288.0,
-            meeting: Some("crit".into()),
+            meeting_uid: Some("crit".into()),
         },
     );
 }

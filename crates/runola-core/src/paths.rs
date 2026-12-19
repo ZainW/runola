@@ -46,7 +46,7 @@ pub struct WindowState {
     pub sidebar_visible: bool,
     pub transcript_visible: bool,
     pub transcript_width: f32,
-    pub meeting: Option<String>,
+    pub meeting_uid: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

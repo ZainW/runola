@@ -34,8 +34,13 @@ pub fn restore(app: &mut App, state: &WindowState) {
     app.sidebar_visible = state.sidebar_visible;
     app.transcript_visible = state.transcript_visible;
     app.transcript_width = state.transcript_width;
-    if let Some(id) = state.meeting.as_deref().filter(|id| app.meeting(id).is_some()) {
-        app.select(id);
+    if let Some(uid) = state.meeting_uid.as_deref() {
+        let mut matching = app.meetings.iter().filter(|m| m.uid == uid);
+        if let Some(meeting) = matching.next()
+            && matching.next().is_none()
+        {
+            app.select(&meeting.id.clone());
+        }
     }
 }
 
@@ -45,7 +50,7 @@ fn current(app: &App, size: (f32, f32)) -> WindowState {
         sidebar_visible: app.sidebar_visible,
         transcript_visible: app.transcript_visible,
         transcript_width: app.transcript_width,
-        meeting: if app.view == View::Meetings { app.selected.clone() } else { None },
+        meeting_uid: app.open().filter(|_| app.view == View::Meetings).map(|meeting| meeting.uid.clone()),
     }
 }
 
@@ -158,7 +163,7 @@ mod tests {
             sidebar_visible: false,
             transcript_visible: true,
             transcript_width: 290.0,
-            meeting: Some("roadmap".into()),
+            meeting_uid: Some("roadmap".into()),
         }
     }
 
@@ -177,6 +182,19 @@ mod tests {
         restore(&mut app, &saved());
         assert_eq!(app.view, View::Meetings);
         assert!(app.selected.is_none());
+    }
+
+    #[test]
+    fn the_window_opens_the_same_meeting_after_its_folder_is_renamed() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        let state = current(&app, DEFAULT_SIZE);
+        assert_eq!(state.meeting_uid.as_deref(), Some("roadmap"));
+        app.meeting_mut("roadmap").unwrap().id = "renamed roadmap".into();
+        app.selected = None;
+        restore(&mut app, &state);
+        assert_eq!(app.selected.as_deref(), Some("renamed roadmap"));
+        assert_eq!(current(&app, DEFAULT_SIZE), state);
     }
 
     #[test]
