@@ -263,7 +263,22 @@ pub fn running() -> bool {
     call(&Request::Ping).is_ok_and(|reply| reply.ok)
 }
 
+/// Whether `path` is too long to be a socket's address, which is a few dozen bytes less than a
+/// path can be (104 on a Mac, 108 on Linux, one of them for the end of the name). No socket can
+/// be at such a path, so nothing can be listening there.
+pub fn too_long_for_a_socket(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    // SAFETY: a zeroed `sockaddr_un` is a valid value, and only its size is read.
+    let room = std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path);
+    path.as_os_str().as_bytes().len() >= room
+}
+
 pub fn call_at(path: &Path, request: &Request, timeout: Duration) -> Result<Reply, CallError> {
+    // A path like that can't have a Runola at the end of it: say it isn't running, as it isn't,
+    // instead of that it didn't answer.
+    if too_long_for_a_socket(path) {
+        return Err(CallError::NotRunning);
+    }
     let mut stream = UnixStream::connect(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => CallError::NotRunning,
         _ => CallError::Failed(e),
@@ -460,6 +475,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("runola.sock");
         assert!(matches!(call_at(&missing, &Request::Ping, Duration::from_secs(1)), Err(CallError::NotRunning)));
+    }
+
+    #[test]
+    fn a_path_too_long_to_be_a_socket_is_not_running_and_not_a_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let long = tmp.path().join("a".repeat(120)).join("runola.sock");
+        assert!(too_long_for_a_socket(&long));
+        assert!(!too_long_for_a_socket(&tmp.path().join("runola.sock")));
+        assert!(matches!(call_at(&long, &Request::Ping, Duration::from_secs(1)), Err(CallError::NotRunning)));
     }
 
     #[test]

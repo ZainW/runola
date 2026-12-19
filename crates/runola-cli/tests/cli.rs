@@ -18,9 +18,27 @@ fn shared_runtime() -> &'static Path {
             // SAFETY: set once before any test takes a meeting lock, and only this test binary
             // reads it in the parent process.
             unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
+            // A Mac keeps its locks under the home folder and ignores `XDG_RUNTIME_DIR`: so that
+            // what this process locks is where a command line given the same home looks, and not
+            // in the real home of whoever runs the tests, the home is this folder too.
+            #[cfg(target_os = "macos")]
+            unsafe {
+                std::env::set_var("HOME", dir.path())
+            };
             dir
         })
         .path()
+}
+
+/// A folder for one sandbox. On a Mac the system's temp folder (`/var/folders/…/T/…`) is so long
+/// that the control socket under it can't exist, so the sandbox is made under `/tmp`, which is
+/// short there.
+fn sandbox_root() -> TempDir {
+    if cfg!(target_os = "macos") {
+        tempfile::Builder::new().prefix("rn").tempdir_in("/tmp").unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    }
 }
 
 struct Sandbox {
@@ -37,7 +55,7 @@ struct Sandbox {
 impl Sandbox {
     fn new() -> Sandbox {
         let _ = shared_runtime();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = sandbox_root();
         let dir = |name: &str| tmp.path().join(name);
         let sandbox = Sandbox {
             home: dir("home"),
@@ -84,6 +102,48 @@ impl Sandbox {
     fn library(&self) -> Library {
         Library::open(&self.library).unwrap()
     }
+
+    /// Where the command line, started in this sandbox, keeps its control socket and its state
+    /// folder. Asked of the crate's own functions, run in a process with the sandbox's
+    /// environment (see [`print_the_paths_asked_for`]), since the places differ by platform: a
+    /// Mac ignores `XDG_*` and uses the home folder.
+    fn paths(&self) -> Paths {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "print_the_paths_asked_for", "--nocapture", "--test-threads=1"]);
+        self.sandbox_env(&mut command);
+        let out = command.env(ASK_FOR_PATHS, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let find = |name: &str| {
+            said.lines()
+                // The first line follows the harness's "test … ... ".
+                .find_map(|line| line.split_once(name).map(|(_, rest)| rest))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("no {name} in: {said}"))
+        };
+        Paths { socket: find("RUNOLA-SOCKET="), state: find("RUNOLA-STATE="), runtime: find("RUNOLA-RUNTIME=") }
+    }
+}
+
+/// What a sandboxed command line uses, as it works it out.
+struct Paths {
+    socket: PathBuf,
+    state: PathBuf,
+    runtime: PathBuf,
+}
+
+const ASK_FOR_PATHS: &str = "RUNOLA_TEST_ASK_FOR_PATHS";
+
+/// Not a test: [`Sandbox::paths`] runs this binary again with a sandbox's environment, and this
+/// says what the crate's path functions make of it. Run on its own it does nothing.
+#[test]
+fn print_the_paths_asked_for() {
+    if std::env::var_os(ASK_FOR_PATHS).is_none() {
+        return;
+    }
+    use runola_core::paths;
+    println!("RUNOLA-SOCKET={}", paths::socket_path().unwrap().display());
+    println!("RUNOLA-STATE={}", paths::state_dir().unwrap().display());
+    println!("RUNOLA-RUNTIME={}", paths::runtime_dir().unwrap().display());
 }
 
 fn stderr(out: &Output) -> String {
@@ -176,6 +236,7 @@ fn dir_exists(path: &Path) -> bool {
     path.exists()
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
@@ -183,13 +244,19 @@ fn shell_word(word: &str) -> String {
 /// Runs the command line on a pseudo-terminal, so it asks its questions as it would for a
 /// person, and calls `on_prompt` once the question is waiting for an answer.
 fn interactive(sandbox: &Sandbox, args: &[&str], answer: &str, on_prompt: impl FnOnce()) -> (ExitStatus, String) {
-    let command = format!(
-        "{} {}",
-        shell_word(env!("CARGO_BIN_EXE_runola-cli")),
-        args.iter().map(|a| shell_word(a)).collect::<Vec<_>>().join(" ")
-    );
     let mut child_command = Command::new("script");
-    child_command.args(["-qec", &command, "/dev/null"]);
+    if cfg!(target_os = "macos") {
+        // BSD `script`: the file to write the typescript to, then the command and its arguments.
+        child_command.args(["-q", "/dev/null", env!("CARGO_BIN_EXE_runola-cli")]).args(args);
+    } else {
+        // util-linux `script`: the command as one string for a shell.
+        let command = format!(
+            "{} {}",
+            shell_word(env!("CARGO_BIN_EXE_runola-cli")),
+            args.iter().map(|a| shell_word(a)).collect::<Vec<_>>().join(" ")
+        );
+        child_command.args(["-qec", &command, "/dev/null"]);
+    }
     sandbox.sandbox_env(&mut child_command);
     let mut child = child_command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -237,7 +304,9 @@ fn interactive(sandbox: &Sandbox, args: &[&str], answer: &str, on_prompt: impl F
     (status, seen)
 }
 
+/// The human output is what master's was, byte for byte, on the platform the fixture was made on.
 #[test]
+#[cfg(target_os = "linux")]
 fn doctor_human_output_matches_master_byte_for_byte() {
     let sandbox = Sandbox::new();
     let out = sandbox.run(&["doctor"]);
@@ -250,7 +319,15 @@ fn doctor_human_output_matches_master_byte_for_byte() {
     };
     let expected = expected.replace("{{SANDBOX}}", &sandbox.tmp.path().display().to_string());
     assert_eq!(stdout(&out), expected, "doctor's human output changed from master's");
+}
 
+/// On every platform `--json` carries the checks the human output shows, in its order.
+#[test]
+fn doctor_json_carries_the_checks_the_human_output_shows_in_order() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["doctor"]);
+    assert_success(&out);
+    let human = stdout(&out);
     let json_out = sandbox.run(&["doctor", "--json"]);
     assert_success(&json_out);
     let rows: Vec<serde_json::Value> = serde_json::from_str(&stdout(&json_out)).unwrap();
@@ -260,6 +337,17 @@ fn doctor_human_output_matches_master_byte_for_byte() {
         assert!(row["ok"].is_boolean(), "{row}");
         assert!(row["detail"].is_string(), "{row}");
         assert!(row.get("fix").is_some(), "{row}");
+    }
+    // Each check's words are in the human output, one after another, and a fix after its check.
+    let mut from = 0;
+    for row in &rows {
+        let detail = row["detail"].as_str().unwrap();
+        let at = human[from..].find(detail).unwrap_or_else(|| panic!("{detail:?} not found in order in:\n{human}"));
+        from += at + detail.len();
+        if let Some(fix) = row["fix"].as_str() {
+            let at = human[from..].find(fix).unwrap_or_else(|| panic!("fix {fix:?} not found in order in:\n{human}"));
+            from += at + fix.len();
+        }
     }
 }
 
@@ -274,9 +362,8 @@ impl FakeService {
         sandbox: &Sandbox,
         handler: impl Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + 'static,
     ) -> FakeService {
-        let dir = sandbox.run.join("runola");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("runola.sock");
+        // Where the command line will look for it, whatever the platform says that is.
+        let path = sandbox.paths().socket;
         let _ = std::fs::remove_file(&path);
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -456,13 +543,20 @@ fn mcp_errors_never_show_paths_and_list_action_items_reports_unreadable() {
             (13, "stop_recording", serde_json::json!({})),
         ];
         let (replies, out, err) = mcp_session(&sandbox, &calls);
-        let library_path = sandbox.library.display().to_string();
-        let home_path = sandbox.home.display().to_string();
-        assert!(!err.contains(&library_path) && !err.contains(&home_path), "{file}: stderr leaked a path: {err}");
-        assert!(!out.contains(&library_path) && !out.contains(&home_path), "{file}: stdout leaked a path: {out}");
-        let log_path = sandbox.state.join("runola/assistants.jsonl");
+        // The paths as written, and as the system resolves them (`/tmp` is `/private/tmp` on a Mac).
+        let spelled = |path: &Path| {
+            let mut names = vec![path.display().to_string()];
+            names.extend(path.canonicalize().ok().map(|p| p.display().to_string()));
+            names
+        };
+        let mut secrets = spelled(&sandbox.library);
+        secrets.extend(spelled(&sandbox.home));
+        let leaked = |said: &str| secrets.iter().any(|path| said.contains(path.as_str()));
+        assert!(!leaked(&err), "{file}: stderr leaked a path: {err}");
+        assert!(!leaked(&out), "{file}: stdout leaked a path: {out}");
+        let log_path = sandbox.paths().state.join("assistants.jsonl");
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        assert!(!log.contains(&library_path) && !log.contains(&home_path), "{file}: activity log leaked a path: {log}");
+        assert!(!leaked(&log), "{file}: activity log leaked a path: {log}");
         for secret in [hidden_folder.as_str(), "Hidden Salary Review"] {
             assert!(!out.contains(secret), "{file}: stdout named a hidden meeting: {out}");
             assert!(!err.contains(secret), "{file}: stderr named a hidden meeting: {err}");
@@ -694,6 +788,9 @@ fn trash_on_a_busy_meeting_exits_with_the_busy_code() {
     let _claim = claimed.claim().unwrap();
     let mut command = sandbox.command(&["trash", &meeting.id(), "--yes"]);
     command.env("XDG_RUNTIME_DIR", shared_runtime());
+    // Where this process took the claim, as the command line finds it on a Mac.
+    #[cfg(target_os = "macos")]
+    command.env("HOME", shared_runtime());
     let out = command.output().unwrap();
     assert_eq!(out.status.code(), Some(5), "busy is exit 5\nstdout: {}\nstderr: {}", stdout(&out), stderr(&out));
     assert!(meeting.dir().join("meeting.json").is_file(), "the meeting is still there");
@@ -719,10 +816,18 @@ fn trash_refuses_when_the_runtime_folder_is_unusable() {
     let sandbox = Sandbox::new();
     let library = sandbox.library();
     let meeting = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
-    let unusable = sandbox.tmp.path().join("not a runtime folder");
-    std::fs::write(&unusable, "not a folder").unwrap();
+    // The folder the command line keeps its socket in, made a file. On Linux it is told where
+    // that is; on a Mac it is under the state folder, wherever the home folder puts it.
     let mut command = sandbox.command(&["trash", &meeting.id(), "--yes"]);
-    command.env("XDG_RUNTIME_DIR", &unusable);
+    if cfg!(target_os = "linux") {
+        let unusable = sandbox.tmp.path().join("not a runtime folder");
+        std::fs::write(&unusable, "not a folder").unwrap();
+        command.env("XDG_RUNTIME_DIR", &unusable);
+    } else {
+        let runtime = sandbox.paths().runtime;
+        std::fs::remove_dir_all(&runtime).unwrap();
+        std::fs::write(&runtime, "not a folder").unwrap();
+    }
     let out = command.output().unwrap();
     assert_eq!(out.status.code(), Some(5), "not safe to act alone: {} {}", stdout(&out), stderr(&out));
     let said = stderr(&out);
