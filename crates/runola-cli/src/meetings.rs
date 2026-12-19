@@ -1147,6 +1147,11 @@ fn running_service() -> RunningService {
     use runola_core::control::CallError;
     match runola_core::control::call(&Request::Status) {
         Err(CallError::NotRunning) => RunningService::NotRunning,
+        // A Runola that couldn't bind its socket keeps its window, and may have this meeting
+        // open with notes not yet saved. With no way to ask, moving it is not safe.
+        Err(CallError::NoEndpoint) => RunningService::Unclear(
+            "Runola can't be asked whether this meeting is in use, because the path to its control socket is too long; nothing was moved".into(),
+        ),
         Err(CallError::Failed(e)) => {
             RunningService::Unclear(format!("Runola is running but didn't answer ({e}); nothing was moved"))
         }
@@ -1222,7 +1227,7 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
                     )
                     .into());
                 }
-                Err(CallError::NotRunning) => {
+                Err(CallError::NotRunning | CallError::NoEndpoint) => {
                     return Err(runola_core::store::Busy(
                         "Runola is running but didn't answer; nothing was moved".into(),
                     )

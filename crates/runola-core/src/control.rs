@@ -235,6 +235,9 @@ pub struct Job {
 pub enum CallError {
     /// No Runola is running.
     NotRunning,
+    /// The control path is too long to be a socket's address, so no Runola can be asked here.
+    /// One may still be running, with its window open: it carries on without the socket.
+    NoEndpoint,
     Failed(std::io::Error),
 }
 
@@ -242,6 +245,9 @@ impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CallError::NotRunning => write!(f, "Runola isn't running"),
+            CallError::NoEndpoint => {
+                write!(f, "Runola can't be asked here: the path to its control socket is too long")
+            }
             CallError::Failed(e) => write!(f, "couldn't reach Runola: {e}"),
         }
     }
@@ -274,10 +280,11 @@ pub fn too_long_for_a_socket(path: &Path) -> bool {
 }
 
 pub fn call_at(path: &Path, request: &Request, timeout: Duration) -> Result<Reply, CallError> {
-    // A path like that can't have a Runola at the end of it: say it isn't running, as it isn't,
-    // instead of that it didn't answer.
+    // Nothing can listen at a path like that, so nothing was asked and nothing "didn't answer".
+    // That is not the same as no Runola running: a window that couldn't bind its socket keeps
+    // running, and whoever is about to act alone must know it may be there.
     if too_long_for_a_socket(path) {
-        return Err(CallError::NotRunning);
+        return Err(CallError::NoEndpoint);
     }
     let mut stream = UnixStream::connect(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => CallError::NotRunning,
@@ -478,12 +485,12 @@ mod tests {
     }
 
     #[test]
-    fn a_path_too_long_to_be_a_socket_is_not_running_and_not_a_failure() {
+    fn a_path_too_long_to_be_a_socket_is_its_own_answer_not_a_failure_and_not_nobody_home() {
         let tmp = tempfile::tempdir().unwrap();
         let long = tmp.path().join("a".repeat(120)).join("runola.sock");
         assert!(too_long_for_a_socket(&long));
         assert!(!too_long_for_a_socket(&tmp.path().join("runola.sock")));
-        assert!(matches!(call_at(&long, &Request::Ping, Duration::from_secs(1)), Err(CallError::NotRunning)));
+        assert!(matches!(call_at(&long, &Request::Ping, Duration::from_secs(1)), Err(CallError::NoEndpoint)));
     }
 
     #[test]

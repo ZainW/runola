@@ -290,8 +290,11 @@ fn interactive(sandbox: &Sandbox, args: &[&str], answer: &str, on_prompt: impl F
     on_prompt();
     writeln!(stdin, "{answer}").unwrap();
     let _ = stdin.flush();
-    drop(stdin);
+    // Kept open until the child is gone: a Mac's `script` passes on the end of its input as the
+    // terminal's end-of-file before the answer queued ahead of it, and the question then reads
+    // nothing.
     let status = child.wait().unwrap();
+    drop(stdin);
     let mut err = String::new();
     if let Some(mut stderr) = child.stderr.take() {
         let _ = stderr.read_to_string(&mut err);
@@ -832,6 +835,27 @@ fn trash_refuses_when_the_runtime_folder_is_unusable() {
     assert_eq!(out.status.code(), Some(5), "not safe to act alone: {} {}", stdout(&out), stderr(&out));
     let said = stderr(&out);
     assert!(said.contains("Runola is running but didn't answer"), "{said}");
+    assert!(meeting.dir().join("meeting.json").is_file(), "the meeting is still there");
+}
+
+/// A Runola whose socket path is too long to bind keeps its window, so the command line can't
+/// take the silence for an empty room. On Linux the runtime folder can be pointed somewhere
+/// long; on a Mac the path follows the home folder, which the sandbox keeps short on purpose.
+#[cfg(target_os = "linux")]
+#[test]
+fn trash_refuses_when_the_socket_path_is_too_long_to_ask_a_running_runola() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
+    let long = sandbox.tmp.path().join("r".repeat(120));
+    std::fs::create_dir_all(&long).unwrap();
+    std::fs::set_permissions(&long, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut command = sandbox.command(&["trash", &meeting.id(), "--yes"]);
+    command.env("XDG_RUNTIME_DIR", &long);
+    let out = command.output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "not safe to act alone: {} {}", stdout(&out), stderr(&out));
+    let said = stderr(&out);
+    assert!(said.contains("too long") && said.contains("nothing was moved"), "{said}");
     assert!(meeting.dir().join("meeting.json").is_file(), "the meeting is still there");
 }
 
