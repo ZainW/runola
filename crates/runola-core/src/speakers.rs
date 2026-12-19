@@ -4,6 +4,7 @@
 //!
 //! Only the transcript is read, on this machine. The guesses are offered, never applied.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::stt::{Segment, YOU};
@@ -127,7 +128,7 @@ struct Mention {
 /// A word as said, with the punctuation around it set apart.
 struct Word<'a> {
     bare: &'a str,
-    lower: String,
+    lower: Cow<'a, str>,
     /// Followed by a comma or a sentence's end.
     comma: bool,
     stop: bool,
@@ -158,12 +159,16 @@ fn words(text: &str) -> Vec<Word<'_>> {
 }
 
 /// A word in lowercase, with a typographic apostrophe made plain so "I’m" is "i'm".
-fn lowercase(word: &str) -> String {
+fn lowercase(word: &str) -> Cow<'_, str> {
     if word.is_ascii() {
-        return word.to_ascii_lowercase();
+        return if word.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(word.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(word)
+        };
     }
     let lower = word.to_lowercase();
-    if lower.contains('’') { lower.replace('’', "'") } else { lower }
+    Cow::Owned(if lower.contains('’') { lower.replace('’', "'") } else { lower })
 }
 
 /// Every word the transcript ever says in lowercase. A capitalised word found here as well is
@@ -172,7 +177,7 @@ fn lowercase_words<'a>(said: &'a [Vec<Word<'a>>]) -> HashSet<&'a str> {
     said.iter()
         .flatten()
         .filter(|w| w.bare.chars().next().is_some_and(char::is_lowercase))
-        .map(|w| w.lower.as_str())
+        .map(|w| w.lower.as_ref())
         .collect()
 }
 
@@ -377,7 +382,7 @@ fn mentions(words: &[Word<'_>], lowercase: &HashSet<&str>) -> Vec<Mention> {
     };
     for at in 0..words.len() {
         // Most words start no phrase at all; looking at each list is the costly part.
-        if !PHRASE_STARTS.contains(&words[at].lower.as_str()) {
+        if !PHRASE_STARTS.contains(&words[at].lower.as_ref()) {
             continue;
         }
         for (phrases, introduced, thanks) in [
@@ -436,14 +441,14 @@ fn name_at(words: &[Word<'_>], at: usize, lowercase: &HashSet<&str>, strict: boo
         w.capitalised()
             && w.bare.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'))
             && w.bare.chars().count() >= 2
-            && !NOT_NAMES.contains(&w.lower.as_str())
-            && !(strict && lowercase.contains(w.lower.as_str()))
+            && !NOT_NAMES.contains(&w.lower.as_ref())
+            && !(strict && lowercase.contains(w.lower.as_ref()))
     };
     let first = words.get(at).filter(|w| is_name(w))?;
     let mut name = first.bare.to_owned();
     if !first.comma
         && !first.stop
-        && let Some(second) = words.get(at + 1).filter(|w| is_name(w) && !lowercase.contains(w.lower.as_str()))
+        && let Some(second) = words.get(at + 1).filter(|w| is_name(w) && !lowercase.contains(w.lower.as_ref()))
     {
         name = format!("{name} {}", second.bare);
     }
