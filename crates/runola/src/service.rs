@@ -17,6 +17,7 @@ impl App {
             seconds: measured.as_ref().map_or(self.elapsed() as f64, |r| r.seconds) as u64,
             mic: measured.as_ref().map_or(live.mic, |r| r.mic),
             system: measured.as_ref().map_or(live.system, |r| r.system),
+            problems: measured.as_ref().map_or_else(|| live.problems.clone(), |r| r.problems.clone()),
             started_by: live.started_by.clone(),
         });
         Status {

@@ -427,6 +427,7 @@ pub struct Live {
     pub source: Option<String>,
     /// Things going wrong while it records, such as a microphone that isn't there.
     pub problems: Vec<String>,
+    pub alerts: crate::recording_alerts::RecordingAlerts,
     /// The call this recording was started for has ended: offer to stop.
     pub call_ended: bool,
     /// An assistant that started it, which the window says.
@@ -986,6 +987,7 @@ pub struct App {
     pub banner: Option<(String, String, String)>,
     pub meetings: Vec<Meeting>,
     pub selected: Option<String>,
+    pub window_focused: bool,
     /// What the card shows when no meeting is open.
     pub view: View,
     /// Every meeting's action items and people, as last read on the indexer's thread.
@@ -1122,6 +1124,7 @@ impl Default for App {
             banner: None,
             meetings: Vec::new(),
             selected: None,
+            window_focused: false,
             view: View::Meetings,
             overview: Default::default(),
             people: Vec::new(),
@@ -1618,6 +1621,7 @@ impl App {
             system: 0.0,
             source,
             problems: Vec::new(),
+            alerts: Default::default(),
             call_ended: false,
             started_by: None,
             rough: self.engine.as_ref().and_then(|engine| engine.rough(None)),

@@ -1,5 +1,6 @@
 //! The commands about meetings: recording, listing, searching, reading, writing up, naming.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -192,6 +193,7 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
     eprintln!("Recording \"{folder}\". Press Ctrl-C to stop.");
     let limit = seconds.map(|s| s.saturating_mul(1000));
     let mut missed = 0;
+    let mut warnings = HashSet::new();
     loop {
         std::thread::sleep(Duration::from_millis(200));
         // Only one meeting records at a time, so this is ours, even if it was renamed meanwhile.
@@ -213,6 +215,7 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
             break;
         };
         folder = recording.meeting.clone();
+        recording_warnings(&mut warnings, &recording.problems);
         eprint!(
             "\r{}  mic {}  system {} ",
             api::clock(recording.seconds * 1000),
@@ -226,6 +229,12 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
             break;
         }
     }
+    // In particular, a disk failure can end the recording between two status requests.
+    if let Ok((_, library)) = open_library()
+        && let Ok(meeting) = folder_in(&library, &folder)
+    {
+        recording_warnings(&mut warnings, &meeting.meta.problems);
+    }
     if no_wait {
         println!("{folder}");
         eprintln!("Runola is writing it up. `runola show {}` when it's done.", shell_quote(&folder));
@@ -236,6 +245,15 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
     wait_for(&folder, interrupts)?;
     let (_, library) = open_library()?;
     show(&folder_in(&library, &folder)?.id(), Part::All, false)
+}
+
+fn recording_warnings(seen: &mut HashSet<String>, problems: &[String]) {
+    for problem in problems {
+        let key = problem.split_once(':').map_or(problem.as_str(), |(key, _)| key);
+        if seen.insert(key.to_owned()) {
+            eprintln!("\nwarning: {problem}");
+        }
+    }
 }
 
 /// A meter position, 0 to 1, as a bar.
@@ -303,11 +321,13 @@ fn record_here(title: &str, seconds: Option<u64>) -> Result<()> {
     eprintln!("Recording into {}", tilde(meeting.dir()));
     eprintln!("Press Ctrl-C to stop.");
     let limit = seconds.map(Duration::from_secs);
+    let mut warnings = HashSet::new();
     while INTERRUPTS.load(Ordering::Relaxed) == 0
         && !capture.failed()
         && limit.is_none_or(|limit| capture.elapsed() < limit)
     {
         let (elapsed, levels) = (capture.elapsed().as_secs(), capture.levels());
+        recording_warnings(&mut warnings, &capture.problems());
         eprint!(
             "\r{:02}:{:02}  mic {}  system {} ",
             elapsed / 60,
@@ -327,9 +347,7 @@ fn record_here(title: &str, seconds: Option<u64>) -> Result<()> {
         meta.status = Status::Recorded;
     })?;
     drop(claim);
-    for problem in &recording.problems {
-        eprintln!("warning: {problem}");
-    }
+    recording_warnings(&mut warnings, &recording.problems);
     if !recording.mic.has_audio() && !recording.system.has_audio() {
         eprintln!("warning: both tracks are silent");
     }

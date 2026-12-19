@@ -13,6 +13,7 @@ mod engine;
 mod fixtures;
 mod overview;
 mod palette;
+mod recording_alerts;
 mod service;
 mod ui;
 mod updates;
@@ -191,6 +192,17 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let showing = desktop::window_showing();
     let tick = Duration::from_millis(if showing { 100 } else { 1000 });
     if let (Some(recording), Some(live)) = (engine.recording(), &mut s.live) {
+        let looking = showing
+            && s.window_focused
+            && s.view == app::View::Meetings
+            && s.selected.as_ref() == Some(&live.id)
+            && s.settings.is_none()
+            && s.onboarding.is_none()
+            && !s.whats_new
+            && s.palette.is_none();
+        if let Some(alert) = live.alerts.next(recording.seconds, looking, &recording.problems) {
+            desktop::notify(alert.title, alert.body, None);
+        }
         let problems_changed = live.problems != recording.problems;
         (live.base, live.since, live.mic, live.system) = (recording.seconds, clock, recording.mic, recording.system);
         live.problems = recording.problems;
@@ -627,6 +639,7 @@ fn scene_during(s: &mut App) {
         system: 0.0,
         source: Some("Firefox".into()),
         problems: Vec::new(),
+        alerts: Default::default(),
         call_ended: false,
         started_by: None,
         rough: None,
@@ -1291,6 +1304,7 @@ fn main() -> std::process::ExitCode {
     };
     let mut app = rune::App::new(spec)
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((13.0, 13.0)), drag_regions: true })
+        .on_focus(|s, focused, _| s.window_focused = focused)
         .standard_menus()
         // Closing the window mid-call must not lose the recording.
         .on_quit(|s: &mut App, _: &mut Tx| {
