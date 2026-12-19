@@ -358,7 +358,7 @@ fn library_row(s: &App, p: &Pal, m: &Meeting) -> El {
     let live = s.is_recording(&m.id);
     let version = (
         (&m.title, &m.when, m.minutes, m.stage as u8, m.interrupted, m.unread, m.has_you),
-        (m.others.len(), m.others.first(), s.selected.as_deref() == Some(m.id.as_str())),
+        (s.sidebar_people(m), s.selected.as_deref() == Some(m.id.as_str())),
         (live, live.then(|| s.elapsed()), s.hits.get(&m.id).and_then(Option::as_ref).map(|f| (&f.text, f.hit))),
         p.dark,
     );
@@ -395,11 +395,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         Stage::Unfinished => ("Not written up", p.amber),
         Stage::Done => ("", p.secondary),
     };
-    let people = match m.voices().len() {
-        0 | 1 => String::new(),
-        2 if m.has_you && m.is_named(crate::app::Voice::Other(0)) => m.voice_name(crate::app::Voice::Other(0)),
-        n => format!("{n} people"),
-    };
+    let people = s.sidebar_people(m);
     let detail = if note.is_empty() { people } else { note.to_string() };
     if !detail.is_empty() {
         meta = meta

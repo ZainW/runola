@@ -246,7 +246,7 @@ fn found_row(s: &App, p: &Pal, found: &(String, crate::app::Match)) -> El {
         Place::Notes => format!("{} · notes", m.title),
         Place::Transcript => m.title.clone(),
     };
-    let at = hit.line.and_then(|l| m.transcript.get(l)).map(|t| clock(t.at));
+    let at = hit.at_seconds.map(clock);
     line(p, glyph, main, Some(place), at)
 }
 

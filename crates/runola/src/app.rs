@@ -311,6 +311,21 @@ pub struct Match {
     pub snippet: Option<Snippet>,
     /// The transcript line, by position, for a match in what was said.
     pub line: Option<usize>,
+    pub at_seconds: Option<u32>,
+    pub people: Option<String>,
+}
+
+pub fn people_label(has_you: bool, others: usize, first: Option<&str>) -> String {
+    if has_you
+        && others == 1
+        && let Some(name) = first.filter(|name| !name.is_empty())
+    {
+        return name.to_string();
+    }
+    match others + usize::from(has_you) {
+        0 | 1 => String::new(),
+        n => format!("{n} people"),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -982,6 +997,7 @@ pub struct App {
     pub hits: std::collections::HashMap<String, Option<Snippet>>,
     /// The transcript line the filter found in a meeting, where that is what matched.
     pub hit_lines: std::collections::HashMap<String, usize>,
+    pub hit_people: std::collections::HashMap<String, String>,
     pub filtered_for: Option<String>,
     pub filter_rows_for: String,
     /// A search waits for a pause in typing.
@@ -1098,6 +1114,7 @@ impl Default for App {
             filter: TextEdit::new(""),
             hits: Default::default(),
             hit_lines: Default::default(),
+            hit_people: Default::default(),
             filtered_for: None,
             filter_rows_for: String::new(),
             typed: Typing::default(),
@@ -1219,6 +1236,15 @@ impl App {
         !self.filter.text.trim().is_empty() && !self.filter_current()
     }
 
+    pub fn sidebar_people(&self, meeting: &Meeting) -> String {
+        if !meeting.loaded
+            && let Some(people) = self.hit_people.get(&meeting.id)
+        {
+            return people.clone();
+        }
+        people_label(meeting.has_you, meeting.others.len(), meeting.others.first().map(String::as_str))
+    }
+
     /// Whether the filter should search now, at `clock`, or else when to look again. Clearing
     /// it, and meetings changing under it, search at once; typing waits for a pause.
     pub fn search_due(&mut self, clock: f64) -> Result<(), f64> {
@@ -1251,12 +1277,16 @@ impl App {
             return false;
         };
         self.hit_lines.clear();
+        self.hit_people.clear();
         self.hits = results
             .hits
             .into_iter()
             .map(|(id, found)| {
                 if let Some(line) = found.line {
                     self.hit_lines.insert(id.clone(), line);
+                }
+                if let Some(people) = found.people {
+                    self.hit_people.insert(id.clone(), people);
                 }
                 (id, found.snippet)
             })
@@ -2838,14 +2868,13 @@ mod tests {
         recent
             .set_transcript(&Transcript {
                 engine: "test".into(),
-                segments: vec![Segment {
-                    speaker: "s1".into(),
-                    start_ms: 2_000,
-                    end_ms: 4_000,
-                    text: "a penguin".into(),
-                }],
+                segments: vec![
+                    Segment { speaker: YOU.into(), start_ms: 0, end_ms: 1000, text: "Hello".into() },
+                    Segment { speaker: "s1".into(), start_ms: 2_000, end_ms: 4_000, text: "a penguin".into() },
+                ],
             })
             .unwrap();
+        recent.rename_speaker("s1", "Dana").unwrap();
         let (wake, ready) = std::sync::mpsc::channel();
         let engine = Engine::on_library(
             library,
@@ -2868,10 +2897,20 @@ mod tests {
         assert_eq!(app.visible().len(), 2, "the library remains visible while the first search runs");
         settle(&mut app);
         assert_eq!(app.visible().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [recent.id()]);
-        assert_eq!(app.hit_lines[&recent.id()], 0);
+        assert_eq!(app.hit_lines[&recent.id()], 1);
         assert!(app.meetings.iter().all(|m| !m.loaded));
+        assert_eq!(app.sidebar_people(app.meeting(&recent.id()).unwrap()), "Dana");
+        let pending = app.request_search("penguin".into(), Surface::Palette);
+        let until = Instant::now() + Duration::from_secs(5);
+        let palette = loop {
+            if let Some(result) = pending.take() {
+                break result;
+            }
+            ready.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
+        };
+        assert_eq!(palette.hits[0].1.at_seconds, Some(2));
         crate::palette::open_top_hit(&mut app);
-        assert_eq!(app.open().unwrap().transcript[0].at, 2);
+        assert_eq!(app.open().unwrap().transcript[1].at, 2);
         assert!(!app.meeting(&older.id()).unwrap().loaded);
 
         app.name_voice(0, "Priya");

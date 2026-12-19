@@ -10,7 +10,7 @@ use rune::Waker;
 use runola_core::jobs::Cancel;
 use runola_core::search::{Index, Needle, Place, Snippet};
 
-use crate::app::{Match, Meeting, Turn, Voice};
+use crate::app::{Match, Meeting, Turn, Voice, people_label};
 
 pub const PER_MEETING: usize = 3;
 const MOST_FOUND: usize = 30;
@@ -114,6 +114,8 @@ struct Texts {
     speakers: std::collections::BTreeMap<String, String>,
     index: Index,
     bytes: usize,
+    has_you: bool,
+    others: usize,
 }
 
 impl Texts {
@@ -123,10 +125,18 @@ impl Texts {
         };
         let runola_core::search::SearchTexts { notes, enhanced: markdown, transcript } = text;
         let on_disk = runola_core::store::Meeting::load(dir.to_path_buf())?;
+        let (mut has_you, mut others) = (false, 0);
         let turns: Vec<_> = transcript
             .into_iter()
             .flat_map(|transcript| transcript.segments)
-            .map(|s| Turn { at: (s.start_ms / 1000) as u32, voice: Voice::of(&s.speaker), text: s.text })
+            .map(|s| {
+                let voice = Voice::of(&s.speaker);
+                has_you |= s.speaker == runola_core::stt::YOU;
+                if let Voice::Other(i) = voice {
+                    others = others.max(i + 1);
+                }
+                Turn { at: (s.start_ms / 1000) as u32, voice, text: s.text }
+            })
             .collect();
         let index = index(&notes, &markdown, &turns);
         let speakers = on_disk.meta.speakers;
@@ -136,7 +146,11 @@ impl Texts {
             + turns.iter().map(|turn| turn.text.capacity()).sum::<usize>()
             + speakers.iter().map(|(id, name)| id.capacity() + name.capacity()).sum::<usize>()
             + index.capacity();
-        Ok(Some(Self { notes, markdown, turns, speakers, index, bytes }))
+        Ok(Some(Self { notes, markdown, turns, speakers, index, bytes, has_you, others }))
+    }
+
+    fn people(&self) -> String {
+        people_label(self.has_you, self.others, self.speakers.get("s1").map(String::as_str))
     }
 
     fn find(&self, title: &str, needle: &Needle, limit: usize) -> Vec<Match> {
@@ -185,6 +199,7 @@ impl Cache {
                 break;
             }
             let cache = &self.files;
+            let all = &Needle::new("");
             let found = std::thread::scope(|scope| {
                 let workers: Vec<_> = batch
                     .chunks(batch.len().div_ceil(threads))
@@ -194,14 +209,23 @@ impl Cache {
                                 .take_while(|_| !cancel.is_cancelled())
                                 .map(|entry| {
                                     let cached = cache.get(&entry.dir);
-                                    let read = (cached.is_none()
-                                        && !(per_meeting == 1 && title_matches(&entry.title, needle)))
-                                    .then(|| Texts::read(&entry.dir, needle).ok().flatten())
-                                    .flatten();
-                                    let hits = cached.or(read.as_ref()).map_or_else(
+                                    let read_for = if per_meeting == 1 && title_matches(&entry.title, needle) {
+                                        all
+                                    } else {
+                                        needle
+                                    };
+                                    let read = cached
+                                        .is_none()
+                                        .then(|| Texts::read(&entry.dir, read_for).ok().flatten())
+                                        .flatten();
+                                    let texts = cached.or(read.as_ref());
+                                    let mut hits = texts.map_or_else(
                                         || title_match(&entry.title, needle).into_iter().collect(),
                                         |texts| texts.find(&entry.title, needle, per_meeting),
                                     );
+                                    if let Some(hit) = hits.first_mut().filter(|_| per_meeting == 1) {
+                                        hit.people = texts.map(Texts::people);
+                                    }
                                     (entry, hits, read)
                                 })
                                 .collect::<Vec<_>>()
@@ -255,7 +279,13 @@ fn title_matches(title: &str, needle: &Needle) -> bool {
 }
 
 fn title_match(title: &str, needle: &Needle) -> Option<Match> {
-    title_matches(title, needle).then_some(Match { place: Place::Title, snippet: None, line: None })
+    title_matches(title, needle).then_some(Match {
+        place: Place::Title,
+        snippet: None,
+        line: None,
+        at_seconds: None,
+        people: None,
+    })
 }
 
 struct Content<'a> {
@@ -274,15 +304,20 @@ impl Content<'_> {
             })
         };
         found.extend(self.index.find_all(needle, limit - found.len()).into_iter().filter_map(|at| {
-            let (place, snippet, line) = match at {
-                0 => (Place::MyNotes, in_lines(self.notes), None),
-                1 => (Place::Notes, in_lines(self.markdown), None),
+            let (place, snippet, line, at_seconds) = match at {
+                0 => (Place::MyNotes, in_lines(self.notes), None, None),
+                1 => (Place::Notes, in_lines(self.markdown), None, None),
                 n => {
                     let t = self.turns.get(n - 2)?;
-                    (Place::Transcript, Snippet::around(&t.text, &needle.text, Some(&voice_name(t.voice))), Some(n - 2))
+                    (
+                        Place::Transcript,
+                        Snippet::around(&t.text, &needle.text, Some(&voice_name(t.voice))),
+                        Some(n - 2),
+                        Some(t.at),
+                    )
                 }
             };
-            Some(Match { place, snippet: Some(snippet?), line })
+            Some(Match { place, snippet: Some(snippet?), line, at_seconds, people: None })
         }));
         found
     }

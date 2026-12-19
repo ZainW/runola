@@ -978,7 +978,10 @@ mod tests {
             let p = s.palette.as_mut().unwrap();
             p.shown_for = "pric".into();
             p.searched_for = Some("pric".into());
-            p.found = vec![(first.id(), Match { place: Place::MyNotes, snippet: None, line: None })];
+            p.found = vec![(
+                first.id(),
+                Match { place: Place::MyNotes, snippet: None, line: None, at_seconds: None, people: None },
+            )];
             p.selected = Some(Item::Found { id: first.id(), place: Place::MyNotes, line: None });
             p.query = TextEdit::new("pricing");
             enter(s, tx, false);
