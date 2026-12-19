@@ -1073,11 +1073,11 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
 /// here, and retried, until they can be.
 fn unsaved_notes(p: &Pal, why: &str) -> El {
     let lead = icon(&I::WARNING, 15.0).color(p.amber);
-    el().w_full().pt(22.0).child(status_box(
+    el().w_full().pt(22.0).pb(16.0).child(status_box(
         p,
         "unsaved-notes",
         lead,
-        format!("Your notes couldn’t be saved: {}", sentence(why)),
+        format!("Your notes couldn’t be saved: {}", sentence(&why_unsaved(why))),
         "They are kept here until they can be.".into(),
         Some(action_button(p, "retry-notes-save", None, "Try again", false, true).on_press(
             |s: &mut App, tx: &mut Tx| {
@@ -1086,6 +1086,24 @@ fn unsaved_notes(p: &Pal, why: &str) -> El {
             },
         )),
     ))
+}
+
+/// A failed write in words: what stopped it, without the file's path or the system's error
+/// number. The path is the meeting's own folder, which the page already names.
+fn why_unsaved(why: &str) -> String {
+    let code = |n: u32| why.contains(&format!("(os error {n})"));
+    if code(28) {
+        "the disk is full".into()
+    } else if code(13) {
+        "Runola isn’t allowed to write to the meetings folder".into()
+    } else if code(30) {
+        "the meetings folder can only be read".into()
+    } else if code(2) {
+        "the meeting’s folder is gone".into()
+    } else {
+        let last = why.rsplit(": ").next().unwrap_or(why);
+        last.split(" (os error").next().unwrap_or(last).trim().to_string()
+    }
 }
 
 /// Why there are no notes yet, that nothing recorded has been lost, and what to do about it.
@@ -1176,6 +1194,17 @@ pub fn can_transcribe_here(s: &App, m: &Meeting) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_save_is_said_without_a_path_or_an_error_number() {
+        let full = "writing /home/me/Runola/Q1 roadmap/notes.md: No space left on device (os error 28)";
+        assert_eq!(super::why_unsaved(full), "the disk is full");
+        let denied = "writing /home/me/Runola/x/notes.md: Permission denied (os error 13)";
+        assert_eq!(super::why_unsaved(denied), "Runola isn’t allowed to write to the meetings folder");
+        let odd = "writing /home/me/Runola/x/notes.md: Input/output error (os error 5)";
+        assert_eq!(super::why_unsaved(odd), "Input/output error");
+        assert_eq!(super::why_unsaved("something else"), "something else");
+    }
 
     #[test]
     fn an_action_items_times_are_shown_as_a_points_are() {
