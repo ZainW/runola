@@ -299,12 +299,6 @@ pub fn unless_edited(s: &mut App, tx: &mut Tx, id: &str, anchor: &str, replace: 
     unless_edited_as(s, tx, id, anchor, false, replace);
 }
 
-/// Whether a choice is to be offered as rows in the palette: where there are no pop-up menus
-/// to open (Linux has none), a menu would answer nothing at once.
-fn rows() -> bool {
-    !rune::popup_menu_supported()
-}
-
 /// [`unless_edited`], asking in the palette's rows when `rows`.
 fn unless_edited_as(
     s: &mut App,
@@ -382,10 +376,11 @@ pub fn write_up_again_of(s: &mut App, tx: &mut Tx, id: &str) {
 }
 
 /// Writes the meeting that is open as the palette's command is pressed up again, asking in
-/// the palette's rows where menus can't open.
+/// the palette's own rows: the keyboard is there already, and a menu hanging off the palette
+/// would be two floating things.
 pub fn write_up_again(s: &mut App, tx: &mut Tx) {
     if let Some(id) = s.selected.clone() {
-        unless_edited_as(s, tx, &id, "more", rows(), App::write_up_again);
+        unless_edited_as(s, tx, &id, "more", true, App::write_up_again);
     }
 }
 
@@ -400,6 +395,26 @@ pub fn toggle_keep_of(s: &mut App, id: &str) {
 pub fn toggle_keep(s: &mut App, _: &mut Tx) {
     if let Some(id) = s.selected.clone() {
         toggle_keep_of(s, &id);
+    }
+}
+
+/// Whether meeting `id` still has its recording.
+fn has_audio(s: &App, id: &str) -> bool {
+    s.meeting(id).is_some_and(|m| m.audio_removed.is_none())
+}
+
+/// Keeps meeting `id`'s recording however long Settings says recordings stay, or lets it follow
+/// the setting again.
+pub fn toggle_keep_recording_of(s: &mut App, id: &str) {
+    if let Some(kept) = s.meeting(id).map(|m| m.keep_audio) {
+        s.keep_recording(id, !kept);
+    }
+}
+
+/// [`toggle_keep_recording_of`] the meeting that is open as it is pressed.
+pub fn toggle_keep_recording(s: &mut App, _: &mut Tx) {
+    if let Some(id) = s.selected.clone() {
+        toggle_keep_recording_of(s, &id);
     }
 }
 
@@ -434,6 +449,7 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
     let id = m.id.clone();
     let idle = !m.working() && !s.is_recording(&id);
     let kept = m.kept;
+    let keep_audio = m.keep_audio;
     let audio = m.audio_removed.is_none();
     let (has_notes, has_transcript) = (!m.markdown.trim().is_empty(), !m.transcript.is_empty());
     // The title can be changed while recording, but not while a write-up reads the folder.
@@ -451,7 +467,20 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         // From the start means transcribing again, which needs the recording.
         .item(PopupItem::new("again", "Write Up Again").enabled(idle && m.stage == Stage::Done && audio))
         .item(PopupItem::new("template", "Notes For…").enabled(idle))
-        .separator()
+        .separator();
+    // Only a meeting that still has its audio has one to keep.
+    let menu = if audio {
+        let menu = menu.item(PopupItem::new("keep-audio", "Keep This Recording").checked(keep_audio).enabled(idle));
+        // The setting can change later, so the item shows; this says what it does for now.
+        let menu = match s.keep_audio.days() {
+            None => menu.item(PopupItem::new("forever", "Recordings are kept forever now").enabled(false)),
+            Some(_) => menu,
+        };
+        menu.separator()
+    } else {
+        menu
+    };
+    let menu = menu
         .item(PopupItem::new("keep", "Keep from Assistants").checked(kept))
         .separator()
         .item(PopupItem::new("trash", "Move to Trash").enabled(idle));
@@ -472,6 +501,7 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         Some("again") if can_write_up_again(s, &id) => write_up_again_of(s, tx, &id),
         Some("template") if at_rest(s, &id) => pick_meeting_template_of(s, tx, &id),
         Some("keep") if s.meeting(&id).is_some() => toggle_keep_of(s, &id),
+        Some("keep-audio") if at_rest(s, &id) && has_audio(s, &id) => toggle_keep_recording_of(s, &id),
         Some("trash") if at_rest(s, &id) => s.trash(&id),
         _ => {}
     });
@@ -734,10 +764,10 @@ const SETTINGS_TEMPLATE: &str = "runola:settings-template";
 
 /// Offers the kinds of meeting this one's notes can be written for. Choosing writes them again.
 ///
-/// This is the palette's command, so where menus can't open the kinds are rows of the palette.
+/// This is the palette's command, so the kinds are rows of the palette, on every platform.
 pub fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
     if let Some(id) = s.selected.clone() {
-        pick_template_as(s, tx, &id, rows());
+        pick_template_as(s, tx, &id, true);
     }
 }
 
@@ -870,6 +900,7 @@ pub fn close_settings(s: &mut App, _: &mut Tx) {
             return;
         }
         rough = config.live_transcript();
+        s.keep_audio = config.capture.keep_audio;
     }
     s.transcribes_here = s.engine.is_some() && crate::engine::Engine::transcribes_here();
     s.models_here = s.engine.is_some() && crate::engine::Engine::local_models_present();
@@ -1252,6 +1283,20 @@ mod tests {
         assert!(app.meeting("roadmap").unwrap().kept && !app.meeting("dana").unwrap().kept);
         app.meeting_mut("roadmap").unwrap().stage = Stage::Writing;
         assert!(!at_rest(&app, "roadmap") && !can_write_up_again(&app, "roadmap"));
+    }
+
+    #[test]
+    fn keeping_a_recording_marks_the_meeting_and_says_so() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.select("roadmap");
+        assert!(has_audio(&app, "roadmap"));
+        toggle_keep_recording(&mut app, &mut Tx::default());
+        assert!(app.meeting("roadmap").unwrap().keep_audio && !app.meeting("roadmap").unwrap().kept);
+        assert_eq!(app.toast.as_ref().map(|(m, _)| m.as_str()), Some("This recording is kept"));
+        toggle_keep_recording_of(&mut app, "roadmap");
+        assert!(!app.meeting("roadmap").unwrap().keep_audio);
+        app.meeting_mut("dana").unwrap().audio_removed = Some(30);
+        assert!(!has_audio(&app, "dana"));
     }
 
     #[test]

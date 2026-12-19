@@ -454,6 +454,19 @@ fn experimental_page(s: &App, p: &Pal, k: &Kit) -> Vec<El> {
                     s.experimental.people,
                     toggle_people,
                 ),
+                crate::ui::assistants::switch_row(
+                    p,
+                    k,
+                    "experimental-spellcheck",
+                    "Spellcheck in your notes",
+                    if cfg!(target_os = "macos") {
+                        "Mark misspelt words in the notepad during a call, in the language of your Mac."
+                    } else {
+                        "Mark misspelt words in the notepad during a call. Needs a hunspell dictionary installed for your language, which is the one it checks."
+                    },
+                    s.experimental.spellcheck,
+                    toggle_spellcheck,
+                ),
             ],
         ),
     ]
@@ -469,6 +482,13 @@ fn toggle_action_items(s: &mut App) {
     s.experimental.action_items = on;
     if !on {
         s.leave_page(|view| *view == View::ActionItems);
+    }
+}
+
+fn toggle_spellcheck(s: &mut App) {
+    let on = !s.experimental.spellcheck;
+    if crate::ui::assistants::change_settings(s, |config| config.experimental.spellcheck = on) {
+        s.experimental.spellcheck = on;
     }
 }
 

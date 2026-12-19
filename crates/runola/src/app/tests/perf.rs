@@ -121,7 +121,8 @@ fn open() -> App {
             assert_eq!(s.overview.entries.len(), 600);
             s.people = s.overview.people();
             s.indexed = true;
-            s.experimental = runola_core::config::Experimental { action_items: true, people: true };
+            s.experimental =
+                runola_core::config::Experimental { action_items: true, people: true, ..Default::default() };
             assert!(!s.people.is_empty() && s.overview.open_count().0 > 0);
             s.show_view(if mode() == "people" { View::People } else { View::ActionItems });
         }

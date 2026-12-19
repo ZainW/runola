@@ -52,6 +52,7 @@ fn setup(s: &mut App, waker: Waker) {
     }
     let config = runola_core::config::Config::load_file().ok();
     s.updater.start(waker.clone(), config.as_ref().is_none_or(|config| config.updates.automatic));
+    s.keep_audio = config.as_ref().map(|config| config.capture.keep_audio).unwrap_or_default();
     s.experimental = config.map(|config| config.experimental).unwrap_or_default();
     match Engine::open(waker.clone()).and_then(|engine| Ok((engine.meetings()?, engine))) {
         Ok((meetings, engine)) => {
@@ -394,7 +395,7 @@ fn library(s: &mut App) {
 /// Some action items already ticked off, here and in a meeting's notes.
 fn ticked(s: &mut App) {
     library(s);
-    s.experimental = runola_core::config::Experimental { action_items: true, people: true };
+    s.experimental = runola_core::config::Experimental { action_items: true, people: true, ..Default::default() };
     s.mark_item("roadmap", 1, Some("Marcus"), "dry-run the migration script on staging", true);
     s.mark_item("dana", 2, Some("Me"), "book a follow-up for December", true);
     s.mark_item("kickoff", 0, Some("Dana K."), "send the pilot agreement to legal", true);
@@ -496,6 +497,13 @@ fn scene_home_empty(s: &mut App) {
     s.indexed = true;
 }
 
+/// A recording kept whatever the setting says, with recordings expiring after 30 days.
+fn scene_kept_recording(s: &mut App) {
+    scene_after(s);
+    s.keep_audio = runola_core::retention::KeepAudio::Days30;
+    s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").keep_audio = true;
+}
+
 fn scene_after(s: &mut App) {
     library(s);
     s.select("roadmap");
@@ -565,6 +573,14 @@ fn scene_palette(s: &mut App) {
 fn scene_palette_results(s: &mut App) {
     scene_palette(s);
     type_in_palette(s, "pilot");
+}
+
+/// Choosing among kinds of notes, as the palette's rows.
+fn scene_palette_choice(s: &mut App) {
+    scene_after(s);
+    let options = ["As in Settings (General)", "General", "1:1", "Standup", "Interview", "Customer call"]
+        .map(|label| palette::ChoiceOption { id: label.into(), label: label.into(), checked: label == "General" });
+    palette::open_choice(s, &mut rune::Tx::default(), "Notes for…", options.into(), |_, _, _| {});
 }
 
 fn type_in_palette(s: &mut App, words: &str) {
@@ -698,6 +714,29 @@ fn scene_marking(s: &mut App) {
     s.pad = TextEdit::new("Hamburg needs SAML\n[13:32] they won’t sign without it");
     let end = s.pad.text.len();
     s.pad.set_caret(end);
+}
+
+/// The notepad during a call with spellcheck turned on.
+fn scene_pad_spelling(s: &mut App) {
+    scene_marking(s);
+    s.experimental.spellcheck = true;
+    s.pad = TextEdit::new(
+        "Hamburg needs SAML\n[13:32] they won’t recieve it without a signature\nmail priya@example.com or see https://example.com/pricng",
+    );
+}
+
+/// A notepad of 5,000 words, for timing what typing into a long one costs.
+fn scene_marking_long(s: &mut App) {
+    scene_during(s);
+    let words =
+        ["pricing", "they", "recieve", "the", "hamburg", "needs", "wrong", "notes", "[13:32]", "SAML", "next", "week"];
+    let text: Vec<String> = (0..5000)
+        .map(|i| words[(i * 7 + i / 11) % words.len()].to_string())
+        .collect::<Vec<_>>()
+        .chunks(12)
+        .map(|c| c.join(" "))
+        .collect();
+    s.pad = TextEdit::new(text.join("\n"));
 }
 
 /// My notes of a finished meeting, two of its lines written at a marked moment.
@@ -1235,6 +1274,8 @@ const SCENES: &[Scene] = &[
     ("during", scene_during),
     ("marking", scene_marking),
     ("marked", scene_marked),
+    ("pad-long", scene_marking_long),
+    ("pad-spelling", scene_pad_spelling),
     ("live", scene_live),
     ("live-models", scene_live_models),
     ("live-skipped", scene_live_skipped),
@@ -1251,6 +1292,7 @@ const SCENES: &[Scene] = &[
     ("restored-window", scene_restored_window),
     ("restored-sidebar", scene_restored_sidebar),
     ("after", scene_after),
+    ("kept-recording", scene_kept_recording),
     ("menu-more", scene_menu_more),
     ("menu-model", scene_menu_model),
     ("menu-template", scene_menu_template),
@@ -1260,6 +1302,7 @@ const SCENES: &[Scene] = &[
     ("search-line", scene_search_line),
     ("palette", scene_palette),
     ("palette-results", scene_palette_results),
+    ("palette-choice", scene_palette_choice),
     ("ask-answering", scene_ask_answering),
     ("ask-answer", scene_ask_answer),
     ("ask-all", scene_ask_all),

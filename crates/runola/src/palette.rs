@@ -15,7 +15,7 @@ use crate::search::{self, Pending, Surface};
 const RECENT: usize = 5;
 
 pub struct Palette {
-    /// A short list to choose from in place of the search, where a pop-up menu can't open.
+    /// A short list to choose from in place of the search.
     pub choice: Option<Choice>,
     pub query: TextEdit,
     /// The row Enter does, even if a refresh changes where it sits.
@@ -91,6 +91,7 @@ pub enum Command {
     NewMeeting,
     Import,
     Stop,
+    StopWritingUp,
     Transcript,
     CopyNotes,
     CopyAll,
@@ -107,6 +108,7 @@ pub enum Command {
     ShowInFolder,
     CopyTranscript,
     Keep,
+    KeepRecording,
     GoActionItems,
     GoPeople,
     Speed,
@@ -116,10 +118,11 @@ pub enum Command {
 }
 
 impl Command {
-    const ALL: [Command; 30] = [
+    const ALL: [Command; 32] = [
         Command::NewMeeting,
         Command::Import,
         Command::Stop,
+        Command::StopWritingUp,
         Command::Transcript,
         Command::CopyNotes,
         Command::CopyAll,
@@ -136,6 +139,7 @@ impl Command {
         Command::ShowInFolder,
         Command::CopyTranscript,
         Command::Keep,
+        Command::KeepRecording,
         Command::GoActionItems,
         Command::GoPeople,
         Command::Speed,
@@ -154,6 +158,7 @@ impl Command {
             Command::NewMeeting => "New meeting".into(),
             Command::Import => "Import recording…".into(),
             Command::Stop => "Stop recording".into(),
+            Command::StopWritingUp => "Stop writing up".into(),
             Command::Transcript if s.showing(Panel::Transcript) => "Hide transcript".into(),
             Command::Transcript => "Show transcript".into(),
             Command::CopyNotes => "Copy notes".into(),
@@ -173,6 +178,8 @@ impl Command {
             Command::CopyTranscript => "Copy transcript".into(),
             Command::Keep if s.open().is_some_and(|m| m.kept) => "Let assistants see".into(),
             Command::Keep => "Keep from assistants".into(),
+            Command::KeepRecording if s.open().is_some_and(|m| m.keep_audio) => "Let this recording expire".into(),
+            Command::KeepRecording => "Keep this recording".into(),
             Command::GoActionItems => "Go to Action items".into(),
             Command::GoPeople => "Go to People".into(),
             Command::Speed => "Playback speed".into(),
@@ -189,6 +196,7 @@ impl Command {
             Command::NewMeeting => "record start call",
             Command::Import => "open file audio video zoom meet memo",
             Command::Stop => "end finish",
+            Command::StopWritingUp => "cancel abort halt notes transcript",
             Command::Transcript => "toggle",
             Command::CopyNotes | Command::CopyAll => "clipboard export markdown",
             Command::CopyPlain => "clipboard email slack paste recap summary clean",
@@ -206,6 +214,8 @@ impl Command {
             // Each direction has words of its own, so typing one never finds the other.
             Command::Keep if s.open().is_some_and(|m| m.kept) => "show allow reveal unhide visible",
             Command::Keep => "private hide hidden keep",
+            Command::KeepRecording if s.open().is_some_and(|m| m.keep_audio) => "follow setting delete audio retention",
+            Command::KeepRecording => "retain preserve protect audio retention forever",
             Command::GoActionItems => "tasks todo open page",
             Command::GoPeople => "contacts attendees speakers page",
             Command::Speed => "faster slower rate audio 1x 2x",
@@ -236,6 +246,7 @@ impl Command {
             Command::NewMeeting => &I::PLUS,
             Command::Import => &I::IMPORT,
             Command::Stop => &I::STOP,
+            Command::StopWritingUp => &I::STOP,
             Command::Transcript => &I::TRANSCRIPT,
             Command::CopyNotes | Command::CopyAll | Command::CopyPlain => &I::COPY,
             Command::EditNotes | Command::Rename => &I::PEN,
@@ -247,6 +258,7 @@ impl Command {
             Command::SaveMarkdown | Command::CopyTranscript => &I::COPY,
             Command::ShowInFolder => &I::FOLDER,
             Command::Keep => &I::LOCK,
+            Command::KeepRecording => &I::PIN,
             Command::GoActionItems => &I::CHECKLIST,
             Command::GoPeople => &I::PEOPLE,
             Command::Speed => &I::CLOCK,
@@ -260,7 +272,27 @@ impl Command {
     /// lists these after everything else, and never does one on Enter alone: it takes an arrow
     /// key or the pointer to pick it, as with Ask.
     pub fn destructive(self) -> bool {
-        matches!(self, Command::Trash | Command::WriteUpAgain | Command::NotesFor | Command::Keep)
+        matches!(
+            self,
+            Command::Trash | Command::WriteUpAgain | Command::NotesFor | Command::Keep | Command::StopWritingUp
+        )
+    }
+
+    /// Whether it is listed after every other command and is never the row Enter takes by
+    /// itself: what is [destructive](Self::destructive), and keeping or releasing a recording,
+    /// which typing "keep" for the assistants command must not do by surprise.
+    pub fn deliberate(self) -> bool {
+        self.destructive() || self == Command::KeepRecording
+    }
+
+    /// What the palette says under the command, if there is something to know first.
+    pub fn note(self, s: &App) -> Option<&'static str> {
+        match self {
+            Command::KeepRecording if s.keep_audio.days().is_none() => {
+                Some("Recordings are kept forever now, so this matters only if that changes")
+            }
+            _ => None,
+        }
     }
 
     /// Whether it can be done now; the palette leaves out what can't.
@@ -272,6 +304,7 @@ impl Command {
             // One import at a time, and not while recording.
             Command::Import => s.live.is_none() && s.import.as_ref().is_none_or(|i| i.failed.is_some()),
             Command::Stop => s.live.is_some(),
+            Command::StopWritingUp => open.is_some_and(|m| m.working() && !m.rewriting && !m.stopping_write_up),
             Command::Transcript => open.is_some(),
             Command::CopyNotes | Command::CopyPlain | Command::EditNotes => notes && s.editing.is_none(),
             Command::CopyAll => open.is_some_and(|m| !m.markdown.trim().is_empty() || !m.transcript.is_empty()),
@@ -284,6 +317,7 @@ impl Command {
             Command::ShowInFolder => open.is_some_and(|m| m.dir.is_some()),
             Command::CopyTranscript => open.is_some_and(|m| !m.transcript.is_empty()),
             Command::Keep => open.is_some(),
+            Command::KeepRecording => open.is_some_and(|m| m.audio_removed.is_none() && idle(s, m)),
             Command::GoActionItems => s.experimental.action_items,
             Command::GoPeople => s.experimental.people,
             Command::Speed => open.is_some_and(|m| m.playable()),
@@ -312,6 +346,7 @@ impl Command {
             Command::NewMeeting => actions::new_meeting(s, tx),
             Command::Import => actions::import_recording(s, tx),
             Command::Stop => actions::stop(s, tx),
+            Command::StopWritingUp => actions::stop_write_up(s, tx),
             Command::Transcript => actions::toggle_transcript(s, tx),
             Command::CopyNotes => actions::copy_notes(s, tx),
             Command::CopyAll => actions::copy_notes_and_transcript(s, tx),
@@ -331,6 +366,7 @@ impl Command {
             Command::ShowInFolder => actions::show_in_folder(s, tx),
             Command::CopyTranscript => actions::copy_transcript(s, tx),
             Command::Keep => actions::toggle_keep(s, tx),
+            Command::KeepRecording => actions::toggle_keep_recording(s, tx),
             Command::GoActionItems => {
                 tx.instant();
                 s.show_view(crate::app::View::ActionItems);
@@ -464,14 +500,14 @@ fn items_for(s: &App, typed: &str, found: &[(String, Match)]) -> Vec<Item> {
     let commands = Command::ALL.into_iter().filter(|c| c.available(s));
     if typed.is_empty() {
         let recent = s.meetings.iter().take(RECENT).map(|m| Item::Recent(m.id.clone()));
-        let (careful, plain): (Vec<Command>, Vec<Command>) = commands.partition(|c| c.destructive());
+        let (careful, plain): (Vec<Command>, Vec<Command>) = commands.partition(|c| c.deliberate());
         return recent.chain(plain.into_iter().chain(careful).map(Item::Command)).collect();
     }
     let words: Vec<String> = typed.to_lowercase().split_whitespace().map(str::to_owned).collect();
     let found = found.iter().map(|(id, hit)| Item::Found { id: id.clone(), place: hit.place, line: hit.line });
     // What changes or removes data comes last, below every other command.
     let (careful, plain): (Vec<Command>, Vec<Command>) =
-        commands.filter(|c| c.matches(s, &words)).partition(|c| c.destructive());
+        commands.filter(|c| c.matches(s, &words)).partition(|c| c.deliberate());
     let commands = plain.into_iter().chain(careful).map(Item::Command);
     if ask::is_question(typed) {
         std::iter::once(Item::Ask).chain(found).chain(commands).collect()
@@ -504,7 +540,7 @@ pub struct ChoiceOption {
 }
 
 /// What the palette shows in place of its search while one of a few things is to be picked:
-/// the way to choose where the window can't open a pop-up menu (Linux has none).
+/// how a command of the palette asks which of a few: the keyboard is already there.
 pub struct Choice {
     pub title: String,
     pub options: Vec<ChoiceOption>,
@@ -571,7 +607,7 @@ pub fn selected_index(s: &App) -> Option<usize> {
 fn default_row(typed: &str, rows: Vec<Item>) -> Option<Item> {
     rows.into_iter().next().filter(|row| match row {
         Item::Ask => ask::is_question(typed),
-        Item::Command(command) => !command.destructive(),
+        Item::Command(command) => !command.deliberate(),
         Item::Option(_) => false,
         _ => true,
     })
@@ -1414,7 +1450,7 @@ mod tests {
         let mut app = app();
         app.select("roadmap");
         app.meeting_mut("roadmap").unwrap().dir = Some(std::env::temp_dir());
-        app.experimental = runola_core::config::Experimental { action_items: true, people: true };
+        app.experimental = runola_core::config::Experimental { action_items: true, people: true, ..Default::default() };
         for (words, command) in [
             ("delete", Command::Trash),
             ("remove", Command::Trash),
@@ -1508,15 +1544,16 @@ mod tests {
 
     #[test]
     fn enter_never_takes_a_command_that_changes_data_however_much_of_its_words_is_typed() {
-        for kept in [false, true] {
+        for (kept, keep_audio) in [(false, false), (true, true)] {
             let mut app = app();
             app.select("roadmap");
             let m = app.meeting_mut("roadmap").unwrap();
             m.dir = Some(std::env::temp_dir());
             m.kept = kept;
+            m.keep_audio = keep_audio;
             let mut tried = 0;
             let commands: Vec<Command> =
-                Command::ALL.into_iter().filter(|c| c.destructive() && c.available(&app)).collect();
+                Command::ALL.into_iter().filter(|c| c.deliberate() && c.available(&app)).collect();
             for command in commands {
                 let title = command.title(&app).to_lowercase();
                 let mut typed_words: Vec<String> = Vec::new();
@@ -1529,7 +1566,7 @@ mod tests {
                     tried += 1;
                     let first = first_row(&app).map(|at| items(&app)[at].clone());
                     assert!(
-                        !matches!(first, Some(Item::Command(c)) if c.destructive()),
+                        !matches!(first, Some(Item::Command(c)) if c.deliberate()),
                         "{words:?} would run {first:?} on Enter"
                     );
                     // It is still there to pick with the arrow keys, below the other commands.
@@ -1541,6 +1578,63 @@ mod tests {
             }
             assert!(tried > 50, "{tried}");
         }
+    }
+
+    #[test]
+    fn stopping_a_write_up_is_offered_only_while_one_runs_and_never_by_enter_alone() {
+        let mut app = app();
+        app.select("retro");
+        for words in ["stop", "cancel", "abort", "writing"] {
+            assert!(!offers(&mut app, words, Command::StopWritingUp), "{words}: nothing is being written up");
+        }
+        app.meeting_mut("retro").unwrap().stage = crate::app::Stage::Writing;
+        for words in ["stop writing", "cancel", "abort", "halt"] {
+            assert!(offers(&mut app, words, Command::StopWritingUp), "{words}");
+        }
+        // It throws away minutes of work: for "stop" the default is the other stop, or nothing.
+        typed(&mut app, "stop");
+        assert!(items(&app).contains(&Item::Command(Command::StopWritingUp)));
+        assert!(!matches!(
+            first_row(&app).map(|at| items(&app)[at].clone()),
+            Some(Item::Command(Command::StopWritingUp))
+        ));
+        // Once it is stopping, or is only rewriting the notes, there is nothing left to stop.
+        app.meeting_mut("retro").unwrap().stopping_write_up = true;
+        assert!(!offers(&mut app, "stop writing", Command::StopWritingUp));
+        app.meeting_mut("retro").unwrap().stopping_write_up = false;
+        app.meeting_mut("retro").unwrap().rewriting = true;
+        assert!(!offers(&mut app, "stop writing", Command::StopWritingUp));
+    }
+
+    #[test]
+    fn typing_keep_never_takes_a_command_by_itself() {
+        let mut app = app();
+        app.select("roadmap");
+        typed(&mut app, "keep");
+        let rows = items(&app);
+        assert!(rows.contains(&Item::Command(Command::Keep)) && rows.contains(&Item::Command(Command::KeepRecording)));
+        assert_eq!(first_row(&app), None, "neither the assistants nor the recording: {rows:?}");
+        assert_eq!(default_row("keep", rows), None);
+    }
+
+    #[test]
+    fn keeping_a_recording_and_letting_it_expire_have_words_of_their_own() {
+        let mut app = app();
+        app.select("roadmap");
+        assert_eq!(Command::KeepRecording.title(&app), "Keep this recording");
+        assert!(offers(&mut app, "retain", Command::KeepRecording));
+        assert!(!offers(&mut app, "expire", Command::KeepRecording));
+        app.meeting_mut("roadmap").unwrap().keep_audio = true;
+        assert_eq!(Command::KeepRecording.title(&app), "Let this recording expire");
+        assert!(offers(&mut app, "expire", Command::KeepRecording));
+        assert!(!offers(&mut app, "retain", Command::KeepRecording));
+        // Not for a meeting whose audio is gone.
+        app.meeting_mut("roadmap").unwrap().audio_removed = Some(30);
+        assert!(!offers(&mut app, "expire", Command::KeepRecording));
+        // Under Forever it says why it hardly matters.
+        assert!(Command::KeepRecording.note(&app).is_some());
+        app.keep_audio = runola_core::retention::KeepAudio::Days30;
+        assert!(Command::KeepRecording.note(&app).is_none());
     }
 
     #[test]
@@ -1567,12 +1661,9 @@ mod tests {
         }
     }
 
-    /// Where a pop-up menu can't open, the palette's own rows stand in for it.
+    /// A choice made from the palette is rows of the palette, wherever menus can open.
     #[test]
-    fn notes_for_is_a_choice_in_the_palette_where_no_menu_can_open() {
-        if rune::popup_menu_supported() {
-            return;
-        }
+    fn notes_for_is_a_choice_in_the_palette() {
         let mut app = app();
         app.select("roadmap");
         typed(&mut app, "notes for");
@@ -1598,10 +1689,7 @@ mod tests {
     }
 
     #[test]
-    fn write_up_again_asks_in_the_palette_before_replacing_edits_where_no_menu_can_open() {
-        if rune::popup_menu_supported() {
-            return;
-        }
+    fn write_up_again_asks_in_the_palette_before_replacing_edits() {
         let mut app = app();
         app.select("roadmap");
         app.meeting_mut("roadmap").unwrap().edited = true;
