@@ -551,7 +551,8 @@ const STRIP_MAX: f32 = (crate::heard::KEPT + 1) as f32 * 3.0 - 1.0;
 pub const STRIP_ON_PAGE: f32 = 276.0;
 
 /// Proof that both sides are being heard: the last minute of each as a strip `strip_width`
-/// wide, and under a side that has gone quiet while the other talks, for how long.
+/// wide, and under a side that has gone quiet while the other talks, for how long. The line's
+/// place is kept while it isn't there, so nothing under the strips moves when it comes or goes.
 pub fn heard_strips(s: &App, p: &Pal, strip_width: f32) -> El {
     let live = s.live.as_ref();
     let seconds = live.map_or(0.0, |l| l.base + (s.now - l.since).max(0.0));
@@ -575,15 +576,14 @@ pub fn heard_strips(s: &App, p: &Pal, strip_width: f32) -> El {
                 None if level > crate::heard::SILENT => "Sound coming through".to_string(),
                 None => "Quiet".to_string(),
             });
-        let mut side = col().child(strip);
+        let mut under = el().h(QUIET_LINE);
         if let Some(silent) = silent {
-            side = side.child(
+            under = under.child(
                 text(format!("Nothing heard for {}", since(silent)))
                     .key(format!("{key}-quiet"))
                     .font(ui(12.0, 400.0).features("'tnum' 1"))
                     .color(p.amber)
-                    .single_line()
-                    .pt(2.0),
+                    .single_line(),
             );
         }
         row()
@@ -595,15 +595,19 @@ pub fn heard_strips(s: &App, p: &Pal, strip_width: f32) -> El {
                     .center_y()
                     .child(text(label.to_string()).font(ui(12.0, MEDIUM)).color(p.secondary)),
             )
-            .child(side)
+            .child(col().child(strip).child(under))
     };
-    col().gap(6.0).child(meter("Me", "mic", Which::Mic, p.voice(None))).child(meter(
+    // The room kept under the second strip is half the gap to whatever comes next.
+    col().mb(-QUIET_LINE / 2.0).child(meter("Me", "mic", Which::Mic, p.voice(None))).child(meter(
         "Others",
         "system",
         Which::System,
         p.secondary,
     ))
 }
+
+/// The room kept under each strip for the line that says it has gone quiet.
+const QUIET_LINE: f32 = 16.0;
 
 /// How long a side has been silent, as the card counts it: "0:42", "1:05".
 fn since(seconds: u32) -> String {

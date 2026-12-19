@@ -137,6 +137,12 @@ Decided 18 December 2026.
   the strip draws as a dot, so the words and the picture can't disagree.
 - **The strip is never wider than the minute it keeps** (362 pt), so it has no stretch it
   can't fill.
+- **The line's place is kept.** Each strip has 16 pt under it whether or not the words are
+  there, so nothing moves when they come or go. With the transcript card hidden the strips
+  sit above the notepad, and a line arriving must not move the text being typed.
+- **With the transcript card hidden, the strips move to the meeting page**, on a line of
+  their own under the Stop button, 276 pt wide: what fits the card at its narrowest, and the
+  same 46 seconds the live card shows at its usual width.
 
 Rejected:
 
@@ -148,4 +154,8 @@ Rejected:
 - **Warning as soon as a side is silent**: people pause. Half a minute with the other side
   talking is the point where it is more likely a fault than a pause.
 - **A warning when both sides are silent**: that is a quiet room, or a call on hold.
+- **The line pushing down what is under it**: the push does draw the eye, but amber words
+  beside a row of dots already do, and on the meeting page it moved the notes mid-sentence.
+- **The old 4 pt bars on the meeting page**: the narrow window is where the live card can't
+  be seen, so it is where the history is needed most.
 
