@@ -400,7 +400,7 @@ pub fn list(since_text: Option<&str>, limit: usize, json: bool) -> Result<()> {
         .take(limit)
         .collect();
     if json {
-        let out: Vec<api::Summary> = meetings.iter().map(api::summary).collect();
+        let out: Vec<api::Summary> = meetings.iter().map(api::summary_for_person).collect();
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
@@ -662,7 +662,7 @@ pub fn show(query: &str, part: Part, json: bool) -> Result<()> {
             name: meeting.speaker_name(&s.speaker),
             text: s.text.clone(),
         });
-        let out = ShowJson { detail: api::detail(&meeting)?, transcript: lines.collect() };
+        let out = ShowJson { detail: api::detail_for_person(&meeting)?, transcript: lines.collect() };
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }

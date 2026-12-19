@@ -94,6 +94,12 @@ pub struct Meta {
     /// date. `None` for notes written before Runola kept track, which are taken as current.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhanced_names: Option<BTreeMap<String, String>>,
+    /// A write-up finished and the window hasn't opened the meeting since. Only a write-up sets
+    /// it (not an edit by hand, a speaker rename or a recovered draft), and opening the meeting
+    /// in the window clears it. Absent means read, so a meeting.json from before this field is
+    /// read, and an older Runola that rewrites the file drops it: that only reads as "read".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notes_unread: bool,
     /// The finished notes were changed by hand since they were written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notes_edited: bool,
@@ -139,6 +145,7 @@ impl Meta {
             transcribed_with: None,
             enhanced_with: None,
             enhanced_names: None,
+            notes_unread: false,
             notes_edited: false,
             keep_from_assistants: false,
             keep_audio: false,
@@ -1088,6 +1095,7 @@ impl Meeting {
         let written_with = self.meta.speakers.clone();
         self.modify(|meta| {
             meta.notes_edited = false;
+            meta.notes_unread = true;
             meta.enhanced_with = Some(model.to_owned());
             meta.enhanced_names = Some(written_with);
             meta.status = Status::Enhanced;
@@ -1117,6 +1125,12 @@ impl Meeting {
     /// Which version of the finished notes is on disk: a hash of the file, `None` for none.
     pub fn enhanced_revision(&self) -> Result<Option<u64>> {
         Ok(self.read_inside_bytes(ENHANCED, "finished notes")?.map(|bytes| fnv1a(&bytes)))
+    }
+
+    /// Records that the window opened the meeting, so its notes are no longer new. On disk as it
+    /// is now, like every change to `meeting.json`.
+    pub fn mark_notes_read(&mut self) -> Result<()> {
+        self.modify(|meta| meta.notes_unread = false)
     }
 
     /// Saves finished notes changed by hand. `edited` is false when putting back the notes
@@ -1382,6 +1396,7 @@ fn copy_write_up(to: &mut Meta, from: &Meta) {
     to.enhanced_names.clone_from(&from.enhanced_names);
     to.failed.clone_from(&from.failed);
     to.notes_edited = from.notes_edited;
+    to.notes_unread = from.notes_unread;
     to.write_up_stopped = from.write_up_stopped;
 }
 
@@ -2010,5 +2025,97 @@ mod tests {
         fs::remove_file(read.dir().join(TRANSCRIPT)).unwrap();
         read.reconcile(&claim).unwrap();
         assert_eq!((read.meta.status, read.meta.transcribed_with.as_deref()), (Status::Recorded, None));
+    }
+
+    fn unread(library: &Library) -> bool {
+        library.find("Call").unwrap().meta.notes_unread
+    }
+
+    #[test]
+    fn notes_a_write_up_finished_are_unread_until_the_window_opens_the_meeting() {
+        let (_tmp, library) = library();
+        let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        assert!(!unread(&library), "nothing written yet");
+        meeting.set_enhanced("## Notes", "model").unwrap();
+        assert!(unread(&library));
+        assert!(fs::read_to_string(meeting.dir().join(META)).unwrap().contains("notes_unread"));
+        // Opening it is what clears it, and read meetings carry no mark at all.
+        library.find("Call").unwrap().mark_notes_read().unwrap();
+        assert!(!unread(&library));
+        assert!(!fs::read_to_string(meeting.dir().join(META)).unwrap().contains("notes_unread"));
+    }
+
+    #[test]
+    fn a_meeting_json_from_before_the_field_is_the_same_bytes_after_a_change_elsewhere() {
+        let (_tmp, library) = library();
+        let meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        let path = meeting.dir().join(META);
+        let before = fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&before).contains("notes_unread"));
+        let mut again = library.find("Call").unwrap();
+        again.modify(|_| {}).unwrap();
+        again.save().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn nothing_but_a_write_up_marks_notes_unread_and_nothing_else_drops_the_mark() {
+        let (_tmp, library) = library();
+        let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        let said = Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hello".into() };
+        meeting.set_transcript(&Transcript { engine: "test".into(), segments: vec![said] }).unwrap();
+        // By hand, a rename of a voice and a recovered draft don't mark them.
+        meeting.set_notes("- mine").unwrap();
+        meeting.edit_enhanced("my own words", true).unwrap();
+        meeting.rename_speaker("s1", "Priya").unwrap();
+        assert!(!unread(&library));
+
+        meeting.set_enhanced("## Notes", "model").unwrap();
+        assert!(unread(&library));
+        // Each other change to meeting.json carries it through.
+        let mut again = library.find("Call").unwrap();
+        again.set_title("Call two").unwrap();
+        again.rename_speaker("s1", "Priya R").unwrap();
+        again.set_keep_from_assistants(true).unwrap();
+        again.set_template(Some("standup")).unwrap();
+        again.edit_enhanced("edited after", true).unwrap();
+        again.set_notes("- still mine").unwrap();
+        let claim = again.claim().unwrap();
+        again.set_keep_audio(true, &claim).unwrap();
+        again.set_keep_audio(false, &claim).unwrap();
+        again
+            .modify(|meta| meta.audio_removed = Some(AudioRemoved { at: jiff::Timestamp::UNIX_EPOCH, after_days: 30 }))
+            .unwrap();
+        again.reconcile(&claim).unwrap();
+        drop(claim);
+        assert!(library.find("Call two").unwrap().meta.notes_unread);
+    }
+
+    #[test]
+    fn writing_up_again_marks_them_unread_and_a_rollback_gives_back_what_was_there() {
+        let (_tmp, library) = library();
+        let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        meeting.set_notes("- mine").unwrap();
+        let said = Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hello".into() };
+        let transcript = Transcript { engine: "test".into(), segments: vec![said] };
+        meeting.set_transcript(&transcript).unwrap();
+        meeting.set_enhanced("## Notes", "model").unwrap();
+        meeting.mark_notes_read().unwrap();
+
+        let claim = meeting.claim().unwrap();
+        let before = meeting.enhanced_revision().unwrap();
+        let (_stage, mut staged) = meeting.stage_rewrite(&claim).unwrap();
+        staged.set_transcript(&transcript).unwrap();
+        staged.set_enhanced("## Newer notes", "model").unwrap();
+        meeting.publish_rewrite(&staged, before, &claim).unwrap();
+        assert!(unread(&library), "a second write-up is news too");
+
+        // An interrupted swap goes back to the meeting as it was, read.
+        meeting.mark_notes_read().unwrap();
+        meeting.save_rollback().unwrap();
+        meeting.set_enhanced("## Half", "model").unwrap();
+        assert!(unread(&library));
+        meeting.rollback_rewrite().unwrap();
+        assert!(!unread(&library));
     }
 }

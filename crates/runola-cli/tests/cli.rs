@@ -636,6 +636,35 @@ fn mcp_sessions_skip_fifo_files_quickly_and_count_them_unreadable() {
     assert_eq!(card["unreadable"]["meetings"][0], "Pricing call", "{listed}");
 }
 
+/// The window's "new notes" mark: a person's `--json` carries it, a terminal reading doesn't
+/// clear it, and an assistant never sees it.
+#[test]
+fn unread_notes_show_in_json_for_a_person_and_never_to_an_assistant() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+    let json = |args: &[&str]| -> serde_json::Value { serde_json::from_str(&stdout(&sandbox.run(args))).unwrap() };
+    assert_eq!(json(&["list", "--json"])[0]["unread"], true);
+    assert_eq!(json(&["show", &meeting.id(), "--json"])["unread"], true);
+    // Reading it in a terminal isn't opening it in the window.
+    sandbox.run(&["show", &meeting.id()]);
+    assert_eq!(json(&["list", "--json"])[0]["unread"], true);
+
+    enable_assistants(&sandbox, "read");
+    let calls = vec![
+        (2, "list_meetings", serde_json::json!({})),
+        (3, "read_meeting", serde_json::json!({"meeting": meeting.id()})),
+    ];
+    let (replies, out, err) = mcp_session(&sandbox, &calls);
+    for id in [2, 3] {
+        let reply = replies.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("no answer: {out}\n{err}"));
+        assert!(!reply.to_string().contains("unread"), "{reply}");
+    }
+
+    runola_core::store::Library::open(&sandbox.library).unwrap().find("Pricing").unwrap().mark_notes_read().unwrap();
+    assert!(json(&["list", "--json"])[0].get("unread").is_none(), "read meetings carry no mark");
+}
+
 #[test]
 fn trash_sends_the_uid_it_resolved_and_refuses_a_changed_meeting() {
     let sandbox = Sandbox::new();

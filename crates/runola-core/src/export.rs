@@ -125,43 +125,44 @@ impl Export {
             write_doc(&mut out, &part(0..lines.len()));
             return Some(out);
         }
-        let open: Vec<&action_items::Item> = found
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(i, item)| !done.and_then(|done| done.get(*i).copied()).unwrap_or(item.ticked))
-            .map(|(_, item)| item)
-            .collect();
+        let ticked =
+            |i: usize, item: &action_items::Item| done.and_then(|done| done.get(i).copied()).unwrap_or(item.ticked);
         let mut from = 0;
-        for (n, section) in found.sections.iter().enumerate() {
+        // Which of the items are in the section being written: they come in order, so each
+        // section has the next few, as many as reading the section by itself finds.
+        let mut first = 0;
+        for section in &found.sections {
             write_doc(&mut out, &part(from..section.start.max(from)));
-            if n == 0 {
-                // What the section says that isn't a point: a closing line, a paragraph between
-                // items. It stays when every item is done.
-                let said: Vec<String> = lines[section.clone()]
-                    .iter()
-                    .filter_map(|line| closing_words(line))
-                    .map(|words| part_of(&words, length_ms))
-                    .filter(|said| !said.is_empty())
-                    .collect();
-                if !open.is_empty() || !said.is_empty() {
-                    let title = part(section.start..section.start + 1).sections.into_iter().next().map(|s| {
-                        if s.heading.is_empty() {
-                            s.blocks.first().map(|b| block_text(&b.runs)).unwrap_or_default()
-                        } else {
-                            s.heading
-                        }
-                    });
-                    write_heading(&mut out, title.as_deref().unwrap_or("Action items").trim_end_matches(':'));
-                    for item in &open {
-                        out.push_str(&format!("• {}\n", item.line().trim()));
-                        for detail in item.detail.iter().filter(|d| !d.trim().is_empty()) {
-                            out.push_str(&format!("  – {}\n", detail.trim()));
-                        }
+            let own = action_items::read_within(&lines[section.clone()].join("\n"), names, length_ms).items.len();
+            let items = found.items.get(first..first + own).unwrap_or_default();
+            let open: Vec<&action_items::Item> =
+                items.iter().enumerate().filter(|(i, item)| !ticked(first + i, item)).map(|(_, item)| item).collect();
+            first += own;
+            // What the section says that isn't a point: a closing line, a paragraph between
+            // items. It stays when every item is done.
+            let said: Vec<String> = lines[section.clone()]
+                .iter()
+                .filter_map(|line| closing_words(line))
+                .map(|words| part_of(&words, length_ms))
+                .filter(|said| !said.is_empty())
+                .collect();
+            if !open.is_empty() || !said.is_empty() {
+                let title = part(section.start..section.start + 1).sections.into_iter().next().map(|s| {
+                    if s.heading.is_empty() {
+                        s.blocks.first().map(|b| block_text(&b.runs)).unwrap_or_default()
+                    } else {
+                        s.heading
                     }
-                    for said in said {
-                        out.push_str(&format!("{said}\n"));
+                });
+                write_heading(&mut out, title.as_deref().unwrap_or("Action items").trim_end_matches(':'));
+                for item in &open {
+                    out.push_str(&format!("• {}\n", item.line().trim()));
+                    for detail in item.detail.iter().filter(|d| !d.trim().is_empty()) {
+                        out.push_str(&format!("  – {}\n", detail.trim()));
                     }
+                }
+                for said in said {
+                    out.push_str(&format!("{said}\n"));
                 }
             }
             from = section.end;
@@ -329,6 +330,48 @@ mod tests {
         // No items at all, only words: the heading stays.
         let words = recap("## Action items\nNone this week.\n\n## Risks\n- Slip\n");
         assert!(words.contains("Action items\nNone this week."), "{words}");
+    }
+
+    #[test]
+    fn every_action_items_section_keeps_its_own_heading_items_and_words() {
+        let recap = |notes: &str, done: Option<&[bool]>| {
+            Export { notes: notes.into(), ..export(false) }.recap(None, &[], done).unwrap()
+        };
+        // Two sections, mixed ticks and prose in each.
+        let two = recap(
+            "## Action items\n- [x] Priya: a\n- Me: b\n\nFirst closing.\n\n## Risks\n- Slip\n\n## Next steps\n- Marcus: c\n- [x] Me: d\n\nSecond closing.\n",
+            None,
+        );
+        assert!(
+            two.contains(
+                "Action items\n• Me: b\nFirst closing.\n\nRisks\n• Slip\n\nNext steps\n• Marcus: c\nSecond closing.\n"
+            ),
+            "{two}"
+        );
+        assert!(!two.contains("Priya") && !two.contains("Me: d"), "{two}");
+        // The first ticked out with no words, the second open: the first is gone, heading and all.
+        let second = recap("## Action items\n- [x] Priya: a\n\n## Next steps\n- Marcus: c\n", None);
+        assert!(!second.contains("Action items") && second.contains("Next steps\n• Marcus: c\n"), "{second}");
+        assert!(!second.contains("Priya"), "{second}");
+        // Marked done beside the notes, counted across sections.
+        let marked = recap("## Action items\n- Priya: a\n\n## Next steps\n- Marcus: c\n", Some(&[false, true]));
+        assert!(marked.contains("• Priya: a") && !marked.contains("Marcus"), "{marked}");
+        assert!(!marked.contains("Next steps"), "{marked}");
+        // The second section's words stay when only the first still has items.
+        let words = recap("## Action items\n- Priya: a\n\n## Next steps\n- [x] Marcus: c\n\nNothing else.\n", None);
+        assert!(words.contains("Action items\n• Priya: a\n\nNext steps\nNothing else.\n"), "{words}");
+        assert!(!words.contains("Marcus"), "{words}");
+    }
+
+    #[test]
+    fn grouped_action_items_are_filtered_the_same_way_and_what_follows_them_stays() {
+        let notes = "## Empty states\n- Too much copy\n\n## Action items\n### Corin\n- [x] cut the copy\n- tidy the screen\n### Priya Raman\n- [x] check with Hamburg\n\n**Risks:**\n- The pilot may slip\n";
+        let recap = Export { notes: notes.into(), ..export(false) }.recap(None, &[], None).unwrap();
+        assert!(
+            recap.contains("Empty states\n• Too much copy\n\nAction items\n• Corin: tidy the screen\n\nRisks:\n• The pilot may slip\n"),
+            "{recap}"
+        );
+        assert!(!recap.contains("Priya") && !recap.contains("cut the copy"), "{recap}");
     }
 
     #[test]
