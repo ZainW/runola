@@ -544,20 +544,18 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
         .child(speed)
 }
 
-/// How long a side has been silent, as the card counts it: "0:42", "1:05".
-fn since(seconds: u32) -> String {
-    format!("{}:{:02}", seconds / 60, seconds % 60)
-}
+/// The widest a level history gets: the minute that is kept, and the level now.
+const STRIP_MAX: f32 = (crate::heard::KEPT + 1) as f32 * 3.0 - 1.0;
+/// The widest strip that fits the meeting's card at its narrowest, for when the transcript
+/// card is hidden and the strips move there.
+pub const STRIP_ON_PAGE: f32 = 276.0;
 
-/// The call is still on: the clock, and proof that both sides are being heard. With the rough
-/// transcript on, what is being said, below them.
-fn listening(s: &App, p: &Pal, k: &Kit) -> El {
+/// Proof that both sides are being heard: the last minute of each as a strip `strip_width`
+/// wide, and under a side that has gone quiet while the other talks, for how long.
+pub fn heard_strips(s: &App, p: &Pal, strip_width: f32) -> El {
     let live = s.live.as_ref();
-    let rough = live.and_then(|l| l.rough.as_ref());
     let seconds = live.map_or(0.0, |l| l.base + (s.now - l.since).max(0.0));
     let quiet = live.and_then(|l| l.heard.gone_quiet(seconds));
-    // No wider than the minute that is kept, so the strip never has a stretch it can't fill.
-    let strip_width = (s.transcript_width - 2.0 * 24.0 - 56.0).min((crate::heard::KEPT + 1) as f32 * 3.0 - 1.0);
     let meter = |label: &str, key: &str, which: Which, color: Color| {
         // The minute so far, then the level as it is now.
         let (side, level) = match (live, which) {
@@ -589,7 +587,6 @@ fn listening(s: &App, p: &Pal, k: &Kit) -> El {
             );
         }
         row()
-            .w_full()
             .gap(8.0)
             .items_start()
             .child(
@@ -600,6 +597,26 @@ fn listening(s: &App, p: &Pal, k: &Kit) -> El {
             )
             .child(side)
     };
+    col().gap(6.0).child(meter("Me", "mic", Which::Mic, p.voice(None))).child(meter(
+        "Others",
+        "system",
+        Which::System,
+        p.secondary,
+    ))
+}
+
+/// How long a side has been silent, as the card counts it: "0:42", "1:05".
+fn since(seconds: u32) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// The call is still on: the clock, and proof that both sides are being heard. With the rough
+/// transcript on, what is being said, below them.
+fn listening(s: &App, p: &Pal, k: &Kit) -> El {
+    let live = s.live.as_ref();
+    let rough = live.and_then(|l| l.rough.as_ref());
+    // No wider than the minute that is kept, so the strip never has a stretch it can't fill.
+    let strip_width = (s.transcript_width - 2.0 * 24.0 - 56.0).min(STRIP_MAX);
     let mut c = col()
         .key("listening")
         .w_full()
@@ -622,12 +639,7 @@ fn listening(s: &App, p: &Pal, k: &Kit) -> El {
                         .single_line(),
                 ),
         )
-        .child(col().gap(6.0).child(meter("Me", "mic", Which::Mic, p.voice(None))).child(meter(
-            "Others",
-            "system",
-            Which::System,
-            p.secondary,
-        )));
+        .child(heard_strips(s, p, strip_width));
     if rough.is_none() {
         c = c.child(
             text("The transcript appears here when the call ends. Until then, nothing leaves this machine.")
