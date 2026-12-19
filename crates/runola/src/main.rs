@@ -15,6 +15,7 @@ mod heard;
 mod overview;
 mod palette;
 mod recording_alerts;
+mod search;
 mod service;
 mod ui;
 mod updates;
@@ -142,21 +143,6 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             tx.wake_at(if cited.fading { gone } else { cited.until });
         }
     }
-    // Anything that changes the meetings forgets the last search; the library is read again too.
-    let meetings_changed = s.filtered_for.is_none();
-    match s.search_due(clock) {
-        Ok(()) if s.refilter() => {
-            changed = true;
-            // A filter that finds something opens the best of it, when nothing is open.
-            palette::open_top_hit(s);
-        }
-        Ok(()) => {}
-        Err(at) => tx.wake_at(at),
-    }
-    changed |= palette::poll(s, tx);
-    if let Some(line) = s.scroll_to_line.take() {
-        tx.scroll_center_in(ui::transcript::PANEL, ui::transcript::turn_key(line));
-    }
     changed |= ui::settings::poll(s, tx);
     changed |= ui::onboarding::poll(s, tx);
     changed |= ui::home::poll(s, clock, tx);
@@ -193,7 +179,25 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed |= before != s.selected;
     }
     changed |= if s.engine.is_some() { poll_engine(s, clock, tx) } else { poll_made_up(s, clock, tx) };
-    changed |= s.poll_overview(meetings_changed || s.filtered_for.is_none(), tx);
+    let meetings_changed = std::mem::take(&mut s.meetings_changed);
+    changed |= s.poll_overview(meetings_changed, tx);
+    // Land library changes before taking search results that they may have made stale.
+    let was_searching = s.pending_filter.is_some();
+    changed |= palette::poll_top_hit(s);
+    match s.search_due(clock) {
+        Ok(()) if s.refilter() => {
+            changed = true;
+            // A filter that finds something opens the best of it, when nothing is open.
+            palette::open_top_hit(s);
+        }
+        Ok(()) => {}
+        Err(at) => tx.wake_at(at),
+    }
+    changed |= was_searching != s.pending_filter.is_some();
+    changed |= palette::poll(s, tx);
+    if let Some(line) = s.scroll_to_line.take() {
+        tx.scroll_center_in(ui::transcript::PANEL, ui::transcript::turn_key(line));
+    }
     ui::transcript::follow(s, tx);
     window_state::poll(s, clock, tx);
     changed
@@ -564,11 +568,9 @@ fn scene_palette_results(s: &mut App) {
 }
 
 fn type_in_palette(s: &mut App, words: &str) {
-    let needle = runola_core::search::Needle::new(words);
-    let found = palette::find(s, &needle);
     let p = s.palette.as_mut().expect("the scene opened the palette");
     p.query = TextEdit::new(words);
-    (p.found, p.searched_for) = (found, Some(needle.text));
+    palette::search_now(s);
 }
 
 /// A question asked about the open meeting, `shown` of the way through its answer.

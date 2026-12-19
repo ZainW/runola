@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, rich, row, text};
-use rune_kit::{Kit, TextInput};
+use rune_kit::{Kit, Spinner, TextInput};
 
 use crate::app::{App, Meeting, Panel, Stage, View};
 use crate::ui::actions;
@@ -29,6 +29,11 @@ pub fn sidebar(s: &App, p: &Pal, k: &Kit, dark: bool) -> El {
         c = c.child(pages(s, p));
     }
     c = c.child(row().key("filter-row").pl(10.0).pr(10.0).pt(4.0).center_y().child(filter_box(s, p, k)));
+    if s.filter_failed() {
+        c = c.child(
+            text(crate::search::STOPPED).font(ui(11.5, MEDIUM)).color(p.secondary).px(12.0).py(6.0).role("status"),
+        );
+    }
     c = c.child(list(s, p));
     c.child(footer(s, p, dark))
 }
@@ -238,7 +243,11 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
         .center_y()
         .radius(7.0)
         .fill(p.hover)
-        .child(icon(&I::FILTER, 12.0).color(p.tertiary))
+        .child(el().size(12.0, 12.0).center().child(if s.filter_searching() {
+            Spinner::new().size(11.0).build(k).role("status").label("Searching")
+        } else {
+            icon(&I::FILTER, 12.0).color(p.tertiary)
+        }))
         .child(input.grow(1.0).shrink().min_w(0.0));
     if !s.filter.text.is_empty() {
         b = b.child(
@@ -260,8 +269,13 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
 fn list(s: &App, p: &Pal) -> El {
     let meetings = s.visible();
     if meetings.is_empty() {
+        if s.filter_failed() {
+            return el().key("library").grow(1.0);
+        }
         let line = if s.meetings.is_empty() || s.filter.text.trim().is_empty() {
             "No meetings yet. Start one, or join a call and Runola will offer to record it.".to_string()
+        } else if !s.filter_current() {
+            "Searching…".to_string()
         } else {
             format!("Nothing matches “{}”", s.filter.text.trim())
         };
@@ -352,7 +366,7 @@ fn library_row(s: &App, p: &Pal, m: &Meeting) -> El {
     let live = s.is_recording(&m.id);
     let version = (
         (&m.title, &m.when, m.minutes, m.stage as u8, m.interrupted, m.unread, m.has_you),
-        (m.others.len(), m.others.first(), s.selected.as_deref() == Some(m.id.as_str())),
+        (s.sidebar_people(m), s.selected.as_deref() == Some(m.id.as_str())),
         (live, live.then(|| s.elapsed()), s.hits.get(&m.id).and_then(Option::as_ref).map(|f| (&f.text, f.hit))),
         p.dark,
     );
@@ -390,11 +404,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         Stage::Unfinished => ("Not written up", p.amber),
         Stage::Done => ("", p.secondary),
     };
-    let people = match m.voices().len() {
-        0 | 1 => String::new(),
-        2 if m.has_you && m.is_named(crate::app::Voice::Other(0)) => m.voice_name(crate::app::Voice::Other(0)),
-        n => format!("{n} people"),
-    };
+    let people = s.sidebar_people(m);
     let detail = if note.is_empty() { people } else { note.to_string() };
     if !detail.is_empty() {
         meta = meta

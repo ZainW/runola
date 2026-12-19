@@ -66,7 +66,7 @@ impl Snippet {
 }
 
 /// `text` without its `**` bold markers, copied only when it has some.
-fn unbold(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn unbold(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains("**") { text.replace("**", "").into() } else { text.into() }
 }
 
@@ -126,6 +126,11 @@ impl Index {
     pub fn is_empty(&self) -> bool {
         self.lower.is_empty()
     }
+
+    /// Allocated bytes, for callers that keep indexes under a memory budget.
+    pub fn capacity(&self) -> usize {
+        self.lower.capacity() + self.ends.capacity() * std::mem::size_of::<usize>()
+    }
 }
 
 /// What a search looks for, prepared once for every [`Index`] it is run against.
@@ -182,11 +187,11 @@ pub fn find_in(meeting: &Meeting, query: &str, limit: usize) -> Result<Vec<Hit>>
         hits.push(Hit { place: Place::Title, snippet: None, speaker: None, at_ms: None });
     }
     // Each file is read once: looked at quickly, and only parsed when it may hold the words.
-    let files = Files::read(meeting)?;
+    let files = Files::read(meeting);
     if !files.might_contain(&needle) {
         return Ok(hits);
     }
-    let (notes, enhanced, transcript) = files.into_parts(meeting)?;
+    let (notes, enhanced, transcript, problem) = files.into_parts(meeting);
     for (place, text) in [(Place::MyNotes, notes), (Place::Notes, enhanced)] {
         for line in text.lines() {
             if hits.len() >= limit {
@@ -208,20 +213,32 @@ pub fn find_in(meeting: &Meeting, query: &str, limit: usize) -> Result<Vec<Hit>>
         }
     }
     hits.truncate(limit);
+    if hits.is_empty()
+        && let Some(problem) = problem
+    {
+        return Err(problem);
+    }
     Ok(hits)
 }
 
-/// A meeting's searchable files, as bytes: notes, finished notes, transcript. A missing one is
-/// empty; one that can't be read is an error, as it would be to the search.
+/// A meeting's searchable files. Keep each read independent so an error cannot hide good hits.
 struct Files {
-    meeting_dir: std::path::PathBuf,
-    bytes: [Option<Vec<u8>>; 3],
+    bytes: [Result<Option<Vec<u8>>>; 3],
 }
 
 const SEARCHED: [&str; 3] = ["notes.md", "enhanced.md", "transcript.json"];
 
+fn read_file(dir: &std::path::Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let path = dir.join(name);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 impl Files {
-    fn read(meeting: &Meeting) -> Result<Files> {
+    fn read(meeting: &Meeting) -> Files {
         let read = |name: &str, kind: &str| -> Result<Option<Vec<u8>>> {
             let Some(path) = meeting.content_file(name) else { return Ok(None) };
             match std::fs::read(&path) {
@@ -232,41 +249,99 @@ impl Files {
                     .map_err(|e| meeting.file_error(kind, e)),
             }
         };
-        Ok(Files {
-            meeting_dir: meeting.dir().to_path_buf(),
-            bytes: [
-                read(SEARCHED[0], "notes")?,
-                read(SEARCHED[1], "finished notes")?,
-                read(SEARCHED[2], "transcript")?,
-            ],
-        })
+        Files {
+            bytes: [read(SEARCHED[0], "notes"), read(SEARCHED[1], "finished notes"), read(SEARCHED[2], "transcript")],
+        }
     }
 
     fn might_contain(&self, needle: &str) -> bool {
-        self.bytes
-            .iter()
-            .enumerate()
-            .any(|(i, bytes)| bytes.as_deref().is_some_and(|b| bytes_might_contain(b, needle, i == 2)))
+        self.bytes.iter().enumerate().any(|(i, file)| match file {
+            Ok(bytes) => bytes.as_deref().is_some_and(|b| bytes_might_contain(b, needle, i == 2)),
+            Err(_) => true,
+        })
     }
 
     /// The notes and finished notes as text, and the transcript parsed, from the bytes read.
-    fn into_parts(self, meeting: &Meeting) -> Result<(String, String, Option<crate::stt::Transcript>)> {
-        let dir = self.meeting_dir;
+    fn into_parts(self, meeting: &Meeting) -> (String, String, Option<crate::stt::Transcript>, Option<anyhow::Error>) {
+        let dir = meeting.dir();
         let [notes, enhanced, transcript] = self.bytes;
-        let text = |bytes: Option<Vec<u8>>, name: &str, kind: &str| -> Result<String> {
-            String::from_utf8(bytes.unwrap_or_default())
-                .with_context(|| format!("reading {}", dir.join(name).display()))
-                .map_err(|e| meeting.file_error(kind, e))
-        };
+        let notes = read_note(dir, notes, SEARCHED[0]).map_err(|e| meeting.file_error("notes", e));
+        let enhanced = read_note(dir, enhanced, SEARCHED[1]).map_err(|e| meeting.file_error("finished notes", e));
         let transcript = transcript
-            .map(|bytes| {
-                serde_json::from_slice(&bytes)
-                    .with_context(|| format!("parsing {}", dir.join(SEARCHED[2]).display()))
-                    .map_err(|e| meeting.file_error("transcript", e))
+            .and_then(|file| {
+                file.map(|bytes| {
+                    serde_json::from_slice(&bytes)
+                        .with_context(|| format!("parsing {}", dir.join(SEARCHED[2]).display()))
+                })
+                .transpose()
             })
-            .transpose()?;
-        Ok((text(notes, SEARCHED[0], "notes")?, text(enhanced, SEARCHED[1], "finished notes")?, transcript))
+            .map_err(|e| meeting.file_error("transcript", e));
+        let mut problem = None;
+        (
+            keep_readable(notes, &mut problem),
+            keep_readable(enhanced, &mut problem),
+            keep_readable(transcript, &mut problem),
+            problem,
+        )
     }
+}
+
+fn keep_readable<T: Default>(result: Result<T>, problem: &mut Option<anyhow::Error>) -> T {
+    result.unwrap_or_else(|e| {
+        problem.get_or_insert(e);
+        T::default()
+    })
+}
+
+/// The window's search texts, without building the meeting page. The quick look and the
+/// index use the same bytes; a damaged transcript needn't hide notes that can still be read.
+pub struct SearchTexts {
+    pub notes: String,
+    pub enhanced: String,
+    pub transcript: Option<crate::stt::Transcript>,
+    pub problem: Option<String>,
+}
+
+fn read_note(dir: &std::path::Path, file: Result<Option<Vec<u8>>>, name: &str) -> Result<String> {
+    String::from_utf8(file?.unwrap_or_default()).with_context(|| format!("reading {}", dir.join(name).display()))
+}
+
+/// The sidebar can stop at a notes hit without reading the transcript again.
+pub fn notes_for_search(dir: &std::path::Path) -> [String; 2] {
+    [SEARCHED[0], SEARCHED[1]].map(|name| read_note(dir, read_file(dir, name), name).unwrap_or_default())
+}
+
+/// With no needle, the window needs the files to open the meeting. In either case, read what
+/// is available even if one file can't be read, and keep the error for the meeting page.
+pub fn read_for_search(dir: &std::path::Path, needle: Option<&Needle>) -> Option<SearchTexts> {
+    let files = SEARCHED.map(|name| read_file(dir, name));
+    if needle.is_some_and(|needle| {
+        !files.iter().enumerate().any(|(i, file)| {
+            file.as_ref().ok().and_then(|b| b.as_deref()).is_some_and(|b| bytes_might_contain(b, &needle.text, i == 2))
+        })
+    }) {
+        return None;
+    }
+    let [notes, enhanced, transcript] = files;
+    let notes = read_note(dir, notes, SEARCHED[0]);
+    let enhanced = read_note(dir, enhanced, SEARCHED[1]);
+    let transcript = transcript.and_then(|file| {
+        file.map(|bytes| {
+            serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", dir.join(SEARCHED[2]).display()))
+        })
+        .transpose()
+    });
+    let problem = [notes.as_ref().err(), enhanced.as_ref().err(), transcript.as_ref().err()]
+        .into_iter()
+        .flatten()
+        .next()
+        .map(|e| format!("{e:#}"));
+    Some(SearchTexts {
+        notes: notes.unwrap_or_default(),
+        enhanced: enhanced.unwrap_or_default(),
+        transcript: transcript.unwrap_or_default(),
+        problem,
+    })
 }
 
 /// Whether `needle` (lowercase) may be in a meeting's notes, finished notes or transcript,
@@ -348,6 +423,7 @@ fn unbold_bytes(bytes: &[u8]) -> Vec<u8> {
 pub fn find_in_all(meetings: &[Meeting], query: &str, limit: usize, per_meeting: usize) -> Result<Vec<(usize, Hit)>> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut hits = Vec::new();
+    let mut problem = None;
     let (mut at, mut batch) = (0, threads.min(8));
     while at < meetings.len() && hits.len() < limit {
         let these = &meetings[at..(at + batch).min(meetings.len())];
@@ -362,7 +438,7 @@ pub fn find_in_all(meetings: &[Meeting], query: &str, limit: usize, per_meeting:
             workers.into_iter().flat_map(|w| w.join().expect("a search thread panicked")).collect()
         });
         for (offset, found) in found.into_iter().enumerate() {
-            for hit in found? {
+            for hit in keep_readable(found, &mut problem) {
                 if hits.len() < limit {
                     hits.push((at + offset, hit));
                 }
@@ -370,6 +446,11 @@ pub fn find_in_all(meetings: &[Meeting], query: &str, limit: usize, per_meeting:
         }
         at += these.len();
         batch *= 4;
+    }
+    if hits.is_empty()
+        && let Some(problem) = problem
+    {
+        return Err(problem);
     }
     Ok(hits)
 }
@@ -379,6 +460,34 @@ mod tests {
     use super::*;
     use crate::store::Library;
     use crate::stt::{Segment, Transcript};
+
+    #[test]
+    fn an_unreadable_search_file_does_not_hide_the_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "pricing").unwrap();
+        std::fs::write(dir.path().join("enhanced.md"), "launch").unwrap();
+        std::fs::create_dir(dir.path().join("transcript.json")).unwrap();
+        let texts = read_for_search(dir.path(), Some(&Needle::new("pricing"))).unwrap();
+        assert_eq!(texts.notes, "pricing");
+        assert_eq!(texts.enhanced, "launch");
+        assert!(texts.transcript.is_none());
+        assert!(texts.problem.unwrap().contains("transcript.json"));
+    }
+
+    #[test]
+    fn assistant_search_keeps_readable_hits_and_sanitizes_unreadable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let meeting = library.create("Call", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        meeting.set_notes("pricing").unwrap();
+        std::fs::write(meeting.dir().join("transcript.json"), b"{ invalid transcript").unwrap();
+        let meeting = library.load_exact_for_assistants(&meeting.id()).unwrap().unwrap();
+        let hits = find_in(&meeting, "pricing", 10).unwrap();
+        assert_eq!(hits[0].place, Place::MyNotes);
+        let problem = find_in(&meeting, "invalid transcript", 10).unwrap_err();
+        assert!(problem.to_string().contains("its transcript can't be read"));
+        assert!(!format!("{problem:#}").contains(dir.path().to_str().unwrap()));
+    }
 
     #[test]
     fn a_snippet_survives_markup_accents_and_case() {

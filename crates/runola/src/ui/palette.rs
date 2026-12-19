@@ -87,7 +87,7 @@ fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
         .text_style(ui(15.0, 400.0))
         .placeholder(placeholder)
         .label("Search and ask")
-        .active_descendant(palette.selected.filter(|_| palette.ask.is_none()).map(palette::row_key))
+        .active_descendant(palette::selected_index(s).filter(|_| palette.ask.is_none()).map(palette::row_key))
         .on_edit(|s: &mut App| &mut s.palette.as_mut().expect("the palette is open").query)
         .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
             rune::Key::Up => {
@@ -117,7 +117,11 @@ fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
         .pr(12.0)
         .gap(10.0)
         .center_y()
-        .child(icon(if palette.ask.is_some() { &I::ASK } else { &I::SEARCH }, 15.0).color(p.tertiary))
+        .child(el().size(15.0, 15.0).center().child(if palette.searching() && palette.ask.is_none() {
+            Spinner::new().size(13.0).build(k).role("status").label("Searching")
+        } else {
+            icon(if palette.ask.is_some() { &I::ASK } else { &I::SEARCH }, 15.0).color(p.tertiary)
+        }))
         .child(input.grow(1.0).shrink().min_w(0.0))
         .child(text(keys("esc")).font(shortcut(11.0)).color(p.secondary).single_line())
 }
@@ -127,7 +131,7 @@ fn heading(item: &Item) -> &'static str {
     match item {
         Item::Ask => "Ask",
         Item::Recent(_) => "Recent",
-        Item::Found(_) => "Meetings",
+        Item::Found { .. } => "Meetings",
         Item::Command(_) => "Commands",
         Item::Option(_) => "Choose",
     }
@@ -135,10 +139,13 @@ fn heading(item: &Item) -> &'static str {
 
 fn results(s: &App, p: &Pal, palette: &Palette) -> El {
     let items = palette::items(s);
-    let typed = palette.query.text.trim();
+    let typed = palette.shown_query();
     let dark = p.dark;
     let mut list = col().key("palette-results").w_full().px(6.0).py(6.0);
-    let searched = palette.searched_for.as_deref().is_some_and(|f| !f.is_empty());
+    let searched = !typed.is_empty() && palette.current();
+    if palette.search_failed() {
+        list = list.child(line(p, &I::WARNING, plain(p, crate::search::STOPPED), None, Some(keys("↩"))).role("status"));
+    }
     if searched && palette.found.is_empty() && palette.question().is_none() {
         list = list.child(
             text(format!("No meeting mentions “{typed}”"))
@@ -166,14 +173,14 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
                     .pb(4.0),
             );
         }
-        let selected = Some(at) == palette.selected;
+        let selected = palette.selected.as_ref() == Some(item);
         let content = match item {
             Item::Ask => ask_row(s, p, palette),
             Item::Recent(id) => match s.meeting(id) {
                 Some(m) => line(p, &I::NOTES, plain(p, &m.title), Some(m.date.clone()), None),
                 None => continue,
             },
-            Item::Found(i) => match palette.found.get(*i) {
+            Item::Found { .. } => match palette.hit(item) {
                 Some(found) => found_row(s, p, found),
                 None => continue,
             },
@@ -186,14 +193,21 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
             },
         };
         let picked = item.clone();
-        let mut r = el()
-            .key(palette::row_key(at))
-            .role("option")
-            .w_full()
-            // Inside the list's 6 pt inset of a 12 pt panel.
-            .radius(6.0)
-            .child(content)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| palette::activate(s, tx, &picked, dark));
+        let ask_for = (picked == Item::Ask).then(|| typed.to_lowercase());
+        let mut r =
+            el().key(palette::row_key(at))
+                .role("option")
+                .w_full()
+                // Inside the list's 6 pt inset of a 12 pt panel.
+                .radius(6.0)
+                .child(content)
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    if ask_for.as_ref().is_none_or(|text| {
+                        s.palette.as_ref().is_some_and(|p| p.query.text.trim().to_lowercase() == *text)
+                    }) {
+                        palette::activate(s, tx, &picked, dark);
+                    }
+                });
         r = if selected { r.fill(p.selected) } else { r.hover(p.hover) };
         list = list.child(r);
     }
@@ -248,12 +262,12 @@ fn found_row(s: &App, p: &Pal, found: &(String, crate::app::Match)) -> El {
         Place::Notes => format!("{} · notes", m.title),
         Place::Transcript => m.title.clone(),
     };
-    let at = hit.line.and_then(|l| m.transcript.get(l)).map(|t| clock(t.at));
+    let at = hit.at_seconds.map(clock);
     line(p, glyph, main, Some(place), at)
 }
 
 fn ask_row(s: &App, p: &Pal, palette: &Palette) -> El {
-    let typed = palette.query.text.trim();
+    let typed = palette.shown_query();
     if let Some(Err(why)) = &palette.model {
         let r = line(
             p,
