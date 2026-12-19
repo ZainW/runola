@@ -232,6 +232,15 @@ enum Command {
         #[arg(long)]
         off: bool,
     },
+    /// Move a meeting's folder to the trash, where it can still be recovered.
+    Trash {
+        meeting: String,
+        /// Don't ask first.
+        #[arg(long, short)]
+        yes: bool,
+        #[command(flatten)]
+        json: Json,
+    },
     /// Open a meeting in the window.
     Open {
         #[arg(default_value = "last")]
@@ -338,6 +347,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Hide { meeting } => meetings::hide(&meeting, true),
         Command::Unhide { meeting } => meetings::hide(&meeting, false),
         Command::Keep { meeting, off } => meetings::keep(&meeting, !off),
+        Command::Trash { meeting, yes, json } => meetings::trash(&meeting, yes, json.json),
         Command::Open { meeting } => meetings::open(&meeting),
         Command::Microphones(json) => meetings::microphones(json.json),
         Command::Watch => meetings::watch(),
