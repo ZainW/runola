@@ -39,11 +39,19 @@ pub fn window_state_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("window.json"))
 }
 
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 300.0;
+
+fn default_sidebar_width() -> f32 {
+    DEFAULT_SIDEBAR_WIDTH
+}
+
 /// The window's last layout, in logical points.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
     pub size: (f32, f32),
     pub sidebar_visible: bool,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
     pub transcript_visible: bool,
     pub transcript_width: f32,
     pub meeting_uid: Option<String>,

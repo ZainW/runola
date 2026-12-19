@@ -849,7 +849,23 @@ fn scene_restored_window(s: &mut App) {
         &runola_core::paths::WindowState {
             size: (1080.0, 660.0),
             sidebar_visible: false,
+            sidebar_width: runola_core::paths::DEFAULT_SIDEBAR_WIDTH,
             transcript_visible: true,
+            transcript_width: 288.0,
+            meeting_uid: Some("crit".into()),
+        },
+    );
+}
+
+fn scene_restored_sidebar(s: &mut App) {
+    library(s);
+    window_state::restore(
+        s,
+        &runola_core::paths::WindowState {
+            size: (1080.0, 660.0),
+            sidebar_visible: true,
+            sidebar_width: 265.0,
+            transcript_visible: false,
             transcript_width: 288.0,
             meeting_uid: Some("crit".into()),
         },
@@ -1127,6 +1143,7 @@ const SCENES: &[Scene] = &[
     ("write-up-stopped", scene_write_up_stopped),
     ("rewriting-from-scratch", scene_rewriting_from_scratch),
     ("restored-window", scene_restored_window),
+    ("restored-sidebar", scene_restored_sidebar),
     ("after", scene_after),
     ("mine", scene_mine),
     ("find", scene_find),

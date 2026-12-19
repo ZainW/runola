@@ -8,6 +8,8 @@ use crate::app::{App, View};
 
 pub const DEFAULT_SIZE: (f32, f32) = (1240.0, 820.0);
 pub const MIN_SIZE: (f32, f32) = (760.0, 460.0);
+pub const SIDEBAR_MIN_WIDTH: f32 = 240.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 440.0;
 const SAVE_DELAY: f64 = 0.5;
 
 thread_local! {
@@ -32,6 +34,7 @@ fn checked(mut state: WindowState) -> Option<WindowState> {
 
 pub fn restore(app: &mut App, state: &WindowState) {
     app.sidebar_visible = state.sidebar_visible;
+    app.sidebar_width = state.sidebar_width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
     app.transcript_visible = state.transcript_visible;
     app.transcript_width = state.transcript_width;
     if let Some(uid) = state.meeting_uid.as_deref() {
@@ -48,6 +51,7 @@ fn current(app: &App, size: (f32, f32)) -> WindowState {
     WindowState {
         size,
         sidebar_visible: app.sidebar_visible,
+        sidebar_width: app.sidebar_width,
         transcript_visible: app.transcript_visible,
         transcript_width: app.transcript_width,
         meeting_uid: app.open().filter(|_| app.view == View::Meetings).map(|meeting| meeting.uid.clone()),
@@ -161,6 +165,7 @@ mod tests {
         WindowState {
             size: (1340.0, 980.0),
             sidebar_visible: false,
+            sidebar_width: 330.0,
             transcript_visible: true,
             transcript_width: 290.0,
             meeting_uid: Some("roadmap".into()),
@@ -174,6 +179,20 @@ mod tests {
         restore(&mut app, &original);
         assert_eq!(current(&app, original.size), original);
         assert_eq!(app.open().unwrap().id, "roadmap");
+    }
+
+    #[test]
+    fn the_sidebar_restores_at_its_saved_width_and_older_layouts_keep_the_default() {
+        let old = br#"{"version":1,"size":[1240,820],"sidebar_visible":true,"transcript_visible":true,"transcript_width":380}"#;
+        let mut app = App::default();
+        restore(&mut app, &WindowState::decode(old).unwrap());
+        assert_eq!(app.sidebar_width, 300.0);
+        restore(&mut app, &saved());
+        assert_eq!(current(&app, DEFAULT_SIZE).sidebar_width, 330.0);
+        restore(&mut app, &WindowState { sidebar_width: 600.0, ..saved() });
+        assert_eq!(app.sidebar_width, SIDEBAR_MAX_WIDTH);
+        restore(&mut app, &WindowState { sidebar_width: 80.0, ..saved() });
+        assert_eq!(app.sidebar_width, SIDEBAR_MIN_WIDTH);
     }
 
     #[test]

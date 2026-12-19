@@ -1152,7 +1152,7 @@ impl Default for App {
             stage_ends: None,
             tab: NotesTab::default(),
             sidebar_visible: true,
-            sidebar_width: 300.0,
+            sidebar_width: runola_core::paths::DEFAULT_SIDEBAR_WIDTH,
             transcript_visible: true,
             transcript_width: 380.0,
             window_width: Default::default(),
