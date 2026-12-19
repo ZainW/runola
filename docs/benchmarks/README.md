@@ -1,4 +1,60 @@
-# Backend benchmarks
+# Benchmarks
+
+## Window, processes and audio (Linux)
+
+```sh
+scripts/perf.sh --out target/before.json
+# Make the change, then:
+scripts/perf.sh --out target/after.json
+scripts/perf.sh --compare target/before.json target/after.json
+```
+
+Allow about 20 minutes plus a release build on the machine in [results.md](results.md#release-baseline-2026-12-18).
+`--only window backend size` takes about five minutes. Other groups: `recording` (window
+fixture), `capture` (real encoder), `pipeline`, `attribution`. Default: five runs, `target/perf.json`.
+`--runs 1` checks the setup. Use Python 3.10+, GNU strip, ffmpeg, the normal build tools and
+a working offscreen wgpu adapter. No display is needed. Each Runola process gets a temporary
+HOME, XDG folders and library, with the keyring off. The script stops on failed checks.
+
+- Each row gives N, median and min–max across runs. Compare like machines and matching groups.
+  Overlapping ranges or a change no larger than either spread count as **within noise**.
+  Check `runs[].load` (uptime before each trial) and alternate builds to check a close result.
+- **Start**: fresh process, warm files and GPU disk cache. From spawn through Rune's first
+  offscreen submission and a blocking one-pixel readback, including test startup, `Engine::open`,
+  summaries, fonts and GPU setup. No compositor, scanout, tray or updater. Only the ignored
+  release test enables `rune/tooling`. Rune never sends a headless presentation timestamp.
+- **Frames**: 1240×820 at 1×, 600 meetings, newest two hours. CPU wall time through wgpu
+  submission, excluding later GPU completion, pacing and PNG encoding. Update includes input,
+  poll, view, layout and paint; text overlaps those stages. Don't add nested times. A zero
+  means Rune reused work. Static pages force rebuilds; idle windows don't draw at that rate.
+  Per run: nearest-rank p50/p95/p99, worst and counts above each budget. The worst catches
+  a single delayed search that p99 can miss. Wheels: 120 events over two virtual seconds.
+  Typing: `pilot`, 80 ms apart, including the debounce. Playback advances every frame;
+  recording runs for 60 wall seconds at 10 Hz. Both simulate audio in the view.
+- **Attribution** replays that same minute without waiting between frames to check the effect
+  of pacing. In another process it times filtering and sorting 1,800 action items (two warmups,
+  median of nine), then counts the bytes held in both transcript representations after `pilot`.
+- **Memory**: `/proc/self/smaps_rollup` MiB at frame boundaries, including mapped libraries
+  and driver memory. PSS divides shared pages among processes. On glibc ≥2.33 `mallinfo2`
+  samples arena bytes in use plus malloc mappings, including allocator caches, without
+  per-allocation hooks. Samples briefly lock arenas. Compare within each process: open 20,
+  then search 20 and clear; separately close both overlays 10 and 20 times using fixture
+  device settings. A high-water mark alone doesn't prove a leak.
+- **Backend** keeps `bench`'s inner medians on 600 one-hour meetings (3–9 core passes, seven
+  CLI processes or MCP requests). The historical “read every meeting in full” row includes
+  serial name guessing, unlike the current window. Separate process peaks
+  use Linux `getrusage` from a small launcher. MCP lists, searches and checks all 1,200 lines.
+  **Pipeline** imports an hour of stereo AAC tone to mono Opus, then writes it up against
+  the real-test loopback services (two returned lines; peak includes the server buffering the
+  upload). Speech uses five minutes of looped two-speaker audio and local Parakeet + Sortformer
+  copies only if installed. RTF = wall seconds / 300. No model downloads.
+- **Capture** runs up to five independent five-minute private PipeWire graphs together, with
+  WirePlumber's policy-only profile, a silent virtual mic and a null sink playing a tone.
+  It needs `pipewire`, `wireplumber`, `pw-cli`, `pw-dump`, `pw-play`. Only the recorder is
+  sampled: CPU as a percentage of one core and median resident memory at 1 Hz after the first
+  second. **Size** reports both the files `package.sh` actually copies and stripped copies.
+
+## Backend audit
 
 Before-and-after measurements for the backend audit fixes described in
 [`../backend-reliability.md`](../backend-reliability.md). The side-by-side tables are in
@@ -68,7 +124,7 @@ git -C ../bench-baseline apply "$PWD/docs/benchmarks/baseline-866eb73-capture-me
   scripts/bench-backend.sh "$OLDPWD/docs/benchmarks/raw/baseline-866eb73.jsonl" baseline-866eb73)
 
 python3 -I scripts/bench-compare.py docs/benchmarks/raw/baseline-866eb73.jsonl \
-  docs/benchmarks/raw/after-<sha>.jsonl > docs/benchmarks/results.md
+  docs/benchmarks/raw/after-<sha>.jsonl > target/backend-comparison.md
 ```
 
 That baseline setup was checked from a fresh clone at 866eb73 with the harness from 801e0f9: both

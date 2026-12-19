@@ -94,10 +94,10 @@ def capture(tone, seconds=300):
         return before, rows
 
 
-def captures(root, runs, seconds=300):
-    tone = root / "tone.wav"
+def captures(opts, runs, seconds=300):
+    tone = opts["cwd"] / "tone.wav"
     sp.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds+10}",
-            "-ac", "2", "-ar", "48000", tone], check=True)
+            "-ac", "2", "-ar", "48000", tone], check=True, **opts)
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         return list(pool.map(lambda _: capture(tone, seconds), range(runs)))
 
@@ -153,15 +153,17 @@ def distribution(case, frames):
     return rows
 
 
-def window(opts, binary, case, count=600):
+def window(opts, binary, case, count=600, *, burst=False):
     root = opts["cwd"]
     events, fps, frames, warm = scene(case)
     (root / "events.json").write_text(json.dumps(events))
     args = ["--frames", str(frames), "--fps", str(fps), "--scale", "1", "--theme", "light", "--script", "events.json"]
-    if case in ("start", "filter", "palette", "recording"):
+    if case in ("start", "filter", "palette", "recording") and not burst:
         args.append("--realtime")
     env = dict(opts["env"], RUNOLA_PERF=case, RUNOLA_PERF_ARGS=json.dumps(args), RUNOLA_LIBRARY=str(root / str(count)))
     name = f"{case} {count}" if case == "start" else case
+    if burst:
+        name += " burst"
     samples, rows, checks = [], {}, []
     start = time.monotonic_ns()
     with (root / "rune.log").open("w") as log, sp.Popen(
@@ -210,7 +212,7 @@ def window(opts, binary, case, count=600):
             assert "recorded" in checks
         if case == "home":
             assert all(max(col) > 0 for col in zip(*samples))
-        rows.update(distribution(case, samples[warm:warm+120] if case.endswith("wheel") else samples[warm:]))
+        rows.update(distribution(name, samples[warm:warm+120] if case.endswith("wheel") else samples[warm:]))
     return rows
 
 
@@ -324,11 +326,13 @@ def summary(values):
     return {"n": len(values), "median": statistics.median(values), "min": min(values), "max": max(values)}
 
 
-def show(a, b=None):
+def show(a, b=None, *, comparable=True):
     def spread(s):
         if not s:
             return "–"
-        return f"{s['median']:.5g} ({s['min']:.5g}–{s['max']:.5g})"
+        def fmt(v):
+            return str(v) if isinstance(v, int) else f"{v:.5g}"
+        return f"{fmt(s['median'])} ({fmt(s['min'])}–{fmt(s['max'])})"
     print("| measurement | N | median (min–max) |" + (" N | after | delta |" if b else ""))
     print("|---|---:|---:|" + ("---:|---:|---:|" if b else ""))
     for key in dict.fromkeys([*a, *(b or {})]):
@@ -343,7 +347,9 @@ def show(a, b=None):
                 if x["median"]:
                     verdict += f" ({delta/abs(x['median']):+.1%})"
                 noise = max(s["max"] - s["min"] for s in (x, y))
-                if not key.endswith(" bytes"):
+                if not comparable:
+                    verdict += " different machines"
+                elif not key.endswith(" bytes"):
                     if min(x["n"], y["n"]) < 2:
                         verdict += " unreplicated"
                     elif abs(delta) <= noise or x["min"] <= y["max"] and y["min"] <= x["max"]:
@@ -384,10 +390,10 @@ def run(opts, binary, groups, n, report):
     if "size" in groups:
         report["runs"].append(dict(case="size", load=load(), rows=size(opts)))
     for i in range(n):
-        def measure(case, fn, *args):
+        def measure(case, fn, *args, **kwargs):
             before = load()
             print(f"{case} {i+1}/{n}: {before}", file=sys.stderr, flush=True)
-            rows = fn(opts, *args)
+            rows = fn(opts, *args, **kwargs)
             report["runs"].append(dict(case=case, load=before, rows=rows))
         if "window" in groups:
             for count in (0, 600, 3000):
@@ -401,13 +407,14 @@ def run(opts, binary, groups, n, report):
             measure("backend", backend)
         if "attribution" in groups:
             measure("attribution", attribution, binary)
+            measure("recording burst", window, binary, "recording", burst=True)
         if "pipeline" in groups:
             measure("pipeline", pipeline, binary, speech)
     if "capture" in groups:
         tools = ("pipewire", "wireplumber", "pw-play", "pw-cli", "pw-dump")
         if all(shutil.which(tool) for tool in tools):
             print("capture: five minutes on private PipeWire graphs", file=sys.stderr, flush=True)
-            for before, rows in captures(root, n):
+            for before, rows in captures(opts, n):
                 report["runs"].append(dict(case="capture", load=before, rows=rows))
         else:
             report["skips"].append("capture: missing PipeWire tools")
@@ -424,7 +431,7 @@ def main():
         a, b = (json.loads(path.read_text()) for path in args.compare)
         if a["machine"] != b["machine"]:
             print("Different machines: deltas are inconclusive", file=sys.stderr)
-        show(a["summary"], b["summary"])
+        show(a["summary"], b["summary"], comparable=a["machine"] == b["machine"])
         return
     if args.runs < 1 or sys.platform != "linux" or not __debug__:
         parser.error("needs Linux, Python assertions enabled, and at least one run")
@@ -435,12 +442,13 @@ def main():
     machine = dict(host=platform.node(), os=command("uname", "-srm"), cpus=len(os.sched_getaffinity(0)),
                    cpu=re.search(r"model name\s+: (.*)", Path("/proc/cpuinfo").read_text())[1],
                    fs=command("findmnt", "-no", "FSTYPE", "-T", str(TARGET)))
-    report = dict(sha=command("git", "rev-parse", "HEAD"), dirty=command("git", "status", "--porcelain"),
+    report = dict(date=time.strftime("%Y-%m-%d"), sha=command("git", "rev-parse", "HEAD"),
+                  dirty=command("git", "status", "--porcelain"),
                   machine=machine, command=sys.argv[1:], rust=command("rustc", "-V"), runs=[], skips=[], errors=0)
-    if "size" in args.only and shutil.which("cargo-bloat"):
-        report["bloat"] = command("cargo", "bloat", "--release", "-p", "runola", "--crates", "-n", "15")
     with tempfile.TemporaryDirectory(dir=TARGET) as tmp:
         run(sandbox(Path(tmp)), binary, args.only, args.runs, report)
+    if "size" in args.only and shutil.which("cargo-bloat"):
+        report["bloat"] = command("cargo", "bloat", "--release", "-p", "runola", "--crates", "-n", "15")
     values = {}
     for trial in report["runs"]:
         for metric, value in trial["rows"].items():
