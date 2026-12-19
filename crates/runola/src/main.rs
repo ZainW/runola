@@ -7,6 +7,7 @@
 //! `runola --scene after --size 1240x820 --theme light --snap out.png` (`--list-scenes` names them).
 
 mod app;
+mod appearance;
 mod desktop;
 mod doc;
 mod engine;
@@ -1548,6 +1549,9 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
 
+    // Before the window: its first frame is drawn in the colours the last run ended in,
+    // without waiting for the desktop to say again whether it is light or dark.
+    appearance::remember(if headless || cfg!(test) { None } else { runola_core::paths::appearance_path().ok() });
     let path = if headless || cfg!(test) { None } else { runola_core::paths::window_state_path().ok() };
     let window_memory = window_state::WindowMemory::open(path);
     let size = window_memory.restored.as_ref().map_or(window_state::DEFAULT_SIZE, |state| state.size);
