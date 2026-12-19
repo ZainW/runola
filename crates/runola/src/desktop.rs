@@ -65,10 +65,24 @@ pub fn install(handle: AppHandle<App>) {
 }
 
 #[cfg(target_os = "linux")]
+pub enum TrayRegistration {
+    Absent,
+    Pending { closed: bool },
+    Ready(Tray),
+}
+
+#[cfg(target_os = "linux")]
 pub fn start_tray(s: &mut App) {
     // Rune connects on its own thread. The tray waits for D-Bus to answer.
     notifications::setup();
-    if let Some(now) = in_background(Tray::start, |s, tray| s.tray = tray) {
+    if let Some(now) = in_background(Tray::start, |s, tray| {
+        let closed = matches!(s.tray, TrayRegistration::Pending { closed: true });
+        s.tray = tray.map_or(TrayRegistration::Absent, TrayRegistration::Ready);
+        // A Show or a new recording may have arrived while the desktop was deciding.
+        if closed && !window_showing() && !s.outlives_its_window() {
+            run(Command::Quit);
+        }
+    }) {
         now(s);
     }
 }
@@ -125,6 +139,21 @@ pub fn another_is_running(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
 }
 
+/// The other process has the lock, but may not have bound its socket yet. Only retry
+/// a failed connection: once a toggle reaches the socket, repeating it could stop it.
+pub fn forward_to_winner(command: Command) -> Result<Reply, control::CallError> {
+    let request = command.request();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match control::call(&request) {
+            Err(control::CallError::NotRunning) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// How long a request may wait for the app to get to it.
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 
@@ -146,11 +175,16 @@ fn answer(request: Request) -> Reply {
             reply
         }
         Request::Status => ask(handle, |s| Reply { status: Some(s.service_status()), ..Reply::ok() }),
-        Request::Toggle { origin } => ask(handle, move |s| match s.recording_or_starting() {
-            true => s.service_stop(origin),
-            false => s.service_start(None, origin),
+        Request::Toggle { origin } => ask_with_reply(handle, move |s, reply| {
+            if s.recording_or_starting() {
+                let _ = reply.send(s.service_stop(origin));
+            } else {
+                s.request_recording(None, origin, reply);
+            }
         }),
-        Request::Start { title, origin } => ask(handle, move |s| s.service_start(title, origin)),
+        Request::Start { title, origin } => {
+            ask_with_reply(handle, move |s, reply| s.request_recording(title, origin, reply))
+        }
         Request::Stop { origin } => ask(handle, move |s| s.service_stop(origin)),
         Request::WriteUp { meeting, uid, again } => {
             ask(handle, move |s| s.service_write_up_request(&meeting, &uid, again, None))
@@ -183,18 +217,24 @@ fn assistant_origin(origin: Option<Origin>) -> Origin {
 /// Runs `f` on the app's thread if it is still before `deadline`, and waits for what it says.
 /// A request that waited past its deadline in the queue is never run: the caller already heard
 /// nothing came back, so carrying it out later would be acting after being given up on.
-fn ask_until(handle: &AppHandle<App>, deadline: Instant, f: impl FnOnce(&mut App) -> Reply + Send + 'static) -> Reply {
+fn ask_with_reply(
+    handle: &AppHandle<App>,
+    f: impl FnOnce(&mut App, std::sync::mpsc::SyncSender<Reply>) + Send + 'static,
+) -> Reply {
+    let deadline = Instant::now() + ANSWER_WITHIN;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     handle.update(move |s: &mut App, _| {
         if Instant::now() < deadline {
-            let _ = tx.send(f(s));
+            f(s, tx);
         }
     });
     rx.recv_timeout(ANSWER_WITHIN).unwrap_or_else(|_| Reply::error(control::NO_ANSWER))
 }
 
 fn ask(handle: &AppHandle<App>, f: impl FnOnce(&mut App) -> Reply + Send + 'static) -> Reply {
-    ask_until(handle, Instant::now() + ANSWER_WITHIN, f)
+    ask_with_reply(handle, move |s, reply| {
+        let _ = reply.send(f(s));
+    })
 }
 
 /// Does slow work (running another program, say) off the app's thread, then lands its result on

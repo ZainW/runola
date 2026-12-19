@@ -31,6 +31,7 @@ use rune::{AppSpec, Chrome, TextEdit, Tx, Waker};
 use app::{App, Live, NotesTab, Stage};
 use engine::Engine;
 use runola_core::config::{Config, SttEngine};
+use runola_core::control::{self, CallError};
 use runola_core::notes::Writing;
 use runola_core::pipeline::Step;
 use runola_core::stt::Progress;
@@ -51,34 +52,50 @@ static SERVICE: AtomicBool = AtomicBool::new(false);
 
 struct Startup {
     read_keys: bool,
+    record: bool,
+}
+
+struct Opening {
+    automatic_updates: bool,
+    library: anyhow::Result<(Vec<app::Meeting>, Engine, Config)>,
+}
+
+fn open_library(waker: Waker) -> Opening {
+    let config = Config::for_launch();
+    let automatic_updates = config.as_ref().map_or(true, |config| config.updates.automatic);
+    let library = config.and_then(|config| {
+        let mut engine = Engine::from_config(waker, &config)?;
+        Ok((engine.initial_meetings()?, engine, config))
+    });
+    Opening { automatic_updates, library }
 }
 
 fn setup(s: &mut App, waker: Waker) {
-    if HEADLESS.load(Ordering::Relaxed) {
-        return;
-    }
-    let config = Config::for_launch();
-    s.updater.start(waker.clone(), config.as_ref().map_or(true, |config| config.updates.automatic));
-    match config.and_then(|config| {
-        let mut engine = Engine::from_config(waker.clone(), &config)?;
-        Ok((engine.initial_meetings()?, engine, config))
-    }) {
+    let Some(worker) = s.opening.take() else { return };
+    let opening = worker.join().expect("opening the library panicked");
+    s.updater.start(waker, opening.automatic_updates);
+    match opening.library {
         Ok((meetings, engine, config)) => {
             s.keep_audio = config.capture.keep_audio;
             s.experimental = config.experimental.clone();
             s.meetings = meetings;
-            s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.speed = engine.speed();
-            if START_RECORDING.swap(false, Ordering::Relaxed) {
+            let record = START_RECORDING.swap(false, Ordering::Relaxed);
+            if record {
                 s.starting = Some(Default::default());
             }
             s.transcribes_here = config.stt.engine == SttEngine::Local;
+            #[cfg(target_os = "linux")]
+            {
+                s.tray = desktop::TrayRegistration::Pending { closed: false };
+            }
             s.startup = Some(Startup {
                 // A key still in the file needs moving even when its provider isn't selected.
                 read_keys: !config.onboarded
                     || (!s.transcribes_here && runola_core::keys::Secret::Soniox.from_env().is_none())
                     || !config.stt.soniox.api_key.is_empty()
                     || !config.notes.api_key.is_empty(),
+                record,
             });
             s.models_here = Engine::local_models_present();
             if config.onboarded {
@@ -114,7 +131,12 @@ impl Startup {
         let Some(engine) = &mut s.engine else { return };
         engine.watch_calls();
         engine.resume();
-        s.start_from_hotkey();
+        s.indexer = Some(overview::Indexer::start(engine.waker()));
+        s.meetings_changed = true;
+        s.sweep_at = Some(s.now);
+        if self.record {
+            s.start_from_hotkey(None);
+        }
         #[cfg(target_os = "linux")]
         desktop::start_tray(s);
         if self.read_keys
@@ -142,7 +164,10 @@ impl Startup {
 
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(startup) = s.startup.take() {
-        tx.after_presented(move |s: &mut App, _, _| startup.run(s));
+        tx.after_presented(move |s: &mut App, _, tx| {
+            startup.run(s);
+            tx.request_poll();
+        });
     }
     s.now = clock;
     let mut changed = ui::menu::tidy(s, tx);
@@ -201,7 +226,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if s.engine.is_some() {
         let state = desktop::TrayState::of(s);
         #[cfg(target_os = "linux")]
-        if let Some(tray) = &mut s.tray {
+        if let desktop::TrayRegistration::Ready(tray) = &mut s.tray {
             tray.show(state);
         }
         #[cfg(target_os = "macos")]
@@ -292,11 +317,13 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // Recordings older than Settings keeps them go a moment after starting, then a few times
     // a day, on their own thread.
-    if clock >= s.sweep_at {
-        engine.sweep_audio(None);
-        s.sweep_at = clock + SWEEP_EVERY;
+    if let Some(at) = &mut s.sweep_at {
+        if clock >= *at {
+            engine.sweep_audio(None);
+            *at = clock + SWEEP_EVERY;
+        }
+        tx.wake_at(*at);
     }
-    tx.wake_at(s.sweep_at);
     let updates = engine.updates();
     let detected = engine.detect();
     if detected.settling {
@@ -1523,6 +1550,22 @@ pub fn restart_args() -> Vec<std::ffi::OsString> {
     if SERVICE.load(Ordering::Relaxed) { vec!["service".into()] } else { Vec::new() }
 }
 
+fn command_result(result: Result<control::Reply, CallError>) -> std::process::ExitCode {
+    match result {
+        Ok(reply) => {
+            // A refused command (e.g. starting twice) doesn't fail a hotkey script.
+            if let Some(why) = reply.error {
+                eprintln!("runola: {why}");
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("runola: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
     // Before an update can replace it.
     runola_core::update::remember_exe();
@@ -1554,17 +1597,9 @@ fn main() -> std::process::ExitCode {
             (true, _) => runola_core::control::Request::Ping,
             (false, command) => command.unwrap_or(desktop::Command::Show).request(),
         };
-        match (command, runola_core::control::call(&request)) {
-            // Someone answered: a second Runola would only fight over the microphone.
-            (_, Ok(reply)) => {
-                // `--start` while recording, or `--stop` with nothing to stop, has nothing to
-                // do. It says so, but a hotkey's script isn't failed for it, as before.
-                if let Some(why) = reply.error {
-                    eprintln!("runola: {why}");
-                }
-                return std::process::ExitCode::SUCCESS;
-            }
-            (Some(desktop::Command::Toggle | desktop::Command::Start), Err(_)) => {
+        match (command, control::call(&request)) {
+            (_, result @ Ok(_)) | (Some(_), result @ Err(CallError::Failed(_))) => return command_result(result),
+            (Some(desktop::Command::Toggle | desktop::Command::Start), Err(CallError::NotRunning)) => {
                 START_RECORDING.store(true, Ordering::Relaxed)
             }
             (Some(command), Err(_)) => {
@@ -1603,7 +1638,6 @@ fn main() -> std::process::ExitCode {
         ..AppSpec::new("Runola", size, App::default, ui::view)
     };
     let mut app = ui::menu::install(rune::App::new(spec))
-        .init(move || App { window_memory, ..App::default() })
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((13.0, 13.0)), drag_regions: true })
         .standard_menus()
         .on_quit_request(
@@ -1633,6 +1667,12 @@ fn main() -> std::process::ExitCode {
             .keep_running()
             .on_close(|s: &mut App, tx: &mut Tx| {
                 if !SERVICE.load(Ordering::Relaxed) && !s.outlives_its_window() {
+                    #[cfg(target_os = "linux")]
+                    if let desktop::TrayRegistration::Pending { closed } = &mut s.tray {
+                        *closed = true;
+                        window_state::save(s);
+                        return;
+                    }
                     tx.request_quit();
                 } else {
                     window_state::save(s);
@@ -1648,15 +1688,19 @@ fn main() -> std::process::ExitCode {
         desktop::install(app.handle());
         if let Err(e) = desktop::listen() {
             if desktop::another_is_running(&e) {
-                // It started a moment before this one did. Opened from the apps, show that one
-                // instead; started as the service, there is nothing to show.
+                // Only this losing instance waits for the winner to start answering.
                 if !service {
-                    let _ = runola_core::control::call(&runola_core::control::Request::Show { meeting: None });
+                    return command_result(desktop::forward_to_winner(command.unwrap_or(desktop::Command::Show)));
                 }
                 return std::process::ExitCode::SUCCESS;
             }
             eprintln!("warning: the command line, hotkeys and assistants can't reach Runola: {e:#}");
         }
+        // Only the instance that owns the library can reserve unfinished work. Read the
+        // first window's rows while Rune starts, before any control requests can land.
+        let handle = app.handle();
+        let worker = std::thread::spawn(move || open_library(std::sync::Arc::new(move || handle.wake())));
+        app = app.init(move || App { window_memory, opening: Some(worker), ..App::default() });
     }
     app.run();
     std::process::ExitCode::SUCCESS

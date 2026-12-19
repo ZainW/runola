@@ -2,10 +2,25 @@
 //! hotkey or an assistant. Everything here runs on the app's thread, by way of
 //! `desktop::answer`, so it changes the same state the window shows.
 
+use std::sync::mpsc::SyncSender;
+
 use runola_core::control::{Job, Origin, Problem, Recording, Reply, Status};
 
 use crate::app::{App, Meeting, Stage};
 use crate::desktop;
+
+/// The caller waits for the actual meeting name while the window stays responsive.
+pub struct StartRequest {
+    title: Option<String>,
+    origin: Option<Origin>,
+    reply: SyncSender<Reply>,
+}
+
+impl StartRequest {
+    pub fn answer(self, app: &mut App) {
+        let _ = self.reply.send(app.recording_reply(self.title, self.origin));
+    }
+}
 
 /// Refused when the folder no longer holds the meeting the caller resolved.
 const CHANGED_TRASH: &str = "the meeting changed while you were deciding; nothing was moved";
@@ -53,16 +68,29 @@ impl App {
         }
     }
 
-    pub fn service_start(&mut self, title: Option<String>, origin: Option<Origin>) -> Reply {
+    pub fn request_recording(&mut self, title: Option<String>, origin: Option<Origin>, reply: SyncSender<Reply>) {
         if self.starting.is_some() {
-            return Reply::error("Runola is already starting a recording");
-        }
-        if let Some(live) = &self.live {
+            let _ = reply.send(Reply::error("Runola is already starting a recording"));
+        } else if let Some(live) = &self.live {
             let title = self.meeting(&live.id).map(|m| m.title.clone()).unwrap_or_default();
-            return Reply::error(format!("Runola is already recording \"{title}\""));
+            let _ = reply.send(Reply::error(format!("Runola is already recording \"{title}\"")));
+        } else if self.engine.is_none() {
+            let _ = reply.send(Reply::error(self.unavailable.as_deref().unwrap_or("Runola is still starting")));
+        } else {
+            self.toast = None;
+            self.starting = Some(Default::default());
+            self.start_from_hotkey(Some(StartRequest { title, origin, reply }));
         }
-        self.toast = None;
-        self.start();
+    }
+
+    #[cfg(test)]
+    pub fn service_start(&mut self, title: Option<String>, origin: Option<Origin>) -> Reply {
+        let (send, reply) = std::sync::mpsc::sync_channel(1);
+        self.request_recording(title, origin, send);
+        reply.try_recv().unwrap()
+    }
+
+    fn recording_reply(&mut self, title: Option<String>, origin: Option<Origin>) -> Reply {
         let Some(live) = self.live.as_mut() else {
             let why = self.toast.as_ref().map(|(why, _)| why.clone());
             return Reply::error(why.unwrap_or_else(|| "Runola couldn't start recording".into()));
@@ -416,6 +444,20 @@ mod tests {
         assert!(s.service_stop(None).ok);
         assert!(cancel.is_cancelled());
         assert!(s.live.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_connection_answers_the_caller_without_creating_a_meeting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let engine = crate::engine::Engine::on_library(library, Arc::new(|| {}));
+        let mut s = App { engine: Some(engine), starting: Some(Default::default()), ..App::default() };
+        let (send, answer) = std::sync::mpsc::sync_channel(1);
+        assert!(s.service_stop(None).ok);
+        s.start_from_hotkey(Some(StartRequest { title: None, origin: None, reply: send }));
+        assert!(!answer.try_recv().unwrap().ok);
+        assert!(!s.recording_or_starting());
+        assert!(s.engine.unwrap().meetings().unwrap().is_empty());
     }
 
     #[test]

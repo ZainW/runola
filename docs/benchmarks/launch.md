@@ -5,7 +5,239 @@ CPU paints the whole first frame. GPU initialization can run concurrently, and
 the application can accept input before the first GPU buffer arrives. The most
 expensive **window** delays here were synchronous service calls.
 
-### Real window, e7be3b2 → 370bf42
+## Final comparison, master → c884c72
+
+**Slower to the first complete window.** This branch missed the 15.6 ms
+target. Warm Home was 4.31 ms behind the concurrent master median. The first
+GPU buffer arrived sooner. These are separate events, both timed from spawn.
+
+| Endpoint, ms | Master `6ca21ca` | `c884c72` |
+|---|---:|---:|
+| First window, warm | 16.21 (14.18–17.62) | 20.52 (19.76–21.64) |
+| First GPU buffer, warm | 47.31 (45.20–51.32) | 42.87 (41.66–44.03) |
+| First window, fresh graphics caches | 15.89 (14.91–17.16) | 20.98 (20.36–21.87) |
+| First GPU buffer, fresh graphics caches | 194.28 (189.05–198.74) | 118.10 (113.39–122.45) |
+
+Twelve alternating pairs per cache condition with `scripts/perf-wayland.py`
+and `--check-detection`, load 3.16–6.55. All 48 launches committed SHM first
+and DMA-BUF later. All used a private network namespace and an unwritable
+model path. In separate runs, inspecting the first 1240×820 SHM buffers
+showed the populated sidebar and Home on both builds. With an incoming
+toggle, both the sidebar and Home showed “Starting recording…” and the
+sidebar offered Stop while the private capture connection was delayed.
+The earlier merged comparison, in a different run, was 15.57
+(14.58–16.85) → 22.45 (20.92–23.82) warm. Use the paired experiments below
+to attribute changes rather than subtracting across runs.
+
+[Individual trials](raw/launch-2.json) are in round order. The first two
+groups identify the binaries by SHA-256. `first` is the buffered commit,
+`m-` denotes a marked build and `:cpu` the CPU-only diagnostic. `key` is
+the trigger time from spawn, `press` relative to first commit, `tone`
+relative to the trigger and `silence` relative to the saved track's start.
+`l2-compare` pairs startup toggle with Ctrl+N on this branch; `pr-audio`
+compares Ctrl+N on master (`before`) and this branch (`merged`), with
+`fast` indicating normal capture. Values are milliseconds except for load,
+counts and yes/no outcomes.
+
+## First-parent bisect, master → next-level
+
+Release processes on the same private Wayland output described below, with
+600 generated meetings and no restored selection. The order reversed on
+each of ten rounds after priming. Times run from spawn until Sway receives
+the first complete window, in ms. One-minute load 2.82–4.07
+on 32 logical CPUs. The table samples the first parent and brackets the
+largest jump with adjacent merges. `0035765` and `463f67f` differ only in
+release notes.
+
+| Revision | Home, median (min–max) |
+|---|---:|
+| `6ca21ca` master | 16.30 (13.94–18.43) |
+| `11a8e9d` app design | 16.65 (15.59–18.45) |
+| `ae93a3b` reliability | 16.24 (15.62–17.13) |
+| `bcc29a3` keys | 16.98 (15.18–18.63) |
+| `1948bbf` menus | 17.25 (15.81–18.44) |
+| `9a32122` search | 16.84 (15.56–18.19) |
+| **`5ba2049` Rune** | **26.18 (25.31–31.69)** |
+| `03f9064` notifications | 26.29 (24.94–27.42) |
+| `8e89630` climb | 26.30 (25.16–27.46) |
+| `2510875` unsaved notes | 26.87 (24.87–27.96) |
+| `2cfb007` recovery safety | 26.47 (25.58–28.27) |
+| `e7be3b2` before launch work | 27.16 (26.21–27.90) |
+| `26563b9` remembered appearance | 26.73 (25.99–27.48) |
+| `463f67f` merged | 23.25 (21.61–25.11) |
+
+The first exploratory sweep had onboarding open and load up to 15.51;
+it is excluded. The repeat explicitly set `onboarded = true` and marked the
+release sheet seen. In a narrower confirmation (15 alternating pairs) the
+Rune merge cost 9.63 ms. With `RUNE_CPU_FIRST=only` the gap was 1.54 ms.
+That mode delays GPU startup indefinitely on these frames, so it is a
+diagnostic only. See the [Rune issue draft](results.md#rune-issue-draft-not-filed).
+
+### Where the jump falls
+
+Separate instrumented builds, ten processes each, load 2.84–3.01. A monotonic
+clock at `main` and callback boundaries, plus Rune marks read at quit. Layout
+here includes any repeated view after the first one. Present is the interval
+from `frame.first.painted` to `frame.first.cpu`, **not** physical scanout.
+These intervals omit the executable loader.
+
+| Stage, ms | `9a32122` | `5ba2049` | `463f67f` |
+|---|---:|---:|---:|
+| `main` → `App::run` | 0.44 (0.33–0.56) | 0.50 (0.48–0.72) | 0.53 (0.45–0.62) |
+| `App::run` → Runola setup entry | 2.69 (2.25–3.04) | 9.03 (8.62–10.99) | 8.79 (7.94–9.83) |
+| Setup | 4.78 (4.14–5.80) | 5.02 (4.56–7.68) | 2.45 (2.16–2.72) |
+| Setup return → first view entry | 1.14 (1.00–1.32) | 1.89 (1.59–2.61) | 1.59 (1.37–1.91) |
+| First view | 0.21 (0.19–0.28) | 0.27 (0.25–0.69) | 0.24 (0.20–0.29) |
+| View return → first layout | 5.03 (4.59–6.17) | 7.21 (6.66–8.36) | 7.40 (6.43–7.89) |
+| CPU paint | 0.66 (0.60–0.70) | 0.62 (0.54–0.86) | 0.61 (0.55–0.84) |
+| Present | 0.015 (0.011–0.022) | 0.017 (0.012–0.031) | 0.017 (0.010–0.020) |
+
+### Application work after the merge
+
+Direct comparison against the merged build, 12 alternating pairs, load
+3.44–4.84. The CPU-only result shows where to look next: Rune's GPU warm-up
+overlaps startup, but the first CPU frame still pays for it. On `463f67f`,
+the gap from Rune's setup mark to callback entry was 6.63 (6.26–7.49) ms
+normally and 0.03 (0.003–0.25) ms CPU-only. The extra layout time also
+remains. Both are in Fable's rendering work.
+
+| First window, ms | `463f67f` | `c884c72` | Earlier pairs |
+|---|---:|---:|---:|
+| Home, 600 meetings | 22.94 (21.83–24.19) | 21.69 (20.49–22.82) | 11/12 |
+| Restore selected meeting | 29.19 (27.25–30.55) | 27.75 (25.35–31.09) | 10/12 |
+| Home, 3,000 meetings | 32.67 (30.58–36.02) | 26.28 (24.99–27.36) | 12/12 |
+| Home, CPU only, 600 meetings | 16.17 (15.14–17.55) | 14.11 (13.25–14.96) | 12/12 |
+
+* `fb90c73`: after the ownership checks, read settings, the sidebar and
+  unfinished jobs while Rune starts. Join before restoring a selection or
+  accepting edits. Home improved in 11/12 pairs, 22.84 (21.69–25.27) →
+  21.94 (20.42–23.73). Restoring the newest two-hour meeting was flat,
+  28.12 (26.77–29.87) → 28.34 (26.87–29.40); its saved UID matched on exit.
+  Rune's `init_send` waited for the result earlier. In a separate 20-round
+  comparison: baseline 23.94 (21.57–24.37), `init_send` 22.95 (21.53–24.46),
+  joining at setup 22.24 (21.24–23.33). Dropped `init_send`.
+  In ten marked runs the join itself took 0.87 (0.005–1.28) ms. The local
+  worker took 9.73 (3.18–10.64) ms including scheduling, versus 3.34
+  (3.03–4.26) ms with GPU warm-up disabled. The work overlaps startup but
+  also competes with it. One marked launch stalled for 82 ms before
+  `App::run`; the raw `join` group includes it.
+* `3677f3e`: start overview and retention scans after presentation, or at
+  setup for a windowless service. At 3,000 meetings all 15 pairs improved:
+  31.92 (28.60–35.56) → 26.64 (25.38–28.36). An independent ten-round
+  comparison isolated overview first: 32.00 (29.42–34.27) →
+  28.32 (26.89–31.42) → 26.96 (25.59–30.06) with both deferred. At 600,
+  21.77 (19.01–23.05) → 22.04 (19.93–23.58) in the 15 pairs; no reliable
+  gain. The work competes with layout more on large libraries.
+* Raising the minimum read batch from 64 to 160 folders reduced the 600-row
+  scan from ten threads to four. In ten pairs (load 4.59–5.51) first commit
+  went from 21.28 (20.60–22.83) to 19.97 (19.22–21.15) ms. But without
+  concurrent GPU startup it went from 13.67 (13.18–14.35) to 14.44
+  (13.66–15.47) ms. The same code serves CLI and assistant requests, so
+  the larger batch was dropped.
+* Having the caller read the first batch also looked promising in the
+  isolated builds (`chunks` and `parent` used 17 codegen units for core
+  on both sides). It failed confirmation in normal release builds. At the
+  existing 64-folder minimum, Home went from 21.58 (20.23–23.84) to 22.25
+  (20.75–23.43) ms. With 100 folders it was earlier in only 6/12 pairs,
+  and 3,000 meetings slowed from 26.51 (25.49–29.19) to 27.37
+  (26.49–29.35) ms. Reverted both experiments.
+* Kept the recovery-file read before first paint: 0.018 (0.014–0.027) ms
+  for the usual state folder, ten runs. Deferring it could move Home's
+  Waiting list or allow a write before recovered text is protected.
+  Window geometry and the remembered appearance are also first-frame inputs.
+  Search already starts on demand. The updater registers a future check.
+
+### Startup races
+
+* A second `--toggle` during startup formerly ran capture on the UI thread.
+  With a 300 ms delay on private PipeWire, first window went from 328.01
+  (325.96–329.36) to 18.22 (17.75–43.35) ms, five alternating pairs. An
+  experiment queuing the request until presentation also freed the window,
+  but normal first tone was 59.90 (30.68–123.03) ms after toggle versus
+  37.44 (26.84–53.61) after Ctrl+N (eight pairs). `640a1a2` instead starts
+  connecting immediately on a worker. The caller receives the final meeting
+  ID or error; the original launch flag has its own one-shot reservation.
+* Another race occurs **before** the listener binds. Holding the interval
+  after lock acquisition open for 30 ms reproduced a dropped command in
+  5/5 launches. `c884c72` forwards the command instead of Show, retrying
+  only when no connection was made. All five runs recorded exactly once.
+* `dd3d262`: a close about 70 ms after the first frame hides the window
+  while the tray registers. With a 300 ms delay and a private host, 0/5 →
+  5/5 processes survived and reopened. With no host, all five hid first,
+  then exited. Reopening during registration kept the window alive until
+  the next close. A windowless service survived without a host.
+
+For audio timing, a private PipeWire graph had a virtual microphone and a
+virtual sink playing a continuous 440 Hz tone. The trigger was the second
+process spawn or Sway's delivered Ctrl+N press. For the first sample above
+0.01 in magnitude in the system stream, subtract the remainder of its 48 kHz
+buffer from the callback time. This estimates the first captured tone, not physical
+microphone latency. Every successful trial checked one meeting, Stop and
+non-silent decoded `system.ogg`. An early virtual keyboard hotplug failed
+to deliver a key; the repeat kept a keyboard attached and required a
+Wayland key event.
+
+Eight alternating rounds per condition, load 4.64–5.65, empty libraries.
+The toggle arrived during startup (second process launched at +4.36 ms).
+Ctrl+N was delivered 60.61 ms after the window appeared. No evidence of
+extra loss from the concurrent toggle at this buffer size; the ranges
+overlap. A buffer spans 42.67 ms.
+
+| Trigger → first tone, ms | Concurrent toggle | Ctrl+N |
+|---|---:|---:|
+| Normal | 38.41 (24.88–48.72) | 45.95 (19.93–59.39) |
+| Capture delayed 300 ms | 337.09 (325.01–359.82) | 353.09 (339.90–364.90) |
+| Decoded leading silence, normal | 42.56 (0–42.73) | 42.58 (42.48–42.69) |
+| Decoded leading silence, delayed | 328.01 (316.38–349.17) | 344.09 (331.17–359.69) |
+
+With PipeWire forced to 256 samples (5.33 ms), ten alternating rounds,
+load 1.67–1.88, concurrent toggle reached the tone in 21.06 (19.94–24.40)
+ms versus 21.86 (17.10–29.64) for Ctrl+N in an already-open window
+(`open`, 502 ms after first commit). Decoded leading silence was 4.90
+(4.44–5.38) versus 4.96 (4.52–5.44) ms. A standalone `--toggle` with no
+existing process (`direct`) includes launching the app: 43.38 (30.49–49.68)
+ms from spawn, 25.29 (12.34–31.28) from first commit. This path reserves
+the recording at setup and starts its worker after presentation.
+
+### Slow services and early interaction on c884c72
+
+Six rounds reversing the order, load 7.38–10.50. Same 600-meeting Home,
+300 ms delays except the empty bus. The synthetic keyring build sleeps in
+the disabled backend. The extra empty-bus check clears appearance memory.
+
+| Condition | First window, ms | GPU takeover, ms |
+|---|---:|---:|
+| Watcher | 22.03 (20.55–22.64) | 44.36 (42.90–47.04) |
+| Tray | 21.90 (20.20–23.96) | 45.57 (42.29–47.80) |
+| Key lookup | 21.66 (20.01–23.59) | 44.32 (42.51–46.33) |
+| Held settings lock | 22.16 (20.34–22.99) | 44.96 (42.67–47.70) |
+| `--start` capture | 21.45 (20.84–22.96) | 44.47 (42.35–45.58) |
+| Empty session bus | 21.98 (19.18–22.72) | 44.58 (41.31–47.35) |
+| Empty bus, no remembered appearance | 22.42 (21.35–23.80) | 44.97 (43.81–47.65) |
+
+All 42 detection connects followed the first window, by 2.72–4.59 ms.
+The `--start` status request at +100 ms took 0.57 (0.22–0.82) ms. One
+delayed-tray process took over four seconds to exit after acknowledging
+Quit. Its main thread was in `folio_wait_bit` (kernel page wait); it exited
+with status 0. The table includes this launch. An earlier incomplete batch
+hit the four-second teardown limit and was repeated with a longer timeout.
+
+Separate interaction checks, times from spawn:
+
+* Quit at +105 ms during delayed registration exited at +121 ms, with
+  geometry saved, no surviving process group and no later writes observed.
+* Recovery found both two-second tracks by +27 ms. Transcription then
+  failed as expected with models blocked. A resumed write-up showed its
+  first frame at +21 ms, reached the delayed key lookup at +23 ms and
+  persisted `write_up_stopped` after a Stop click at +104 ms.
+* A control start retained its requested title and assistant identity,
+  refused a duplicate and answered only after capture attached. Stop while
+  connecting cancelled the request. The first assistant notification
+  reached the delayed private notification host at +327 ms.
+* Reached the onboarding key field at +186 ms. The delayed saved key filled
+  the empty field but left the ten characters typed by +246 ms intact.
+
+## Earlier real window, e7be3b2 → 370bf42
 
 | Spawn to, ms (12 alternating pairs per cache state) | Before, median (min–max) | After, median (min–max) |
 |---|---:|---:|

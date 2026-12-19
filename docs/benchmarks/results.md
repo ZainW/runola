@@ -616,6 +616,24 @@ scanout. A Mac, where Rune opens on the GPU as before.
 
 ### Rune issue draft (not filed)
 
+**Wayland: GPU warm-up delays the first CPU window after f7c0022 → 1ad8691.**
+Build Runola `9a32122` and `5ba2049` in release mode and compare with
+`scripts/perf-wayland.py` (private Sway, RADV, 600 meetings, warm caches).
+The Rune upgrade and required UI port took first buffered commit from 16.52
+(15.42–18.35) to 26.15 (25.47–27.74) ms in 15 alternating pairs. With
+`RUNE_CPU_FIRST=only` for diagnosis: 16.87 (15.37–18.13) to 18.41
+(17.51–19.81). The production path still hands over to the GPU.
+
+In separate marked builds (10 pairs), `App::run` to entry into the app's
+setup callback grew from 2.69 to 9.03 ms; setup itself was 4.78 → 5.02.
+First view return to `frame.first.layout` grew from 5.03 to 7.21 ms, including
+any repeated view. CPU paint was 0.66 → 0.62 ms. At `463f67f` the gap between
+Rune's `app.setup` mark and the actual callback was 6.63 ms with Auto and
+0.03 ms with CPU only. The gap can also fall **before** the mark. Please
+trace contention between GPU warm-up and main-thread runtime initialization
+and allow the first CPU frame to proceed independently. These measurements
+locate the delay, not a particular lock. See [launch](launch.md).
+
 **Linux: headless GPU startup spends most of first-frame time reaching adapter selection.**
 At `1ad86917`, run the generated 600-meeting `start` test five times in fresh processes
 sharing the same warm XDG cache. `rune-devtools/src/tooling/headless/plan.rs` calls

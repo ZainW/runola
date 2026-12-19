@@ -955,6 +955,7 @@ impl Import {
 
 pub struct App {
     pub engine: Option<Engine>,
+    pub opening: Option<std::thread::JoinHandle<crate::Opening>>,
     pub startup: Option<crate::Startup>,
     /// Why there is no engine although this is not a headless run: the settings or the library
     /// couldn't be opened. Recording is then refused, never pretended.
@@ -1116,18 +1117,19 @@ pub struct App {
     /// How long Settings says recordings stay, as last read.
     pub keep_audio: runola_core::retention::KeepAudio,
     /// When, on the frame clock, to next delete recordings older than Settings keeps them.
-    pub sweep_at: f64,
+    pub sweep_at: Option<f64>,
     /// Today's date as Home shows it, kept right past midnight.
     pub day: crate::ui::home::Day,
     /// The tray icon, where the desktop has a tray. It remembers what it last showed.
     #[cfg(target_os = "linux")]
-    pub tray: Option<crate::desktop::Tray>,
+    pub tray: crate::desktop::TrayRegistration,
 }
 
 impl Default for App {
     fn default() -> Self {
         App {
             engine: None,
+            opening: None,
             startup: None,
             unavailable: None,
             transcribes_here: false,
@@ -1221,10 +1223,10 @@ impl Default for App {
             updater: Default::default(),
             experimental: Default::default(),
             keep_audio: Default::default(),
-            sweep_at: 0.0,
+            sweep_at: None,
             day: Default::default(),
             #[cfg(target_os = "linux")]
-            tray: None,
+            tray: crate::desktop::TrayRegistration::Absent,
         }
     }
 }
@@ -1730,9 +1732,11 @@ impl App {
         self.started(meeting, source);
     }
 
-    pub fn start_from_hotkey(&mut self) {
+    pub fn start_from_hotkey(&mut self, request: Option<crate::service::StartRequest>) {
         let (Some(engine), Some(cancel)) = (&self.engine, self.starting.clone()) else { return };
         let connect = engine.connect(cancel.clone());
+        self.close_player();
+        let source = self.take_offer();
         if let Some(now) = crate::desktop::in_background(connect, move |s, result| {
             s.starting = None;
             match result {
@@ -1742,13 +1746,16 @@ impl App {
                     s.close_player();
                     // A control request may have refreshed the sidebar while we connected.
                     s.meetings.retain(|m| m.uid != meeting.uid);
-                    s.started(meeting, None);
+                    s.started(meeting, source);
                     if cancel.is_cancelled() {
                         s.stop();
                     }
                 }
                 Err(e) if !cancel.is_cancelled() => s.say(format!("Couldn’t start recording: {e:#}")),
                 Err(_) => {}
+            }
+            if let Some(request) = request {
+                request.answer(s);
             }
         }) {
             now(self);
@@ -1995,7 +2002,7 @@ impl App {
     /// bar item to bring it back from, or a recording or write-up that must not be cut off.
     pub fn outlives_its_window(&self) -> bool {
         #[cfg(target_os = "linux")]
-        let tray = self.tray.is_some();
+        let tray = matches!(self.tray, crate::desktop::TrayRegistration::Ready(_));
         #[cfg(target_os = "macos")]
         let tray = crate::desktop::menu_bar::showing();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
