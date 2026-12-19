@@ -129,6 +129,9 @@ const styles = stylex.create({
     overflowWrap: 'anywhere',
   },
   flag: { whiteSpace: 'nowrap' },
+  // One command of several joined by `&&`. It moves to the next line whole; only one too long
+  // for the box wraps inside itself.
+  step: { display: 'inline-block', maxWidth: '100%' },
 })
 
 type Target = { to: LinkProps['to']; hash?: string; href?: never } | { href: string; to?: never; hash?: never }
@@ -297,12 +300,26 @@ function flagsKeptWhole(command: string): ReactNode[] {
   )
 }
 
+// A path too long for the line breaks after a slash, not in the middle of a name.
+function slashesBreak(text: string): ReactNode[] {
+  return text.split(/(?<=\/)/).flatMap((piece, i) => (i === 0 ? [piece] : [<wbr key={i} />, piece]))
+}
+
+// Commands joined by `&&` wrap between the commands, each `&&` staying at the end of its line.
+function stepsKeptWhole(command: string): ReactNode[] {
+  return command.split(/(?<= && )/).map((step, i) => (
+    <span key={i} {...stylex.props(styles.step)}>
+      {flagsKeptWhole(step).flatMap((part) => (typeof part === 'string' ? slashesBreak(part) : [part]))}
+    </span>
+  ))
+}
+
 /** A shell command to paste, with the button that copies it. */
 export function Command({ children, variant = 'quiet' }: { children: string; variant?: 'primary' | 'quiet' }) {
   const multiline = children.includes('\n')
   return (
     <div {...stylex.props(styles.command, multiline && styles.commandTall)}>
-      <code {...stylex.props(styles.commandText)}>{multiline ? children : flagsKeptWhole(children)}</code>
+      <code {...stylex.props(styles.commandText)}>{multiline ? children : children.includes(' && ') ? stepsKeptWhole(children) : flagsKeptWhole(children)}</code>
       <span {...stylex.props(styles.commandCopy)}>
         <CopyButton text={children} variant={variant} name={multiline ? 'Copy snippet' : `Copy: ${children}`} />
       </span>

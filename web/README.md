@@ -44,13 +44,21 @@ They are headless renders of the app's built-in scenes, so everyone in them is m
 runola --scene after --size 1240x820 --theme light --snap after-light.png
 ```
 
-`public/shots` holds `after` and `during` in both themes at 1240 and 2480 pixels wide, `during`
-rendered at 420x600 for phones (`during-narrow-*`, at 420 and 840 pixels wide), and the
-transcript card cropped from `playing` rendered at 1240x640, and the ⌘K palette cropped from
-`ask-all` rendered at 1240x820 (`ask-*`, at 638 and 1276 pixels wide: the palette without its
-one-point border, `-crop 1276x810+602+178` of the 2480-pixel render). The palette is 640 points
-wide at any window size, so there is no narrow render of it; on a phone it scrolls inside its
-frame. All are AVIF (`avifenc -q 62`).
+`public/shots` holds, in both themes and as AVIF (`avifenc -q 62`):
+
+- `after` and `during` at 1240x820, saved 2480 pixels wide as rendered and resized to 1240.
+- `during-narrow-*`: `during` at 420x600 for phones, 840 pixels wide as rendered and 420.
+- `transcript-*`: the transcript card from `playing` at 1240x640,
+  `magick … -crop 756x1194+1706+75` of the render.
+- `ask-*`: the ⌘K palette from `ask-all` at 1240x820, without its one-point border,
+  `-crop 1276x810+602+178`, and that resized to 638.
+- `ask-narrow-*`: the same from `ask-all` at 344x600, `-crop 636x972+26+178`, and that resized
+  to 318. The page shows it below 670 px, where the wide palette stops fitting. 344 points is the
+  narrowest window that shows the whole question, so the picture is close to full size at 320 px.
+
+`docs/screenshots` (the repository README's pictures) are `after` in light and `during` in dark
+as rendered. Regenerate every shot from one build, so they all match. `public/og.png` is not a
+render: it is a composed card with an older window in it.
 
 The terminal figure on the home page is text, not a screenshot. It is what `runola-cli` printed
 for the same made-up meeting; run the commands again and paste when their output changes.

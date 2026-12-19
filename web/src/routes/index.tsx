@@ -60,8 +60,6 @@ const styles = stylex.create({
     textAlign: 'center',
     textWrap: 'balance',
   },
-  // Below 700px the palette is wider than the page and scrolls in its frame.
-  captionPhone: { display: { default: 'inline', [media.roomy]: 'none' } },
   closingActions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 24, rowGap: 14, marginTop: 12 },
   closingState: { color: color.text2, fontFamily: font.sans, fontSize: 14 },
 })
@@ -214,7 +212,6 @@ function Home() {
             <AskShot alt="The ⌘K palette with the question “What did we agree on pricing?” and All meetings chosen. The answer has three statements, each followed by the meeting and the time it came from, and the two meetings it read are listed underneath." />
             <p {...stylex.props(styles.caption)}>
               Asked of every meeting. The kickoff didn’t mention pricing, and the answer says so.
-              <span {...stylex.props(styles.captionPhone)}> Scroll the picture sideways to read the rest.</span>
             </p>
           </>
         }
