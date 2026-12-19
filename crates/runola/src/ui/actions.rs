@@ -19,9 +19,18 @@ pub fn toggle_transcript(s: &mut App, tx: &mut Tx) {
     s.toggle_panel(Panel::Transcript);
 }
 
+/// Puts `panel` away if it is floating over the card, as a narrow window lets only one do.
+fn put_away_floating(s: &mut App, panel: Panel) {
+    if s.floating() == Some(panel) {
+        s.peek = None;
+    }
+}
+
 /// Shows the sidebar and puts the caret in its filter.
 pub fn focus_filter(s: &mut App, tx: &mut Tx) {
     tx.instant();
+    // A transcript floating over the card would keep the field's words for itself.
+    put_away_floating(s, Panel::Transcript);
     if !s.showing(Panel::Sidebar) {
         s.show_panel(Panel::Sidebar);
     }
@@ -38,6 +47,7 @@ pub fn find_in_meeting(s: &mut App, tx: &mut Tx) {
         return focus_filter(s, tx);
     }
     tx.instant();
+    put_away_floating(s, Panel::Sidebar);
     if !s.showing(Panel::Transcript) {
         s.show_panel(Panel::Transcript);
     }
@@ -1082,6 +1092,36 @@ mod tests {
             assert!(app.showing(Panel::Sidebar), "{open:?}");
             assert!(!app.showing(Panel::Transcript), "{open:?}");
         }
+    }
+
+    #[test]
+    fn in_a_narrow_window_each_find_puts_the_other_panel_away_before_taking_the_keyboard() {
+        let press = |app: &mut App, shift: bool| {
+            let mods = Mods { cmd: true, ctrl: true, shift, ..Mods::default() };
+            assert!(on_key(app, &KeyEvent { key: Key::Command('f'), mods }, &mut Tx::default()));
+        };
+        // The sidebar beside the card, the transcript floating over it when called up.
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.laid_out_at(850.0);
+        app.select("roadmap");
+        app.transcript_visible = false;
+        press(&mut app, false);
+        assert_eq!(app.floating(), Some(Panel::Transcript));
+        press(&mut app, true);
+        assert_eq!(app.floating(), None, "its autofocused box would take the filter's typing");
+        assert!(app.showing(Panel::Sidebar) && !app.showing(Panel::Transcript));
+        press(&mut app, false);
+        assert_eq!(app.floating(), Some(Panel::Transcript));
+        // The transcript beside the card, the sidebar floating over it when called up.
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.laid_out_at(850.0);
+        app.select("roadmap");
+        app.sidebar_visible = false;
+        press(&mut app, true);
+        assert_eq!(app.floating(), Some(Panel::Sidebar));
+        press(&mut app, false);
+        assert_eq!(app.floating(), None, "its autofocused field would take the find's typing");
+        assert!(app.showing(Panel::Transcript) && !app.showing(Panel::Sidebar));
     }
 
     #[test]
