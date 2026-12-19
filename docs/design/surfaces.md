@@ -29,6 +29,7 @@ Does it stay on the page, as part of the content?
       │    ├── The search palette → p.raised, the sheet shadow
       │    └── Settings, the walkthrough, What's new → a sheet
       ├── Is it the library or the transcript in a narrow window? → a floating panel
+      ├── Is it a list of choices hanging from a control? → a menu ([forms.md](forms.md))
       └── Is it a short message or an offer that goes away by itself? → a pill or a toast
 ```
 
@@ -40,7 +41,7 @@ theme, where a faint shadow can't be seen.
 | Level | Call | For |
 | --- | --- | --- |
 | Lifted | `.shadow(4.0, 14.0, shade(if p.dark { 0.4 } else { 0.1 }))` | Pills, toasts, a drop target |
-| Floating | `.shadow(6.0, 24.0, shade(if p.dark { 0.5 } else { 0.16 }))` | The library or transcript floating over the card |
+| Floating | `.shadow(6.0, 24.0, shade(if p.dark { 0.5 } else { 0.16 }))` | The library or transcript floating over the card, a menu |
 | Sheet | `.shadow(12.0, 40.0, shade(if p.dark { 0.5 } else { 0.18 }))` | Sheets and the search palette |
 
 Anything with a shadow also has `.border(1.0, p.line)`: the hairline is what separates it in
@@ -50,10 +51,10 @@ the dark theme. Nothing that stays on the page has a shadow. No gradients on any
 
 | Radius | For |
 | --- | --- |
-| 12 (`CARD_RADIUS`) | Cards, sheets, the palette, floating panels |
+| 12 (`CARD_RADIUS`) | Cards, sheets, the palette, floating panels, menus |
 | 10 | Boxes inside a card or sheet: groups of rows, wells |
 | 8 | Action buttons, a `snippet` |
-| 7 | Chrome buttons, rows, pickers |
+| 7 | Chrome buttons, rows (a menu's too), pickers |
 | 6 | Chips, the checkbox's hit area |
 | Half the height | Pills, toasts, dots, discs |
 

@@ -3073,6 +3073,7 @@ dependencies = [
  "tiny_http",
  "toml",
  "transcribe-cpp",
+ "trash",
  "ureq",
 ]
 

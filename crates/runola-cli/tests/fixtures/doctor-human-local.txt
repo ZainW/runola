@@ -1,0 +1,21 @@
+Settings
+  ok    {{SANDBOX}}/config/runola/config.toml reads
+  note  no system keyring (RUNOLA_KEYRING is off), so API keys are kept in the settings file, which only you can read
+  ok    meetings go in {{SANDBOX}}/library
+Recording
+  fix   can't list microphones: connecting to PipeWire (is it running?): Creation failed
+        is the audio server (PipeWire) running?
+  note  system audio is checked by `runola setup`, which records a moment of it
+Transcription
+  note  on this machine with Parakeet; the first meeting downloads about 880 MB of models
+Notes
+  fix   OpenCode Zen needs an API key for notes
+        runola keys set notes
+  note  or write notes on this computer: open OpenCode, LM Studio or Ollama, then `runola setup`
+  ok    notes are written for any kind of meeting (General)
+Runola
+  note  not running; it starts when you open it, record, or an assistant needs it
+  note  doesn't start at login: `runola autostart on`
+  note  `runola` isn't on your PATH: `runola cli install`
+Assistants
+  note  off: `runola assistants connect` to let Claude Code and others read your meetings

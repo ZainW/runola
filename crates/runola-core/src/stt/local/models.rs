@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::config::LocalModel;
+use crate::jobs::Cancel;
 
 pub struct ModelFile {
     /// What it is called in the transcript's `engine` field and on disk.
@@ -137,11 +138,26 @@ pub fn missing(dir: &Path, recogniser: &ModelFile) -> u64 {
 /// time says it was checked, so a gigabyte isn't read again for every meeting. A file whose size
 /// or change time no longer matches is checked again, and fetched again if it is wrong.
 pub fn ensure(dir: &Path, recogniser: &ModelFile, on_progress: &mut dyn FnMut(u64, u64)) -> Result<Paths> {
-    ensure_these(dir, &[recogniser, &DIARIZER], on_progress)?;
+    ensure_with(dir, recogniser, &Cancel::never(), on_progress)
+}
+
+pub fn ensure_with(
+    dir: &Path,
+    recogniser: &ModelFile,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<Paths> {
+    ensure_these(dir, &[recogniser, &DIARIZER], cancel, on_progress)?;
     Ok(Paths { recogniser: dir.join(recogniser.file), diarizer: dir.join(DIARIZER.file) })
 }
 
-fn ensure_these(dir: &Path, models: &[&ModelFile], on_progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+fn ensure_these(
+    dir: &Path,
+    models: &[&ModelFile],
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    cancel.check()?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     // Measured against everything there may be to fetch, so the figure never falls back when
     // the second download starts.
@@ -149,15 +165,22 @@ fn ensure_these(dir: &Path, models: &[&ModelFile], on_progress: &mut dyn FnMut(u
     let expected: u64 = maybe.iter().map(|model| model.bytes).sum();
     let mut done = 0;
     for model in maybe {
-        let _held = crate::fsx::Lock::wait(&dir.join(format!(".{}.lock", model.file)))?;
+        let lock = dir.join(format!(".{}.lock", model.file));
+        let _held = loop {
+            cancel.check()?;
+            if let Some(held) = crate::fsx::Lock::try_now(&lock)? {
+                break held;
+            }
+            cancel.sleep(Duration::from_millis(100))?;
+        };
         // Another Runola may have fetched it while this one waited.
-        if checked(dir, model)? {
+        if checked(dir, model, cancel)? {
             done += model.bytes;
             continue;
         }
         sweep_parts(dir, model);
         let path = dir.join(model.file);
-        done += download(model.url, model.sha256, model.bytes, &path, STALL, &mut |received, _| {
+        done += download(model.url, model.sha256, model.bytes, &path, STALL, cancel, &mut |received, _| {
             on_progress((done + received).min(expected), expected)
         })
         .with_context(|| format!("downloading the {} model", model.name))?;
@@ -189,13 +212,13 @@ fn trusted(dir: &Path, model: &ModelFile) -> bool {
 
 /// Whether the model is there and right, checking its hash if nothing says it was checked as
 /// it now is. A file that is wrong is moved aside, so it is fetched again.
-fn checked(dir: &Path, model: &ModelFile) -> Result<bool> {
+fn checked(dir: &Path, model: &ModelFile, cancel: &Cancel) -> Result<bool> {
     if trusted(dir, model) {
         return Ok(true);
     }
     let path = dir.join(model.file);
     let Ok(meta) = std::fs::metadata(&path) else { return Ok(false) };
-    if meta.len() == model.bytes && sha256_of(&path)? == model.sha256 {
+    if meta.len() == model.bytes && sha256_of(&path, cancel)? == model.sha256 {
         stamp(dir, model)?;
         return Ok(true);
     }
@@ -217,12 +240,13 @@ pub fn distrust(model_path: &Path) {
     let _ = std::fs::remove_file(dir.join(format!(".{name}.verified")));
 }
 
-fn sha256_of(path: &Path) -> Result<String> {
+fn sha256_of(path: &Path, cancel: &Cancel) -> Result<String> {
     use sha2::Digest;
     let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut hash = sha2::Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
+        cancel.check()?;
         let n = file.read(&mut buffer).with_context(|| format!("reading {}", path.display()))?;
         if n == 0 {
             break;
@@ -259,6 +283,7 @@ fn download(
     bytes: u64,
     path: &Path,
     stall: Duration,
+    cancel: &Cancel,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<u64> {
     use sha2::Digest;
@@ -270,7 +295,11 @@ fn download(
         .timeout_per_read(Some(stall))
         .build()
         .into();
-    let mut response = agent.get(url).call().context("connecting")?;
+    let abort = agent.clone();
+    let _interrupt = cancel.on_cancel(move || abort.shutdown())?;
+    let response = agent.get(url).call();
+    cancel.check()?;
+    let mut response = response.context("connecting")?;
     let total: u64 = response
         .headers()
         .get("content-length")
@@ -284,7 +313,10 @@ fn download(
         let mut received = 0u64;
         let mut hash = sha2::Sha256::new();
         loop {
-            let n = reader.read(&mut buffer).context("the download was interrupted")?;
+            cancel.check()?;
+            let read = reader.read(&mut buffer);
+            cancel.check()?;
+            let n = read.context("the download was interrupted")?;
             if n == 0 {
                 break;
             }
@@ -307,6 +339,7 @@ fn download(
             bail!("the download isn't the file Runola expects (its SHA-256 is {got}), so it was thrown away");
         }
         file.sync_all().with_context(|| format!("flushing {}", part.display()))?;
+        cancel.check()?;
         Ok(received)
     })();
     drop(file);
@@ -355,8 +388,10 @@ mod tests {
         let body: Vec<u8> = (0..600_000u32).map(|i| i as u8).collect();
         let mut seen = Vec::new();
         let url = serve(body.clone(), body.len());
-        let received =
-            download(&url, &sha256(&body), 600_000, &path, STALL, &mut |got, total| seen.push((got, total))).unwrap();
+        let received = download(&url, &sha256(&body), 600_000, &path, STALL, &Cancel::never(), &mut |got, total| {
+            seen.push((got, total))
+        })
+        .unwrap();
         assert_eq!(received, 600_000);
         assert_eq!(std::fs::read(&path).unwrap(), body);
         assert_eq!(seen.last(), Some(&(600_000, 600_000)));
@@ -369,8 +404,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.gguf");
         let short = Duration::from_millis(500);
-        let error =
-            download(&serve(vec![7; 1000], 5000), &sha256(&[7; 1000]), 5000, &path, short, &mut |_, _| {}).unwrap_err();
+        let error = download(
+            &serve(vec![7; 1000], 5000),
+            &sha256(&[7; 1000]),
+            5000,
+            &path,
+            short,
+            &Cancel::never(),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
         assert!(!path.exists() && no_temporary_files(dir.path()), "no half model on disk: {error:#}");
     }
 
@@ -378,9 +421,16 @@ mod tests {
     fn a_download_that_hashes_wrong_is_thrown_away() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.gguf");
-        let error =
-            download(&serve(vec![1; 1000], 1000), &sha256(b"what was expected"), 1000, &path, STALL, &mut |_, _| {})
-                .unwrap_err();
+        let error = download(
+            &serve(vec![1; 1000], 1000),
+            &sha256(b"what was expected"),
+            1000,
+            &path,
+            STALL,
+            &Cancel::never(),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("isn't the file"), "{error:#}");
         assert!(!path.exists() && no_temporary_files(dir.path()));
     }
@@ -392,7 +442,7 @@ mod tests {
         let body = vec![3; 1000];
         let url = serve(body.clone(), body.len());
         crate::fsx::tests::FAIL_DIR_SYNC.with(|fail| fail.set(Some(libc::EIO)));
-        let error = download(&url, &sha256(&body), 1000, &path, STALL, &mut |_, _| {}).unwrap_err();
+        let error = download(&url, &sha256(&body), 1000, &path, STALL, &Cancel::never(), &mut |_, _| {}).unwrap_err();
         assert!(format!("{error:#}").contains("may not survive a power cut"), "{error:#}");
         assert!(path.exists(), "the rename had happened, and the error says so");
         assert!(!stamp_path(dir.path(), &PARAKEET).exists(), "so it is checked in full next time");
@@ -402,6 +452,24 @@ mod tests {
         std::fs::read_dir(dir)
             .unwrap()
             .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(crate::fsx::TEMP_SUFFIX))
+    }
+
+    #[test]
+    fn stopping_a_download_leaves_no_partial_model_and_a_retry_starts_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let body: Vec<u8> = (0..600_000u32).map(|i| i as u8).collect();
+        let (url, fetched) = serve_counting(body.clone(), Duration::ZERO);
+        let model = fake(&url, &body);
+        let cancel = Cancel::default();
+        let outcome = ensure_these(dir.path(), &[&model], &cancel, &mut |bytes, _| {
+            assert!(bytes < model.bytes);
+            cancel.cancel();
+        });
+        assert!(outcome.unwrap_err().is::<crate::jobs::Cancelled>());
+        assert!(!dir.path().join(model.file).exists() && no_temporary_files(dir.path()));
+        ensure_these(dir.path(), &[&model], &Cancel::never(), &mut |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(model.file)).unwrap(), body);
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -471,15 +539,15 @@ mod tests {
         let body: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
         let (url, fetched) = serve_counting(body.clone(), Duration::ZERO);
         let model = fake(&url, &body);
-        ensure_these(dir.path(), &[&model], &mut |_, _| {}).unwrap();
+        ensure_these(dir.path(), &[&model], &Cancel::never(), &mut |_, _| {}).unwrap();
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(trusted(dir.path(), &model), "checked once, noted");
-        ensure_these(dir.path(), &[&model], &mut |_, _| panic!("nothing to fetch")).unwrap();
+        ensure_these(dir.path(), &[&model], &Cancel::never(), &mut |_, _| panic!("nothing to fetch")).unwrap();
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
         // A model put there by hand, right but never checked here, is checked once and kept.
         let other = tempfile::tempdir().unwrap();
         std::fs::write(other.path().join(model.file), &body).unwrap();
-        ensure_these(other.path(), &[&model], &mut |_, _| panic!("nothing to fetch")).unwrap();
+        ensure_these(other.path(), &[&model], &Cancel::never(), &mut |_, _| panic!("nothing to fetch")).unwrap();
         assert!(trusted(other.path(), &model));
     }
 
@@ -489,7 +557,7 @@ mod tests {
         let body: Vec<u8> = (0..50_000u32).map(|i| (i % 241) as u8).collect();
         let (url, fetched) = serve_counting(body.clone(), Duration::ZERO);
         let model = fake(&url, &body);
-        ensure_these(dir.path(), &[&model], &mut |_, _| {}).unwrap();
+        ensure_these(dir.path(), &[&model], &Cancel::never(), &mut |_, _| {}).unwrap();
         // Damaged in place, the same size: its change time gives it away.
         let path = dir.path().join(model.file);
         let mut bytes = std::fs::read(&path).unwrap();
@@ -497,12 +565,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&path, &bytes).unwrap();
         assert!(!trusted(dir.path(), &model));
-        ensure_these(dir.path(), &[&model], &mut |_, _| {}).unwrap();
+        ensure_these(dir.path(), &[&model], &Cancel::never(), &mut |_, _| {}).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), body);
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 2);
         // Cut short (a full disk, say), it is fetched again too, without reading it.
         std::fs::write(&path, &body[..10]).unwrap();
-        ensure_these(dir.path(), &[&model], &mut |_, _| {}).unwrap();
+        ensure_these(dir.path(), &[&model], &Cancel::never(), &mut |_, _| {}).unwrap();
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 3);
         // And one the engine couldn't load is checked again.
         distrust(&path);
@@ -519,7 +587,7 @@ mod tests {
         std::fs::write(dir.path().join(format!(".{}.123-0-0{}", model.file, crate::fsx::TEMP_SUFFIX)), b"x").unwrap();
         std::thread::scope(|scope| {
             for _ in 0..6 {
-                scope.spawn(|| ensure_these(dir.path(), &[&model], &mut |_, _| {}).unwrap());
+                scope.spawn(|| ensure_these(dir.path(), &[&model], &Cancel::never(), &mut |_, _| {}).unwrap());
             }
         });
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1, "one download, the rest waited for it");

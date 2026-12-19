@@ -760,7 +760,18 @@ fn recording_page(p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             .gap(6.0)
             .pt(2.0)
             .child(shortcut("Start recording", "⌘N"))
-            .child(shortcut("Stop and write notes", "⇧⌘R")),
+            .child(shortcut("Stop and write notes", "⇧⌘R"))
+            .child(
+                row().w_full().child(
+                    ChromeButton::new("all-shortcuts", "All shortcuts…").style(Chrome::Text).build(p).on_press(
+                        |s: &mut App, tx: &mut Tx| {
+                            crate::ui::actions::close_settings(s, tx);
+                            // Unless saving failed, which the sheet says.
+                            s.shortcuts = s.settings.is_none();
+                        },
+                    ),
+                ),
+            ),
         Some((
             if cfg!(target_os = "macos") {
                 "While Runola is in front. From anywhere, the menu bar item starts and stops recording.".into()

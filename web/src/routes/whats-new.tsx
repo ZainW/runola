@@ -4,6 +4,7 @@ import type { ReactNode } from 'react'
 import { ErrorChart, ModelPicker, WordTimings } from '../components/transcribe2'
 import { TextLink } from '../components/ui'
 import { REPO_URL, SITE_URL } from '../site'
+import { softwareApplication } from '../structured-data'
 import { color, font, media, radius } from '../tokens.stylex'
 
 const TITLE = 'What’s new in Runola'
@@ -18,8 +19,11 @@ export const Route = createFileRoute('/whats-new')({
       { property: 'og:title', content: TITLE },
       { property: 'og:description', content: ABOUT },
       { property: 'og:url', content: `${SITE_URL}/whats-new` },
+      { name: 'twitter:title', content: TITLE },
+      { name: 'twitter:description', content: ABOUT },
     ],
     links: [{ rel: 'canonical', href: `${SITE_URL}/whats-new` }],
+    scripts: [softwareApplication()],
   }),
   component: WhatsNew,
 })

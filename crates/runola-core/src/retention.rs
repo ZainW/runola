@@ -115,6 +115,8 @@ pub enum Stays {
     Unfinished,
     /// Kept from assistants. That is the one way a meeting is set apart, so it is left alone.
     Kept,
+    /// Kept by hand, whatever the recording retention setting says.
+    KeptAudio,
     /// Not old enough yet, or from the future as far as this clock knows.
     Recent,
 }
@@ -135,6 +137,9 @@ pub fn stays(meta: &Meta, files: Files, keep: KeepAudio, now: &ZonedDateTime) ->
     }
     if meta.keep_from_assistants {
         return Some(Stays::Kept);
+    }
+    if meta.keep_audio {
+        return Some(Stays::KeptAudio);
     }
     if ended(meta) > cutoff {
         return Some(Stays::Recent);
@@ -208,6 +213,11 @@ pub fn sweep<G>(
             continue;
         }
         let Some(_held) = hold(&id) else { continue };
+        // Read once more under the claim just before deleting: keeping the recording may have
+        // been set as the sweep reached this meeting.
+        if meeting.reload().is_err() || stays(&meeting.meta, Files::of(&meeting), keep, now).is_some() {
+            continue;
+        }
         match meeting.remove_audio(days, &claim) {
             Ok(freed) => {
                 log::info!("removed the recording of \"{}\", older than {days} days", meeting.meta.title);
@@ -440,6 +450,31 @@ mod tests {
     }
 
     #[test]
+    fn a_meeting_kept_by_hand_keeps_its_audio() {
+        let now = at("2026-11-19T12:00:00[UTC]");
+        let mut kept = meta("2026-01-05T09:00:00[UTC]", 30);
+        kept.keep_audio = true;
+        assert_eq!(stays(&kept, ALL_THERE, KeepAudio::Days7, &now), Some(Stays::KeptAudio));
+    }
+
+    #[test]
+    fn a_sweep_rechecks_keeping_the_recording_under_the_claim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let now = at("2026-11-19T12:00:00[UTC]");
+        let old = written_up(&library, "Old", "2026-09-01T09:00:00[UTC]");
+        // Someone keeps the recording as the sweep reaches it.
+        let kept = std::sync::Mutex::new(Meeting::load(old.dir()).unwrap());
+        let swept = sweep(&library, KeepAudio::Days30, &now, None, |_| {
+            kept.lock().unwrap().modify(|meta| meta.keep_audio = true).unwrap();
+            Some(())
+        })
+        .unwrap();
+        assert!(swept.removed.is_empty());
+        assert!(!Meeting::load(old.dir()).unwrap().audio_files().is_empty(), "left alone");
+    }
+
+    #[test]
     fn a_meeting_without_audio_has_nothing_to_remove() {
         let now = at("2026-11-19T12:00:00[UTC]");
         let gone = Files { audio: false, ..ALL_THERE };
@@ -549,11 +584,12 @@ mod tests {
         let claim = m.claim().unwrap();
         m.remove_audio(30, &claim).unwrap();
         drop(claim);
-        let error = m.forget_write_up().unwrap_err();
+        let config = crate::config::Config::default();
+        let error =
+            crate::pipeline::write_up_again(&config, &mut m, &mut |_| {}, &crate::jobs::Cancel::never()).unwrap_err();
         assert!(format!("{error:#}").contains("removed after 30 days"), "{error:#}");
         let read = Meeting::load(m.dir()).unwrap();
         assert!(read.transcript().unwrap().is_some(), "the transcript is still there");
-        let config = crate::config::Config::default();
         let error = crate::pipeline::transcribe(&config, &read, &mut |_| {}).unwrap_err();
         assert!(format!("{error:#}").contains("nothing to transcribe"), "{error:#}");
     }
@@ -615,7 +651,8 @@ mod tests {
         let read = Meeting::load(m.dir()).unwrap();
         assert_eq!(read.meta.audio_removed, None, "the recording is all still there");
         assert_eq!(read.audio_files().len(), 2);
-        read.clone().forget_write_up().unwrap();
+        let claim = read.claim().unwrap();
+        assert!(read.stage_rewrite(&claim).is_ok());
     }
 
     #[test]
@@ -661,9 +698,15 @@ mod tests {
         let mut stale = Meeting::load(m.dir()).unwrap();
         assert_eq!(sweep(&library, KeepAudio::Days30, &now, None, |_| Some(())).unwrap().removed.len(), 1);
         assert!(stale.meta.audio_removed.is_none(), "it doesn't know yet");
-        let claim = stale.claim().unwrap();
-        assert!(stale.forget_write_up().is_err());
-        drop(claim);
+        assert!(
+            crate::pipeline::write_up_again(
+                &crate::config::Config::default(),
+                &mut stale,
+                &mut |_| {},
+                &crate::jobs::Cancel::never(),
+            )
+            .is_err()
+        );
         let read = Meeting::load(m.dir()).unwrap();
         assert!(read.transcript().unwrap().is_some() && read.enhanced().unwrap().is_some());
     }

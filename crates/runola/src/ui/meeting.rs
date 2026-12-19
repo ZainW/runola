@@ -25,18 +25,16 @@ const NOTES_MEASURE: f32 = 560.0;
 pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let body = match m.stage {
         Stage::Recording => pad(s, p, k),
-        Stage::Transcribing | Stage::Writing => col()
-            .w_full()
-            .gap(22.0)
-            .child(writing_up(s, p, k, m))
-            .child(own_notes(p, &m.notes, "No notes taken. The notes will be written from the transcript alone.")),
+        Stage::Transcribing | Stage::Writing => col().w_full().gap(22.0).child(writing_up(s, p, k, m)).child(
+            own_notes(p, None, &m.notes, "No notes taken. The notes will be written from the transcript alone."),
+        ),
         Stage::Unfinished => {
             let none = if m.transcribed {
                 "No notes taken. The notes will be written from the transcript alone."
             } else {
                 "No notes taken. Once it’s transcribed, the notes are written from the transcript alone."
             };
-            col().w_full().gap(22.0).child(unfinished(s, p, m)).child(own_notes(p, &m.notes, none))
+            col().w_full().gap(22.0).child(unfinished(s, p, m)).child(own_notes(p, None, &m.notes, none))
         }
         Stage::Done => match s.tab {
             NotesTab::Notes if s.editing.as_ref().is_some_and(|e| e.id == m.id) => notes_editor(s, p, k),
@@ -48,6 +46,7 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             )),
             NotesTab::Mine => own_notes(
                 p,
+                Some(m),
                 &m.notes,
                 "You didn’t take notes in this meeting. The notes were written from the transcript alone.",
             ),
@@ -418,14 +417,7 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                 }
             } else {
                 // With the panel hidden, the clock and levels move here so they are never out of sight.
-                let (mic, system) = s.live.as_ref().map_or((0.0, 0.0), |l| (l.mic, l.system));
-                let meter = |label: &str, key: &str, level: f32| {
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(text(label.to_string()).font(ui(11.0, MEDIUM)).color(p.secondary).w(40.0))
-                        .child(level_bar(p, key, level, 96.0))
-                };
+                // The strips take a line of their own, at the width that fits the card at its narrowest.
                 r = r
                     .child(
                         text(clock(s.elapsed()))
@@ -434,9 +426,7 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                             .single_line()
                             .pl(6.0),
                     )
-                    .child(
-                        col().gap(5.0).pl(8.0).child(meter("Me", "mic", mic)).child(meter("Others", "system", system)),
-                    );
+                    .child(el().w_full().pt(8.0).child(transcript::heard_strips(s, p, transcript::STRIP_ON_PAGE)));
             }
         }
         Stage::Transcribing | Stage::Writing => {
@@ -496,6 +486,15 @@ fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
         );
     }
     let editing = s.editing.as_ref().is_some_and(|e| e.id == m.id);
+    if m.stage == Stage::Recording && s.is_recording(&m.id) {
+        r = r.child(el().grow(1.0)).child(
+            ChromeButton::new("mark-moment", "Mark moment")
+                .style(Chrome::Text)
+                .hint(keys("⇧⌘M"))
+                .build(p)
+                .on_press(actions::mark_moment),
+        );
+    }
     if done && s.tab == NotesTab::Notes && !editing && !m.markdown.trim().is_empty() {
         r = r.child(el().grow(1.0)).child(
             ChromeButton::new("edit-notes", "Edit")
@@ -871,17 +870,58 @@ fn item_times(p: &Pal, index: usize, moments: &[Moment]) -> El {
     r
 }
 
-/// Your own notes, or `none` when you took none.
-fn own_notes(p: &Pal, notes: &str, none: &str) -> El {
+/// Your own notes, or `none` when you took none. With `finished` (the meeting, once its
+/// recording can be played), a line that starts with the time it was written, as Mark moment
+/// leaves it (`[13:32] pricing??`), shows that time in front, going to it as a point's time does.
+fn own_notes(p: &Pal, finished: Option<&Meeting>, notes: &str, none: &str) -> El {
     let lines: Vec<&str> = notes.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() {
         return text(none.to_string()).font(ui(13.0, 400.0)).color(p.secondary).wrap().max_w(420.0);
     }
     let mut c = col().key("own-notes").w_full().max_w(NOTES_MEASURE).gap(2.0);
-    for line in lines {
-        c = c.child(text(line.to_string()).font(serif(16.0, 400.0).lines(1.6)).color(p.text).wrap().selectable(true));
+    for (i, line) in lines.into_iter().enumerate() {
+        let said = |words: &str| {
+            text(words.to_string()).font(serif(16.0, 400.0).lines(1.6)).color(p.text).wrap().selectable(true)
+        };
+        // A time past the end of the recording is only text.
+        let marked = finished.and_then(|m| {
+            let (ms, rest) = runola_core::doc::marker(line)?;
+            m.length_ms().is_some_and(|end| ms <= end).then_some((ms, rest))
+        });
+        c = c.child(match marked {
+            Some((ms, rest)) => marked_line(p, i, ms, said(rest)),
+            None => said(line),
+        });
     }
     c
+}
+
+/// A line of your own notes with the moment it was written in front: the same quiet mono time
+/// the finished notes' points end with, and one Tab stop.
+fn marked_line(p: &Pal, i: usize, ms: u64, words: El) -> El {
+    let label = clock((ms / 1000) as u32);
+    let go = format!("Go to {label}");
+    row()
+        .w_full()
+        .gap(6.0)
+        .items_start()
+        .child(
+            el().key(format!("mine-{i}-at"))
+                .role("button")
+                .label(go.clone())
+                .help(go)
+                .focusable(true)
+                .keyboard_focus_only()
+                .px(5.0)
+                .py(3.0)
+                .mt(5.0)
+                .ml(-5.0)
+                .radius(5.0)
+                .hover(p.hover)
+                .child(text(label).font(mono(11.5, 400.0)).color(p.secondary).single_line())
+                .on_press(move |s: &mut App, tx: &mut Tx| transcript::show_moment(s, tx, ms)),
+        )
+        .child(words.grow(1.0).shrink().min_w(0.0))
 }
 
 /// A boxed status line with an explanation under it, and `under` that if there is one.
@@ -996,12 +1036,38 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             .a11y_value(format!("{}%", percent(done))),
         None => el().h(4.0),
     };
-    status_box(p, "writing-up", Spinner::new().size(16.0).build(k), title, detail.into(), Some(under))
-        .live_region(rune::LiveRegion::Off)
+    col()
+        .gap(8.0)
+        .items_start()
+        .child(
+            status_box(p, "writing-up", Spinner::new().size(16.0).build(k), title, detail.into(), Some(under))
+                .live_region(rune::LiveRegion::Off),
+        )
+        .child(
+            action_button(
+                p,
+                "stop-write-up",
+                None,
+                if m.stopping_write_up { "Stopping…" } else { "Stop" },
+                false,
+                !m.stopping_write_up,
+            )
+            .on_press(actions::stop_write_up),
+        )
 }
 
 /// Why there are no notes yet, that nothing recorded has been lost, and what to do about it.
 fn unfinished(s: &App, p: &Pal, m: &Meeting) -> El {
+    if m.write_up_stopped {
+        return status_box(
+            p,
+            "unfinished",
+            icon(&I::PAUSE, 15.0).color(p.secondary),
+            "The write-up was stopped.".into(),
+            "The recording is safe. You can write it up whenever you’re ready.".into(),
+            None,
+        );
+    }
     let problem = m.problem.as_deref().map(sentence);
     let (title, detail) = match (m.problem.as_deref(), m.interrupted, m.transcribed) {
         (Some(SILENT), _, _) => {

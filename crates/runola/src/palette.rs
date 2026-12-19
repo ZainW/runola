@@ -6,28 +6,28 @@ use std::sync::mpsc::{Receiver, channel};
 use rune::{TextEdit, Tx};
 use runola_core::jobs::Cancel;
 use runola_core::notes::ask::{self, Source};
-use runola_core::search::Needle;
+use runola_core::search::{Needle, Place};
 
-use std::collections::HashSet;
+use crate::app::{App, Cited, Match, Page, Panel, Playback, Typing};
+use crate::search::{self, Pending, Surface};
 
-use crate::app::{App, Cited, Match, Page, Panel, Typing};
-
-/// The most matches shown for one meeting, and in all.
-const PER_MEETING: usize = 3;
-const MOST_FOUND: usize = 30;
 /// How many of the latest meetings an empty palette offers.
 const RECENT: usize = 5;
 
 pub struct Palette {
+    /// A short list to choose from in place of the search, where a pop-up menu can't open.
+    pub choice: Option<Choice>,
     pub query: TextEdit,
-    /// The row Enter does, by position in [`items`]: the first, unless that is asking about
-    /// words that aren't a question, which only an arrow key or Tab picks.
-    pub selected: Option<usize>,
+    /// The row Enter does, even if a refresh changes where it sits.
+    pub selected: Option<Item>,
     /// What the meetings say about what was typed, and what it was found for.
     pub found: Vec<(String, Match)>,
     pub searched_for: Option<String>,
-    /// Every meeting that held `searched_for`, by id, so typing on looks only in those.
-    matched: Option<(String, HashSet<String>)>,
+    shown_for: String,
+    failed_for: Option<String>,
+    pending: Option<Pending>,
+    /// Enter pressed before this text's results arrive.
+    enter_when_ready: Option<(String, Item, bool)>,
     typing: Typing,
     /// Ask about every meeting, rather than the open one.
     pub everywhere: bool,
@@ -74,9 +74,15 @@ pub enum Item {
     Ask,
     /// One of the latest meetings, by id, offered before anything is typed.
     Recent(String),
-    /// A match in a meeting, by its place in [`Palette::found`].
-    Found(usize),
+    /// A match in a meeting, by source and, in the transcript, turn.
+    Found {
+        id: String,
+        place: Place,
+        line: Option<usize>,
+    },
     Command(Command),
+    /// One of the options of [`Palette::choice`], by position.
+    Option(usize),
 }
 
 /// What the palette can do besides finding and asking.
@@ -88,25 +94,53 @@ pub enum Command {
     Transcript,
     CopyNotes,
     CopyAll,
+    CopyPlain,
     EditNotes,
     Rename,
     Sidebar,
     Appearance,
+    Shortcuts,
+    Trash,
+    WriteUpAgain,
+    NotesFor,
+    SaveMarkdown,
+    ShowInFolder,
+    CopyTranscript,
+    Keep,
+    GoActionItems,
+    GoPeople,
+    Speed,
+    CheckForUpdates,
+    WhatsNew,
     Settings(Page),
 }
 
 impl Command {
-    const ALL: [Command; 16] = [
+    const ALL: [Command; 30] = [
         Command::NewMeeting,
         Command::Import,
         Command::Stop,
         Command::Transcript,
         Command::CopyNotes,
         Command::CopyAll,
+        Command::CopyPlain,
         Command::EditNotes,
         Command::Rename,
         Command::Sidebar,
         Command::Appearance,
+        Command::Shortcuts,
+        Command::Trash,
+        Command::WriteUpAgain,
+        Command::NotesFor,
+        Command::SaveMarkdown,
+        Command::ShowInFolder,
+        Command::CopyTranscript,
+        Command::Keep,
+        Command::GoActionItems,
+        Command::GoPeople,
+        Command::Speed,
+        Command::CheckForUpdates,
+        Command::WhatsNew,
         Command::Settings(Page::Recording),
         Command::Settings(Page::Transcription),
         Command::Settings(Page::Notes),
@@ -124,28 +158,59 @@ impl Command {
             Command::Transcript => "Show transcript".into(),
             Command::CopyNotes => "Copy notes".into(),
             Command::CopyAll => "Copy notes and transcript".into(),
+            Command::CopyPlain => "Copy notes as plain text".into(),
             Command::EditNotes => "Edit notes".into(),
             Command::Rename => "Rename meeting".into(),
             Command::Sidebar if s.showing(Panel::Sidebar) => "Hide sidebar".into(),
             Command::Sidebar => "Show sidebar".into(),
             Command::Appearance => "Switch appearance".into(),
+            Command::Shortcuts => "Keyboard shortcuts".into(),
+            Command::Trash => "Move to Trash".into(),
+            Command::WriteUpAgain => "Write up again".into(),
+            Command::NotesFor => "Notes for…".into(),
+            Command::SaveMarkdown => "Save as Markdown…".into(),
+            Command::ShowInFolder => "Show in folder".into(),
+            Command::CopyTranscript => "Copy transcript".into(),
+            Command::Keep if s.open().is_some_and(|m| m.kept) => "Let assistants see".into(),
+            Command::Keep => "Keep from assistants".into(),
+            Command::GoActionItems => "Go to Action items".into(),
+            Command::GoPeople => "Go to People".into(),
+            Command::Speed => "Playback speed".into(),
+            Command::CheckForUpdates => "Check for updates".into(),
+            Command::WhatsNew => "What’s new".into(),
             Command::Settings(Page::Recording) => "Settings".into(),
             Command::Settings(page) => format!("Settings → {}", page.title()),
         }
     }
 
     /// More words it answers to than its title has.
-    fn also(self) -> &'static str {
+    fn also(self, s: &App) -> &'static str {
         match self {
             Command::NewMeeting => "record start call",
             Command::Import => "open file audio video zoom meet memo",
             Command::Stop => "end finish",
             Command::Transcript => "toggle",
             Command::CopyNotes | Command::CopyAll => "clipboard export markdown",
+            Command::CopyPlain => "clipboard email slack paste recap summary clean",
             Command::EditNotes => "change",
             Command::Rename => "title",
             Command::Sidebar => "toggle library",
             Command::Appearance => "dark light theme mode",
+            Command::Shortcuts => "keys help hotkeys cheat sheet",
+            Command::Trash => "delete remove bin discard",
+            Command::WriteUpAgain => "redo regenerate rewrite retry again",
+            Command::NotesFor => "template kind type style format",
+            Command::SaveMarkdown => "export file download md",
+            Command::ShowInFolder => "reveal files finder open location",
+            Command::CopyTranscript => "clipboard",
+            // Each direction has words of its own, so typing one never finds the other.
+            Command::Keep if s.open().is_some_and(|m| m.kept) => "show allow reveal unhide visible",
+            Command::Keep => "private hide hidden keep",
+            Command::GoActionItems => "tasks todo open page",
+            Command::GoPeople => "contacts attendees speakers page",
+            Command::Speed => "faster slower rate audio 1x 2x",
+            Command::CheckForUpdates => "upgrade version release",
+            Command::WhatsNew => "changelog release news",
             Command::Settings(_) => "preferences options",
         }
     }
@@ -160,6 +225,7 @@ impl Command {
             Command::EditNotes => Some("⌘E"),
             Command::Sidebar => Some("⌘\\"),
             Command::Settings(Page::Recording) => Some("⌘,"),
+            Command::Shortcuts => Some("?"),
             _ => None,
         }
     }
@@ -171,12 +237,30 @@ impl Command {
             Command::Import => &I::IMPORT,
             Command::Stop => &I::STOP,
             Command::Transcript => &I::TRANSCRIPT,
-            Command::CopyNotes | Command::CopyAll => &I::COPY,
+            Command::CopyNotes | Command::CopyAll | Command::CopyPlain => &I::COPY,
             Command::EditNotes | Command::Rename => &I::PEN,
             Command::Sidebar => &I::SIDEBAR,
             Command::Appearance => &I::APPEARANCE,
+            Command::Shortcuts => &I::KEYBOARD,
+            Command::Trash => &I::TRASH,
+            Command::WriteUpAgain | Command::NotesFor => &I::NOTES,
+            Command::SaveMarkdown | Command::CopyTranscript => &I::COPY,
+            Command::ShowInFolder => &I::FOLDER,
+            Command::Keep => &I::LOCK,
+            Command::GoActionItems => &I::CHECKLIST,
+            Command::GoPeople => &I::PEOPLE,
+            Command::Speed => &I::CLOCK,
+            Command::CheckForUpdates => &I::DOWNLOAD,
+            Command::WhatsNew => &I::BOLT,
             Command::Settings(_) => &I::GEAR,
         }
+    }
+
+    /// Whether it removes or rewrites what a meeting holds, or who can see it. The palette
+    /// lists these after everything else, and never does one on Enter alone: it takes an arrow
+    /// key or the pointer to pick it, as with Ask.
+    pub fn destructive(self) -> bool {
+        matches!(self, Command::Trash | Command::WriteUpAgain | Command::NotesFor | Command::Keep)
     }
 
     /// Whether it can be done now; the palette leaves out what can't.
@@ -189,18 +273,36 @@ impl Command {
             Command::Import => s.live.is_none() && s.import.as_ref().is_none_or(|i| i.failed.is_some()),
             Command::Stop => s.live.is_some(),
             Command::Transcript => open.is_some(),
-            Command::CopyNotes | Command::EditNotes => notes && s.editing.is_none(),
+            Command::CopyNotes | Command::CopyPlain | Command::EditNotes => notes && s.editing.is_none(),
             Command::CopyAll => open.is_some_and(|m| !m.markdown.trim().is_empty() || !m.transcript.is_empty()),
             Command::Rename => open.is_some_and(|m| !m.working()),
-            Command::Sidebar | Command::Appearance | Command::Settings(_) => true,
+            Command::Trash | Command::NotesFor => open.is_some_and(|m| idle(s, m)),
+            Command::WriteUpAgain => {
+                open.is_some_and(|m| idle(s, m) && m.stage == crate::app::Stage::Done && m.audio_removed.is_none())
+            }
+            Command::SaveMarkdown => open.is_some_and(|m| !m.markdown.trim().is_empty() || !m.transcript.is_empty()),
+            Command::ShowInFolder => open.is_some_and(|m| m.dir.is_some()),
+            Command::CopyTranscript => open.is_some_and(|m| !m.transcript.is_empty()),
+            Command::Keep => open.is_some(),
+            Command::GoActionItems => s.experimental.action_items,
+            Command::GoPeople => s.experimental.people,
+            Command::Speed => open.is_some_and(|m| m.playable()),
+            Command::CheckForUpdates => runola_core::update::ENABLED,
+            Command::Sidebar | Command::Appearance | Command::Shortcuts | Command::WhatsNew | Command::Settings(_) => {
+                true
+            }
         }
     }
 
     /// Whether every word typed starts a word of its title, or of the words it also answers to.
     fn matches(self, s: &App, words: &[String]) -> bool {
         let title = self.title(s).to_lowercase();
-        let own: Vec<&str> = title.split(|c: char| !c.is_alphanumeric()).chain(self.also().split(' ')).collect();
-        words.iter().all(|w| own.iter().any(|o| o.starts_with(w.as_str())))
+        let own: Vec<&str> = title.split(|c: char| !c.is_alphanumeric()).chain(self.also(s).split(' ')).collect();
+        // Punctuation after a word, as in the title "Notes for…", is not part of it.
+        words
+            .iter()
+            .map(|w| w.trim_end_matches(|c: char| !c.is_alphanumeric()))
+            .all(|w| own.iter().any(|o| o.starts_with(w)))
     }
 
     /// Does it. `dark` is how the window looks now, which switching appearance turns over.
@@ -213,6 +315,7 @@ impl Command {
             Command::Transcript => actions::toggle_transcript(s, tx),
             Command::CopyNotes => actions::copy_notes(s, tx),
             Command::CopyAll => actions::copy_notes_and_transcript(s, tx),
+            Command::CopyPlain => actions::copy_notes_plain(s, tx),
             Command::EditNotes => actions::edit_notes(s, tx),
             Command::Rename => actions::rename_open(s, tx),
             Command::Sidebar => actions::toggle_sidebar(s, tx),
@@ -220,9 +323,36 @@ impl Command {
                 tx.instant();
                 s.dark = Some(!dark);
             }
+            Command::Shortcuts => crate::ui::shortcuts::open(s, tx),
+            Command::Trash => actions::trash_open(s, tx),
+            Command::WriteUpAgain => actions::write_up_again(s, tx),
+            Command::NotesFor => actions::pick_meeting_template(s, tx),
+            Command::SaveMarkdown => actions::save_markdown(s, tx),
+            Command::ShowInFolder => actions::show_in_folder(s, tx),
+            Command::CopyTranscript => actions::copy_transcript(s, tx),
+            Command::Keep => actions::toggle_keep(s, tx),
+            Command::GoActionItems => {
+                tx.instant();
+                s.show_view(crate::app::View::ActionItems);
+            }
+            Command::GoPeople => {
+                tx.instant();
+                s.show_view(crate::app::View::People);
+            }
+            Command::Speed => actions::cycle_speed(s, tx),
+            Command::CheckForUpdates => actions::check_for_updates(s, tx),
+            Command::WhatsNew => {
+                tx.instant();
+                s.whats_new = true;
+            }
             Command::Settings(page) => settings_at(s, tx, page),
         }
     }
+}
+
+/// Whether the meeting is at rest: no write-up reading its folder, and not the one recording.
+fn idle(s: &App, m: &crate::app::Meeting) -> bool {
+    !m.working() && !s.is_recording(&m.id)
 }
 
 /// Opens Settings at `page`.
@@ -254,17 +384,52 @@ impl Palette {
             },
         };
         Palette {
+            choice: None,
             query: TextEdit::new(""),
-            selected: Some(0),
+            selected: default_row("", items_for(s, "", &[])),
             found: Vec::new(),
             searched_for: None,
-            matched: None,
+            shown_for: String::new(),
+            failed_for: None,
+            pending: None,
+            enter_when_ready: None,
             typing: Typing::default(),
             everywhere: s.open().is_none(),
             ask: None,
             model,
             looking,
         }
+    }
+
+    pub fn current(&self) -> bool {
+        self.searched_for.as_deref() == Some(self.query.text.trim().to_lowercase().as_str())
+    }
+
+    pub fn searching(&self) -> bool {
+        self.choice.is_none() && !self.query.text.trim().is_empty() && !self.current() && !self.search_failed()
+    }
+
+    pub fn search_failed(&self) -> bool {
+        self.failed_for.as_deref() == Some(self.query.text.trim().to_lowercase().as_str())
+    }
+
+    pub fn shown_query(&self) -> &str {
+        if !self.query.text.trim().is_empty() && !self.current() { &self.shown_for } else { self.query.text.trim() }
+    }
+
+    fn same_query(&self) -> bool {
+        self.shown_for.to_lowercase() == self.query.text.trim().to_lowercase()
+    }
+
+    pub fn invalidate_search(&mut self) {
+        self.pending = None;
+        self.searched_for = None;
+        self.failed_for = None;
+    }
+
+    pub fn hit(&self, item: &Item) -> Option<&(String, Match)> {
+        let Item::Found { id, place, line } = item else { return None };
+        self.found.iter().find(|(meeting, hit)| meeting == id && hit.place == *place && hit.line == *line)
     }
 
     /// The question typed, if what is typed reads as one.
@@ -285,16 +450,30 @@ fn who_answers() -> Result<String, String> {
 /// first.
 pub fn items(s: &App) -> Vec<Item> {
     let Some(palette) = &s.palette else { return Vec::new() };
-    let typed = palette.query.text.trim().to_lowercase();
+    if let Some(choice) = &palette.choice {
+        let typed = palette.query.text.trim().to_lowercase();
+        return (0..choice.options.len())
+            .filter(|i| choice.options[*i].label.to_lowercase().contains(&typed))
+            .map(Item::Option)
+            .collect();
+    }
+    items_for(s, palette.shown_query(), &palette.found)
+}
+
+fn items_for(s: &App, typed: &str, found: &[(String, Match)]) -> Vec<Item> {
     let commands = Command::ALL.into_iter().filter(|c| c.available(s));
     if typed.is_empty() {
         let recent = s.meetings.iter().take(RECENT).map(|m| Item::Recent(m.id.clone()));
-        return recent.chain(commands.map(Item::Command)).collect();
+        let (careful, plain): (Vec<Command>, Vec<Command>) = commands.partition(|c| c.destructive());
+        return recent.chain(plain.into_iter().chain(careful).map(Item::Command)).collect();
     }
-    let words: Vec<String> = typed.split_whitespace().map(str::to_owned).collect();
-    let found = (0..palette.found.len()).map(Item::Found);
-    let commands = commands.filter(|c| c.matches(s, &words)).map(Item::Command);
-    if palette.question().is_some() {
+    let words: Vec<String> = typed.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    let found = found.iter().map(|(id, hit)| Item::Found { id: id.clone(), place: hit.place, line: hit.line });
+    // What changes or removes data comes last, below every other command.
+    let (careful, plain): (Vec<Command>, Vec<Command>) =
+        commands.filter(|c| c.matches(s, &words)).partition(|c| c.destructive());
+    let commands = plain.into_iter().chain(careful).map(Item::Command);
+    if ask::is_question(typed) {
         std::iter::once(Item::Ask).chain(found).chain(commands).collect()
     } else {
         found.chain(commands).chain(std::iter::once(Item::Ask)).collect()
@@ -314,6 +493,45 @@ pub fn open(s: &mut App, tx: &mut Tx) {
     tx.focus(FIELD, false);
 }
 
+/// What is done with the id of the option chosen.
+type Pick = std::rc::Rc<dyn Fn(&mut App, &mut Tx, &str)>;
+
+/// One option of a [`Choice`].
+pub struct ChoiceOption {
+    pub id: String,
+    pub label: String,
+    pub checked: bool,
+}
+
+/// What the palette shows in place of its search while one of a few things is to be picked:
+/// the way to choose where the window can't open a pop-up menu (Linux has none).
+pub struct Choice {
+    pub title: String,
+    pub options: Vec<ChoiceOption>,
+    pick: Pick,
+}
+
+/// Opens the palette to choose among `options`; `pick` is called with the id of the one chosen.
+/// Escape goes back to the search, and Enter alone chooses nothing.
+pub fn open_choice(
+    s: &mut App,
+    tx: &mut Tx,
+    title: &str,
+    options: Vec<ChoiceOption>,
+    pick: impl Fn(&mut App, &mut Tx, &str) + 'static,
+) {
+    if s.settings.is_some() || s.onboarding.is_some() {
+        return;
+    }
+    tx.instant();
+    s.commit_title();
+    let mut palette = Palette::new(s);
+    palette.choice = Some(Choice { title: title.to_string(), options, pick: std::rc::Rc::new(pick) });
+    palette.selected = None;
+    s.palette = Some(palette);
+    tx.focus(FIELD, false);
+}
+
 /// The palette's text field, for focus.
 pub const FIELD: &str = "palette-field/input";
 
@@ -324,17 +542,18 @@ pub fn close(s: &mut App, tx: &mut Tx) {
 
 /// Moves the picked row up or down, keeping it in sight.
 pub fn move_by(s: &mut App, tx: &mut Tx, by: isize) {
-    let count = items(s).len();
+    let rows = items(s);
+    let count = rows.len();
     let Some(palette) = &mut s.palette else { return };
     if count == 0 || palette.ask.is_some() {
         return;
     }
-    let next = match palette.selected {
+    let next = match palette.selected.as_ref().and_then(|picked| rows.iter().position(|row| row == picked)) {
         Some(at) => (at as isize + by).rem_euclid(count as isize) as usize,
         None if by > 0 => 0,
         None => count - 1,
     };
-    palette.selected = Some(next);
+    palette.selected = Some(rows[next].clone());
     tx.instant();
     tx.scroll_into_view_in("palette-scroll", row_key(next));
 }
@@ -343,15 +562,25 @@ pub fn row_key(at: usize) -> String {
     format!("row-{at}")
 }
 
-/// The row Enter does once `palette` has searched: none when the first row is asking about
-/// words that aren't a question, so Enter never sends your meetings anywhere by surprise.
+pub fn selected_index(s: &App) -> Option<usize> {
+    let picked = s.palette.as_ref()?.selected.as_ref()?;
+    items(s).iter().position(|row| row == picked)
+}
+
+/// A new query can default to a hit or a question, but never to a destructive command.
+fn default_row(typed: &str, rows: Vec<Item>) -> Option<Item> {
+    rows.into_iter().next().filter(|row| match row {
+        Item::Ask => ask::is_question(typed),
+        Item::Command(command) => !command.destructive(),
+        Item::Option(_) => false,
+        _ => true,
+    })
+}
+
+#[cfg(test)]
 fn first_row(s: &App) -> Option<usize> {
     let palette = s.palette.as_ref()?;
-    match items(s).first() {
-        Some(Item::Ask) if palette.question().is_none() => None,
-        Some(_) => Some(0),
-        None => None,
-    }
+    default_row(palette.shown_query(), items(s)).map(|_| 0)
 }
 
 /// What Enter does now.
@@ -366,7 +595,11 @@ pub enum Enter {
 /// What Enter should do, bringing the palette up to date with the typing first: an answer
 /// typed over is dropped, and results a pause behind the typing are searched again.
 pub fn what_enter_does(s: &mut App) -> Enter {
+    let picked = picked_row(s);
     let Some(palette) = &mut s.palette else { return Enter::Nothing };
+    if palette.choice.is_some() {
+        return picked.map_or(Enter::Nothing, Enter::Row);
+    }
     let typed = palette.query.text.trim().to_string();
     // Typed over since it was asked, it is a new search, or a new question.
     if palette.ask.as_ref().is_some_and(|a| a.question != typed) {
@@ -375,28 +608,47 @@ pub fn what_enter_does(s: &mut App) -> Enter {
     if let Some(asking) = &palette.ask {
         return if asking.done { Enter::AskAgain } else { Enter::Nothing };
     }
-    // Enter before the search has caught up with the typing does what the words now find.
-    if palette.searched_for.as_deref() != Some(Needle::new(&typed).text.as_str()) {
+    let picked = picked.filter(|item| *item != Item::Ask || palette.same_query());
+    if !palette.current() {
         search_now(s);
     }
-    let picked = s.palette.as_ref().and_then(|p| p.selected);
-    picked.and_then(|at| items(s).get(at).cloned()).map_or(Enter::Nothing, Enter::Row)
+    if !s.palette.as_ref().is_some_and(Palette::current) {
+        return Enter::Nothing;
+    }
+    picked.filter(|item| items(s).contains(item)).map_or(Enter::Nothing, Enter::Row)
+}
+
+fn picked_row(s: &App) -> Option<Item> {
+    let picked = s.palette.as_ref()?.selected.as_ref()?;
+    items(s).contains(picked).then(|| picked.clone())
 }
 
 /// Enter: the picked row, or asking again once an answer is done. `dark` is how the window
 /// looks now.
 pub fn enter(s: &mut App, tx: &mut Tx, dark: bool) {
+    let picked = picked_row(s);
     match what_enter_does(s) {
         Enter::AskAgain => ask_now(s, tx),
         Enter::Row(item) => activate(s, tx, &item, dark),
-        Enter::Nothing => {}
+        Enter::Nothing => {
+            if let Some(palette) = &mut s.palette
+                && !palette.current()
+                && palette.ask.is_none()
+                && palette.choice.is_none()
+                && let Some(picked) = picked
+                // An Ask from another query is an entirely different question.
+                && (picked != Item::Ask || palette.same_query())
+            {
+                palette.enter_when_ready = Some((palette.query.text.clone(), picked, dark));
+            }
+        }
     }
 }
 
 /// Whether Tab asks: only something typed and not yet asked. Otherwise Tab moves on as it
 /// would, to the choice of meetings.
 pub fn tab_asks(s: &App) -> bool {
-    s.palette.as_ref().is_some_and(|p| p.ask.is_none() && !p.query.text.trim().is_empty())
+    s.palette.as_ref().is_some_and(|p| p.choice.is_none() && p.ask.is_none() && !p.query.text.trim().is_empty())
 }
 
 /// Tab: asks, when [`tab_asks`]. Returns whether it did.
@@ -410,25 +662,60 @@ pub fn tab(s: &mut App, tx: &mut Tx) -> bool {
 
 /// Esc: from an answer back to what was found, else closes.
 pub fn back_or_close(s: &mut App, tx: &mut Tx) {
+    if s.palette.as_ref().is_some_and(|p| p.choice.is_some()) {
+        tx.instant();
+        if let Some(palette) = &mut s.palette {
+            palette.choice = None;
+            palette.query = TextEdit::new("");
+        }
+        search_now(s);
+        return;
+    }
     let Some(palette) = s.palette.as_mut().filter(|p| p.ask.is_some()) else { return close(s, tx) };
     tx.instant();
     palette.ask = None;
-    let first = first_row(s);
-    if let Some(palette) = &mut s.palette {
-        palette.selected = first;
-    }
 }
 
 pub fn activate(s: &mut App, tx: &mut Tx, item: &Item, dark: bool) {
+    let Some(palette) = &s.palette else { return };
+    if palette.search_failed() || !items(s).contains(item) {
+        return;
+    }
+    if palette.searching() {
+        let typed = palette.query.text.clone();
+        if *item == Item::Ask && !palette.same_query() {
+            return;
+        }
+        search_now(s);
+        if let Some(palette) = &mut s.palette
+            && palette.searching()
+        {
+            palette.enter_when_ready = Some((typed, item.clone(), dark));
+            return;
+        }
+        if !items(s).contains(item) {
+            return;
+        }
+    }
     match item {
+        Item::Option(at) => {
+            let Some(choice) = s.palette.as_mut().and_then(|p| p.choice.take()) else { return };
+            let Some(option) = choice.options.get(*at) else { return };
+            let (pick, id) = (choice.pick.clone(), option.id.clone());
+            close(s, tx);
+            pick(s, tx, &id);
+        }
         Item::Ask => ask_now(s, tx),
         Item::Recent(id) => {
             let id = id.clone();
             close(s, tx);
             s.select(&id);
         }
-        Item::Found(at) => {
-            let Some((id, found)) = s.palette.as_ref().and_then(|p| p.found.get(*at)).cloned() else { return };
+        Item::Found { .. } => {
+            let Some((id, found)) = s.palette.as_ref().filter(|p| p.current()).and_then(|p| p.hit(item)).cloned()
+            else {
+                return;
+            };
             close(s, tx);
             jump(s, &id, found.line, true);
         }
@@ -448,6 +735,10 @@ pub fn jump(s: &mut App, id: &str, line: Option<usize>, float: bool) {
     if s.selected.as_deref() != Some(id) {
         s.select(id);
     }
+    show_hit(s, id, line, float, false);
+}
+
+fn show_hit(s: &mut App, id: &str, line: Option<usize>, float: bool, cue: bool) {
     let Some(line) = line else { return };
     let Some(at) = s.meeting(id).and_then(|m| m.transcript.get(line)).map(|t| t.at) else { return };
     if float && !s.showing(Panel::Transcript) {
@@ -461,8 +752,15 @@ pub fn jump(s: &mut App, id: &str, line: Option<usize>, float: bool) {
     // The list is at the line now, so playing from here follows it.
     s.following = true;
     // The player waits there, unless there is nothing to play or it would record itself.
-    if s.live.is_none() && s.meeting(id).is_some_and(|m| m.seconds > 0) {
-        s.seek(at as f64);
+    if s.live.is_none() && s.meeting(id).is_some_and(|m| m.playable()) {
+        if cue {
+            // The filter just opened this meeting, so no recording is playing. Open its
+            // audio only if the listener presses Play.
+            let length = s.open().expect("a search hit just opened").seconds as f64;
+            s.playback = Some(Playback { id: id.to_string(), position: (at as f64).min(length), playing: false });
+        } else {
+            s.seek(at as f64);
+        }
     }
 }
 
@@ -496,9 +794,46 @@ pub fn open_top_hit(s: &mut App) {
         return;
     }
     let Some(id) = s.visible().first().map(|m| m.id.clone()) else { return };
+    if s.selected.as_deref() != Some(id.as_str())
+        && s.engine.is_some()
+        && let Some(dir) = s.meeting(&id).filter(|m| !m.loaded).and_then(|m| m.dir.clone())
+    {
+        let pending = s.search_worker().details(dir, words);
+        s.pending_search_open = Some((id, pending));
+        return;
+    }
+    select_top_hit(s, id, None);
+}
+
+pub fn poll_top_hit(s: &mut App) -> bool {
+    let Some((_, pending)) = &s.pending_search_open else { return false };
+    if pending.text != s.filter.text.trim().to_lowercase()
+        || !s.filter_current()
+        || (s.selected.is_some() && s.selected != s.auto_opened)
+    {
+        s.pending_search_open = None;
+        return false;
+    }
+    let Some(result) = pending.take() else { return false };
+    let (id, pending) = s.pending_search_open.take().expect("the sidebar requested details");
+    match result {
+        Ok(Some(meeting)) if s.meeting(&id).is_some_and(|m| m.uid == meeting.uid) => {
+            select_top_hit(s, id, Some(meeting));
+            true
+        }
+        Ok(_) => false,
+        Err(_) => {
+            s.filter_failed_for = Some(pending.text.clone());
+            true
+        }
+    }
+}
+
+fn select_top_hit(s: &mut App, id: String, prepared: Option<crate::app::Meeting>) {
     if s.selected.as_deref() != Some(id.as_str()) {
         let line = s.hit_lines.get(&id).copied();
-        jump(s, &id, line, false);
+        s.select_with_details(&id, prepared);
+        show_hit(s, &id, line, false, s.engine.is_some());
     }
     s.auto_opened = Some(id);
 }
@@ -516,6 +851,7 @@ pub fn ask_now(s: &mut App, tx: &mut Tx) {
     if question.is_empty() {
         return;
     }
+    palette.enter_when_ready = None;
     if let Some(Err(_)) = &palette.model {
         close(s, tx);
         return settings_at(s, tx, Page::Notes);
@@ -636,6 +972,14 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         return changed;
     }
     changed |= search(s, tx);
+    if let Some(palette) = &mut s.palette
+        && palette.current()
+        && let Some((_, picked, dark)) = palette.enter_when_ready.take()
+        && items(s).contains(&picked)
+    {
+        activate(s, tx, &picked, dark);
+        changed = true;
+    }
     let now = s.now;
     let Some(palette) = &mut s.palette else { return changed };
     if let Some(rx) = &palette.looking
@@ -687,64 +1031,75 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
 fn search(s: &mut App, tx: &mut Tx) -> bool {
     let now = s.now;
     let Some(palette) = &mut s.palette else { return false };
-    let needle = Needle::new(&palette.query.text);
-    if palette.searched_for.as_deref() == Some(needle.text.as_str()) {
+    if palette.choice.is_some() {
         return false;
     }
-    if let Err(due) = palette.typing.due(&needle.text, palette.searched_for.as_deref(), now) {
+    let text = palette.query.text.trim().to_lowercase();
+    if palette.enter_when_ready.as_ref().is_some_and(|(typed, _, _)| typed != &palette.query.text) {
+        palette.enter_when_ready = None;
+    }
+    if palette.pending.as_ref().is_some_and(|pending| pending.text != text) {
+        palette.pending = None;
+    }
+    if palette.searched_for.as_deref() == Some(text.as_str()) || palette.search_failed() {
+        return false;
+    }
+    if palette.pending.is_none()
+        && let Err(due) = palette.typing.due(&text, palette.searched_for.as_deref(), now)
+    {
         tx.wake_at(due);
         return false;
     }
-    search_now(s);
-    true
+    search_now(s)
 }
 
-/// Searches the meetings for what is typed, now.
-pub fn search_now(s: &mut App) {
-    let Some(palette) = &s.palette else { return };
-    let needle = Needle::new(&palette.query.text);
-    let found = find(s, &needle);
-    let Some(palette) = &mut s.palette else { return };
+/// Starts or applies a search for the current text without waiting on the worker.
+pub fn search_now(s: &mut App) -> bool {
+    let Some(palette) = &mut s.palette else { return false };
+    if palette.choice.is_some() {
+        return false;
+    }
+    let text = palette.query.text.trim().to_lowercase();
+    if palette.pending.as_ref().is_some_and(|pending| pending.text != text) {
+        palette.pending = None;
+    }
+    let found = if text.is_empty() {
+        Vec::new()
+    } else if s.engine.is_none() {
+        search::in_fixtures(&s.meetings, &Needle::new(&text), Surface::Palette).hits
+    } else if let Some(pending) = &palette.pending {
+        let Some(results) = pending.take() else { return false };
+        palette.pending = None;
+        match results {
+            Ok(results) => results.hits,
+            Err(_) => {
+                palette.failed_for = Some(text);
+                palette.selected = None;
+                palette.enter_when_ready = None;
+                return true;
+            }
+        }
+    } else {
+        palette.failed_for = None;
+        let pending = s.request_search(text, Surface::Palette);
+        s.palette.as_mut().expect("search was requested by an open palette").pending = Some(pending);
+        return false;
+    };
     palette.found = found;
-    palette.searched_for = Some(needle.text);
-    let first = first_row(s);
-    if let Some(palette) = &mut s.palette {
-        palette.selected = first;
-    }
-}
-
-/// The places the meetings say `needle`, newest meeting first. Typing on from words already
-/// searched looks only in the meetings that held them, unless what a meeting says has changed.
-pub fn find(s: &mut App, needle: &Needle) -> Vec<(String, Match)> {
-    if needle.text.is_empty() {
-        if let Some(palette) = &mut s.palette {
-            palette.matched = None;
-        }
-        return Vec::new();
-    }
-    let before = s.palette.as_mut().and_then(|p| p.matched.take());
-    let changed = s.index_loaded();
-    let narrowing = before.filter(|(words, _)| !changed && !words.is_empty() && needle.text.contains(words.as_str()));
-    let candidate = |m: &crate::app::Meeting| narrowing.as_ref().is_none_or(|(_, ids)| ids.contains(&m.id));
-    s.read_for(needle, candidate);
-    let empty = runola_core::search::Index::default();
-    let (mut found, mut matched) = (Vec::new(), HashSet::new());
-    for m in s.meetings.iter().filter(|m| candidate(m)) {
-        let index = s.indexes.get(&m.id).filter(|_| m.loaded).map_or(&empty, |(_, index)| index);
-        let left = (MOST_FOUND - found.len()).clamp(1, PER_MEETING);
-        let here = m.find_all(index, needle, left);
-        if here.is_empty() {
-            continue;
-        }
-        matched.insert(m.id.clone());
-        if found.len() < MOST_FOUND {
-            found.extend(here.into_iter().take(MOST_FOUND - found.len()).map(|hit| (m.id.clone(), hit)));
-        }
-    }
-    if let Some(palette) = &mut s.palette {
-        palette.matched = Some((needle.text.clone(), matched));
-    }
-    found
+    palette.failed_for = None;
+    palette.searched_for = Some(text);
+    let typed = palette.query.text.trim();
+    let same = palette.same_query();
+    palette.shown_for = typed.to_string();
+    let picked = palette.selected.take();
+    let rows = items(s);
+    let selected = if same {
+        picked.filter(|item| rows.contains(item))
+    } else {
+        default_row(s.palette.as_ref().expect("the palette is open").shown_query(), rows)
+    };
+    s.palette.as_mut().expect("search was applied to an open palette").selected = selected;
+    true
 }
 
 #[cfg(test)]
@@ -828,14 +1183,158 @@ mod tests {
     }
 
     #[test]
-    fn enter_does_what_the_words_find_now_not_a_pause_ago() {
+    fn enter_cannot_open_another_hit_when_the_highlighted_one_no_longer_matches() {
         let mut app = app();
         typed(&mut app, "dana");
         // Typed on before the search caught up.
         app.palette.as_mut().unwrap().query = TextEdit::new("hamburg pilot kick");
-        match what_enter_does(&mut app) {
-            Enter::Row(Item::Found(at)) => assert_eq!(app.palette.as_ref().unwrap().found[at].0, "kickoff"),
-            other => panic!("{other:?}"),
+        assert_eq!(what_enter_does(&mut app), Enter::Nothing);
+    }
+
+    #[test]
+    fn refreshing_a_question_preserves_its_highlighted_turn_or_picks_nothing() {
+        let mut app = app();
+        let question = "Where did we land after the finance review?";
+        typed(&mut app, question);
+        let hit =
+            items(&app).into_iter().find(|item| matches!(item, Item::Found { place: Place::Transcript, .. })).unwrap();
+        app.palette.as_mut().unwrap().selected = Some(hit.clone());
+        app.invalidate_search();
+        typed(&mut app, question);
+        assert_eq!(what_enter_does(&mut app), Enter::Row(hit));
+        app.meeting_mut("roadmap").unwrap().transcript.clear();
+        app.invalidate_search();
+        typed(&mut app, question);
+        assert_eq!(items(&app), [Item::Ask]);
+        assert_eq!(what_enter_does(&mut app), Enter::Nothing);
+    }
+
+    #[test]
+    fn a_new_question_defaults_to_ask_but_a_refresh_keeps_the_turn_you_picked() {
+        let mut app = app();
+        let question = "Where did we land after the finance review?";
+        let tx = &mut Tx::default();
+        typed(&mut app, question);
+        assert_eq!(picked_row(&app), Some(Item::Ask));
+        enter(&mut app, tx, false);
+        assert_eq!(app.palette.as_ref().unwrap().ask.as_ref().unwrap().question, question);
+        back_or_close(&mut app, tx);
+        move_by(&mut app, tx, 1);
+        let hit = Item::Found { id: "roadmap".into(), place: Place::Transcript, line: Some(1) };
+        assert_eq!(picked_row(&app), Some(hit.clone()));
+        app.invalidate_search();
+        typed(&mut app, question);
+        assert_eq!(what_enter_does(&mut app), Enter::Row(hit));
+        enter(&mut app, tx, false);
+        assert!(app.palette.is_none());
+        assert_eq!(app.selected.as_deref(), Some("roadmap"));
+        assert_eq!(app.cited.as_ref().unwrap().line, 1);
+    }
+
+    #[test]
+    fn waiting_keeps_the_previous_rows_and_the_same_highlight() {
+        let mut app = app();
+        typed(&mut app, "hamburg");
+        filter(&mut app, "hamburg");
+        let rows = items(&app);
+        let picked = picked_row(&app);
+        let visible = app.visible().iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert!(!visible.is_empty());
+        app.invalidate_search();
+        app.palette.as_mut().unwrap().query = TextEdit::new("pricing");
+        app.filter = TextEdit::new("pricing");
+        assert_eq!(items(&app), rows);
+        assert_eq!(picked_row(&app), picked);
+        assert_eq!(app.visible().iter().map(|m| m.id.clone()).collect::<Vec<_>>(), visible);
+        assert_eq!(app.palette.as_ref().unwrap().shown_query(), "hamburg");
+    }
+
+    #[test]
+    fn the_palette_reports_a_crashed_search_and_the_next_query_starts_a_worker() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let meeting = library.create("Pricing call", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        let (wake, ready) = channel();
+        let engine = crate::engine::Engine::on_library(
+            library,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        let worker = search::Worker::start(engine.waker());
+        worker.fail_next();
+        let mut app = App {
+            meetings: engine.meetings().unwrap(),
+            engine: Some(engine),
+            search_worker: Some(worker),
+            ..App::default()
+        };
+        app.palette = Some(Palette::new(&app));
+        let settle = |app: &mut App| {
+            assert!(!search_now(app));
+            let until = Instant::now() + Duration::from_secs(5);
+            while !search_now(app) {
+                ready.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
+            }
+        };
+        app.palette.as_mut().unwrap().query = TextEdit::new("pric");
+        settle(&mut app);
+        assert!(app.palette.as_ref().unwrap().search_failed());
+        app.palette.as_mut().unwrap().query = TextEdit::new("pricing");
+        settle(&mut app);
+        let palette = app.palette.as_ref().unwrap();
+        assert!(!palette.search_failed());
+        assert_eq!(palette.found[0].0, meeting.id());
+    }
+
+    #[test]
+    fn enter_waiting_for_search_opens_the_hit_that_was_picked() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let first = library.create("Design crit", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        first.set_notes("pricing").unwrap();
+        library.create("Pricing call", "2026-11-11T09:00:00[UTC]".parse().unwrap()).unwrap();
+        let (wake, ready) = channel();
+        let engine = crate::engine::Engine::on_library(
+            library,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        app.palette = Some(Palette::new(&app));
+        let mut rt = rune::Runtime::new(app, |_, _| rune::el(), (760.0, 560.0), rune::Env::new(false, 1.0));
+        rt.update(|s, tx| {
+            let p = s.palette.as_mut().unwrap();
+            p.shown_for = "pric".into();
+            p.searched_for = Some("pric".into());
+            p.found = vec![(
+                first.id(),
+                Match { place: Place::MyNotes, snippet: None, line: None, at_seconds: None, people: None },
+            )];
+            p.selected = Some(Item::Found { id: first.id(), place: Place::MyNotes, line: None });
+            p.query = TextEdit::new("pricing");
+            enter(s, tx, false);
+            assert!(s.selected.is_none(), "the old result cannot open");
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut opened = false;
+        while !opened {
+            ready.recv_timeout(until.saturating_duration_since(Instant::now())).expect("the worker wakes the window");
+            rt.update(|s, tx| {
+                poll(s, tx);
+                if let Some(id) = &s.selected {
+                    assert_eq!(*id, first.id());
+                    assert!(s.palette.is_none());
+                    opened = true;
+                }
+            });
         }
     }
 
@@ -849,8 +1348,9 @@ mod tests {
             typed(&mut fresh, &word[..end]);
             assert_eq!(app.palette.as_ref().unwrap().found, fresh.palette.as_ref().unwrap().found, "{}", &word[..end]);
         }
-        let matched = &app.palette.as_ref().unwrap().matched.as_ref().unwrap().1;
-        assert_eq!(matched.iter().collect::<Vec<_>>(), ["roadmap"], "the next letter looks only here");
+        let ids: std::collections::BTreeSet<_> =
+            app.palette.as_ref().unwrap().found.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["roadmap"].into_iter().collect());
     }
 
     #[test]
@@ -894,13 +1394,225 @@ mod tests {
         assert_eq!(first.place, runola_core::search::Place::MyNotes);
         let said = found.iter().find(|(_, m)| m.line.is_some()).expect("a line of the transcript");
         assert!(said.1.snippet.as_ref().unwrap().text.contains("discount"));
-        assert!(found.iter().filter(|(id, _)| id == "roadmap").count() <= PER_MEETING);
+        assert!(found.iter().filter(|(id, _)| id == "roadmap").count() <= search::PER_MEETING);
         assert_eq!(rows.last(), Some(&Item::Ask), "asking comes last for words");
         typed(&mut app, "copy");
         let rows = items(&app);
         assert!(rows.contains(&Item::Command(Command::CopyNotes)) && rows.contains(&Item::Command(Command::CopyAll)));
         typed(&mut app, "set no");
         assert!(items(&app).contains(&Item::Command(Command::Settings(Page::Notes))), "each word starts a word");
+    }
+
+    /// Whether typing `words` offers `command`.
+    fn offers(app: &mut App, words: &str, command: Command) -> bool {
+        typed(app, words);
+        items(app).contains(&Item::Command(command))
+    }
+
+    #[test]
+    fn what_the_meeting_menu_does_is_in_the_palette_for_the_words_a_person_would_type() {
+        let mut app = app();
+        app.select("roadmap");
+        app.meeting_mut("roadmap").unwrap().dir = Some(std::env::temp_dir());
+        app.experimental = runola_core::config::Experimental { action_items: true, people: true };
+        for (words, command) in [
+            ("delete", Command::Trash),
+            ("remove", Command::Trash),
+            ("trash", Command::Trash),
+            ("again", Command::WriteUpAgain),
+            ("redo", Command::WriteUpAgain),
+            ("template", Command::NotesFor),
+            ("notes for", Command::NotesFor),
+            ("markdown", Command::SaveMarkdown),
+            ("export", Command::SaveMarkdown),
+            ("folder", Command::ShowInFolder),
+            ("reveal", Command::ShowInFolder),
+            ("copy transcript", Command::CopyTranscript),
+            ("keep", Command::Keep),
+            ("private", Command::Keep),
+            ("speed", Command::Speed),
+            ("faster", Command::Speed),
+            ("action", Command::GoActionItems),
+            ("people", Command::GoPeople),
+            ("keyboard", Command::Shortcuts),
+            ("shortcuts", Command::Shortcuts),
+            ("new", Command::WhatsNew),
+            ("changelog", Command::WhatsNew),
+        ] {
+            assert!(offers(&mut app, words, command), "{words:?} should find {command:?}");
+        }
+        if runola_core::update::ENABLED {
+            assert!(offers(&mut app, "updates", Command::CheckForUpdates));
+        }
+        assert_eq!(Command::Keep.title(&app), "Keep from assistants");
+        app.meeting_mut("roadmap").unwrap().kept = true;
+        assert_eq!(Command::Keep.title(&app), "Let assistants see");
+        assert!(offers(&mut app, "let assistants", Command::Keep));
+    }
+
+    #[test]
+    fn a_recap_to_paste_is_offered_for_finished_notes_only() {
+        let mut app = app();
+        for words in ["plain", "email", "slack"] {
+            assert!(!offers(&mut app, words, Command::CopyPlain), "{words}: no meeting is open");
+        }
+        app.select("roadmap");
+        for words in ["plain text", "email", "paste", "copy notes as"] {
+            assert!(offers(&mut app, words, Command::CopyPlain), "{words}");
+        }
+        assert_eq!(Command::CopyPlain.title(&app), "Copy notes as plain text");
+        app.select("retro");
+        assert!(!offers(&mut app, "plain", Command::CopyPlain), "not written up, so no finished notes");
+    }
+
+    #[test]
+    fn what_the_open_meeting_cant_do_is_left_out_of_the_palette() {
+        let mut app = app();
+        let meeting_only = [
+            ("delete", Command::Trash),
+            ("again", Command::WriteUpAgain),
+            ("template", Command::NotesFor),
+            ("markdown", Command::SaveMarkdown),
+            ("folder", Command::ShowInFolder),
+            ("copy transcript", Command::CopyTranscript),
+            ("keep", Command::Keep),
+            ("speed", Command::Speed),
+        ];
+        for (words, command) in meeting_only {
+            assert!(!offers(&mut app, words, command), "no meeting is open, so not {command:?}");
+        }
+        for (words, command) in [("action", Command::GoActionItems), ("people", Command::GoPeople)] {
+            assert!(!offers(&mut app, words, command), "its experimental switch is off: {command:?}");
+        }
+        // The made-up meeting has no folder, and one not written up has nothing to copy or save.
+        app.select("roadmap");
+        assert!(!offers(&mut app, "folder", Command::ShowInFolder), "a made-up meeting has no folder");
+        app.select("retro");
+        assert!(!offers(&mut app, "copy transcript", Command::CopyTranscript));
+        assert!(!offers(&mut app, "markdown", Command::SaveMarkdown));
+        assert!(!offers(&mut app, "again", Command::WriteUpAgain), "it isn't written up yet");
+        app.select("roadmap");
+        app.meeting_mut("roadmap").unwrap().audio_removed = Some(1);
+        assert!(!offers(&mut app, "speed", Command::Speed), "there is no audio to play");
+        assert!(!offers(&mut app, "again", Command::WriteUpAgain), "there is no audio to transcribe again");
+    }
+
+    #[test]
+    fn a_meeting_being_written_up_cant_be_trashed_or_given_another_kind_of_notes() {
+        let mut app = app();
+        app.select("roadmap");
+        app.meeting_mut("roadmap").unwrap().stage = crate::app::Stage::Writing;
+        assert!(!offers(&mut app, "delete", Command::Trash));
+        assert!(!offers(&mut app, "template", Command::NotesFor));
+    }
+
+    #[test]
+    fn enter_never_takes_a_command_that_changes_data_however_much_of_its_words_is_typed() {
+        for kept in [false, true] {
+            let mut app = app();
+            app.select("roadmap");
+            let m = app.meeting_mut("roadmap").unwrap();
+            m.dir = Some(std::env::temp_dir());
+            m.kept = kept;
+            let mut tried = 0;
+            let commands: Vec<Command> =
+                Command::ALL.into_iter().filter(|c| c.destructive() && c.available(&app)).collect();
+            for command in commands {
+                let title = command.title(&app).to_lowercase();
+                let mut typed_words: Vec<String> = Vec::new();
+                for word in title.split(|c: char| !c.is_alphanumeric()).chain(command.also(&app).split(' ')) {
+                    typed_words.extend((1..=word.len()).filter_map(|n| word.get(..n)).map(str::to_string));
+                }
+                typed_words.extend((1..=title.len()).filter_map(|n| title.get(..n)).map(str::to_string));
+                for words in typed_words {
+                    typed(&mut app, &words);
+                    tried += 1;
+                    let first = first_row(&app).map(|at| items(&app)[at].clone());
+                    assert!(
+                        !matches!(first, Some(Item::Command(c)) if c.destructive()),
+                        "{words:?} would run {first:?} on Enter"
+                    );
+                    // It is still there to pick with the arrow keys, below the other commands.
+                    if words == title {
+                        let rows = items(&app);
+                        assert!(rows.contains(&Item::Command(command)), "{words:?}");
+                    }
+                }
+            }
+            assert!(tried > 50, "{tried}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_changes_data_is_listed_below_the_commands_that_do_not() {
+        let mut app = app();
+        app.select("roadmap");
+        typed(&mut app, "re");
+        let rows = items(&app);
+        let at = |c: Command| rows.iter().position(|r| *r == Item::Command(c));
+        assert!(at(Command::Rename).unwrap() < at(Command::WriteUpAgain).unwrap(), "{rows:?}");
+        assert_eq!(rows.last(), Some(&Item::Ask));
+    }
+
+    #[test]
+    fn hiding_and_showing_a_meeting_are_found_by_different_words() {
+        let mut app = app();
+        app.select("roadmap");
+        assert!(offers(&mut app, "private", Command::Keep));
+        assert!(!offers(&mut app, "unhide", Command::Keep));
+        app.meeting_mut("roadmap").unwrap().kept = true;
+        assert!(!offers(&mut app, "private", Command::Keep), "searching private never reveals");
+        for words in ["show", "allow", "let", "unhide"] {
+            assert!(offers(&mut app, words, Command::Keep), "{words}");
+        }
+    }
+
+    /// Where a pop-up menu can't open, the palette's own rows stand in for it.
+    #[test]
+    fn notes_for_is_a_choice_in_the_palette_where_no_menu_can_open() {
+        if rune::popup_menu_supported() {
+            return;
+        }
+        let mut app = app();
+        app.select("roadmap");
+        typed(&mut app, "notes for");
+        let tx = &mut Tx::default();
+        activate(&mut app, tx, &Item::Command(Command::NotesFor), false);
+        let palette = app.palette.as_ref().expect("the palette stays open, to choose");
+        let options = &palette.choice.as_ref().unwrap().options;
+        assert!(options.len() > 2 && options[0].label.starts_with("As in Settings"), "{}", options.len());
+        assert!(options[0].checked, "the meeting follows Settings, so that one is current");
+        assert_eq!(first_row(&app), None, "Enter alone chooses nothing");
+        let rows = items(&app);
+        assert!(rows.iter().all(|r| matches!(r, Item::Option(_))), "{rows:?}");
+        // Escape goes back to the search.
+        back_or_close(&mut app, tx);
+        assert!(app.palette.as_ref().is_some_and(|p| p.choice.is_none()));
+        // Picking a kind writes the notes for it.
+        activate(&mut app, tx, &Item::Command(Command::NotesFor), false);
+        let at = app.palette.as_ref().unwrap().choice.as_ref().unwrap().options.len() - 1;
+        let picked = app.palette.as_ref().unwrap().choice.as_ref().unwrap().options[at].id.clone();
+        activate(&mut app, tx, &Item::Option(at), false);
+        assert!(app.palette.is_none());
+        assert_eq!(app.meeting("roadmap").unwrap().template.as_deref(), Some(picked.as_str()));
+    }
+
+    #[test]
+    fn write_up_again_asks_in_the_palette_before_replacing_edits_where_no_menu_can_open() {
+        if rune::popup_menu_supported() {
+            return;
+        }
+        let mut app = app();
+        app.select("roadmap");
+        app.meeting_mut("roadmap").unwrap().edited = true;
+        let tx = &mut Tx::default();
+        activate(&mut app, tx, &Item::Command(Command::WriteUpAgain), false);
+        let choice = app.palette.as_ref().and_then(|p| p.choice.as_ref()).expect("it asks first");
+        assert_eq!(choice.options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["replace", "keep"]);
+        assert!(app.meeting("roadmap").unwrap().edited && !app.meeting("roadmap").unwrap().working());
+        activate(&mut app, tx, &Item::Option(1), false);
+        assert!(!app.meeting("roadmap").unwrap().working(), "keeping the edits writes nothing up");
+        assert!(app.meeting("roadmap").unwrap().edited);
     }
 
     #[test]

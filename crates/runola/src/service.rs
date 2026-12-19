@@ -17,6 +17,7 @@ impl App {
             seconds: measured.as_ref().map_or(self.elapsed() as f64, |r| r.seconds) as u64,
             mic: measured.as_ref().map_or(live.mic, |r| r.mic),
             system: measured.as_ref().map_or(live.system, |r| r.system),
+            problems: measured.as_ref().map_or_else(|| live.problems.clone(), |r| r.problems.clone()),
             started_by: live.started_by.clone(),
         });
         Status {
@@ -37,6 +38,12 @@ impl App {
                 .iter()
                 .filter(|m| !m.working())
                 .filter_map(|m| Some(Problem { meeting: m.id.clone(), message: m.problem.clone()? }))
+                .collect(),
+            stopped: self
+                .meetings
+                .iter()
+                .filter(|m| m.write_up_stopped && !m.working())
+                .map(|m| m.id.clone())
                 .collect(),
             window: desktop::window_showing(),
         }
@@ -166,7 +173,7 @@ impl App {
                 if self.selected.as_deref() == Some(id.as_str()) {
                     self.renaming = None;
                 }
-                self.filtered_for = None;
+                self.invalidate_search();
                 Reply::meeting(id)
             }
             Err(e) => Reply::error(format!("{e:#}")),
@@ -219,7 +226,7 @@ impl App {
         if self.selected.as_ref().is_some_and(|id| self.meeting(id).is_none()) {
             self.selected = None;
         }
-        self.filtered_for = None;
+        self.invalidate_search();
     }
 }
 

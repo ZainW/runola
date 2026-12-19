@@ -100,3 +100,278 @@
 | slow sink, 120 s of two tracks at 50x real time, 3 s stall | peak RSS over start, MB | 39.1 (38.9–39.1) | 3.1 (3.1–3.2) |
 | slow sink, 120 s of two tracks at 50x real time, 3 s stall | chunks dropped | – | 18973 |
 | slow sink, 120 s of two tracks at 50x real time, 3 s stall | s | 4.6 (4.6–4.63) | 3.56 |
+
+## Release baseline, 2026-12-18
+
+**Start with search.** Typing five letters stalled the filter for one frame in every run.
+The median worst frame took 59 ms even though p99 was under 2 ms. Opening 20 meetings
+and then running 20 searches added 200 MiB of RSS. Clearing the filter didn't give it back.
+
+- Source: `6ca21ca`, measurement code only. [Raw trials and spreads](raw/2026-12-18-baseline.json)
+  · [How to reproduce](README.md#window-processes-and-audio-linux). The tables above belong to
+  the earlier backend audit; they aren't a comparison with this build.
+- Artemis, Ryzen AI Max+ 395, 32 logical CPUs, Linux 7.2.15, btrfs, Rust 1.100.1, Rune
+  `f7c0022`. A separate first-frame check found `/dev/dri/renderD128` and the Radeon Vulkan
+  driver in the test process. The driver, fonts and test runner count toward window memory.
+- Unless marked otherwise, **N = 5**, median (min–max) across processes. Warm filesystem,
+  fresh process and app caches. No OS cache flush. Each trial records `uptime`. The desktop
+  batch saw one-minute loads of 6.98–10.25. Batches overlapped on this shared machine;
+  file PSS in particular changed as other processes mapped the same libraries.
+
+### Launch
+
+| meetings | spawn to first pixels, ms | GPU setup, ms | open + summaries, ms | first frame CPU, ms |
+|---:|---:|---:|---:|---:|
+| 0 | 473 (447–528) | 448 (426–495) | 1.87 (1.75–2.10) | 16.8 (15.4–26.8) |
+| 600 | 465 (425–488) | 436 (390–461) | 3.98 (3.79–9.47) | 19.2 (17.9–20.9) |
+| 3,000 | 468 (463–672) | 431 (430–618) | 8.81 (8.38–16.4) | 23.5 (20.9–32.9) |
+
+Fresh headless launch after a throwaway launch primed the shader cache. Rune finished a
+blocking pixel readback before the first frame report; the next tick verified the pixels.
+There is no monitor presentation time here. GPU setup includes adapter selection, renderer
+creation and offscreen buffers. It took 618 ms of the 672 ms outlier. Library size changed
+open time but the three launch ranges overlap.
+
+The 672 ms launch and 121 ms filter frame prompted a fresh `--only window --runs 3`
+at load 5.68–7.44. The 3,000-meeting launch took 464 (438–475) ms. Worst filter and
+palette frames took 58.3 (56.2–62.1) and 52.6 (52.3–55.2) ms; each still exceeded
+16.7 ms exactly once per run. Open/search RSS grew 200.06 (199.99–200.21) MiB.
+The original outliers remain in the five-run summary. `repeat` holds the independent check.
+
+### Window
+
+CPU wall ms through submission, not GPU execution time. Each row uses 120 frames after
+warmup except opens (20 distinct selections), typing (101 frames including debounce) and
+recording (600 ticks). Counts are per run; a single number means all runs agreed.
+The JSON also gives p50/p95/p99 for **view, layout, paint, text, poll, update and encode**.
+The stages overlap. A frame can reuse the previous view and layout.
+
+| scene | p50 | p95 | p99 | worst | >8.3 / >16.7 ms |
+|---|---:|---:|---:|---:|---:|
+| Home rebuild | 0.196 (0.185–0.279) | 0.219 (0.203–0.751) | 0.321 (0.212–1.03) | 0.394 (0.217–1.06) | 0 / 0 |
+| 2 h transcript rebuild | 0.473 (0.448–0.655) | 0.600 (0.469–0.954) | 0.746 (0.499–1.21) | 0.879 (0.532–1.49) | 0 / 0 |
+| Open, first visit | 5.19 (4.10–6.06) | 7.32 (5.15–7.51) | 12.3 (11.1–14.1) | 12.3 (11.1–14.1) | 1 / 0 |
+| Sidebar wheel | 0.269 (0.247–0.314) | 0.964 (0.902–1.25) | 1.34 (0.996–1.64) | 1.59 (1.07–1.85) | 0 / 0 |
+| Transcript wheel | 0.268 (0.243–0.288) | 1.20 (1.05–1.23) | 1.64 (1.11–2.36) | 1.92 (1.13–4.05) | 0 / 0 |
+| Filter `pilot` | 0.279 (0.148–0.317) | 1.18 (0.806–1.40) | 1.79 (1.42–2.47) | 59.0 (58.2–121) | 1 / 1 |
+| Palette `pilot` | 0.245 (0.218–0.625) | 1.20 (1.18–1.68) | 2.07 (1.98–2.95) | 51.4 (47.0–60.1) | 1 / 1 |
+| Playback | 0.541 (0.537–0.575) | 0.845 (0.594–1.06) | 1.23 (1.22–1.42) | 1.59 (1.24–1.79) | 0 / 0 |
+| Recording, 60 s at 10 Hz | 2.93 (2.87–2.95) | 4.17 (3.92–4.99) | 5.09 (4.72–5.68) | 5.98 (5.86–8.22) | 0 / 0 |
+| Recording, unpaced control | 1.48 (1.47–1.53) | 1.81 (1.69–2.33) | 2.40 (1.84–3.15) | 3.82 (2.77–4.51) | 0 / 0 |
+| Settings | 0.346 (0.343–0.476) | 0.402 (0.365–0.632) | 0.476 (0.378–0.840) | 0.478 (0.378–0.901) | 0 / 0 |
+| People | 0.910 (0.886–0.929) | 0.985 (0.904–1.23) | 1.05 (0.921–1.43) | 1.52 (0.972–2.23) | 0 / 0 |
+| Action items | 3.39 (3.34–3.75) | 3.81 (3.58–4.35) | 4.26 (3.86–5.03) | 4.55 (4.04–5.04) | 0 / 0 |
+
+### Window memory
+
+MiB. Compare checkpoints within the same process. The idle startup case has a running
+overview indexer. The open/search and overlay sequences each start in their own process.
+`malloc` estimates live heap plus allocator caches. It doesn't measure GPU allocations.
+
+| checkpoint | RSS | PSS | anonymous PSS | file PSS | malloc |
+|---|---:|---:|---:|---:|---:|
+| Empty, first frame | 71.08 (70.88–71.27) | 50.96 (36.09–56.61) | 10.62 (10.61–10.64) | 40.33 (25.47–45.97) | 4.985 (4.98–4.986) |
+| 600 idle | 79.96 (79.79–80.34) | 65.41 (44.78–65.86) | 18.54 (18.28–18.60) | 47.12 (26.18–47.41) | 10.74 (10.73–10.74) |
+| 3,000 idle | 98.73 (97.77–100.2) | 83.47 (63.41–85.71) | 37.46 (36.19–38.34) | 47.09 (25.95–47.37) | 23.58 (23.58–23.59) |
+| Before opening | 76.55 (76.29–76.80) | 41.59 (40.07–62.12) | 15.57 (15.53–15.59) | 26.03 (24.49–46.56) | 8.449 (8.445–8.454) |
+| 20 opened | 101.3 (101.2–101.6) | 66.08 (64.59–87.02) | 39.64 (39.63–39.66) | 26.45 (24.94–47.37) | 31.68 (31.67–31.76) |
+| Then 20 searches, cleared | 276.5 (276.3–277.1) | 241.6 (239.7–262.1) | 214.7 (214.6–215.0) | 26.54 (25.07–47.44) | 214.0 (214.0–214.1) |
+| Before overlays | 75.75 (75.70–76.29) | 40.86 (39.75–61.21) | 15.05 (14.97–15.07) | 25.81 (24.71–46.14) | 8.514 (8.509–8.519) |
+| Settings + palette closed 10× each | 79.12 (78.90–79.60) | 43.99 (42.96–64.51) | 17.80 (17.71–17.91) | 26.19 (25.08–46.59) | 11.57 (11.48–11.65) |
+| Closed 20× each | 79.12 (78.93–79.62) | 44.01 (42.96–64.51) | 17.82 (17.71–17.91) | 26.19 (25.08–46.59) | 11.26 (11.18–11.27) |
+| Recording fixture, 1 s | 77.65 (77.39–101.6) | 63.14 (57.60–83.19) | 16.08 (16.06–33.07) | 47.07 (41.54–50.12) | 9.797 (9.788–9.926) |
+| Recording fixture, 60 s | 77.76 (77.48–101.5) | 63.01 (41.87–87.12) | 16.19 (16.16–33.07) | 46.82 (25.68–54.05) | 9.764 (9.762–9.889) |
+
+The recording batch ran separately without the launch warmup. Its first process already
+used 101.6 MiB at 1 s; the next four started below 78 MiB. Within-process RSS changed by
+only +0.098 (−0.027 to +0.109) MiB. The paced fixture spent 2.62 (2.58–2.64) ms in update,
+versus 1.42 (1.41–1.45) ms without waits. Use the wall-paced case for decisions. Neither
+fixture runs an encoder; the separate capture test below does.
+
+### Core, CLI and MCP
+
+Warm files. Each CLI call starts a process. MCP requests share a server after initialization.
+The JSON includes every original `bench` row. CLI peaks come from separate calls on the
+library with a two-hour last meeting, so `show last` does more work in the memory run.
+
+| measurement | ms | peak RSS, MiB |
+|---|---:|---:|
+| Core list 600 | 0.814 (0.719–0.854) | — |
+| Core summaries | 0.778 (0.731–0.842) | — |
+| Core search, 30 hits | 0.354 (0.333–0.384) | — |
+| Core search, no hits | 2.17 (2.01–2.25) | — |
+| `runola --version` | 1.33 (1.12–1.90) | 11.1 (10.8–11.4) |
+| `runola-cli --version` | 1.08 (0.94–1.34) | 8.01 (7.59–8.13) |
+| `runola list --limit 1000` | 2.91 (2.79–3.31) | 14.5 (14.2–14.8) |
+| `runola search pricing` | 3.21 (3.07–3.53) | 16.9 (15.6–17.1) |
+| `runola search zebra` | 6.65 (6.35–6.97) | 19.4 (18.3–20.1) |
+| `runola show last` | 4.19 (3.95–4.65) | 16.3 (15.5–16.9) |
+| `runola status` | 2.77 (2.52–2.96) | 14.6 (14.3–15.4) |
+| `runola todo` | 4.27 (4.06–5.78) | 14.9 (14.3–15.4) |
+| MCP initialize | 1.64 (1.52–1.88) | — |
+| MCP first transcript page | 1.23 (1.09–1.25) | — |
+| MCP spawn, list, search, all 1,200 lines, exit | 16.5 (16.4–18.5) | 20.2 (20.1–20.8) |
+
+The old serial read-all benchmark took 559 (555–567) ms. It guesses names for *every*
+meeting. `engine.rs:1200` defers that work until selection. Use the filter and palette
+rows for window latency. The full MCP session used 45.7 (44.8–46.3) ms of CPU, including
+parallel searches. Its wall time includes the client parsing replies and checking cursors.
+
+### Audio
+
+Load 5.98–11.61. Fresh process per step. Elapsed time covers the operation; CPU and
+peak RSS cover the child process including setup. Speech starts with unloaded models.
+
+| operation | elapsed | CPU seconds | peak RSS, MiB |
+|---|---:|---:|---:|
+| Import 60 min stereo AAC | 29.4 (22.9–32.7) s | 23.05 (22.85–23.12) | 8.97 (8.45–9.18) |
+| Write up imported track, loopback | 21.8 (20.3–165.2) ms | 0.0203 (0.0180–0.0242) | 28.0 (27.5–28.9) |
+| Transcribe + diarize 5 min | 10.71 (10.39–10.88) s | 78.42 (78.11–81.12) | 1,548 (1,546–1,550) |
+
+All imports finished within 100 ms of the expected audio duration and wrote 13,670,054
+bytes of Opus without a damage warning. The loopback server buffered the upload in the
+same process and returned two transcript lines. The saved notes contained “Ship Friday”.
+This measures local pipeline overhead, not a provider. The 165 ms outlier used only
+24 ms of CPU. The import CPU range was also much tighter than wall time; don't attribute
+the elapsed spread to the codec without measuring waits.
+
+**Repeat under I/O pressure:** a fresh import took 75.2 s wall for 22.9 s CPU (N = 1).
+Five fresh processes writing up separate copies of that track took 93.1 (20.2–14,908) ms
+at load 11.15–11.46. Even the 14.9 s case used only 0.18 s CPU. The system-wide
+`/proc/pressure/io` snapshot just after the repeat showed 26.21% full stalls over 60 s,
+versus 0.00% CPU “some” pressure. This implicates storage contention but doesn't locate
+the wait. See `audio_repeat` in the raw file. Check I/O pressure and time the durable
+writes at `runola-core/src/store.rs:1069` before comparing pipeline wall times. Preserve
+the durability guarantees.
+
+Local Parakeet and Sortformer ran at **0.0357 (0.0346–0.0363) real time**, with 44
+utterances each run and speech past 290 s. CPU time exceeds wall time because inference
+uses multiple cores. The looped two-speaker clip checks work and throughput, not accuracy.
+
+The real capture test ran five private graphs concurrently at a starting load of 19.81.
+Each recorded a 440 Hz tone from its own null sink for 300.3 (300.3–300.4) seconds with
+an intentionally silent virtual mic. System peak was 0.0884 in all five. The recorder
+used **1.85% (1.78–1.90%) of one CPU** and **12.34 (12.10–12.59) MiB RSS** in steady
+state. This excludes the graph, player, window and hardware drivers. No trial reached
+the desktop audio server.
+
+### Linux release size
+
+One deterministic measurement per build. `scripts/package.sh:32` builds both packages
+together and copies unstripped binaries. `strip -o` wrote separate copies. `cargo-bloat`
+was unavailable. `size -A` reported 45,387,683 bytes of `.text` and 9,927,600 of `.rodata`
+for the packaged app.
+
+| binary | packaged bytes | stripped bytes | defined symbols |
+|---|---:|---:|---:|
+| runola | 84,066,424 | 66,722,192 | 139,775 |
+| runola-cli | 25,422,160 | 20,620,256 | 42,288 |
+
+`cmp` and `nm --defined-only` matched with and without the test module for both packaged
+binaries. The app's symbol listing hashed to `bbabd326c6b60344ac38708bc4d454c25a4cf351eb7440d5194ac4d1b69be9f9`.
+Building `-p runola` alone also matched the saved pre-patch executable byte for byte:
+84,067,880 bytes, 139,773 symbols, SHA-256 `161766577d3a3fb0006460d19ede1818d4a8f67ad4e860d4943273dac4c04d99`.
+Keep Cargo's package selection the same when comparing sizes.
+
+### Round two, ranked
+
+These are hypotheses and acceptance targets, not measured improvements. Rerun on the
+merged tree before starting: in particular, `nl/search` and `nl/rune` may already have
+removed the causes. Paths below are relative to `crates/`, except Rune's own sources.
+
+1. **Keep search off the window thread.** Worst poll alone: filter 44.7 (43.8–107) ms,
+   palette 44.1 (40.6–52.2) ms. `runola/src/main.rs:128`, `app.rs:1301` and
+   `palette.rs:729` synchronously prefilter, load and join workers. Give the latest query
+   a generation, cancel obsolete work and publish bounded results. Aim to remove roughly
+   40 ms from the blocking frame. Validate worst frame **and** time to correct results,
+   including Enter during debounce, stale answers and clearing. Coordinate `nl/search`,
+   `nl/keys` and `nl/app-design`.
+2. **Stop retaining every transcript after search.** RSS rose 200.0 (199.94–200.34) MiB
+   over the combined sequence; anonymous PSS rose from 15.6 to 215 MiB. `pilot` loaded
+   600/600 in all five probes. `runola/src/engine.rs:1194` keeps source and display text
+   (34.47 MiB each, identical every run); `runola-core/src/search.rs:90` builds lowercase
+   text too. Keep snippets and offsets for closed meetings and bound full documents by
+   bytes. One duplicate alone accounts for 34 MiB of payload; target ≥100 MiB lower RSS
+   across the sequence. Check repeat-query latency, edits, renames and reopening exact
+   lines. Coordinate `nl/search`, `nl/reliability` and `nl/cli` on shared search code.
+3. **Separate GPU setup from the first usable window.** At 600 meetings Rune spent
+   436 ms of 465 ms setting up graphics. In Rune `src/tooling/headless.rs:284` and
+   `src/render.rs:475`, time device creation separately from pipelines, then try deferring
+   unused pipelines. Target 100 ms off cold-process launch. Require the gain on a native
+   window too, with no hitch on the next interaction. The headless result alone can't
+   justify changing native startup. Coordinate `nl/rune`.
+4. **Avoid rebuilding action item keys while nothing is changing.** View alone took
+   2.99 (2.96–3.06) ms. Filtering and sorting took 1.64 (1.61–1.71) ms; a single pass
+   through `lingers` took 0.563 (0.539–0.626) ms even with no pending marks.
+   `runola/src/overview.rs:285–304` normalizes owner and text inside the sort. Skip it
+   for an empty set and compute each key once otherwise. Reuse counts across
+   `ui/action_items.rs:21` and `ui/sidebar.rs:90` (0.307 (0.293–0.343) ms per count).
+   Target ≥1.5 ms off a rebuild. Test ordering, Mine, undo and the People badge.
+   Coordinate `nl/app-design` and `nl/keys`.
+5. **Delay speaker guesses until after the first meeting paint.** One guess pass costs
+   0.805 (0.796–0.943) ms versus 0.104 (0.101–0.106) ms to parse one transcript.
+   `runola/src/app.rs:1230` calls `runola-core/src/speakers.rs:43` on selection. Try
+   keyed background guesses for unnamed speakers; aim to recover 0.7 ms of the
+   1.34 (1.25–1.42) ms median open poll. Check all 20 opens, rapid switches and manual
+   renames. Layout and paint also contribute, so this alone won't fix the worst open.
+   Coordinate `nl/search` and `nl/app-design`.
+6. **Reduce the 1,548 MiB local speech peak.** `runola-core/src/stt/local.rs:78,119,136` caches
+   both models and calls diarization after recognition. Measure live memory at the phase
+   boundary; try dropping the recognizer session before diarization and releasing weights
+   after the last track. Target 250 MiB less peak without reloading models per chunk.
+   Check both tracks, words, times, speaker continuity and RTF. Splitting the diarizer
+   input would reset speaker identities. Coordinate `nl/reliability`.
+7. **Overlap decoding and encoding on long imports.** One hour costs 23.05 CPU seconds.
+   `runola-core/src/import.rs:446–476`
+   decodes, resamples and feeds the Opus writer serially. First time those stages separately.
+   If both are substantial, try a bounded queue to `audio.rs:165`. Target a 20% shorter
+   import on a quiet disk with under 5 MiB extra RSS. Verify duration, channel mix, corrupt packets,
+   cancellation and cleanup, not just throughput. Coordinate `nl/reliability` and `nl/cli`.
+
+### Already fast enough on this fixture
+
+Leave list and lookup caches alone: listing and each lookup are under 1 ms at 600 meetings.
+Neither wheel path, steady playback, Home, Settings, People nor the recording fixture
+crossed 8.3 ms in the baseline. The overlay RSS increase had already leveled off at ten
+cycles. The CLI and paged MCP read stayed below 21 MiB peak. Capture used under 2% of
+one core. Revisit these if the workload changes; the measurements don't cover cold disks,
+real microphones, physical presentation or much larger libraries.
+
+### window search
+
+- Before: `6ca21ca`, synchronous search. After: search worker with a 24 MiB text cache.
+- Machine: Linux 7.2.15-4-omarchy x86_64; 32 cpus; btrfs. 600 hour-long meetings, 600 turns each,
+  made by `cargo run --release -p runola-cli --example bench -- --make <dir>`.
+- `RUNOLA_LIBRARY=<dir> cargo test --release -p runola -- --ignored --nocapture first_search`.
+  Five runs per build in fresh, alternating test processes on the same library. After the
+  change, the test times the window's search dispatch and result handling separately from
+  the wait for the worker; it lets every query finish and checks the results. The typing
+  pause and rendering are outside both measurements.
+
+| measurement | | before | after |
+|---|---|---|---|
+| first sidebar search for `pricing` | ms in window update | 39.66 (37.60–105.34) | 0.2183 (0.1975–0.4162) |
+| first sidebar search for `pricing` | ms until results applied | 39.66 (37.60–105.34) | 25.02 (23.98–41.77) |
+| sidebar typing `pricing` after the first searches | ms in window update, worst keystroke | 0.69 (0.57–1.32) | 0.29 (0.26–0.45) |
+| palette typing `pricing` from cold | ms in window update, worst keystroke | 30.70 (26.84–42.96) | 0.2067 (0.1326–0.2575) |
+| whole search test process | peak RSS, MiB | 277.24 (272.29–290.60) | 64.66 (64.12–64.97) |
+
+#### Search worker follow-up
+
+Five fresh, interleaved runs per build of the same `first_search` test and library. Logical
+reads are Linux `/proc/<pid>/io` `rchar`, including reads served from the page cache; they are
+not physical disk traffic. The new test also waits for the details of a meeting that the sidebar
+auto-opens. The 24 MiB text cache is unchanged; each surface can reuse up to 1 MiB of recent results.
+
+| measurement | | synchronous (`6ca21ca`) | original worker (`8dee6eb`) | follow-up |
+|---|---|---|---|---|
+| first sidebar search for `pricing` | ms in window update | 37.85 (36.60–42.08) | 0.180 (0.172–0.188) | 0.308 (0.208–0.371) |
+| first sidebar search for `pricing` | ms until results applied | 37.85 (36.60–42.08) | 22.49 (21.64–23.93) | 27.60 (25.10–31.19) |
+| palette typing `pricing` from cold | ms in window update, worst keystroke | 28.41 (27.71–29.71) | 0.150 (0.137–0.210) | 0.149 (0.127–0.203) |
+| whole search test | s | 0.19 (0.19–0.20) | 1.15 (1.15–1.19) | 0.31 (0.30–0.33) |
+| whole search test | logical reads, MB | 377.43 (377.43–377.43) | 4871.11 (4871.11–4871.11) | 876.55 (876.55–876.55) |
+| whole search test | peak RSS, MiB | 273.54 (268.84–276.03) | 63.38 (62.63–64.52) | 64.61 (63.40–64.85) |
+
+The fixed pool and narrower searches cut total time and reads relative to the first worker.
+The synchronous version still does less total work on this sequence because it retains the
+whole library's text once read. The follow-up keeps that text bounded and may have to read it again.

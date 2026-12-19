@@ -1,7 +1,7 @@
 //! The real thing behind the window: the library on disk, recording, writing meetings up in
 //! the background, and noticing when a call starts. Everything here goes through `runola-core`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,7 @@ use runola_core::playback::Player;
 use runola_core::retention::{self, KeepAudio};
 use runola_core::store::{self, DEFAULT_TITLE, Library, Status};
 use runola_core::stt::{Transcript, YOU};
+use runola_core::trash::to_trash;
 
 use crate::app::{Meeting, ModelFetch, Rough, Stage, Turn, Voice};
 use crate::doc;
@@ -170,6 +171,7 @@ mod live {
 pub enum Update {
     Step(String, Step),
     Finished(String, Result<(), String>),
+    WriteUpStopped(String),
     /// A meeting nobody had named was named from its notes, which moved its folder: the old
     /// id, the new one, and the title.
     Renamed(String, String, String),
@@ -224,6 +226,12 @@ pub struct Stopped {
     pub discarded: bool,
 }
 
+#[derive(Default)]
+struct WriteUp {
+    cancel: Arc<Cancel>,
+    running: bool,
+}
+
 pub struct Engine {
     library: Library,
     /// The recording in progress, and the meeting it belongs to.
@@ -250,7 +258,7 @@ pub struct Engine {
     updates_rx: Receiver<Update>,
     /// The meetings this process is writing up, or will once those before them are done. A
     /// second start of one of them is let go: it would only find the meeting claimed.
-    working: Arc<Mutex<HashSet<String>>>,
+    working: Arc<Mutex<HashMap<String, WriteUp>>>,
     /// Stops the import under way, while there is one.
     importing: Arc<Mutex<Option<Cancel>>>,
     waker: Waker,
@@ -359,51 +367,12 @@ impl Engine {
         load_from(self.library.root(), m);
     }
 
-    /// Reads several meetings in full, on every core at once: a search may need hundreds.
-    pub fn load_all(&self, meetings: Vec<&mut Meeting>) {
-        let root = self.library.root();
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let mut meetings = meetings;
-        let chunk = meetings.len().div_ceil(threads).max(8);
-        std::thread::scope(|scope| {
-            for part in meetings.chunks_mut(chunk) {
-                scope.spawn(move || part.iter_mut().for_each(|m| load_from(root, m)));
-            }
-        });
-    }
-
     /// A meeting as it now is on disk, read in full.
     pub fn reload(&self, id: &str) -> Result<Meeting> {
         let mut m = summary(&self.find(id)?, &ZonedDateTime::now());
         self.load(&mut m);
         m.guess_names();
         Ok(m)
-    }
-
-    /// Which of these meetings may say `needle` (lowercase) in their notes or transcript,
-    /// judged from their files without reading them in full, on every core at once.
-    pub fn might_say(&self, ids: Vec<String>, needle: &str) -> std::collections::HashSet<String> {
-        let root = self.library.root().to_path_buf();
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let chunk = ids.len().div_ceil(threads).max(16);
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = ids
-                .chunks(chunk)
-                .map(|part| {
-                    let root = &root;
-                    scope.spawn(move || {
-                        part.iter()
-                            .filter(|id| {
-                                store::Meeting::load(root.join(id))
-                                    .map_or(true, |m| runola_core::search::might_contain(&m, needle))
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
-        })
     }
 
     /// Creates a meeting and starts recording into it.
@@ -615,15 +584,48 @@ impl Engine {
     /// Writes a meeting up on another thread. Progress and the outcome arrive as [`Update`]s.
     /// Does nothing if this process is already writing it up.
     pub fn write_up(&self, id: &str) -> bool {
-        self.in_background(id, |meeting, on_step| pipeline::write_up(&Config::load()?, meeting, on_step))
+        self.in_background(id, |meeting, on_step, cancel| {
+            pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel)
+        })
+    }
+
+    /// Asks the write-up to stop. The window waits for the worker to release the files.
+    pub fn stop_write_up(&self, id: &str) -> bool {
+        let mut working = self.working.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = working.get(id) else { return false };
+        if work.running {
+            let cancel = work.cancel.clone();
+            drop(working);
+            cancel.cancel();
+            return true;
+        }
+        // The resume worker hasn't started it. Remove its place in line before taking the
+        // meeting's claim, and save the stop before the window can quit.
+        working.remove(id);
+        drop(working);
+        let outcome = (|| -> Result<()> {
+            let mut meeting = self.find(id)?;
+            let _claim = meeting.claim()?;
+            meeting.modify(|meta| {
+                meta.failed = None;
+                meta.write_up_stopped = true;
+            })
+        })();
+        let _ = self.updates_tx.send(match outcome {
+            Ok(()) => Update::WriteUpStopped(id.to_owned()),
+            Err(e) if e.is::<store::Busy>() => Update::Elsewhere(id.to_owned()),
+            Err(e) => Update::Finished(id.to_owned(), Err(format!("{e:#}"))),
+        });
+        (self.waker)();
+        true
     }
 
     /// [`Engine::write_up`], transcribing on this computer this once, whatever Settings choose.
     pub fn write_up_here(&self, id: &str) -> bool {
-        self.in_background(id, |meeting, on_step| {
+        self.in_background(id, |meeting, on_step, cancel| {
             let mut config = Config::load()?;
             config.stt.engine = runola_core::config::SttEngine::Local;
-            pipeline::write_up(&config, meeting, on_step)
+            pipeline::write_up_with(&config, meeting, on_step, cancel)
         })
     }
 
@@ -634,7 +636,9 @@ impl Engine {
 
     /// Writes a meeting's notes again, with its speakers' names as they are now, on another thread.
     pub fn rewrite_notes(&self, id: &str) {
-        self.in_background(id, |meeting, on_step| pipeline::write_notes(&Config::load()?, meeting, on_step));
+        self.in_background(id, |meeting, on_step, cancel| {
+            pipeline::write_notes_with(&Config::load()?, meeting, on_step, cancel)
+        });
     }
 
     /// Writes up, one after another, the meetings left unfinished last time: a write-up cut
@@ -648,7 +652,7 @@ impl Engine {
                 pipeline::clean_up_remote(&config);
             }
         });
-        self.resume_with(|meeting, on_step| pipeline::write_up(&Config::load()?, meeting, on_step))
+        self.resume_with(|meeting, on_step, cancel| pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel))
     }
 
     fn resume_with(&self, job: Job) -> Vec<String> {
@@ -656,35 +660,35 @@ impl Engine {
         let mut ids: Vec<String> = meetings.iter().filter(|m| pipeline::should_resume(m)).map(|m| m.id()).collect();
         // Oldest first: the order they were recorded in.
         ids.reverse();
-        ids.retain(|id| self.take_on(id));
-        if ids.is_empty() {
-            return ids;
+        let queued: Vec<_> = ids.into_iter().filter_map(|id| Some((self.take_on(&id)?, id))).collect();
+        if queued.is_empty() {
+            return Vec::new();
         }
+        let ids = queued.iter().map(|(_, id)| id.clone()).collect();
         let (root, tx, waker, working) =
             (self.library.root().to_path_buf(), self.updates_tx.clone(), self.waker.clone(), self.working.clone());
-        let queued = ids.clone();
         // One at a time: on this machine each write-up wants every core and gigabytes of memory.
         std::thread::spawn(move || {
-            for id in queued {
-                run(&root, &id, job, &tx, &waker, &working);
+            for (cancel, id) in queued {
+                run(&root, &id, job, &tx, &waker, &working, &cancel);
             }
         });
         ids
     }
 
     /// Marks a meeting as this process's to write up, unless it already is.
-    fn take_on(&self, id: &str) -> bool {
-        self.working.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id.to_string())
+    fn take_on(&self, id: &str) -> Option<Arc<Cancel>> {
+        let mut working = self.working.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Entry::Vacant(slot) = working.entry(id.to_owned()) else { return None };
+        Some(slot.insert(WriteUp::default()).cancel.clone())
     }
 
     fn in_background(&self, id: &str, job: Job) -> bool {
-        if !self.take_on(id) {
-            return false;
-        }
+        let Some(cancel) = self.take_on(id) else { return false };
         let (root, tx, waker, working) =
             (self.library.root().to_path_buf(), self.updates_tx.clone(), self.waker.clone(), self.working.clone());
         let id = id.to_string();
-        std::thread::spawn(move || run(&root, &id, job, &tx, &waker, &working));
+        std::thread::spawn(move || run(&root, &id, job, &tx, &waker, &working, &cancel));
         true
     }
 
@@ -875,16 +879,11 @@ impl Engine {
         self.find(id)?.set_template(template)
     }
 
-    /// Throws away a meeting's transcript and finished notes, so it can be written up again.
-    pub fn forget_write_up(&self, id: &str) -> Result<()> {
-        let mut on_disk = self.find(id)?;
-        // Not while someone else is writing it up: their transcript would land on the clean slate.
-        let claim = on_disk.claim()?;
-        // Read again now it is ours: its audio may have gone since it was loaded.
-        on_disk.reload()?;
-        on_disk.forget_write_up()?;
-        drop(claim);
-        Ok(())
+    /// Writes a replacement, keeping the current write-up until the new one is ready.
+    pub fn write_up_again(&self, id: &str) -> bool {
+        self.in_background(id, |meeting, on_step, cancel| {
+            pipeline::write_up_again(&Config::load()?, meeting, on_step, cancel)
+        })
     }
 
     /// Whether another Runola (the command line, an assistant) is recording or writing this
@@ -902,6 +901,9 @@ impl Engine {
         // Held while it moves, so nothing here or elsewhere starts writing to the folder as it
         // goes; refused if this Runola is recording it or writing it up.
         let claim = self.find(id)?.claim().context("it is being recorded or written up")?;
+        if !claim.is_cross_process() {
+            anyhow::bail!("it can't be locked against other Runolas: the runtime lock folder isn't usable");
+        }
         if self.player.as_ref().is_some_and(|(playing, _)| playing == id) {
             self.player = None;
         }
@@ -960,26 +962,6 @@ pub struct Trashed {
     in_trash: Option<std::path::PathBuf>,
 }
 
-/// Moves `dir` to the trash, returning where it went when the trash says.
-#[cfg(target_os = "macos")]
-fn to_trash(dir: &Path) -> Result<Option<std::path::PathBuf>> {
-    use objc2_foundation::{NSFileManager, NSString, NSURL};
-    let path = dir.to_str().context("the folder's name isn't UTF-8")?;
-    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
-    let mut put = None;
-    NSFileManager::defaultManager()
-        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut put))
-        .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
-    Ok(put.and_then(|url| url.path()).map(|path| std::path::PathBuf::from(path.to_string())))
-}
-
-/// Moves `dir` to the trash, which keeps where it came from.
-#[cfg(not(target_os = "macos"))]
-fn to_trash(dir: &Path) -> Result<Option<std::path::PathBuf>> {
-    trash::delete(dir)?;
-    Ok(None)
-}
-
 /// The folder moved back from where the Trash put it. macOS guards the Trash: without Full
 /// Disk Access the move may be refused, and then the Finder's Put Back still works.
 #[cfg(target_os = "macos")]
@@ -1029,6 +1011,23 @@ impl Drop for Ended {
     }
 }
 
+/// Reads page details for the one result the sidebar may open by itself.
+pub fn search_details(dir: &Path) -> Option<Meeting> {
+    let on_disk = store::Meeting::load(dir.to_path_buf()).ok()?;
+    let mut meeting = summary(&on_disk, &ZonedDateTime::now());
+    let texts = runola_core::search::read_for_search(dir, None)?;
+    if let Some(transcript) = &texts.transcript {
+        place_voices(&mut meeting, &on_disk, transcript);
+    }
+    (meeting.notes, meeting.markdown, meeting.loaded) = (texts.notes, texts.enhanced, true);
+    if let Some(problem) = texts.problem {
+        meeting.problem = Some(format!("This meeting couldn’t be read: {problem}"));
+    }
+    meeting.read_doc();
+    meeting.guess_names();
+    Some(meeting)
+}
+
 /// Reads a meeting's notes and transcript from the library at `root`.
 fn load_from(root: &std::path::Path, m: &mut Meeting) {
     m.loaded = true;
@@ -1054,7 +1053,7 @@ fn load_from(root: &std::path::Path, m: &mut Meeting) {
 
 /// Something done to a meeting on disk, reporting its steps as it goes. It reads the settings
 /// itself, afresh each time, so a key just added in Settings is used.
-pub type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
+pub type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step), &Cancel) -> Result<()>;
 
 /// Does `job` to a meeting the caller has taken on, here and now, and says how it went.
 fn run(
@@ -1063,15 +1062,25 @@ fn run(
     job: Job,
     tx: &Sender<Update>,
     waker: &Waker,
-    working: &Mutex<HashSet<String>>,
+    working: &Mutex<HashMap<String, WriteUp>>,
+    cancel: &Arc<Cancel>,
 ) {
+    {
+        let mut working = working.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = working.get_mut(id).filter(|work| Arc::ptr_eq(&work.cancel, cancel)) else { return };
+        work.running = true;
+    }
     let mut now = id.to_string();
     let outcome = (|| -> Result<()> {
         let mut meeting = store::Meeting::load(root.join(id))?;
-        let done = job(&mut meeting, &mut |step| {
-            let _ = tx.send(Update::Step(id.to_string(), step));
-            waker();
-        });
+        let done = job(
+            &mut meeting,
+            &mut |step| {
+                let _ = tx.send(Update::Step(id.to_string(), step));
+                waker();
+            },
+            cancel,
+        );
         if meeting.id() != id {
             now = meeting.id();
             let _ = tx.send(Update::Renamed(id.to_string(), now.clone(), meeting.meta.title.clone()));
@@ -1080,6 +1089,7 @@ fn run(
     })();
     working.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(id);
     let update = match outcome {
+        Err(e) if e.is::<Cancelled>() => Update::WriteUpStopped(now),
         Err(e) if e.is::<store::Busy>() => Update::Elsewhere(now),
         outcome => Update::Finished(now, outcome.map_err(|e| format!("{e:#}"))),
     };
@@ -1151,6 +1161,9 @@ fn summary(m: &store::Meeting, now: &ZonedDateTime) -> Meeting {
         written_by: m.meta.enhanced_with.clone(),
         unread: false,
         problem,
+        write_up_stopped: m.meta.write_up_stopped,
+        replacing_write_up: false,
+        stopping_write_up: false,
         transcribed: matches!(m.meta.status, Status::Transcribed | Status::Enhanced),
         here_once: false,
         recording_problems: m.meta.problems.clone(),
@@ -1197,8 +1210,7 @@ fn place_voices(m: &mut Meeting, on_disk: &store::Meeting, transcript: &Transcri
         .map(|s| Turn { at: (s.start_ms / 1000) as u32, voice: Voice::of(&s.speaker), text: s.text.clone() })
         .collect();
     m.said = transcript.segments.clone();
-    // Who the voices might be is worked out when the meeting is opened (`App::select`), not
-    // here: searching loads every meeting, and guessing is the costly part of loading one.
+    // Name guesses are only worked out for a meeting being opened.
 }
 
 /// A sweep of `library` (see [`retention::sweep`]) that leaves the meeting `playing`, the one
@@ -1210,13 +1222,13 @@ fn sweep_in(
     only: Option<&[String]>,
     playing: &Mutex<Option<String>>,
     recording: Option<&str>,
-    working: &Mutex<HashSet<String>>,
+    working: &Mutex<HashMap<String, WriteUp>>,
 ) -> Result<retention::Swept> {
     let hold = |id: &str| {
         let held = playing.lock().unwrap_or_else(|e| e.into_inner());
         let busy = held.as_deref() == Some(id)
             || recording == Some(id)
-            || working.lock().unwrap_or_else(|e| e.into_inner()).contains(id);
+            || working.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id);
         (!busy).then_some(held)
     };
     retention::sweep(library, keep, &ZonedDateTime::now(), only, hold)
@@ -1335,7 +1347,7 @@ mod tests {
     static DONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn note_it(meeting: &mut store::Meeting, _: &mut dyn FnMut(Step)) -> Result<()> {
+    fn note_it(meeting: &mut store::Meeting, _: &mut dyn FnMut(Step), _: &Cancel) -> Result<()> {
         let _wait = GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         DONE.lock().unwrap().push(meeting.meta.title.clone());
         Ok(())
@@ -1383,6 +1395,65 @@ mod tests {
         let ours: Vec<&String> =
             done.iter().filter(|t| ["Recorded", "Half done", "Cut short"].contains(&t.as_str())).collect();
         assert_eq!(ours, ["Recorded", "Half done", "Cut short"], "one after another, oldest first");
+    }
+
+    #[test]
+    fn stopping_a_background_write_up_leaves_it_free_to_run_again() {
+        let (_tmp, library) = library();
+        let meeting = library.create("Planning", at("2026-11-10T09:01:00[UTC]")).unwrap();
+        let id = meeting.id();
+        let engine = Engine::on(library, Arc::new(|| {}));
+        assert!(engine.in_background(&id, |_, _, cancel| cancel.sleep(std::time::Duration::from_secs(5))));
+        assert!(engine.stop_write_up(&id));
+        let until = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if engine
+                .updates()
+                .into_iter()
+                .any(|update| matches!(update, Update::WriteUpStopped(stopped) if stopped == id))
+            {
+                break;
+            }
+            assert!(Instant::now() < until, "the stopped job never reported back");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(engine.in_background(&id, |_, _, cancel| cancel.check()));
+        assert_eq!(finished(&engine, 1), [id]);
+    }
+
+    #[test]
+    fn stopping_a_queued_write_up_persists_it_before_the_job_ahead_finishes() {
+        let (_tmp, library) = library();
+        let make = |name, date| {
+            let mut m = library.create(name, at(date)).unwrap();
+            m.modify(|meta| {
+                meta.status = Status::Recorded;
+                meta.mic.peak = 0.5;
+            })
+            .unwrap();
+            m.id()
+        };
+        let first = make("First", "2026-11-10T09:01:00[UTC]");
+        let queued = make("Queued", "2026-11-10T09:02:00[UTC]");
+        let engine = Engine::on(library.clone(), Arc::new(|| {}));
+        let gate = GATE.lock().unwrap();
+        assert_eq!(
+            engine.resume_with(|_, _, _| {
+                let _gate = GATE.lock().unwrap();
+                Ok(())
+            }),
+            [first.clone(), queued.clone()]
+        );
+        assert!(engine.stop_write_up(&queued));
+        assert!(
+            engine.updates().into_iter().any(|update| matches!(update, Update::WriteUpStopped(id) if id == queued))
+        );
+        let stopped = library.find(&queued).unwrap();
+        assert!(stopped.meta.write_up_stopped && !pipeline::should_resume(&stopped));
+        drop(gate);
+        assert_eq!(finished(&engine, 1), [first]);
+        assert!(engine.in_background(&queued, |_, _, _| Ok(())));
+        assert_eq!(finished(&engine, 1), [queued]);
     }
 
     /// The news from an import, waited for.
@@ -1512,7 +1583,7 @@ mod tests {
         let working = old_meeting(&library, "Working", "2026-01-06T09:00:00[UTC]");
         let free = old_meeting(&library, "Free", "2026-01-07T09:00:00[UTC]");
         let shared = Mutex::new(Some(playing.id()));
-        let busy = Mutex::new(HashSet::from([working.id()]));
+        let busy = Mutex::new(HashMap::from([(working.id(), WriteUp::default())]));
         let swept = sweep_in(&library, KeepAudio::Days30, None, &shared, None, &busy).unwrap();
         assert_eq!(swept.removed, vec![free.id()]);
         for kept in [&playing, &working] {
@@ -1528,10 +1599,10 @@ mod tests {
     fn write_up_again_never_clears_a_meeting_whose_audio_went_after_it_was_listed() {
         let (_tmp, library) = library();
         let m = old_meeting(&library, "Old", "2026-01-05T09:00:00[UTC]");
-        let engine = Engine::on(library.clone(), Arc::new(|| {}));
         // The window listed it with audio; then a sweep took it.
         sweep_in(&library, KeepAudio::Days30, None, &Mutex::new(None), None, &Mutex::default()).unwrap();
-        assert!(engine.forget_write_up(&m.id()).is_err());
+        let mut fresh = m.clone();
+        assert!(pipeline::write_up_again(&Config::default(), &mut fresh, &mut |_| {}, &Cancel::never()).is_err());
         let read = store::Meeting::load(m.dir()).unwrap();
         assert!(read.transcript().unwrap().is_some() && read.enhanced().unwrap().is_some());
     }

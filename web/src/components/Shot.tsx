@@ -4,6 +4,9 @@ import { color, media, radius, shadow } from '../tokens.stylex'
 // The size of the narrow renders, in points. They are saved at 1x and 2x.
 const NARROW = { width: 420, height: 600 } as const
 
+// The palette without its one-point border, which the frame's ring stands in for.
+const ASK = { width: 638, height: 405 } as const
+
 const styles = stylex.create({
   frame: {
     overflow: 'hidden',
@@ -33,6 +36,17 @@ const styles = stylex.create({
     marginInline: { default: 'auto', [media.wide]: 0 },
     backgroundColor: color.paper,
   },
+  // The palette is 640 points wide in the app at any window size. Where the page is narrower
+  // than that it keeps its size and scrolls inside its frame, rather than shrinking to
+  // letters nobody can read.
+  palette: {
+    maxWidth: ASK.width,
+    overflowX: 'auto',
+    // Reaching its end doesn't start the browser's swipe back.
+    overscrollBehaviorX: 'contain',
+    backgroundColor: color.elevated,
+  },
+  paletteImage: { width: ASK.width, maxWidth: 'none' },
 })
 
 export const WINDOW_SIZES = '(min-width: 1212px) 1180px, (min-width: 700px) calc(100vw - 32px), 190vw'
@@ -60,6 +74,7 @@ export function windowPreloads(name: WindowName) {
     media: `(prefers-color-scheme: ${theme})`,
     imageSrcSet: windowSrcSet(name, theme),
     imageSizes: WINDOW_SIZES,
+    fetchPriority: 'high' as const,
   }))
 }
 
@@ -144,6 +159,31 @@ export function TranscriptShot({ alt }: { alt: string }) {
       <picture>
         <source media="(prefers-color-scheme: dark)" type="image/avif" srcSet="/shots/transcript-dark.avif" />
         <img src="/shots/transcript-light.avif" width={378} height={597} alt={alt} loading="lazy" decoding="async" />
+      </picture>
+    </div>
+  )
+}
+
+/** The ⌘K palette with an answer in it, cropped from `ask-all`, at the size it has in the app. */
+export function AskShot({ alt }: { alt: string }) {
+  return (
+    <div {...stylex.props(styles.frame, styles.palette)}>
+      <picture>
+        <source
+          media="(prefers-color-scheme: dark)"
+          type="image/avif"
+          srcSet="/shots/ask-dark-638.avif 1x, /shots/ask-dark-1276.avif 2x"
+        />
+        <img
+          src="/shots/ask-light-638.avif"
+          srcSet="/shots/ask-light-638.avif 1x, /shots/ask-light-1276.avif 2x"
+          width={ASK.width}
+          height={ASK.height}
+          alt={alt}
+          loading="lazy"
+          decoding="async"
+          {...stylex.props(styles.paletteImage)}
+        />
       </picture>
     </div>
   )

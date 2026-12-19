@@ -9,10 +9,12 @@ pub mod home;
 pub mod icons;
 pub mod import;
 pub mod meeting;
+pub mod menu;
 pub mod onboarding;
 pub mod palette;
 pub mod people;
 pub mod settings;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod theme;
 pub mod transcript;
@@ -130,6 +132,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.whats_new && s.onboarding.is_none() {
         root = root.children(whats_new::sheet(p));
     }
+    if s.shortcuts && s.onboarding.is_none() {
+        root = root.children(shortcuts::sheet(s, p, k));
+    }
     if let Some(palette) = &s.palette {
         for layer in palette::layers(s, p, k, palette) {
             root = root.child(layer);
@@ -139,7 +144,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some((message, _)) = &s.toast {
         root = root.child(toast(s, p, message));
     }
-    root
+    // A menu hangs over whatever opened it, a sheet included.
+    root.children(menu::layers(s, p, k, cx))
 }
 
 /// A panel called up in a window too narrow for it, over the card. A click outside it, or
@@ -396,15 +402,16 @@ fn sidebar_handle() -> El {
             Phase::Down => s.drag_from = s.sidebar_width,
             Phase::Move if d.dx.abs() < 2.0 && s.sidebar_width == s.drag_from => {}
             Phase::Move => {
+                use crate::window_state::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
                 // Not so wide that the card, or the transcript beside it, would have to give way.
                 let transcript = if s.docked()[1] { s.transcript_width + GUTTER } else { 0.0 };
                 let window = s.window_width.get();
                 let widest = if window > 0.0 {
-                    (window - GUTTER - CARD_MIN_WIDTH - transcript).clamp(240.0, 440.0)
+                    (window - GUTTER - CARD_MIN_WIDTH - transcript).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
                 } else {
-                    440.0
+                    SIDEBAR_MAX_WIDTH
                 };
-                s.sidebar_width = (s.drag_from + d.dx).clamp(240.0, widest);
+                s.sidebar_width = (s.drag_from + d.dx).clamp(SIDEBAR_MIN_WIDTH, widest);
             }
             Phase::Up => {
                 // Escape, or the window losing the pointer, puts the width back.

@@ -6,6 +6,7 @@ import appCss from '../app.css?url'
 import { SiteFooter, SiteHeader, SkipLink } from '../components/Site'
 import { Button, TextLink } from '../components/ui'
 import { DESCRIPTION, SITE_URL } from '../site'
+import { OG_IMAGE_ALT } from '../structured-data'
 import { color, font } from '../tokens.stylex'
 
 const TITLE = 'Runola: jot a few lines, get the meeting written up'
@@ -29,9 +30,14 @@ export const Route = createRootRoute({
       { property: 'og:title', content: TITLE },
       { property: 'og:description', content: DESCRIPTION },
       { property: 'og:image', content: `${SITE_URL}/og.png` },
+      { property: 'og:image:alt', content: OG_IMAGE_ALT },
       { property: 'og:image:width', content: '1200' },
       { property: 'og:image:height', content: '630' },
       { name: 'twitter:card', content: 'summary_large_image' },
+      { name: 'twitter:title', content: TITLE },
+      { name: 'twitter:description', content: DESCRIPTION },
+      { name: 'twitter:image', content: `${SITE_URL}/og.png` },
+      { name: 'twitter:image:alt', content: OG_IMAGE_ALT },
     ],
     links: [
       { rel: 'preload', href: '/fonts/InterVariable.woff2', as: 'font', type: 'font/woff2', crossOrigin: 'anonymous' },
@@ -40,6 +46,10 @@ export const Route = createRootRoute({
       { rel: 'stylesheet', href: appCss },
       ...(import.meta.env.DEV ? [{ rel: 'stylesheet', href: '/virtual:stylex.css' }] : []),
       { rel: 'icon', href: '/favicon.svg', type: 'image/svg+xml' },
+      { rel: 'icon', href: '/icon-192.png', type: 'image/png', sizes: '192x192' },
+      { rel: 'icon', href: '/icon-512.png', type: 'image/png', sizes: '512x512' },
+      { rel: 'apple-touch-icon', href: '/apple-touch-icon.png', sizes: '180x180' },
+      { rel: 'manifest', href: '/manifest.webmanifest' },
     ],
   }),
   shellComponent: RootDocument,

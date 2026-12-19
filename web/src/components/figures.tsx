@@ -88,6 +88,23 @@ const styles = stylex.create({
     fontSize: 13,
   },
   fileAbout: { color: color.text2, fontFamily: font.sans, fontSize: 14, lineHeight: 1.45 },
+
+  run: {
+    display: 'grid',
+    gap: 6,
+    paddingInline: { default: 16, [media.roomy]: 20 },
+    paddingBlock: 14,
+    fontFamily: font.mono,
+    fontSize: 13,
+    lineHeight: 1.55,
+  },
+  // A typed line is told from a printed one by its prompt and its weight, not only its ink.
+  typedLine: { fontWeight: 500, overflowWrap: 'anywhere' },
+  prompt: { color: color.text2, fontWeight: 400, userSelect: 'none' },
+  // What the command printed, with its own spaces kept.
+  printed: { color: color.text2, fontFamily: 'inherit', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
+  // A line too long for the card wraps, and the rest of it hangs further in than any line starts.
+  printedLine: { display: 'block', paddingInlineStart: '6ch', textIndent: '-6ch' },
 })
 
 function Own({ children }: { children: ReactNode }) {
@@ -216,5 +233,57 @@ export function MeetingFolder() {
         ))}
       </dl>
     </div>
+  )
+}
+
+const ROADMAP = 'Q1 roadmap review and pricing follow-up with Priya, Marcus and the Hamburg team'
+
+// What `runola-cli` printed for the meeting in the screenshots, in a library holding only it.
+const RUNS = [
+  [
+    'runola search churn',
+    `${ROADMAP} · Tue 10 Nov 14:00
+  notes      …comes later if churn looks fine. [01:12]
+  said       [01:12] Priya Raman: …comes later if churn looks fine.`,
+  ],
+  [
+    'runola todo',
+    `${ROADMAP} · Tue 10 Nov 14:00
+  [ ] Priya: confirm the $12 margin with finance by Thursday
+  [ ] Marcus: dry-run the migration script on staging
+  [ ] You: send Hamburg the SSO timeline tomorrow`,
+  ],
+  ['runola export last -o notes.md', 'Wrote notes.md'],
+] as const
+
+/** Three commands and what they print, for the meeting in the screenshots. */
+export function Terminal() {
+  return (
+    <figure>
+      <div {...stylex.props(styles.card)}>
+        {RUNS.map(([command, output], i) => (
+          <div key={command} {...stylex.props(styles.run, i > 0 && styles.ruled)}>
+            <p {...stylex.props(styles.typedLine)}>
+              <span aria-hidden="true" {...stylex.props(styles.prompt)}>
+                ${' '}
+              </span>
+              <code>{command}</code>
+            </p>
+            <pre {...stylex.props(styles.printed)}>
+              {output.split('\n').map((line, at) => (
+                <span key={at} {...stylex.props(styles.printedLine)}>
+                  {line}
+                  {'\n'}
+                </span>
+              ))}
+            </pre>
+          </div>
+        ))}
+      </div>
+      <figcaption {...stylex.props(a11y.srOnly)}>
+        Three commands in a terminal, each followed by what it prints: a search of every meeting for a word, the open
+        action items, and the latest meeting’s notes saved as a file.
+      </figcaption>
+    </figure>
   )
 }

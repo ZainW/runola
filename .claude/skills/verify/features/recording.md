@@ -9,6 +9,9 @@ the microphone and the system audio as two tracks.
 
 - `start`: **Start recording** on the home page opens a live meeting with a pad, meters and a timer.
 - `pad`: what the user types in **Your notes** during the call is kept as their notes.
+- `mark-moment`: **Mark moment** (Ctrl+Shift+M) writes the time so far, `[13:32] `, at the start of
+  a new line of the pad and leaves the caret after it. In My notes afterwards, such a line shows
+  the time in front, and pressing it goes to that moment in the transcript.
 - `stop`: **Stop and write notes** (or the small **Stop recording**) ends it, and the meeting shows "Writing notes…".
 - `real-capture`: real PipeWire capture of both tracks, playback, and the end-to-end write-up.
 - `cli-record`: `runola record`, `start`, `stop` and `toggle` from a terminal or a hotkey.

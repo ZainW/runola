@@ -1,6 +1,10 @@
 @layer reset, stylex;
 
-/* Inter, Geist Mono and Charter are the faces the app bundles (SIL OFL, see /fonts/*-OFL.txt). */
+/* Inter, Geist Mono and Charter are the faces the app bundles (SIL OFL, see /fonts/*-OFL.txt).
+   font-display stays swap on all four: with the faces delayed 1.5 s, measured layout shift was
+   0.0003 for Inter, 0.0001 for Charter Bold, 0 for Charter Regular and Geist Mono at 1440 px,
+   up to 0.047 on /whats-new at 390 px, and 0 at full speed. No metric-overridden fallback was
+   added, so the faces are not switched to optional. */
 @font-face {
   font-family: 'Inter';
   src: url('/fonts/InterVariable.woff2') format('woff2');
