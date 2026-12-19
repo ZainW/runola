@@ -79,10 +79,6 @@ fn setup(s: &mut App, waker: Waker) {
                 // After an update with something worth stopping for, once.
                 _ => s.whats_new = ui::whats_new::due(),
             }
-            #[cfg(target_os = "linux")]
-            {
-                s.tray = desktop::Tray::start();
-            }
         }
         Err(e) => {
             let why = format!("Couldn’t open your meetings: {e:#}");
@@ -106,6 +102,8 @@ fn setup(s: &mut App, waker: Waker) {
 fn start_services(s: &mut App) {
     if let Some(engine) = &mut s.engine {
         engine.watch_calls();
+        #[cfg(target_os = "linux")]
+        desktop::start_tray(s);
     }
 }
 

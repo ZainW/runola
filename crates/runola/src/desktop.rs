@@ -59,9 +59,18 @@ static HANDLE: OnceLock<AppHandle<App>> = OnceLock::new();
 /// Remembers the app, so commands from outside can reach it.
 pub fn install(handle: AppHandle<App>) {
     let _ = HANDLE.set(handle);
-    // Ready before launch ends, so a button pressed while Runola wasn't running still lands.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // On macOS a button pressed while Runola wasn't running can launch it.
+    #[cfg(target_os = "macos")]
     notifications::setup();
+}
+
+#[cfg(target_os = "linux")]
+pub fn start_tray(s: &mut App) {
+    // Rune connects on its own thread. The tray waits for D-Bus to answer.
+    notifications::setup();
+    if let Some(now) = in_background(Tray::start, |s, tray| s.tray = tray) {
+        now(s);
+    }
 }
 
 /// Takes back an offer to run `command` that no longer applies, such as Record once the call
