@@ -1521,10 +1521,17 @@ mod tests {
         assert_eq!(finished(&engine, 1), [queued]);
     }
 
-    static RESUME_NOTES: Mutex<Option<String>> = Mutex::new(None);
+    /// What each resumed meeting's notes read as, by the meeting's folder: tests run side by
+    /// side, so one slot for all of them would be the other test's answer half the time.
+    static RESUME_NOTES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+    fn resumed_notes(id: &str) -> Option<String> {
+        RESUME_NOTES.lock().unwrap().iter().rev().find(|(of, _)| of == id).map(|(_, notes)| notes.clone())
+    }
 
     fn note_resume_meeting(meeting: &mut store::Meeting, _: &mut dyn FnMut(Step), _: &Cancel) -> Result<()> {
-        *RESUME_NOTES.lock().unwrap() = Some(meeting.notes()?);
+        let notes = meeting.notes()?;
+        RESUME_NOTES.lock().unwrap().push((meeting.id(), notes));
         Ok(())
     }
 
@@ -1566,12 +1573,11 @@ mod tests {
         std::fs::write(&outside, "SECRET").unwrap();
         std::fs::remove_file(m.dir().join("notes.md")).unwrap();
         std::os::unix::fs::symlink(&outside, m.dir().join("notes.md")).unwrap();
-        *RESUME_NOTES.lock().unwrap() = None;
         let engine = Engine::on(library.clone(), Arc::new(|| {}));
         let queued = engine.resume_with(note_resume_meeting);
         assert_eq!(queued, vec![m.id()]);
         assert_eq!(finished(&engine, 1), queued);
-        assert_eq!(RESUME_NOTES.lock().unwrap().clone().unwrap(), "", "resumed as an assistant's job");
+        assert_eq!(resumed_notes(&m.id()).unwrap(), "", "resumed as an assistant's job");
     }
 
     #[test]
@@ -1612,12 +1618,11 @@ mod tests {
         std::fs::write(&outside, "SECRET").unwrap();
         std::fs::remove_file(m.dir().join("notes.md")).unwrap();
         std::os::unix::fs::symlink(&outside, m.dir().join("notes.md")).unwrap();
-        *RESUME_NOTES.lock().unwrap() = None;
         let engine = Engine::on(library.clone(), Arc::new(|| {}));
         let queued = engine.resume_with(note_resume_meeting);
         assert_eq!(queued, vec![m.id()]);
         assert_eq!(finished(&engine, 1), queued);
-        assert_eq!(RESUME_NOTES.lock().unwrap().clone().unwrap(), "SECRET", "the person's retry stays a person's");
+        assert_eq!(resumed_notes(&m.id()).unwrap(), "SECRET", "the person's retry stays a person's");
     }
 
     /// The news from an import, waited for.
