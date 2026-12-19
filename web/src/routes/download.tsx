@@ -65,6 +65,9 @@ const styles = stylex.create({
   body: { color: color.text2, fontSize: 16, lineHeight: 1.6, textWrap: 'pretty' },
   list: { display: 'grid', gap: 10, paddingInlineStart: 20, listStyleType: 'disc', color: color.text2, lineHeight: 1.6 },
 
+  swap: { display: 'grid' },
+  swapItem: { gridArea: '1 / 1' },
+  swapHidden: { visibility: 'hidden' },
   card: { overflow: 'hidden', borderRadius: radius.window, backgroundColor: color.paper, boxShadow: shadow.raised },
   platform: {
     display: 'grid',
@@ -280,11 +283,16 @@ function Released({ release }: { release: Release }) {
         <h2 id="archives" {...stylex.props(styles.heading)}>
           Or download it yourself
         </h2>
-        {visitor === 'other' && (
-          <p {...stylex.props(styles.body)}>
+        {/* Both sentences share one cell, so the one a Windows or phone visitor gets after hydration moves nothing. */}
+        <div {...stylex.props(styles.swap)}>
+          <p {...stylex.props(styles.body, styles.swapItem, visitor === 'other' && styles.swapHidden)}>
+            Under each download is its SHA-256. Compare it with the file you get before you open it, using{' '}
+            <Code>shasum -a 256</Code> on a Mac or <Code>sha256sum</Code> on Linux.
+          </p>
+          <p {...stylex.props(styles.body, styles.swapItem, visitor !== 'other' && styles.swapHidden)}>
             Runola runs on Apple silicon Macs and x86_64 Linux, so the downloads here are for another computer.
           </p>
-        )}
+        </div>
         <Platforms release={release} visitor={visitor} />
         <p {...stylex.props(styles.body)}>
           The Mac download is a disk image, signed and notarised by Apple: open it and drag <Code>Runola.app</Code>{' '}
