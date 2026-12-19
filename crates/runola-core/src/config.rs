@@ -358,10 +358,19 @@ impl Config {
                 *key_field_mut(&mut config, secret) = key;
             }
         }
-        if let Some(dir) = set("RUNOLA_LIBRARY") {
-            config.library = Some(dir.into());
+        Ok(config.with_library(env("RUNOLA_LIBRARY")))
+    }
+
+    fn with_library(mut self, dir: Option<String>) -> Self {
+        if let Some(dir) = dir.filter(|v| !v.trim().is_empty()) {
+            self.library = Some(dir.into());
         }
-        Ok(config)
+        self
+    }
+
+    /// Open the right library without asking the keyring or waiting for a settings writer.
+    pub fn for_launch() -> Result<Self> {
+        Ok(Self::peek()?.with_library(std::env::var("RUNOLA_LIBRARY").ok()))
     }
 
     /// Keys missing from the file, from the keyring.

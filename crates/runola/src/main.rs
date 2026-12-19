@@ -29,6 +29,7 @@ use rune::{AppSpec, Chrome, TextEdit, Tx, Waker};
 
 use app::{App, Live, NotesTab, Stage};
 use engine::Engine;
+use runola_core::config::{Config, SttEngine};
 use runola_core::notes::Writing;
 use runola_core::pipeline::Step;
 use runola_core::stt::Progress;
@@ -47,38 +48,44 @@ type Press = fn(&mut App, &mut Tx);
 
 static SERVICE: AtomicBool = AtomicBool::new(false);
 
+struct Startup {
+    read_keys: bool,
+}
+
 fn setup(s: &mut App, waker: Waker) {
     if HEADLESS.load(Ordering::Relaxed) {
         return;
     }
-    let config = runola_core::config::Config::load_file().ok();
-    s.updater.start(waker.clone(), config.as_ref().is_none_or(|config| config.updates.automatic));
-    s.keep_audio = config.as_ref().map(|config| config.capture.keep_audio).unwrap_or_default();
-    s.experimental = config.map(|config| config.experimental).unwrap_or_default();
-    match Engine::open(waker.clone()).and_then(|engine| Ok((engine.initial_meetings()?, engine))) {
-        Ok((meetings, engine)) => {
+    let config = Config::for_launch();
+    s.updater.start(waker.clone(), config.as_ref().map_or(true, |config| config.updates.automatic));
+    match config.and_then(|config| {
+        let mut engine = Engine::from_config(waker.clone(), &config)?;
+        Ok((engine.initial_meetings()?, engine, config))
+    }) {
+        Ok((meetings, engine, config)) => {
+            s.keep_audio = config.capture.keep_audio;
+            s.experimental = config.experimental.clone();
             s.meetings = meetings;
             s.indexer = Some(overview::Indexer::start(waker.clone()));
             s.speed = engine.speed();
-            s.engine = Some(engine);
-            s.start_services = true;
-            s.transcribes_here = Engine::transcribes_here();
+            s.transcribes_here = config.stt.engine == SttEngine::Local;
+            s.startup = Some(Startup {
+                // A key still in the file needs moving even when its provider isn't selected.
+                read_keys: !config.onboarded
+                    || !s.transcribes_here
+                    || !config.stt.soniox.api_key.is_empty()
+                    || !config.notes.api_key.is_empty(),
+            });
             s.models_here = Engine::local_models_present();
-            // The first time, before anything else is asked of you: where meetings are kept and
-            // where they are transcribed.
-            match runola_core::config::Config::load_file() {
-                Ok(config) if !config.onboarded => {
-                    let walk = app::Onboarding::from(&config).looking();
-                    s.onboarding = Some(match &s.engine {
-                        Some(engine) => walk.kept_in(engine.library_root()),
-                        None => walk,
-                    });
-                    // Everything is new to someone just starting.
-                    ui::whats_new::seen();
-                }
-                // After an update with something worth stopping for, once.
-                _ => s.whats_new = ui::whats_new::due(),
+            if config.onboarded {
+                s.whats_new = ui::whats_new::due();
+            } else {
+                let mut walk = app::Onboarding::from(&config).kept_in(engine.library_root());
+                walk.loading_key = true;
+                s.onboarding = Some(walk);
+                ui::whats_new::seen();
             }
+            s.engine = Some(engine);
         }
         Err(e) => {
             let why = format!("Couldn’t open your meetings: {e:#}");
@@ -91,25 +98,49 @@ fn setup(s: &mut App, waker: Waker) {
     if let Some(state) = s.window_memory.restored.take() {
         window_state::restore(s, &state);
     }
-    if SERVICE.load(Ordering::Relaxed) && std::mem::take(&mut s.start_services) {
-        start_services(s);
+    if SERVICE.load(Ordering::Relaxed)
+        && let Some(startup) = s.startup.take()
+    {
+        startup.run(s);
     }
     if s.engine.is_some() && START_RECORDING.swap(false, Ordering::Relaxed) {
         s.start();
     }
 }
 
-fn start_services(s: &mut App) {
-    if let Some(engine) = &mut s.engine {
+impl Startup {
+    fn run(self, s: &mut App) {
+        let Some(engine) = &mut s.engine else { return };
         engine.watch_calls();
+        engine.resume();
         #[cfg(target_os = "linux")]
         desktop::start_tray(s);
+        if self.read_keys
+            && let Some(now) = desktop::in_background(Config::load_file, Self::keys_loaded)
+        {
+            now(s);
+        }
+    }
+
+    fn keys_loaded(s: &mut App, saved: anyhow::Result<Config>) {
+        if let Ok(config) = &saved
+            && config.stt.engine == SttEngine::Soniox
+            && runola_core::keys::Secret::Soniox.from_env().is_none()
+        {
+            s.transcribes_here = config.stt_engine() == SttEngine::Local;
+        }
+        if s.onboarding.as_ref().is_some_and(|walk| walk.loading_key)
+            && let Some(mut walk) = s.onboarding.take()
+        {
+            walk.finish_loading(saved.ok());
+            s.onboarding = Some(walk.looking());
+        }
     }
 }
 
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
-    if std::mem::take(&mut s.start_services) {
-        tx.after_presented(|s: &mut App, _, _| start_services(s));
+    if let Some(startup) = s.startup.take() {
+        tx.after_presented(move |s: &mut App, _, _| startup.run(s));
     }
     s.now = clock;
     let mut changed = ui::menu::tidy(s, tx);

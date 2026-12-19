@@ -775,6 +775,7 @@ pub struct Onboarding {
     pub model: runola_core::config::LocalModel,
     pub language: String,
     pub soniox_key: TextEdit,
+    pub loading_key: bool,
     /// Who writes the notes, and with which model.
     pub notes: WalkNotes,
     /// Why saving failed, if it did.
@@ -879,8 +880,20 @@ impl Onboarding {
             model: config.stt.local.model,
             language: config.stt.local.language.clone(),
             soniox_key: TextEdit::new(config.stt.soniox.api_key.clone()),
+            loading_key: false,
             notes: WalkNotes::from(config),
             problem: None,
+        }
+    }
+
+    /// A slow keyring mustn't replace what was typed while it answered.
+    pub fn finish_loading(&mut self, saved: Option<runola_core::config::Config>) {
+        self.loading_key = false;
+        if let Some(config) = saved {
+            self.notes.picked |= !config.notes_unconfigured();
+            if self.soniox_key.text.is_empty() {
+                self.soniox_key = TextEdit::new(config.stt.soniox.api_key);
+            }
         }
     }
 
@@ -942,7 +955,7 @@ impl Import {
 
 pub struct App {
     pub engine: Option<Engine>,
-    pub start_services: bool,
+    pub startup: Option<crate::Startup>,
     /// Why there is no engine although this is not a headless run: the settings or the library
     /// couldn't be opened. Recording is then refused, never pretended.
     pub unavailable: Option<String>,
@@ -1114,7 +1127,7 @@ impl Default for App {
     fn default() -> Self {
         App {
             engine: None,
-            start_services: false,
+            startup: None,
             unavailable: None,
             transcribes_here: false,
             models_here: false,

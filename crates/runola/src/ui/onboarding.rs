@@ -790,7 +790,7 @@ fn finish(s: &mut App, _: &mut Tx) {
         config.stt.engine = if walk.local { SttEngine::Local } else { SttEngine::Soniox };
         config.stt.local.model = walk.model;
         config.stt.local.language = walk.language.clone();
-        if !walk.local {
+        if !walk.local && (!walk.loading_key || !walk.soniox_key.text.is_empty()) {
             config.stt.soniox.api_key = walk.soniox_key.text.trim().to_string();
         }
         save_notes(&walk.notes, &mut config);
@@ -851,6 +851,22 @@ mod tests {
         let mut walk = Onboarding::from(config);
         walk.notes.land(fixtures::walk_notes());
         walk.notes
+    }
+
+    #[test]
+    fn a_late_keyring_reply_fills_a_blank_key_but_keeps_what_was_typed() {
+        let mut saved = Config::default();
+        saved.stt.soniox.api_key = "saved".into();
+        saved.notes.api_key = "already chosen".into();
+        for (typed, expected) in [("", "saved"), ("new", "new")] {
+            let mut walk = Onboarding::from(&Config::default());
+            walk.loading_key = true;
+            walk.soniox_key.text = typed.into();
+            walk.finish_loading(Some(saved.clone()));
+            assert_eq!(walk.soniox_key.text, expected);
+            assert!(walk.notes.picked);
+            assert!(!walk.loading_key);
+        }
     }
 
     #[test]
