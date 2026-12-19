@@ -87,7 +87,9 @@ Last, `scripts/site-release.sh` deploys the website from the new tag, then has C
 (`claude -p`) read what changed since the previous release and check the site's copy and this
 README against it. If anything is out of date it opens a pull request with the fixes; once that
 is merged, `scripts/site-release.sh --deploy-master` puts it live. Without `claude` installed,
-or with `SITE_COPY=0`, it only deploys.
+or with `SITE_COPY=0`, it only deploys. After a deploy, `scripts/site-smoke.sh` checks that
+every page in the sitemap, the installer, the social card, `robots.txt`, `/assistants.md` and
+every release-note image answer 200 with the right content type.
 
 The Mac app is signed with a Developer ID, notarized and stapled by the private action
 [`ZainW/macos-sign`](https://github.com/ZainW/macos-sign), with the same certificate as Mdow. It
