@@ -54,6 +54,7 @@ pub fn restore(app: &mut App, state: &WindowState) {
         let mut matching = app.meetings.iter().filter(|m| m.uid == uid);
         if let Some(meeting) = matching.next()
             && matching.next().is_none()
+            && !app.engine.as_ref().is_some_and(|engine| engine.busy_elsewhere(&meeting.id))
         {
             app.select(&meeting.id.clone());
         }
@@ -210,6 +211,41 @@ mod tests {
         restore(&mut app, &saved());
         assert_eq!(app.view, View::Meetings);
         assert!(app.selected.is_none());
+    }
+
+    #[test]
+    fn a_meeting_recording_in_another_process_opens_home() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        // The child holds the real recording claim until the parent closes its stdin.
+        const CHILD_MEETING: &str = "RUNOLA_RESTORE_TEST_CHILD_MEETING";
+        if let Some(path) = std::env::var_os(CHILD_MEETING) {
+            let meeting = runola_core::store::Meeting::load(PathBuf::from(path)).unwrap();
+            let _claim = meeting.claim().unwrap();
+            println!("claim held");
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(folder.path()).unwrap();
+        let meeting = library.create("Busy recording", "2026-11-10T14:00:00[UTC]".parse().unwrap()).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "window_state::tests::a_meeting_recording_in_another_process_opens_home", "--nocapture"])
+            .env(CHILD_MEETING, meeting.dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        assert!((&mut stdout).lines().any(|line| line.is_ok_and(|line| line.contains("claim held"))));
+        let engine = crate::engine::Engine::on_library(library, std::sync::Arc::new(|| {}));
+        assert!(engine.busy_elsewhere(&meeting.id()));
+        let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
+        restore(&mut app, &WindowState { meeting_uid: Some(meeting.uid()), ..saved() });
+        assert!(app.selected.is_none());
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]
