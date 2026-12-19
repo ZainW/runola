@@ -103,6 +103,9 @@ pub struct Meta {
     /// Why the last write-up failed, until one gets through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Failure>,
+    /// The user stopped the write-up. Wait until they ask to start it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub write_up_stopped: bool,
     /// The kind of meeting the notes are written for, when it isn't the one Settings chooses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -133,6 +136,7 @@ impl Meta {
             keep_from_assistants: false,
             problems: Vec::new(),
             failed: None,
+            write_up_stopped: false,
             template: None,
             imported: None,
             audio_removed: None,

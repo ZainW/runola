@@ -236,6 +236,11 @@ impl Soniox {
         self
     }
 
+    pub(crate) fn interrupt_on_cancel(&self) -> Result<crate::jobs::Interrupt<'_>> {
+        let agent = self.agent.clone();
+        self.cancel.on_cancel(move || agent.shutdown())
+    }
+
     /// Notes what is created at Soniox in `path` until it is deleted, so it is deleted later if
     /// it can't be now.
     pub fn journal(mut self, path: impl Into<PathBuf>) -> Self {
@@ -449,8 +454,15 @@ impl Soniox {
     /// Removes something created at Soniox, once, quickly. Gone already counts as removed.
     /// What can't be removed now stays noted for [`Soniox::clean_up_earlier`].
     fn delete(&self, path: &str) -> bool {
-        let outcome = self
-            .agent
+        // A stopped job still has to delete audio already sent, even if its request pool closed.
+        let cleanup;
+        let agent = if self.cancel.is_cancelled() {
+            cleanup = Agent::new_with_config(self.agent.config().clone());
+            &cleanup
+        } else {
+            &self.agent
+        };
+        let outcome = agent
             .delete(self.url(path))
             .config()
             .timeout_global(Some(self.timeouts.quick))

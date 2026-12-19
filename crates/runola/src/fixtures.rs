@@ -114,6 +114,8 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         written_by: None,
         unread: false,
         problem: None,
+        write_up_stopped: false,
+        stopping_write_up: false,
         transcribed: stage == Stage::Done,
         here_once: false,
         downloading: None,

@@ -827,6 +827,11 @@ fn scene_writing_parts(s: &mut App) {
     m.step = Some(Step::Writing(Writing::Part { part: 2, parts: 4 }));
 }
 
+fn scene_write_up_stopped(s: &mut App) {
+    scene_writing_parts(s);
+    s.stop_write_up();
+}
+
 fn scene_settings_local(s: &mut App) {
     scene_settings(s);
     let draft = s.settings.as_mut().expect("the scene opened settings");
@@ -1095,6 +1100,7 @@ const SCENES: &[Scene] = &[
     ("call-ended", scene_call_ended),
     ("call-ended-away", scene_call_ended_away),
     ("working", scene_working),
+    ("write-up-stopped", scene_write_up_stopped),
     ("after", scene_after),
     ("mine", scene_mine),
     ("find", scene_find),

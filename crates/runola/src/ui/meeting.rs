@@ -997,12 +997,38 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             .a11y_value(format!("{}%", percent(done))),
         None => el().h(4.0),
     };
-    status_box(p, "writing-up", Spinner::new().size(16.0).build(k), title, detail.into(), Some(under))
-        .live_region(rune::LiveRegion::Off)
+    col()
+        .gap(8.0)
+        .items_start()
+        .child(
+            status_box(p, "writing-up", Spinner::new().size(16.0).build(k), title, detail.into(), Some(under))
+                .live_region(rune::LiveRegion::Off),
+        )
+        .child(
+            action_button(
+                p,
+                "stop-write-up",
+                None,
+                if m.stopping_write_up { "Stopping…" } else { "Stop" },
+                false,
+                !m.stopping_write_up,
+            )
+            .on_press_tx(actions::stop_write_up),
+        )
 }
 
 /// Why there are no notes yet, that nothing recorded has been lost, and what to do about it.
 fn unfinished(s: &App, p: &Pal, m: &Meeting) -> El {
+    if m.write_up_stopped {
+        return status_box(
+            p,
+            "unfinished",
+            icon(&I::PAUSE, 15.0).color(p.secondary),
+            "The write-up was stopped.".into(),
+            "The recording is safe. You can write it up whenever you’re ready.".into(),
+            None,
+        );
+    }
     let problem = m.problem.as_deref().map(sentence);
     let (title, detail) = match (m.problem.as_deref(), m.interrupted, m.transcribed) {
         (Some(SILENT), _, _) => {

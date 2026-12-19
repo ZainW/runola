@@ -106,6 +106,8 @@ pub struct Meeting {
     pub unread: bool,
     /// Why writing it up last failed.
     pub problem: Option<String>,
+    pub write_up_stopped: bool,
+    pub stopping_write_up: bool,
     /// It has a transcript on disk, so a failed write-up failed at the notes.
     pub transcribed: bool,
     /// This write-up transcribes on this computer, whatever Settings choose.
@@ -1695,6 +1697,7 @@ impl App {
             return;
         }
         m.problem = None;
+        m.write_up_stopped = false;
         // With a transcript already, only the notes are written.
         m.stage = if m.heard_by.is_some() { Stage::Writing } else { Stage::Transcribing };
         m.here_once = here;
@@ -1708,6 +1711,42 @@ impl App {
             }
             None => self.stage_ends = Some(self.now + 1.6),
         }
+    }
+
+    /// Stops writing up the open meeting at the next safe boundary.
+    pub fn stop_write_up(&mut self) {
+        let Some(id) = self.open().filter(|m| m.working() && !m.rewriting).map(|m| m.id.clone()) else {
+            return;
+        };
+        match &self.engine {
+            Some(engine) => {
+                if engine.stop_write_up(&id)
+                    && let Some(m) = self.meeting_mut(&id)
+                {
+                    m.stopping_write_up = true;
+                }
+            }
+            None => {
+                self.stage_ends = None;
+                self.write_up_stopped(&id);
+            }
+        }
+    }
+
+    fn write_up_stopped(&mut self, id: &str) {
+        let fresh = self.engine.as_ref().and_then(|engine| engine.reload(id).ok());
+        if let Some(m) = self.meeting_mut(id) {
+            if let Some(fresh) = fresh {
+                let (day, when) = (m.day, m.when.clone());
+                *m = Meeting { day, when, ..fresh };
+            }
+            m.stage = Stage::Unfinished;
+            m.problem = None;
+            m.write_up_stopped = true;
+            m.stopping_write_up = false;
+            (m.step, m.downloading, m.time_left) = (None, None, TimeLeft::default());
+        }
+        self.filtered_for = None;
     }
 
     /// Imports a recording made elsewhere as a new meeting, showing how it goes on its card;
@@ -1817,6 +1856,7 @@ impl App {
                 }
             }
             Update::ImportStopped => self.import = None,
+            Update::WriteUpStopped(id) => self.write_up_stopped(&id),
             Update::Imported(Ok(id)) => {
                 let watching = self.import_in_sight();
                 self.import = None;
@@ -2583,7 +2623,7 @@ mod tests {
         let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
         let id = app.meetings[0].id.clone();
         app.meeting_mut(&id).unwrap().stage = Stage::Transcribing;
-        app.engine.as_ref().unwrap().write_up_with(&id, |meeting, on_step| {
+        app.engine.as_ref().unwrap().write_up_with(&id, |meeting, on_step, _| {
             let mut config = runola_core::config::Config::default();
             config.stt.engine = runola_core::config::SttEngine::Soniox;
             config.stt.soniox.api_key = "refused".into();

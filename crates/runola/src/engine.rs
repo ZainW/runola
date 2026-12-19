@@ -1,7 +1,7 @@
 //! The real thing behind the window: the library on disk, recording, writing meetings up in
 //! the background, and noticing when a call starts. Everything here goes through `runola-core`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -170,6 +170,7 @@ mod live {
 pub enum Update {
     Step(String, Step),
     Finished(String, Result<(), String>),
+    WriteUpStopped(String),
     /// A meeting nobody had named was named from its notes, which moved its folder: the old
     /// id, the new one, and the title.
     Renamed(String, String, String),
@@ -250,7 +251,7 @@ pub struct Engine {
     updates_rx: Receiver<Update>,
     /// The meetings this process is writing up, or will once those before them are done. A
     /// second start of one of them is let go: it would only find the meeting claimed.
-    working: Arc<Mutex<HashSet<String>>>,
+    working: Arc<Mutex<HashMap<String, Cancel>>>,
     /// Stops the import under way, while there is one.
     importing: Arc<Mutex<Option<Cancel>>>,
     waker: Waker,
@@ -615,15 +616,25 @@ impl Engine {
     /// Writes a meeting up on another thread. Progress and the outcome arrive as [`Update`]s.
     /// Does nothing if this process is already writing it up.
     pub fn write_up(&self, id: &str) -> bool {
-        self.in_background(id, |meeting, on_step| pipeline::write_up(&Config::load()?, meeting, on_step))
+        self.in_background(id, |meeting, on_step, cancel| {
+            pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel)
+        })
+    }
+
+    /// Asks the write-up to stop. The window waits for the worker to release the files.
+    pub fn stop_write_up(&self, id: &str) -> bool {
+        let working = self.working.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cancel) = working.get(id) else { return false };
+        cancel.cancel();
+        true
     }
 
     /// [`Engine::write_up`], transcribing on this computer this once, whatever Settings choose.
     pub fn write_up_here(&self, id: &str) -> bool {
-        self.in_background(id, |meeting, on_step| {
+        self.in_background(id, |meeting, on_step, cancel| {
             let mut config = Config::load()?;
             config.stt.engine = runola_core::config::SttEngine::Local;
-            pipeline::write_up(&config, meeting, on_step)
+            pipeline::write_up_with(&config, meeting, on_step, cancel)
         })
     }
 
@@ -634,7 +645,9 @@ impl Engine {
 
     /// Writes a meeting's notes again, with its speakers' names as they are now, on another thread.
     pub fn rewrite_notes(&self, id: &str) {
-        self.in_background(id, |meeting, on_step| pipeline::write_notes(&Config::load()?, meeting, on_step));
+        self.in_background(id, |meeting, on_step, cancel| {
+            pipeline::write_notes_with(&Config::load()?, meeting, on_step, cancel)
+        });
     }
 
     /// Writes up, one after another, the meetings left unfinished last time: a write-up cut
@@ -648,7 +661,7 @@ impl Engine {
                 pipeline::clean_up_remote(&config);
             }
         });
-        self.resume_with(|meeting, on_step| pipeline::write_up(&Config::load()?, meeting, on_step))
+        self.resume_with(|meeting, on_step, cancel| pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel))
     }
 
     fn resume_with(&self, job: Job) -> Vec<String> {
@@ -674,7 +687,10 @@ impl Engine {
 
     /// Marks a meeting as this process's to write up, unless it already is.
     fn take_on(&self, id: &str) -> bool {
-        self.working.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id.to_string())
+        let mut working = self.working.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Entry::Vacant(slot) = working.entry(id.to_owned()) else { return false };
+        slot.insert(Cancel::default());
+        true
     }
 
     fn in_background(&self, id: &str, job: Job) -> bool {
@@ -1054,7 +1070,7 @@ fn load_from(root: &std::path::Path, m: &mut Meeting) {
 
 /// Something done to a meeting on disk, reporting its steps as it goes. It reads the settings
 /// itself, afresh each time, so a key just added in Settings is used.
-pub type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step)) -> Result<()>;
+pub type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step), &Cancel) -> Result<()>;
 
 /// Does `job` to a meeting the caller has taken on, here and now, and says how it went.
 fn run(
@@ -1063,15 +1079,20 @@ fn run(
     job: Job,
     tx: &Sender<Update>,
     waker: &Waker,
-    working: &Mutex<HashSet<String>>,
+    working: &Mutex<HashMap<String, Cancel>>,
 ) {
+    let cancel = working.lock().unwrap_or_else(|e| e.into_inner())[id].clone();
     let mut now = id.to_string();
     let outcome = (|| -> Result<()> {
         let mut meeting = store::Meeting::load(root.join(id))?;
-        let done = job(&mut meeting, &mut |step| {
-            let _ = tx.send(Update::Step(id.to_string(), step));
-            waker();
-        });
+        let done = job(
+            &mut meeting,
+            &mut |step| {
+                let _ = tx.send(Update::Step(id.to_string(), step));
+                waker();
+            },
+            &cancel,
+        );
         if meeting.id() != id {
             now = meeting.id();
             let _ = tx.send(Update::Renamed(id.to_string(), now.clone(), meeting.meta.title.clone()));
@@ -1080,6 +1101,7 @@ fn run(
     })();
     working.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(id);
     let update = match outcome {
+        Err(e) if e.is::<Cancelled>() => Update::WriteUpStopped(now),
         Err(e) if e.is::<store::Busy>() => Update::Elsewhere(now),
         outcome => Update::Finished(now, outcome.map_err(|e| format!("{e:#}"))),
     };
@@ -1151,6 +1173,8 @@ fn summary(m: &store::Meeting, now: &ZonedDateTime) -> Meeting {
         written_by: m.meta.enhanced_with.clone(),
         unread: false,
         problem,
+        write_up_stopped: m.meta.write_up_stopped,
+        stopping_write_up: false,
         transcribed: matches!(m.meta.status, Status::Transcribed | Status::Enhanced),
         here_once: false,
         recording_problems: m.meta.problems.clone(),
@@ -1210,13 +1234,13 @@ fn sweep_in(
     only: Option<&[String]>,
     playing: &Mutex<Option<String>>,
     recording: Option<&str>,
-    working: &Mutex<HashSet<String>>,
+    working: &Mutex<HashMap<String, Cancel>>,
 ) -> Result<retention::Swept> {
     let hold = |id: &str| {
         let held = playing.lock().unwrap_or_else(|e| e.into_inner());
         let busy = held.as_deref() == Some(id)
             || recording == Some(id)
-            || working.lock().unwrap_or_else(|e| e.into_inner()).contains(id);
+            || working.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id);
         (!busy).then_some(held)
     };
     retention::sweep(library, keep, &ZonedDateTime::now(), only, hold)
@@ -1335,7 +1359,7 @@ mod tests {
     static DONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn note_it(meeting: &mut store::Meeting, _: &mut dyn FnMut(Step)) -> Result<()> {
+    fn note_it(meeting: &mut store::Meeting, _: &mut dyn FnMut(Step), _: &Cancel) -> Result<()> {
         let _wait = GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         DONE.lock().unwrap().push(meeting.meta.title.clone());
         Ok(())
@@ -1383,6 +1407,30 @@ mod tests {
         let ours: Vec<&String> =
             done.iter().filter(|t| ["Recorded", "Half done", "Cut short"].contains(&t.as_str())).collect();
         assert_eq!(ours, ["Recorded", "Half done", "Cut short"], "one after another, oldest first");
+    }
+
+    #[test]
+    fn stopping_a_background_write_up_leaves_it_free_to_run_again() {
+        let (_tmp, library) = library();
+        let meeting = library.create("Planning", at("2026-11-10T09:01:00[UTC]")).unwrap();
+        let id = meeting.id();
+        let engine = Engine::on(library, Arc::new(|| {}));
+        assert!(engine.in_background(&id, |_, _, cancel| cancel.sleep(std::time::Duration::from_secs(5))));
+        assert!(engine.stop_write_up(&id));
+        let until = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if engine
+                .updates()
+                .into_iter()
+                .any(|update| matches!(update, Update::WriteUpStopped(stopped) if stopped == id))
+            {
+                break;
+            }
+            assert!(Instant::now() < until, "the stopped job never reported back");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(engine.in_background(&id, |_, _, cancel| cancel.check()));
+        assert_eq!(finished(&engine, 1), [id]);
     }
 
     /// The news from an import, waited for.
@@ -1512,7 +1560,7 @@ mod tests {
         let working = old_meeting(&library, "Working", "2026-01-06T09:00:00[UTC]");
         let free = old_meeting(&library, "Free", "2026-01-07T09:00:00[UTC]");
         let shared = Mutex::new(Some(playing.id()));
-        let busy = Mutex::new(HashSet::from([working.id()]));
+        let busy = Mutex::new(HashMap::from([(working.id(), Cancel::default())]));
         let swept = sweep_in(&library, KeepAudio::Days30, None, &shared, None, &busy).unwrap();
         assert_eq!(swept.removed, vec![free.id()]);
         for kept in [&playing, &working] {
