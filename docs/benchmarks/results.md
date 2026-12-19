@@ -559,3 +559,50 @@ and narrow windows. Eight older review scripts needed local fixture adjustments:
 one started from `after` rather than `marking`; seven stopped at dismissal instead
 of clicking an item that wasn't present anymore. The dismissed menu had no actionable
 rows. Those runs verify dismissal, not a subsequent command.
+
+### Full comparison
+
+[All 564 measurements](2026-12-19-comparison.md) compare the merged `next-level`
+snapshot `5ba2049` with clean `99db644`. The integration branch moved during the run.
+The comparison uses the original snapshot so unrelated changes don't enter the results.
+Both runs completed the same 106 trials with zero errors and no skips. The second took
+995 s at load 5.09–11.99. Reproduce the table with:
+
+```sh
+scripts/perf.sh --compare docs/benchmarks/raw/2026-12-18-merged.json docs/benchmarks/raw/2026-12-19-optimized.json
+```
+
+| Median (min–max), N=5 | Merged | Optimized |
+|---|---:|---:|
+| 20 opens + 20 searches, RSS growth MiB | 53.54 (53.39–53.93) | 49.10 (49.05–49.22) |
+| Action items, ms | 3.50 (3.45–3.50) | 1.05 (1.03–1.09) |
+| People, ms | 1.00 (1.00–1.02) | 0.73 (0.72–0.78) |
+| Guess speaker names, ms | 0.81 (0.80–0.88) | 0.62 (0.58–0.64) |
+| Opening, poll ms | 1.18 (1.18–1.40) | 0.95 (0.92–1.00) |
+| Opening, entire frame ms | 3.56 (3.53–5.74) | 3.92 (3.63–4.22) |
+| Launch, ms | 454 (441–502) | 453 (453–469) |
+| Live recording frame, ms | 4.31 (4.20–4.35) | 4.32 (4.26–4.35) |
+| Local speech, RTF | 0.0362 (0.0318–0.0398) | 0.0365 (0.0359–0.0375) |
+| Import, CPU s | 22.83 (22.51–24.46) | 22.92 (22.88–23.11) |
+
+The faster poll doesn't establish a faster entire frame. The largest remaining first-frame
+cost is Rune's headless GPU setup (432 of 453 ms). The largest memory peak is still
+recognition in `transcribe.cpp` (1,548 MiB). A separate optimized speech replay matched
+the original timed transcript digest.
+
+**Regression checks.** The full comparison flagged 0.010 ms more sidebar paint time.
+Five alternating repeats gave 0.339 → 0.338 ms and 0.768 → 0.768 ms end to end.
+It also flagged 2.5–3.9 MiB higher peaks for several CLI commands in the app binary.
+Seven alternating sets on the same generated library narrowed the differences:
+`todo` 16.21 (15.88–16.44) → 16.86 (16.28–17.27) MiB and MCP 22.67 (22.23–23.70)
+→ 23.10 (22.59–23.82) MiB. All app-command peak ranges overlapped. The separate
+`runola-cli` binary grew 6,144 stripped bytes and its `--version` peak rose 0.89 MiB
+in the full run. Seven alternating checks using a rebuild from `git archive 5ba2049`
+gave 8.19 (8.09–8.38) → 8.46 (8.17–8.54) MiB, also overlapping.
+
+Sampling `/proc/PID/smaps_rollup` after MCP's 1,200-line read, before closing stdin,
+confirmed a smaller resident cost: 25.23 (25.00–25.30) → 25.71 (25.41–25.84) MiB.
+Anonymous memory fell 11.31 → 11.28 MiB, so the extra resident pages were file-backed.
+This is a live sample, not the child high-water counter. The app's idle RSS with 600
+meetings fell 90.35 → 89.44 MiB. The evidence supports a smaller desktop footprint,
+not a universal memory saving for short-lived processes.
