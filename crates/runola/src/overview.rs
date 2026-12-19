@@ -149,7 +149,7 @@ impl App {
     /// Shows the action items or people instead of a meeting.
     pub fn show_view(&mut self, view: View) {
         self.commit_title();
-        self.finish_editing_notes();
+        let _ = self.finish_editing_notes();
         self.close_player();
         self.release_pages(None);
         self.selected = None;

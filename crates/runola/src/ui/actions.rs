@@ -284,8 +284,9 @@ pub fn edit_notes(s: &mut App, tx: &mut Tx) {
 
 pub fn finish_editing_notes(s: &mut App, tx: &mut Tx) {
     tx.instant();
-    s.finish_editing_notes();
-    tx.blur();
+    if s.finish_editing_notes().is_ok() {
+        tx.blur();
+    }
 }
 
 pub fn discard_note_edits(s: &mut App, tx: &mut Tx) {
@@ -309,10 +310,11 @@ fn unless_edited_as(
     replace: impl Fn(&mut App, &str) + 'static,
 ) {
     // What is typed in the editor saves a moment after it is typed. It counts as an edit now.
-    if s.editing.as_ref().is_some_and(|e| e.id == id) {
-        s.save_edited_notes();
+    // If it can't be saved the reason is said, and nothing is replaced.
+    if s.editing.as_ref().is_some_and(|e| e.id == id) && s.save_edited_notes().is_err() {
+        return;
     }
-    if !s.meeting(id).is_some_and(|m| m.edited) {
+    if !s.has_note_edits(id) {
         return replace(s, id);
     }
     if rows {
@@ -391,6 +393,13 @@ pub fn toggle_keep_of(s: &mut App, id: &str) {
     }
 }
 
+/// Keeps meeting `id` from assistants (or lets them see it) as `keep`, if it isn't so already.
+pub fn set_keep_of(s: &mut App, id: &str, keep: bool) {
+    if s.meeting(id).is_some_and(|m| m.kept != keep) {
+        s.keep_from_assistants(id, keep);
+    }
+}
+
 /// [`toggle_keep_of`] the meeting that is open as it is pressed.
 pub fn toggle_keep(s: &mut App, _: &mut Tx) {
     if let Some(id) = s.selected.clone() {
@@ -408,6 +417,13 @@ fn has_audio(s: &App, id: &str) -> bool {
 pub fn toggle_keep_recording_of(s: &mut App, id: &str) {
     if let Some(kept) = s.meeting(id).map(|m| m.keep_audio) {
         s.keep_recording(id, !kept);
+    }
+}
+
+/// Keeps meeting `id`'s recording (or lets it follow Settings) as `keep`, if it isn't so already.
+pub fn set_keep_recording_of(s: &mut App, id: &str, keep: bool) {
+    if s.meeting(id).is_some_and(|m| m.keep_audio != keep) {
+        s.keep_recording(id, keep);
     }
 }
 
@@ -500,8 +516,10 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         Some("copy-transcript") => copy_transcript(s, tx),
         Some("again") if can_write_up_again(s, &id) => write_up_again_of(s, tx, &id),
         Some("template") if at_rest(s, &id) => pick_meeting_template_of(s, tx, &id),
-        Some("keep") if s.meeting(&id).is_some() => toggle_keep_of(s, &id),
-        Some("keep-audio") if at_rest(s, &id) && has_audio(s, &id) => toggle_keep_recording_of(s, &id),
+        // What the menu showed decides: checked was shown, so unchecking is what was asked,
+        // even if the command line changed it while the menu was open.
+        Some("keep") if s.meeting(&id).is_some() => set_keep_of(s, &id, !kept),
+        Some("keep-audio") if at_rest(s, &id) && has_audio(s, &id) => set_keep_recording_of(s, &id, !keep_audio),
         Some("trash") if at_rest(s, &id) => s.trash(&id),
         _ => {}
     });
@@ -952,61 +970,88 @@ pub fn pick_from_list(s: &mut App, id: &str) -> bool {
     s.floating() != Some(Panel::Transcript)
 }
 
-pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+/// What the keys do while something modal is open, which is only what that thing needs: `None`
+/// when nothing is, and the window's shortcuts go on. A menu, a sheet or the palette's choice
+/// answers its own keys (the kit's menu takes arrows, Enter, Space, typeahead and Tab itself)
+/// and Escape; no application shortcut acts behind it. The palette's search is the one thing a
+/// shortcut can still reach: that closes it first, and is handled below.
+fn modal_keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
+    let escape = ev.key == Key::Escape;
     // An open menu is the topmost thing: Escape closes it before the sheet or palette under it.
-    if ev.key == Key::Escape && crate::ui::menu::dismiss(s, tx) {
-        return true;
+    if crate::ui::menu::is_open(s) {
+        return Some(escape && crate::ui::menu::dismiss(s, tx));
     }
-    if ev.key == Key::Escape && s.onboarding.is_some() {
-        tx.instant();
-        crate::ui::onboarding::skip(s, tx);
-        return true;
-    }
-    // The walkthrough is modal: shortcuts wait until it is done; its key field still types.
     if s.onboarding.is_some() {
-        return false;
-    }
-    // So is What's new, which Escape puts away.
-    if s.whats_new {
-        if ev.key == Key::Escape {
-            crate::ui::whats_new::close(s, tx);
-            return true;
+        // The walkthrough is modal: shortcuts wait until it is done; its key field still types.
+        if escape {
+            tx.instant();
+            crate::ui::onboarding::skip(s, tx);
+            return Some(true);
         }
-        return false;
+        return Some(false);
     }
-    // And the shortcuts sheet.
-    if s.shortcuts {
-        if ev.key == Key::Escape {
-            crate::ui::shortcuts::close(s, tx);
-            return true;
+    if s.whats_new || s.shortcuts {
+        if escape {
+            if s.whats_new {
+                crate::ui::whats_new::close(s, tx);
+            } else {
+                crate::ui::shortcuts::close(s, tx);
+            }
+            return Some(true);
         }
-        return false;
+        return Some(false);
     }
-    // A question asked inside the sheet goes first.
-    if ev.key == Key::Escape && crate::ui::settings::dismiss_question(s) {
-        tx.instant();
-        return true;
+    if s.settings.is_some() {
+        if escape {
+            tx.instant();
+            // A question asked inside the sheet goes first.
+            if !crate::ui::settings::dismiss_question(s) {
+                close_settings(s, tx);
+            }
+            return Some(true);
+        }
+        return Some(false);
     }
     // Renaming someone everywhere asks first, as a dialog does: Enter renames, Escape doesn't.
-    if matches!(ev.key, Key::Escape | Key::Enter)
-        && s.settings.is_none()
-        && s.person_rename.as_ref().is_some_and(|r| r.confirming)
-    {
-        tx.instant();
-        match ev.key {
-            Key::Enter => s.confirm_person_rename(),
-            _ => s.person_rename = None,
+    if s.person_rename.as_ref().is_some_and(|r| r.confirming) {
+        if matches!(ev.key, Key::Escape | Key::Enter) {
+            tx.instant();
+            match ev.key {
+                Key::Enter => s.confirm_person_rename(),
+                _ => s.person_rename = None,
+            }
+            return Some(true);
         }
-        return true;
+        return Some(false);
     }
-    if ev.key == Key::Escape && s.settings.is_some() {
-        tx.instant();
-        close_settings(s, tx);
-        return true;
+    // A choice in the palette: ⌘K puts it away, and nothing else is a shortcut.
+    if s.palette.as_ref().is_some_and(|p| p.choice.is_some()) {
+        if chord_key(ev).as_deref() == Some("k") {
+            crate::palette::close(s, tx);
+            return Some(true);
+        }
+        return Some(false);
+    }
+    None
+}
+
+/// The character of a ⌘ (Ctrl off the Mac) chord, lowercase: ⌘ with one arrives as `Command`,
+/// Ctrl with one as `Text` carrying the modifier.
+fn chord_key(ev: &KeyEvent) -> Option<String> {
+    match &ev.key {
+        Key::Command(c) => Some(c.to_string()),
+        Key::Text(t) if ev.mods.ctrl => Some(t.to_lowercase()),
+        _ => None,
+    }
+}
+
+pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(handled) = modal_keys(s, ev, tx) {
+        return handled;
     }
     // The player's keys are for the player in sight, not behind the settings sheet or the
     // palette.
-    let player_keys = s.settings.is_none() && s.palette.is_none();
+    let player_keys = s.palette.is_none();
     // Space plays and pauses. It only gets here when no field has the keyboard.
     if player_keys
         && matches!(&ev.key, Key::Text(t) if t == " ")
@@ -1037,21 +1082,14 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // `?` is for the sheet of keys, when no field is taking the typing and nothing is over the page.
     if matches!(&ev.key, Key::Text(t) if t == "?")
         && !(ev.mods.ctrl || ev.mods.cmd || ev.mods.alt)
-        && s.settings.is_none()
         && s.palette.is_none()
-        && !s.person_rename.as_ref().is_some_and(|r| r.confirming)
     {
         if !tx.key_repeat() {
             crate::ui::shortcuts::open(s, tx);
         }
         return true;
     }
-    // ⌘ with a character arrives as `Command`; Ctrl with one as `Text` carrying the modifier.
-    let key = match &ev.key {
-        Key::Command(c) => c.to_string(),
-        Key::Text(t) if ev.mods.ctrl => t.to_lowercase(),
-        _ => return false,
-    };
+    let Some(key) = chord_key(ev) else { return false };
     let now = Now { editing: s.editing.is_some(), undo: s.undo.is_some(), recording: s.live.is_some() };
     if !is_chord(&key, ev.mods.shift, now) {
         return false;
@@ -1286,6 +1324,25 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_sets_the_value_it_showed_not_the_opposite_of_what_is_now() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        // The menu was opened showing both unchecked; meanwhile the command line set both.
+        app.meeting_mut("roadmap").unwrap().kept = true;
+        app.meeting_mut("roadmap").unwrap().keep_audio = true;
+        app.toast = None;
+        set_keep_of(&mut app, "roadmap", true);
+        set_keep_recording_of(&mut app, "roadmap", true);
+        assert!(app.meeting("roadmap").unwrap().kept && app.meeting("roadmap").unwrap().keep_audio, "still on");
+        assert!(app.toast.is_none(), "already so: nothing to do, nothing to say");
+        // Shown checked and picked: it goes off, from whatever it is.
+        set_keep_of(&mut app, "roadmap", false);
+        set_keep_recording_of(&mut app, "roadmap", false);
+        assert!(!app.meeting("roadmap").unwrap().kept && !app.meeting("roadmap").unwrap().keep_audio);
+        set_keep_of(&mut app, "roadmap", false);
+        assert!(!app.meeting("roadmap").unwrap().kept);
+    }
+
+    #[test]
     fn keeping_a_recording_marks_the_meeting_and_says_so() {
         let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
         app.select("roadmap");
@@ -1297,6 +1354,47 @@ mod tests {
         assert!(!app.meeting("roadmap").unwrap().keep_audio);
         app.meeting_mut("dana").unwrap().audio_removed = Some(30);
         assert!(!has_audio(&app, "dana"));
+    }
+
+    #[test]
+    fn while_something_modal_is_open_only_its_keys_act_and_no_shortcut_does() {
+        type Cover = fn(&mut App);
+        let covers: [(&str, Cover); 3] = [
+            ("What's new", |a| a.whats_new = true),
+            ("the shortcuts", |a| a.shortcuts = true),
+            ("a choice in the palette", |a| {
+                crate::palette::open_choice(a, &mut Tx::default(), "Notes for…", Vec::new(), |_, _, _| {});
+            }),
+        ];
+        for (what, cover) in covers {
+            let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+            app.select("roadmap");
+            app.live = Some(live("roadmap", 812.0));
+            app.pad = pad("- pricing??|");
+            cover(&mut app);
+            let shortcuts_open = app.shortcuts;
+            for (key, shift) in [('m', true), ('r', true), ('n', false), ('l', false), (',', false), ('f', true)] {
+                let mods = Mods { cmd: true, ctrl: true, shift, ..Mods::default() };
+                assert!(
+                    !on_key(&mut app, &KeyEvent { key: Key::Command(key), mods }, &mut Tx::default()),
+                    "{what}: ⌘{key}"
+                );
+            }
+            for key in [Key::Text("?".into()), Key::Right, Key::Text(" ".into())] {
+                assert!(!on_key(&mut app, &KeyEvent { key, mods: Mods::default() }, &mut Tx::default()), "{what}");
+            }
+            assert!(app.live.is_some() && app.pad.text == "- pricing??", "{what}: nothing acted behind it");
+            assert!(app.settings.is_none() && app.shortcuts == shortcuts_open, "{what}: nothing opened");
+        }
+        // Escape and, for the palette, ⌘K are the modal's own.
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        crate::palette::open_choice(&mut app, &mut Tx::default(), "Notes for…", Vec::new(), |_, _, _| {});
+        let mods = Mods { cmd: true, ctrl: true, ..Mods::default() };
+        assert!(on_key(&mut app, &KeyEvent { key: Key::Command('k'), mods }, &mut Tx::default()));
+        assert!(app.palette.is_none(), "⌘K puts the choice away");
+        app.shortcuts = true;
+        assert!(on_key(&mut app, &KeyEvent { key: Key::Escape, mods: Mods::default() }, &mut Tx::default()));
+        assert!(!app.shortcuts);
     }
 
     #[test]

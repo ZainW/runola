@@ -41,6 +41,11 @@ fn opened(s: &mut App, request: PopupMenuRequest, _: &mut Tx) {
     s.menu = Some(Open { request, anchored_at: Cell::new(None), adrift: Cell::new(false) });
 }
 
+/// Whether a menu drawn in the window is open, and so has the keyboard.
+pub fn is_open(s: &App) -> bool {
+    s.menu.as_ref().is_some_and(|open| open.request.is_open())
+}
+
 /// Puts the open menu away unanswered. False when there was none.
 pub fn dismiss(s: &mut App, tx: &mut Tx) -> bool {
     if !s.menu.take().is_some_and(|open| open.request.is_open()) {

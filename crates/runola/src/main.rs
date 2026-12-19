@@ -169,7 +169,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // Edited notes are saved about once a second, as the notepad is.
     if s.editing.as_ref().is_some_and(|e| e.edit.text != e.saved) {
         if clock.fract() < 0.12 {
-            s.save_edited_notes();
+            let _ = s.save_edited_notes();
         } else {
             tx.wake_at(clock.ceil());
         }
@@ -210,6 +210,7 @@ const SWEEP_EVERY: f64 = 6.0 * 3600.0;
 /// The real library: read the recorder, save the notepad, and land background news.
 fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let covered = s.covered();
     let Some(engine) = &mut s.engine else { return false };
     // Meters, the clock and the playhead move ten times a second while there is a window to
     // show them in. Hidden in the tray, a look once a second keeps the state current; news
@@ -221,10 +222,7 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             && s.window_focused
             && s.view == app::View::Meetings
             && s.selected.as_ref() == Some(&live.id)
-            && s.settings.is_none()
-            && s.onboarding.is_none()
-            && !s.whats_new
-            && s.palette.is_none();
+            && !covered;
         if let Some(alert) = live.alerts.next(recording.seconds, looking, &recording.problems) {
             desktop::notify(alert.title, alert.body, None);
         }
@@ -299,7 +297,8 @@ fn poll_engine(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     s.on_call = detected.on_call;
     // Typing is saved about once a second, so a crash loses almost nothing.
-    if s.live.is_some() && s.pad.text != s.pad_saved && clock.fract() < 0.12 {
+    // Notes that couldn't be saved are tried again at the same pace.
+    if (s.live.is_some() && s.pad.text != s.pad_saved || s.has_unsaved_notes()) && clock.fract() < 0.12 {
         s.save_pad();
     }
     for update in updates {
@@ -502,6 +501,13 @@ fn scene_kept_recording(s: &mut App) {
     scene_after(s);
     s.keep_audio = runola_core::retention::KeepAudio::Days30;
     s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").keep_audio = true;
+}
+
+/// Notes typed during the call that the disk wouldn't take.
+fn scene_notes_unsaved(s: &mut App) {
+    scene_after(s);
+    s.meeting_mut("roadmap").expect("the roadmap meeting is in the library").unsaved_notes =
+        Some("writing /home/me/Runola/Q1 roadmap/notes.md: No space left on device (os error 28)".into());
 }
 
 fn scene_after(s: &mut App) {
@@ -1292,6 +1298,7 @@ const SCENES: &[Scene] = &[
     ("restored-window", scene_restored_window),
     ("restored-sidebar", scene_restored_sidebar),
     ("after", scene_after),
+    ("notes-unsaved", scene_notes_unsaved),
     ("kept-recording", scene_kept_recording),
     ("menu-more", scene_menu_more),
     ("menu-model", scene_menu_model),
@@ -1513,7 +1520,7 @@ fn main() -> std::process::ExitCode {
         // Closing the window mid-call must not lose the recording.
         .on_quit(|s: &mut App, _: &mut Tx| {
             s.save_pad();
-            s.save_edited_notes();
+            let _ = s.save_edited_notes();
             window_state::save(s);
             s.stop();
         });

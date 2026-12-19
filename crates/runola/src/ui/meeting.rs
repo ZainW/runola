@@ -59,6 +59,7 @@ pub fn detail(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         .pt(30.0)
         .pb(48.0)
         .child(back(s, p))
+        .children(m.unsaved_notes.as_deref().map(|why| unsaved_notes(p, why)))
         .child(header(s, p, k, m))
         .child(tab_bar(s, p, m))
         .child(el().w_full().pt(22.0).child(body));
@@ -1066,6 +1067,25 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             )
             .on_press(actions::stop_write_up),
         )
+}
+
+/// Said where the notes are while the ones you typed can't be written to disk: they are kept
+/// here, and retried, until they can be.
+fn unsaved_notes(p: &Pal, why: &str) -> El {
+    let lead = icon(&I::WARNING, 15.0).color(p.amber);
+    el().w_full().pt(22.0).child(status_box(
+        p,
+        "unsaved-notes",
+        lead,
+        format!("Your notes couldn’t be saved: {}", sentence(why)),
+        "They are kept here until they can be.".into(),
+        Some(action_button(p, "retry-notes-save", None, "Try again", false, true).on_press(
+            |s: &mut App, tx: &mut Tx| {
+                tx.instant();
+                s.save_pad();
+            },
+        )),
+    ))
 }
 
 /// Why there are no notes yet, that nothing recorded has been lost, and what to do about it.
