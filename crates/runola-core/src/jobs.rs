@@ -9,14 +9,75 @@
 //! plenty, so it is bounded too. A slot is a lock file in the private runtime folder, held for
 //! as long as the job runs and let go when it ends, however it ends, a crash included.
 
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::fsx::Lock;
+
+/// The notice kept in a meeting's folder while a write-up is under way: whose job it is, so a
+/// retry after a restart keeps an assistant's no-follow rule. It goes when a person starts a
+/// write-up and when one finishes.
+const JOB_RECORD: &str = ".write-up-job.json";
+
+#[derive(Serialize, Deserialize)]
+struct JobRecord {
+    assistant: bool,
+    #[serde(default)]
+    uid: Option<String>,
+}
+
+/// Remembers whether the write-up starting in `dir` is an assistant's job. A person's retry
+/// clears any assistant marker, which is the person's job from then on.
+pub(crate) fn remember_job_origin(meeting: &crate::store::Meeting, assistant: bool) -> Result<()> {
+    let path = meeting.dir().join(JOB_RECORD);
+    if assistant {
+        let bytes = serde_json::to_vec(&JobRecord { assistant, uid: Some(meeting.uid()) })?;
+        crate::fsx::write_atomic(&path, &bytes, true)?;
+    } else {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Whether the meeting folder has an assistant's unfinished write-up recorded. A missing or
+/// unreadable record (or one that isn't a regular file) reads as a person's.
+pub(crate) fn job_is_assistant(dir: &Path, uid: &str) -> bool {
+    let path = dir.join(JOB_RECORD);
+    #[cfg(not(unix))]
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return false,
+        Err(_) => return false,
+        Ok(_) => {}
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let Ok(file) = options.open(&path) else { return false };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let mut text = String::new();
+    if file.take(4096).read_to_string(&mut text).is_err() {
+        return false;
+    }
+    serde_json::from_str::<JobRecord>(&text)
+        .is_ok_and(|record| record.assistant && record.uid.as_deref().is_none_or(|saved| saved == uid))
+}
 
 /// What kind of work a slot is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,8 +113,20 @@ const LOOK_EVERY: Duration = Duration::from_millis(100);
 
 /// Asks a job to stop. Clones share one flag. A job checks it where stopping is clean: while
 /// waiting for a slot, between requests, while waiting on a service.
-#[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<Cancellation>);
+
+#[derive(Default)]
+struct Cancellation {
+    stopped: AtomicBool,
+    interrupt: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cancel").field("stopped", &self.is_cancelled()).finish()
+    }
+}
 
 impl Cancel {
     /// One nobody can set: the job runs to the end.
@@ -62,11 +135,14 @@ impl Cancel {
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.stopped.store(true, Ordering::SeqCst);
+        if let Some(interrupt) = self.0.interrupt.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            interrupt();
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.stopped.load(Ordering::SeqCst)
     }
 
     /// Fails with [`Cancelled`] once cancelled.
@@ -75,6 +151,15 @@ impl Cancel {
             bail!(Cancelled);
         }
         Ok(())
+    }
+
+    /// Interrupts the active stage's blocking work until the returned guard goes away.
+    pub(crate) fn on_cancel(&self, interrupt: impl FnOnce() + Send + 'static) -> Result<Interrupt<'_>> {
+        let mut active = self.0.interrupt.lock().unwrap_or_else(|e| e.into_inner());
+        self.check()?;
+        assert!(active.is_none(), "only the current stage installs an interrupt");
+        *active = Some(Box::new(interrupt));
+        Ok(Interrupt(self))
     }
 
     /// Sleeps for `wait`, or less if cancelled meanwhile; fails then.
@@ -88,6 +173,14 @@ impl Cancel {
             }
             std::thread::sleep(left.min(Duration::from_millis(50)));
         }
+    }
+}
+
+pub(crate) struct Interrupt<'a>(&'a Cancel);
+
+impl Drop for Interrupt<'_> {
+    fn drop(&mut self) {
+        self.0.0.interrupt.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 

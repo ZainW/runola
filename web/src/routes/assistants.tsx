@@ -12,6 +12,8 @@ import {
   OSES,
   ON_OS,
   OS_NAME,
+  STATUS_TOOL,
+  TOOLS,
   type Assistant,
   type Os,
   type Snippet,
@@ -20,6 +22,7 @@ import {
 } from '../assistants'
 import { Code, Command, CopyButton, TextLink } from '../components/ui'
 import { SITE_URL } from '../site'
+import { softwareApplication } from '../structured-data'
 import { color, font, media, radius, shadow } from '../tokens.stylex'
 
 const TITLE = 'Runola in your assistant'
@@ -40,11 +43,14 @@ export const Route = createFileRoute('/assistants')({
       { property: 'og:title', content: TITLE },
       { property: 'og:description', content: ABOUT },
       { property: 'og:url', content: `${SITE_URL}/assistants` },
+      { name: 'twitter:title', content: TITLE },
+      { name: 'twitter:description', content: ABOUT },
     ],
     links: [
       { rel: 'canonical', href: `${SITE_URL}/assistants` },
       { rel: 'alternate', type: 'text/markdown', href: `${SITE_URL}/assistants.md` },
     ],
+    scripts: [softwareApplication()],
   }),
   component: Assistants,
 })
@@ -191,6 +197,15 @@ const styles = stylex.create({
   levelName: { fontFamily: font.mono, fontSize: 14 },
   levelLets: { fontSize: 15, lineHeight: 1.5 },
   levelWhen: { color: color.text2, fontSize: 14, whiteSpace: 'nowrap' },
+  tools: { display: 'grid', gap: 8 },
+  toolRow: {
+    display: 'grid',
+    gridTemplateColumns: { default: '1fr', [media.roomy]: '110px 1fr' },
+    alignItems: 'baseline',
+    columnGap: 16,
+    rowGap: 4,
+  },
+  toolNames: { color: color.text2, fontSize: 14, lineHeight: 1.6 },
   faqs: { display: 'grid', gap: 8 },
   faq: { borderRadius: radius.card, backgroundColor: color.paper, boxShadow: shadow.raised },
   faqQuestion: {
@@ -219,7 +234,7 @@ function Assistants() {
       <h1 {...stylex.props(styles.title)}>Runola in your assistant</h1>
       <p {...stylex.props(styles.lede)}>
         Ask Claude Code or Cursor what was decided, who owns what, what Priya said about pricing. It reads your
-        meetings on your computer, through Runola.
+        meetings and action items, including what’s already done, on your computer, through Runola.
       </p>
       <div {...stylex.props(styles.layout)}>
         <nav aria-label="Assistants" {...stylex.props(styles.side)}>
@@ -386,6 +401,24 @@ function Allowed() {
             <code {...stylex.props(styles.levelName)}>{level.name}</code>
             <span {...stylex.props(styles.levelLets)}>{level.lets}</span>
             <span {...stylex.props(styles.levelWhen)}>{level.first ? 'Allowed' : 'Not until you allow it'}</span>
+          </div>
+        ))}
+      </div>
+      <p {...stylex.props(styles.body)}>
+        <Code>{STATUS_TOOL}</Code> is always available. The tools each level adds:
+      </p>
+      <div {...stylex.props(styles.tools)}>
+        {TOOLS.map((group) => (
+          <div key={group.level} {...stylex.props(styles.toolRow)}>
+            <code {...stylex.props(styles.levelName)}>{group.level}</code>
+            <span {...stylex.props(styles.toolNames)}>
+              {group.names.map((name, i) => (
+                <span key={name}>
+                  {i > 0 && ', '}
+                  <Code>{name}</Code>
+                </span>
+              ))}
+            </span>
           </div>
         ))}
       </div>

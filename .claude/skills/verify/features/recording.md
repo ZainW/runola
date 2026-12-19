@@ -9,6 +9,25 @@ the microphone and the system audio as two tracks.
 
 - `start`: **Start recording** on the home page opens a live meeting with a pad, meters and a timer.
 - `pad`: what the user types in **Your notes** during the call is kept as their notes.
+- `mark-moment`: **Mark moment** (Ctrl+Shift+M) writes the time so far, `[13:32] `, at the start of
+  a new line of the pad and leaves the caret after it. In My notes afterwards, such a line shows
+  the time in front, and pressing it goes to that moment in the transcript.
+- `mark-scenes`: scene `marking` is the pad with a marker, `marked` is My notes afterwards with
+  markers (`rv keys marked` lists `mine-1-at`, "Go to 13:32"; a time past the recording's end
+  stays text). Ctrl+Shift+M does nothing with a menu, a sheet, the palette, the title or the
+  filter holding the keyboard: with `during`, right-click `roadmap` first and the pad is unchanged.
+- `notes-unsaved`: scene `notes-unsaved` shows the amber line "Your notes couldn't be saved:
+  …" above the meeting's header, with **Try again**, **Copy notes** and **Discard…**
+  (`rv keys notes-unsaved` lists them). `notes-unsaved-trying` is a try under way,
+  `notes-unsaved-gone` the meeting whose folder is gone (**Save as a new meeting** in place of
+  Try again), `home-unsaved` the row Home shows for notes recovered at launch, and
+  `confirm-unsaved-trash` the question before trashing a meeting that has them. Recording
+  something new is never held up by another meeting's unsaved notes. The real thing needs a
+  folder that stops taking writes, which the unit tests in `crates/runola/src/app.rs` make
+  (search them for `unsaved`); a scene can't.
+- `spellcheck`: off until Settings → Experimental → **Spellcheck in your notes** (scene
+  `pad-spelling` has it on). Markers show only with a dictionary: run the scene with
+  `DICPATH=<folder with en_US.aff and en_US.dic>`. Without one there are no markers and no error.
 - `stop`: **Stop and write notes** (or the small **Stop recording**) ends it, and the meeting shows "Writing notes…".
 - `real-capture`: real PipeWire capture of both tracks, playback, and the end-to-end write-up.
 - `cli-record`: `runola record`, `start`, `stop` and `toggle` from a terminal or a hotkey.

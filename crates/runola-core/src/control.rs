@@ -61,24 +61,62 @@ pub enum Request {
         meeting: Option<String>,
     },
     Quit,
-    /// Writes a meeting up in the service. With `again`, from a new transcript.
+    /// Writes a meeting up in the service, as a person's job. With `again`, from a new
+    /// transcript. An older service ignored the assistant `origin` field and ran an
+    /// assistant's job as a person's, so an assistant's request is a variant of its own; a new
+    /// service receiving an old MCP's plain request treats it as a person's for one restart,
+    /// which can't be told apart from a person's.
     WriteUp {
         meeting: String,
+        #[serde(default)]
+        uid: String,
         #[serde(default)]
         again: bool,
     },
     RewriteNotes {
         meeting: String,
+        #[serde(default)]
+        uid: String,
+    },
+    /// Writes a meeting up because an assistant asked. A distinct request so an older service
+    /// refuses it as one it doesn't know instead of opening files as a person's job would.
+    WriteUpForAssistant {
+        meeting: String,
+        #[serde(default)]
+        uid: String,
+        #[serde(default)]
+        again: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Origin>,
+    },
+    RewriteNotesForAssistant {
+        meeting: String,
+        #[serde(default)]
+        uid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Origin>,
     },
     /// Retitling moves the meeting's folder, so it happens where recordings and write-ups are
     /// tracked.
     SetTitle {
         meeting: String,
+        #[serde(default)]
+        uid: String,
         title: String,
     },
-    /// A meeting was changed on disk by someone else: read it again.
+    /// A meeting was changed on disk by someone else: read it again. A missing folder means
+    /// it was moved to the trash and the window should drop it.
     Changed {
         meeting: String,
+    },
+    /// Moves a meeting's folder to the trash, in the running Runola and under its claim. Refuses
+    /// while it is being edited, recorded, played, written up or has unsaved notes.
+    Trash {
+        meeting: String,
+        /// The uid the command line resolved before asking. The service reloads the folder
+        /// under its claim and refuses if another meeting is there now.
+        #[serde(default)]
+        uid: String,
     },
 }
 
@@ -96,6 +134,9 @@ impl Request {
     }
 }
 
+/// What the service replies when the app's own thread didn't get to a request in time.
+pub const NO_ANSWER: &str = "Runola didn't answer in time";
+
 /// The service's answer.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reply {
@@ -110,6 +151,12 @@ pub struct Reply {
     /// For a write-up: whether one began. There may have been nothing left to do.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub started: bool,
+    /// A recording start was accepted, but audio is not attached yet. `meeting` is its uid.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+    /// A stop cancelled a pending start before it recorded anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled_start: bool,
 }
 
 impl Reply {
@@ -139,12 +186,21 @@ pub struct Status {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<Recording>,
+    /// The uid reserved for an accepted start that's connecting to audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting: Option<String>,
+    /// The last start that failed, by uid, until a new start is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_failed: Option<Problem>,
     /// Meetings being written up now.
     #[serde(default)]
     pub working: Vec<Job>,
     /// Meetings whose write-up failed, and why, since Runola started.
     #[serde(default)]
     pub problems: Vec<Problem>,
+    /// Meetings whose write-up was stopped, by folder name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<String>,
     /// Whether the window is on screen.
     #[serde(default)]
     pub window: bool,
@@ -161,6 +217,9 @@ pub struct Problem {
 pub struct Recording {
     /// The meeting's folder name.
     pub meeting: String,
+    /// The same uid that was returned while this recording was starting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub title: String,
     pub seconds: u64,
     /// Input levels as meter positions, 0 to 1: your microphone, and everyone else.
@@ -168,6 +227,8 @@ pub struct Recording {
     pub mic: f32,
     #[serde(default)]
     pub system: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<String>,
 }
@@ -189,6 +250,9 @@ pub struct Job {
 pub enum CallError {
     /// No Runola is running.
     NotRunning,
+    /// The control path is too long to be a socket's address, so no Runola can be asked here.
+    /// One may still be running, with its window open: it carries on without the socket.
+    NoEndpoint,
     Failed(std::io::Error),
 }
 
@@ -196,6 +260,9 @@ impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CallError::NotRunning => write!(f, "Runola isn't running"),
+            CallError::NoEndpoint => {
+                write!(f, "Runola can't be asked here: the path to its control socket is too long")
+            }
             CallError::Failed(e) => write!(f, "couldn't reach Runola: {e}"),
         }
     }
@@ -217,7 +284,23 @@ pub fn running() -> bool {
     call(&Request::Ping).is_ok_and(|reply| reply.ok)
 }
 
+/// Whether `path` is too long to be a socket's address, which is a few dozen bytes less than a
+/// path can be (104 on a Mac, 108 on Linux, one of them for the end of the name). No socket can
+/// be at such a path, so nothing can be listening there.
+pub fn too_long_for_a_socket(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    // SAFETY: a zeroed `sockaddr_un` is a valid value, and only its size is read.
+    let room = std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path);
+    path.as_os_str().as_bytes().len() >= room
+}
+
 pub fn call_at(path: &Path, request: &Request, timeout: Duration) -> Result<Reply, CallError> {
+    // Nothing can listen at a path like that, so nothing was asked and nothing "didn't answer".
+    // That is not the same as no Runola running: a window that couldn't bind its socket keeps
+    // running, and whoever is about to act alone must know it may be there.
+    if too_long_for_a_socket(path) {
+        return Err(CallError::NoEndpoint);
+    }
     let mut stream = UnixStream::connect(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => CallError::NotRunning,
         _ => CallError::Failed(e),
@@ -414,6 +497,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("runola.sock");
         assert!(matches!(call_at(&missing, &Request::Ping, Duration::from_secs(1)), Err(CallError::NotRunning)));
+    }
+
+    #[test]
+    fn a_path_too_long_to_be_a_socket_is_its_own_answer_not_a_failure_and_not_nobody_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let long = tmp.path().join("a".repeat(120)).join("runola.sock");
+        assert!(too_long_for_a_socket(&long));
+        assert!(!too_long_for_a_socket(&tmp.path().join("runola.sock")));
+        assert!(matches!(call_at(&long, &Request::Ping, Duration::from_secs(1)), Err(CallError::NoEndpoint)));
     }
 
     #[test]

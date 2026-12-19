@@ -15,11 +15,20 @@ use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{HEADER_HEIGHT, MEDIUM, Pal, SEMIBOLD, mono, shade, shortcut, ui};
 
 const WIDTH: f32 = 640.0;
+/// The room kept between the palette and the window's edge, on each side.
+const MARGIN: f32 = 12.0;
+
+/// How wide the palette is in a window `window` points wide: 640, or what the window leaves
+/// after its margins. 0 before the window has been laid out.
+pub fn width_in(window: f32) -> f32 {
+    if window <= 0.0 { WIDTH } else { WIDTH.min((window - 2.0 * MARGIN).max(0.0)) }
+}
 /// The longest a cited meeting's title is shown inline, in characters.
 const SHORT_TITLE: usize = 16;
 
 /// The scrim and the palette, as layers over the window.
 pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
+    let width = width_in(s.window_width.get());
     let body = match &palette.ask {
         Some(asking) => answer(s, p, asking),
         None => results(s, p, palette),
@@ -34,12 +43,12 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
         .child(rule(p))
         .child(body)
         .child(rule(p))
-        .child(footer(p, palette));
+        .child(footer(p, palette, width));
     let panel = col()
         .key("palette")
         .role("dialog")
-        .label("Search and ask")
-        .w(WIDTH)
+        .label(if palette.choice.is_some() { "Choose" } else { "Search and ask" })
+        .w(width)
         .max_h(520.0)
         .shrink()
         .min_h(0.0)
@@ -64,7 +73,7 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .px(16.0)
+            .px(MARGIN)
             .pt(HEADER_HEIGHT + 48.0)
             .pb(24.0)
             .items_center()
@@ -76,6 +85,7 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
 fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
     let dark = p.dark;
     let placeholder = match s.open() {
+        _ if palette.choice.is_some() => palette.choice.as_ref().map_or("", |c| c.title.as_str()),
         Some(_) => "Find, run a command, or ask about this meeting",
         None => "Find, run a command, or ask about your meetings",
     };
@@ -86,7 +96,7 @@ fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
         .text_style(ui(15.0, 400.0))
         .placeholder(placeholder)
         .label("Search and ask")
-        .active_descendant(palette.selected.filter(|_| palette.ask.is_none()).map(palette::row_key))
+        .active_descendant(palette::selected_index(s).filter(|_| palette.ask.is_none()).map(palette::row_key))
         .on_edit(|s: &mut App| &mut s.palette.as_mut().expect("the palette is open").query)
         .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
             rune::Key::Up => {
@@ -116,7 +126,11 @@ fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
         .pr(12.0)
         .gap(10.0)
         .center_y()
-        .child(icon(if palette.ask.is_some() { &I::ASK } else { &I::SEARCH }, 15.0).color(p.tertiary))
+        .child(el().size(15.0, 15.0).center().child(if palette.searching() && palette.ask.is_none() {
+            Spinner::new().size(13.0).build(k).role("status").label("Searching")
+        } else {
+            icon(if palette.ask.is_some() { &I::ASK } else { &I::SEARCH }, 15.0).color(p.tertiary)
+        }))
         .child(input.grow(1.0).shrink().min_w(0.0))
         .child(text(keys("esc")).font(shortcut(11.0)).color(p.secondary).single_line())
 }
@@ -126,17 +140,21 @@ fn heading(item: &Item) -> &'static str {
     match item {
         Item::Ask => "Ask",
         Item::Recent(_) => "Recent",
-        Item::Found(_) => "Meetings",
+        Item::Found { .. } => "Meetings",
         Item::Command(_) => "Commands",
+        Item::Option(_) => "Choose",
     }
 }
 
 fn results(s: &App, p: &Pal, palette: &Palette) -> El {
     let items = palette::items(s);
-    let typed = palette.query.text.trim();
+    let typed = palette.shown_query();
     let dark = p.dark;
     let mut list = col().key("palette-results").w_full().px(6.0).py(6.0);
-    let searched = palette.searched_for.as_deref().is_some_and(|f| !f.is_empty());
+    let searched = !typed.is_empty() && palette.current();
+    if palette.search_failed() {
+        list = list.child(line(p, &I::WARNING, plain(p, crate::search::STOPPED), None, Some(keys("↩"))).role("status"));
+    }
     if searched && palette.found.is_empty() && palette.question().is_none() {
         list = list.child(
             text(format!("No meeting mentions “{typed}”"))
@@ -164,30 +182,45 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
                     .pb(4.0),
             );
         }
-        let selected = Some(at) == palette.selected;
+        let selected = palette.selected.as_ref() == Some(item);
         let content = match item {
             Item::Ask => ask_row(s, p, palette),
             Item::Recent(id) => match s.meeting(id) {
                 Some(m) => line(p, &I::NOTES, plain(p, &m.title), Some(m.date.clone()), None),
                 None => continue,
             },
-            Item::Found(i) => match palette.found.get(*i) {
+            Item::Found { .. } => match palette.hit(item) {
                 Some(found) => found_row(s, p, found),
                 None => continue,
             },
-            Item::Command(command) => {
-                line(p, command.icon(), plain(p, &command.title(s)), None, command.keys().map(keys))
-            }
+            Item::Command(command) => line(
+                p,
+                command.icon(),
+                plain(p, &command.title(s)),
+                command.note(s).map(str::to_string),
+                command.keys().map(keys),
+            ),
+            Item::Option(i) => match palette.choice.as_ref().and_then(|c| c.options.get(*i)) {
+                Some(o) => line(p, &I::NOTES, plain(p, &o.label), o.checked.then(|| "Current".to_string()), None),
+                None => continue,
+            },
         };
         let picked = item.clone();
-        let mut r = el()
-            .key(palette::row_key(at))
-            .role("option")
-            .w_full()
-            // Inside the list's 6 pt inset of a 12 pt panel.
-            .radius(6.0)
-            .child(content)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| palette::activate(s, tx, &picked, dark));
+        let ask_for = (picked == Item::Ask).then(|| typed.to_lowercase());
+        let mut r =
+            el().key(palette::row_key(at))
+                .role("option")
+                .w_full()
+                // Inside the list's 6 pt inset of a 12 pt panel.
+                .radius(6.0)
+                .child(content)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    if ask_for.as_ref().is_none_or(|text| {
+                        s.palette.as_ref().is_some_and(|p| p.query.text.trim().to_lowercase() == *text)
+                    }) {
+                        palette::activate(s, tx, &picked, dark);
+                    }
+                });
         r = if selected { r.fill(p.selected) } else { r.hover(p.hover) };
         list = list.child(r);
     }
@@ -242,12 +275,12 @@ fn found_row(s: &App, p: &Pal, found: &(String, crate::app::Match)) -> El {
         Place::Notes => format!("{} · notes", m.title),
         Place::Transcript => m.title.clone(),
     };
-    let at = hit.line.and_then(|l| m.transcript.get(l)).map(|t| clock(t.at));
+    let at = hit.at_seconds.map(clock);
     line(p, glyph, main, Some(place), at)
 }
 
 fn ask_row(s: &App, p: &Pal, palette: &Palette) -> El {
-    let typed = palette.query.text.trim();
+    let typed = palette.shown_query();
     if let Some(Err(why)) = &palette.model {
         let r = line(
             p,
@@ -338,14 +371,14 @@ fn scope(s: &App, p: &Pal, asking: &Asking) -> El {
                     .on(here)
                     .build(p)
                     .help(m.title.clone())
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| palette::toggle_scope(s, tx, false)),
+                    .on_press(|s: &mut App, tx: &mut Tx| palette::toggle_scope(s, tx, false)),
             )
             .child(
                 ChromeButton::new("scope-all", "All meetings")
                     .style(Chrome::Text)
                     .on(!here)
                     .build(p)
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| palette::toggle_scope(s, tx, true)),
+                    .on_press(|s: &mut App, tx: &mut Tx| palette::toggle_scope(s, tx, true)),
             );
     } else {
         r = r.child(text("All meetings").font(ui(12.5, MEDIUM)).color(p.secondary).single_line().px(10.0));
@@ -541,7 +574,7 @@ fn sources(s: &App, p: &Pal, all: &[Source], cited: &[(usize, Option<u64>)]) -> 
             .child(text(source.date.clone()).font(mono(11.5, 400.0)).color(p.secondary).single_line())
             .child(el().grow(1.0))
             .child(text(at.unwrap_or_default()).font(mono(11.0, 400.0)).color(p.accent_ink).single_line());
-        c = c.child(r.on_press_tx(move |s: &mut App, tx: &mut Tx| follow(s, tx, n, at_ms)));
+        c = c.child(r.on_press(move |s: &mut App, tx: &mut Tx| follow(s, tx, n, at_ms)));
     }
     c
 }
@@ -574,15 +607,76 @@ fn failure(p: &Pal, problem: &str) -> El {
             .icon(&I::GEAR, 12.0)
             .build(p)
             .ml(-10.0)
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 palette::close(s, tx);
                 palette::settings_at(s, tx, Page::Notes);
             }),
     )
 }
 
+/// What the footer says, and in what order it gives way as the palette narrows. Each is
+/// dropped when the line is too long for its panel, the first of these first: who answers
+/// (it only repeats Settings), then "Move" (the arrows are known), then "Ask" (Tab), then
+/// "Ask again". What stays last is what gets you out or on: "Open" and "Back".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hint {
+    Who,
+    Move,
+    Ask,
+    AskAgain,
+    Open,
+    Back,
+    Copy,
+}
+
+/// The hints a panel `width` points wide has room for, in the order they are shown.
+pub fn hints(asking: Option<&Asking>, choosing: bool, width: f32) -> Vec<Hint> {
+    let mut shown: Vec<Hint> = match asking {
+        // A choice isn't asked about, and nobody answers it.
+        None if choosing => vec![Hint::Move, Hint::Open, Hint::Back],
+        None => vec![Hint::Move, Hint::Open, Hint::Ask],
+        Some(a) => {
+            let mut v = Vec::new();
+            if a.done {
+                v.push(Hint::AskAgain);
+            }
+            v.push(Hint::Back);
+            if a.done && a.problem.is_none() && !a.answer.trim().is_empty() {
+                v.push(Hint::Copy);
+            }
+            v
+        }
+    };
+    // "Answers from <model>" takes what the others leave, down to nothing, so it is shown only
+    // when there is plenty.
+    if !choosing {
+        shown.push(Hint::Who);
+    }
+    let room = |shown: &[Hint]| shown.iter().map(|h| hint_width(*h)).sum::<f32>() + 14.0 * shown.len() as f32;
+    for drop in [Hint::Who, Hint::Move, Hint::Ask, Hint::AskAgain, Hint::Copy] {
+        if room(&shown) <= width - 32.0 {
+            break;
+        }
+        shown.retain(|h| *h != drop);
+    }
+    shown
+}
+
+/// About how wide a hint is, in points.
+fn hint_width(hint: Hint) -> f32 {
+    match hint {
+        Hint::Who => 150.0,
+        Hint::Move => 54.0,
+        Hint::Open => 56.0,
+        Hint::Ask => 44.0,
+        Hint::AskAgain => 82.0,
+        Hint::Back => 66.0,
+        Hint::Copy => 104.0,
+    }
+}
+
 /// The keys, and who answers.
-fn footer(p: &Pal, palette: &Palette) -> El {
+fn footer(p: &Pal, palette: &Palette, width: f32) -> El {
     let hint = |key: &str, what: &str| {
         row()
             .gap(5.0)
@@ -591,30 +685,31 @@ fn footer(p: &Pal, palette: &Palette) -> El {
             .child(text(what.to_string()).font(ui(11.5, 400.0)).color(p.secondary).single_line())
     };
     let mut r = row().key("palette-footer").w_full().h(36.0).px(16.0).gap(14.0).center_y();
-    match &palette.ask {
-        Some(asking) => {
-            if asking.done {
-                r = r.child(hint("↩", "Ask again"));
-            }
-            r = r.child(hint("esc", "Back"));
-            if asking.done && asking.problem.is_none() && !asking.answer.trim().is_empty() {
+    let shown = hints(palette.ask.as_ref(), palette.choice.is_some(), width);
+    for h in &shown {
+        r = match h {
+            Hint::Move => r.child(hint("↑↓", "Move")),
+            Hint::Open => r.child(hint("↩", if palette.choice.is_some() { "Choose" } else { "Open" })),
+            Hint::Ask => r.child(hint("⇥", "Ask")),
+            Hint::AskAgain => r.child(hint("↩", "Ask again")),
+            Hint::Back => r.child(hint("esc", "Back")),
+            Hint::Copy => {
+                let Some(asking) = &palette.ask else { continue };
                 let copy = ask::plain(&asking.answer, &asking.sources);
-                r = r.child(
+                r.child(
                     ChromeButton::new("palette-copy", "Copy answer")
                         .style(Chrome::Text)
                         .icon(&I::COPY, 12.0)
                         .build(p)
                         .h(24.0)
-                        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
                             tx.copy(copy.clone());
                             s.say("Answer copied");
                         }),
-                );
+                )
             }
-        }
-        None => {
-            r = r.child(hint("↑↓", "Move")).child(hint("↩", "Open")).child(hint("⇥", "Ask"));
-        }
+            Hint::Who => r,
+        };
     }
     r = r.child(el().grow(1.0));
     let who = match &palette.model {
@@ -622,12 +717,37 @@ fn footer(p: &Pal, palette: &Palette) -> El {
         Some(Err(_)) => "No notes model set up".to_string(),
         None => String::new(),
     };
-    r.child(text(who).font(ui(11.5, 400.0)).color(p.secondary).single_line().truncate().shrink().min_w(0.0))
+    if shown.contains(&Hint::Who) {
+        r = r.child(text(who).font(ui(11.5, 400.0)).color(p.secondary).single_line().truncate().shrink().min_w(0.0));
+    }
+    r
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_palette_is_640_wide_or_what_the_window_leaves_after_its_margins() {
+        assert_eq!(width_in(0.0), 640.0, "before layout");
+        assert_eq!(width_in(1240.0), 640.0);
+        assert_eq!(width_in(664.0), 640.0);
+        assert_eq!(width_in(420.0), 396.0);
+        assert_eq!(width_in(crate::window_state::MIN_SIZE.0), 640.0, "the smallest window has room");
+        assert_eq!(width_in(10.0), 0.0);
+    }
+
+    #[test]
+    fn the_footer_gives_way_from_the_least_useful_hint_and_keeps_open_and_back() {
+        use Hint::*;
+        assert_eq!(hints(None, false, 640.0), [Move, Open, Ask, Who]);
+        assert_eq!(hints(None, false, 396.0), [Move, Open, Ask, Who]);
+        assert_eq!(hints(None, false, 340.0), [Move, Open, Ask]);
+        assert_eq!(hints(None, false, 220.0), [Open, Ask]);
+        assert_eq!(hints(None, false, 150.0), [Open]);
+        assert_eq!(hints(None, false, 0.0), [Open], "never fewer than what gets you on");
+        assert_eq!(hints(None, true, 640.0), [Move, Open, Back], "a choice has no asking and no answers");
+    }
 
     #[test]
     fn a_citation_is_shown_short_and_goes_where_it_says() {

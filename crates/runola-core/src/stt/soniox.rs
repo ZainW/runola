@@ -156,6 +156,8 @@ enum Repeat {
 
 pub struct Soniox {
     agent: Agent,
+    /// Create and delete requests must finish even if the read-only requests are interrupted.
+    writes: Agent,
     base_url: String,
     api_key: String,
     model: String,
@@ -170,18 +172,19 @@ pub struct Soniox {
     /// What was made for each track transcribed and not yet deleted, because the transcript
     /// isn't known to be kept yet: deleted by [`Engine::release`].
     owed: std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<String>>>,
+    created: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Soniox {
     pub fn new(api_key: impl Into<String>) -> Self {
-        let agent = Agent::config_builder()
+        let config = Agent::config_builder()
             .http_status_as_error(false)
             .user_agent(concat!("runola/", env!("CARGO_PKG_VERSION")))
             .timeout_connect(Some(Duration::from_secs(15)))
-            .build()
-            .into();
+            .build();
         Self {
-            agent,
+            agent: Agent::new_with_config(config.clone()),
+            writes: Agent::new_with_config(config),
             base_url: DEFAULT_BASE_URL.to_owned(),
             api_key: api_key.into(),
             model: DEFAULT_MODEL.to_owned(),
@@ -193,6 +196,7 @@ impl Soniox {
             journal: None,
             timeouts: TIMEOUTS,
             owed: Default::default(),
+            created: Default::default(),
         }
     }
 
@@ -234,6 +238,25 @@ impl Soniox {
     pub fn cancel(mut self, cancel: Cancel) -> Self {
         self.cancel = cancel;
         self
+    }
+
+    pub(crate) fn interrupt_on_cancel(&self) -> Result<crate::jobs::Interrupt<'_>> {
+        let agent = self.agent.clone();
+        self.cancel.on_cancel(move || agent.shutdown())
+    }
+
+    /// Retry any deletion that didn't make it through. Don't report a clean stop until Soniox
+    /// confirms; if it's unreachable the journal keeps those ids for the next cleanup pass.
+    pub(crate) fn clean_up_cancelled(&self) -> Result<()> {
+        let mut paths: Vec<_> = self.created.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        paths.sort_by_key(|path| !path.starts_with("transcriptions/"));
+        for path in paths {
+            self.delete(&path);
+        }
+        if !self.created.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            bail!("The write-up stopped, but Soniox did not confirm deletion. Runola will retry it.");
+        }
+        Ok(())
     }
 
     /// Notes what is created at Soniox in `path` until it is deleted, so it is deleted later if
@@ -286,6 +309,24 @@ impl Soniox {
         format!("{}/{path}", self.base_url)
     }
 
+    /// Opens an audio track for upload without following a symbolic link. Pipelines already
+    /// refuse linked tracks for assistants and resolve a person's link to its real file, so this
+    /// only guards the open itself.
+    fn open_audio(audio: &Path) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(not(unix))]
+        if std::fs::symlink_metadata(audio).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(std::io::Error::other("refusing to follow a symbolic link"));
+        }
+        options.open(audio)
+    }
+
     /// Sends the track as it is read from disk, never whole in memory: the multipart head,
     /// the file, the tail, with their length said up front. Each try opens the file afresh,
     /// and says through `report` how much of it has gone.
@@ -306,13 +347,13 @@ impl Soniox {
         // The most any try has sent: a try made again says nothing until it gets further.
         let furthest = std::cell::Cell::new(None);
         let response = self.send(doing, Repeat::IfNotTaken, || {
-            let file = std::fs::File::open(audio).map_err(ureq::Error::Io)?;
+            let file = Self::open_audio(audio).map_err(ureq::Error::Io)?;
             // A track that changed size since is sent as it was measured, never past it.
             let body = std::io::Cursor::new(head.clone().into_bytes())
                 .chain(file.take(size))
                 .chain(std::io::Cursor::new(tail.clone().into_bytes()));
             let mut body = Sending { body, sent: 0, length, said: &furthest, report };
-            self.agent
+            self.writes
                 .post(self.url("files"))
                 .config()
                 .timeout_per_write(Some(self.timeouts.upload_stall))
@@ -340,7 +381,7 @@ impl Soniox {
         }
         let doing = "starting Soniox transcription";
         let response = self.send(doing, Repeat::IfNotTaken, || {
-            self.agent
+            self.writes
                 .post(self.url("transcriptions"))
                 .config()
                 .timeout_global(Some(self.timeouts.quick))
@@ -450,7 +491,7 @@ impl Soniox {
     /// What can't be removed now stays noted for [`Soniox::clean_up_earlier`].
     fn delete(&self, path: &str) -> bool {
         let outcome = self
-            .agent
+            .writes
             .delete(self.url(path))
             .config()
             .timeout_global(Some(self.timeouts.quick))
@@ -472,6 +513,7 @@ impl Soniox {
             }
         };
         if removed {
+            self.created.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
             self.forget(path);
         } else {
             in_use().remove(&self.key(path));
@@ -520,6 +562,7 @@ impl Soniox {
 
     /// Notes something Soniox created, before anything else is done with it.
     fn note(&self, path: &str) {
+        self.created.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned());
         in_use().insert(self.key(path));
         let Some(journal) = &self.journal else { return };
         let entry = Pending {
@@ -716,6 +759,17 @@ impl Journal {
         };
         edit(&mut journal);
         crate::fsx::write_atomic(path, &serde_json::to_vec_pretty(&journal)?, true)
+    }
+}
+
+/// A successful cleanup leaves an empty journal. Don't unlock the keyring for it.
+pub fn cleanup_pending() -> bool {
+    match journal_path().and_then(|path| Journal::read(&path)) {
+        Ok(journal) => !journal.entries.is_empty(),
+        Err(e) => {
+            log::warn!("{e:#}; leaving any pending Soniox uploads for a later cleanup");
+            false
+        }
     }
 }
 

@@ -5,14 +5,15 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
+use rune::{Color, El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
 use rune_kit::ScrollBar as _;
 use rune_kit::{Kit, Spinner, TextInput};
 
 use crate::app::{
     App, Cited, Meeting, Panel, Reveal, Rough, RoughKind, RoughLine, RoughState, Stage, Voice, speed_label,
 };
-use crate::ui::components::{Chrome, ChromeButton, clock, level_bar, message, rule, voice_disc};
+use crate::heard::Which;
+use crate::ui::components::{Chrome, ChromeButton, clock, level_history, message, rule, voice_disc};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{CARD_RADIUS, MEDIUM, Pal, SEMIBOLD, mono, shade, ui};
@@ -23,10 +24,12 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let needle = needle(s);
     // Each by its place in the whole transcript, which a filter doesn't change.
     let shown = shown(m, &needle);
-    let count = match (m.transcript.len(), needle.is_empty()) {
+    let turns = m.transcript.len();
+    let rows_shown = shown.as_ref().map_or(turns, |found| found.len());
+    let count = match (turns, &shown) {
         (0, _) => String::new(),
-        (n, true) => format!("{n} turns"),
-        (n, false) => format!("{} of {n}", shown.len()),
+        (n, None) => format!("{n} turns"),
+        (n, Some(found)) => format!("{} of {n}", found.len()),
     };
     let head = row()
         .key("transcript-head")
@@ -44,7 +47,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             ChromeButton::new("transcript-close", "Hide Transcript")
                 .icon(&I::CLOSE, 13.0)
                 .build(p)
-                .on_press_tx(actions::toggle_transcript),
+                .on_press(actions::toggle_transcript),
         );
     let body = match m.stage {
         Stage::Recording => listening(s, p, k),
@@ -58,7 +61,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                 "There is no transcript for this meeting."
             }],
         )),
-        _ if shown.is_empty() => el().w_full().grow(1.0).center().child(message(
+        _ if rows_shown == 0 => el().w_full().grow(1.0).center().child(message(
             p,
             None,
             &[&format!("Nothing in the transcript matches “{}”", s.find.text.trim())],
@@ -66,10 +69,11 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         _ => {
             // Only the turns near the screen are built: a long meeting has thousands.
             // The line being played, when the find box leaves it showing.
-            let current = playing_line(s, m).filter(|line| shown.binary_search(line).is_ok());
+            let current =
+                playing_line(s, m).filter(|line| shown.as_ref().is_none_or(|f| f.binary_search(line).is_ok()));
             let (id, dark) = (m.id.clone(), p.dark);
             let keys = shown.clone();
-            let version = (m.id.as_str(), m.transcript.as_ptr() as usize, needle.as_str(), shown.len());
+            let version = (m.id.as_str(), m.transcript.as_ptr() as usize, needle.as_str(), rows_shown);
             // Each turn pads itself, so the one being played has room for its wash.
             let rows = col()
                 .key(TURNS)
@@ -80,11 +84,15 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                 .growth(GrowthSpec::default())
                 .virtual_rows_version(version)
                 .virtual_rows(
-                    shown.len(),
+                    rows_shown,
                     ROW_ESTIMATE,
-                    move |_: &App, i| Cow::Owned(turn_key(keys[i])),
+                    move |_: &App, i| Cow::Owned(turn_key(keys.as_ref().map_or(i, |keys| keys[i]))),
                     move |s: &App, i| {
-                        let (Some(m), Some(&line)) = (s.meeting(&id), shown.get(i)) else { return el() };
+                        let Some(m) = s.meeting(&id) else { return el() };
+                        let line = shown.as_ref().map_or(i, |lines| lines[i]);
+                        if line >= m.transcript.len() {
+                            return el();
+                        }
                         let look = crate::ui::look(dark);
                         let lit = s.cited.as_ref().filter(|c| c.id == m.id && c.line == line).map(|c| c.fading);
                         turn(s, &look.p, &look.k, m, line, Some(line) == current, lit)
@@ -186,7 +194,9 @@ pub fn follow(s: &mut App, tx: &mut Tx) {
     let line = s
         .open()
         .filter(|_| s.showing(Panel::Transcript) && s.following && (playing || reveal.is_some()))
-        .and_then(|m| playing_line(s, m).filter(|line| shown(m, &needle(s)).binary_search(line).is_ok()));
+        .and_then(|m| {
+            playing_line(s, m).filter(|line| shown(m, &needle(s)).is_none_or(|lines| lines.binary_search(line).is_ok()))
+        });
     if let Some(line) = line
         && (reveal.is_some() || Some(line) != s.followed)
     {
@@ -241,7 +251,7 @@ fn follow_pill(
                 .press(p.selected)
                 .child(icon(glyph, 12.0).color(p.accent))
                 .child(text(label.to_string()).font(ui(12.5, MEDIUM)).color(p.text).single_line())
-                .on_press_tx(press),
+                .on_press(press),
         )
 }
 
@@ -264,7 +274,7 @@ pub fn show_moment(s: &mut App, tx: &mut Tx, ms: u64) {
     }
     // A find that hides the line would make it impossible to show.
     if let Some(m) = s.open()
-        && shown(m, &needle(s)).binary_search(&line).is_err()
+        && shown(m, &needle(s)).is_some_and(|lines| lines.binary_search(&line).is_err())
     {
         s.find.clear();
     }
@@ -282,9 +292,11 @@ pub fn show_moment(s: &mut App, tx: &mut Tx, ms: u64) {
     tx.wake_at(until);
 }
 
-/// Which lines of the transcript to show for what is typed in the find box, by position.
-/// The transcript's lines are lowercased once and kept while it stays the same.
-fn shown(m: &Meeting, needle: &str) -> Rc<Vec<usize>> {
+/// The matching turn positions, or `None` when the find box is empty and every turn shows.
+fn shown(m: &Meeting, needle: &str) -> Option<Rc<Vec<usize>>> {
+    if needle.is_empty() {
+        return None;
+    }
     let names: Vec<String> = m.voices().into_iter().map(|v| m.voice_name(v).to_lowercase()).collect();
     let key = (m.id.clone(), m.transcript.as_ptr() as usize, m.transcript.len());
     FOUND.with(|found| {
@@ -301,18 +313,18 @@ fn shown(m: &Meeting, needle: &str) -> Rc<Vec<usize>> {
             && for_needle == needle
             && *for_names == names
         {
-            return lines.clone();
+            return Some(lines.clone());
         }
         let finder = Needle::new(needle);
         let voices = m.voices();
         let named = |voice: Voice| voices.iter().position(|v| *v == voice).is_some_and(|i| names[i].contains(needle));
         let lines: Rc<Vec<usize>> = Rc::new(
             (0..m.transcript.len())
-                .filter(|&i| needle.is_empty() || finder.is_in(&cache.lower[i]) || named(m.transcript[i].voice))
+                .filter(|&i| finder.is_in(&cache.lower[i]) || named(m.transcript[i].voice))
                 .collect(),
         );
         cache.last = Some((needle.to_string(), names, lines.clone()));
-        lines
+        Some(lines)
     })
 }
 
@@ -499,14 +511,14 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
                 .inset("15")
                 .hint("←")
                 .build(p)
-                .on_press_tx(actions::skip_back),
+                .on_press(actions::skip_back),
         )
         .child(
             ChromeButton::new("play", if playing { "Pause" } else { "Play Recording" })
                 .icon(if playing { &I::PAUSE } else { &I::PLAY }, 13.0)
                 .hint("Space")
                 .build(p)
-                .on_press_tx(actions::toggle_play),
+                .on_press(actions::toggle_play),
         )
         .child(
             ChromeButton::new("skip-forward", "Forward 15 Seconds")
@@ -514,7 +526,7 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
                 .inset("15")
                 .hint("→")
                 .build(p)
-                .on_press_tx(actions::skip_forward),
+                .on_press(actions::skip_forward),
         );
     let speed = ChromeButton::new("speed", speed_label(s.speed))
         .style(Chrome::Text)
@@ -525,7 +537,7 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
         .justify_center()
         .label(format!("Playback Speed, {}", speed_label(s.speed)))
         .help("Playback speed")
-        .on_press_tx(actions::cycle_speed);
+        .on_press(actions::cycle_speed);
     row()
         .key("player")
         .w_full()
@@ -543,21 +555,83 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
         .child(speed)
 }
 
+/// The widest a level history gets: the minute that is kept, and the level now.
+const STRIP_MAX: f32 = (crate::heard::KEPT + 1) as f32 * 3.0 - 1.0;
+/// The widest strip that fits the meeting's card at its narrowest, for when the transcript
+/// card is hidden and the strips move there.
+pub const STRIP_ON_PAGE: f32 = 276.0;
+
+/// Proof that both sides are being heard: the last minute of each as a strip `strip_width`
+/// wide, and under a side that has gone quiet while the other talks, for how long. The line's
+/// place is kept while it isn't there, so nothing under the strips moves when it comes or goes.
+pub fn heard_strips(s: &App, p: &Pal, strip_width: f32) -> El {
+    let live = s.live.as_ref();
+    let seconds = live.map_or(0.0, |l| l.base + (s.now - l.since).max(0.0));
+    let quiet = live.and_then(|l| l.heard.gone_quiet(seconds));
+    let meter = |label: &str, key: &str, which: Which, color: Color| {
+        // The minute so far, then the level as it is now.
+        let (side, level) = match (live, which) {
+            (Some(l), Which::Mic) => (Some(&l.heard.mic), l.mic),
+            (Some(l), Which::System) => (Some(&l.heard.system), l.system),
+            (None, _) => (None, 0.0),
+        };
+        let mut samples: Vec<f32> = side.into_iter().flat_map(|side| side.samples()).collect();
+        samples.push(level);
+        let silent = quiet.filter(|(side, _)| *side == which).map(|(_, silent)| silent);
+        let strip = level_history(p, key, &samples, strip_width, color)
+            .role("meter")
+            .label(label.to_string())
+            .range_value(f64::from(level.clamp(0.0, 1.0)), 0.0, 1.0)
+            .a11y_value(match silent {
+                Some(silent) => format!("Nothing heard for {}", since(silent)),
+                None if level > crate::heard::SILENT => "Sound coming through".to_string(),
+                None => "Quiet".to_string(),
+            });
+        let mut under = el().h(QUIET_LINE);
+        if let Some(silent) = silent {
+            under = under.child(
+                text(format!("Nothing heard for {}", since(silent)))
+                    .key(format!("{key}-quiet"))
+                    .font(ui(12.0, 400.0).features("'tnum' 1"))
+                    .color(p.amber)
+                    .single_line(),
+            );
+        }
+        row()
+            .gap(8.0)
+            .items_start()
+            .child(
+                el().w(48.0)
+                    .h(24.0)
+                    .center_y()
+                    .child(text(label.to_string()).font(ui(12.0, MEDIUM)).color(p.secondary)),
+            )
+            .child(col().child(strip).child(under))
+    };
+    // The room kept under the second strip is half the gap to whatever comes next.
+    col().mb(-QUIET_LINE / 2.0).child(meter("Me", "mic", Which::Mic, p.voice(None))).child(meter(
+        "Others",
+        "system",
+        Which::System,
+        p.secondary,
+    ))
+}
+
+/// The room kept under each strip for the line that says it has gone quiet.
+const QUIET_LINE: f32 = 16.0;
+
+/// How long a side has been silent, as the card counts it: "0:42", "1:05".
+fn since(seconds: u32) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 /// The call is still on: the clock, and proof that both sides are being heard. With the rough
 /// transcript on, what is being said, below them.
 fn listening(s: &App, p: &Pal, k: &Kit) -> El {
     let live = s.live.as_ref();
     let rough = live.and_then(|l| l.rough.as_ref());
-    let (mic, system) = live.map_or((0.0, 0.0), |l| (l.mic, l.system));
-    let bars_width = s.transcript_width - 2.0 * 24.0 - 56.0;
-    let meter = |label: &str, key: &str, level: f32| {
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(text(label.to_string()).font(ui(12.0, MEDIUM)).color(p.secondary).w(48.0))
-            .child(level_bar(p, key, level, bars_width))
-    };
+    // No wider than the minute that is kept, so the strip never has a stretch it can't fill.
+    let strip_width = (s.transcript_width - 2.0 * 24.0 - 56.0).min(STRIP_MAX);
     let mut c = col()
         .key("listening")
         .w_full()
@@ -580,7 +654,7 @@ fn listening(s: &App, p: &Pal, k: &Kit) -> El {
                         .single_line(),
                 ),
         )
-        .child(col().gap(10.0).child(meter("Me", "mic", mic)).child(meter("Others", "system", system)));
+        .child(heard_strips(s, p, strip_width));
     if rough.is_none() {
         c = c.child(
             text("The transcript appears here when the call ends. Until then, nothing leaves this machine.")
@@ -797,10 +871,13 @@ fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
         .text_style(ui(13.0, 400.0))
         .placeholder("Find in transcript")
         .on_edit(|s: &mut App| &mut s.find)
-        .on_key(|s: &mut App, ev: &rune::KeyEvent, _: &mut Tx| match ev.key {
-            // Empty, Escape goes on to put away a transcript floating over the card.
-            rune::Key::Escape if !s.find.text.is_empty() => {
+        .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
+            // Escape clears the words and gives the keyboard back to the page. Empty, it goes
+            // on to put away a transcript floating over the card.
+            rune::Key::Escape if !s.find.text.is_empty() || s.floating() != Some(Panel::Transcript) => {
+                tx.instant();
                 s.find.clear();
+                tx.blur();
                 true
             }
             _ => false,
@@ -809,7 +886,7 @@ fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
     let input = if s.floating() == Some(Panel::Transcript) { input.autofocus() } else { input }.build(k);
     el().w_full().padding(12.0).child(
         row()
-            .key("find")
+            .key("transcript-find")
             .w_full()
             .h(38.0)
             .pl(12.0)
@@ -828,6 +905,16 @@ fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
 mod tests {
     use super::*;
     use crate::app::Playback;
+
+    #[test]
+    fn opening_the_transcript_does_not_build_its_find_index() {
+        let meeting = crate::fixtures::library().remove(0);
+        assert!(shown(&meeting, "").is_none());
+        FOUND.with(|cache| assert!(cache.borrow().is_none()));
+        let found = shown(&meeting, "pricing").unwrap();
+        assert!(!found.is_empty());
+        FOUND.with(|cache| assert!(cache.borrow().is_some()));
+    }
 
     #[test]
     fn a_citation_reveals_its_turn_in_the_panel() {
@@ -877,11 +964,11 @@ mod tests {
         let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
         app.select("roadmap");
         let m = app.open().unwrap();
-        assert_eq!(shown(m, "").len(), m.transcript.len());
-        let found = shown(m, "discount");
+        assert!(shown(m, "").is_none());
+        let found = shown(m, "discount").unwrap();
         assert_eq!(*found, [9, 10]);
-        assert!(Rc::ptr_eq(&found, &shown(m, "discount")), "asked again, it is the same list");
-        let by_name = shown(m, "priya");
+        assert!(Rc::ptr_eq(&found, &shown(m, "discount").unwrap()), "asked again, it is the same list");
+        let by_name = shown(m, "priya").unwrap();
         assert!(by_name.iter().all(
             |&i| m.transcript[i].voice == Voice::Other(0) || m.transcript[i].text.to_lowercase().contains("priya")
         ));
@@ -889,6 +976,6 @@ mod tests {
         // Naming a voice is noticed though the transcript is the same.
         app.accept_guess(2);
         let m = app.open().unwrap();
-        assert!(shown(m, "jonas").iter().any(|&i| m.transcript[i].voice == Voice::Other(2)));
+        assert!(shown(m, "jonas").unwrap().iter().any(|&i| m.transcript[i].voice == Voice::Other(2)));
     }
 }

@@ -101,9 +101,38 @@ a setting that takes effect at once, use a switch ([forms.md](forms.md)).
 | --- | --- |
 | `rule(p)` | A hairline between sections |
 | `voice_disc(p, initials, color, size)` | A speaker's initials; the colour comes from `p.voice(index)` |
-| `level_bar(p, key, level, width)` | A microphone or system level |
+| `level_bar(p, key, level, width)` | A level or a measure of progress, as it is now |
+| `level_history(p, key, samples, width, color)` | A level over the last minute: see below |
+| `unread_ring(p)` | The 7 pt clay ring for notes not yet read, in the sidebar and on Home |
 | `message(p, glyph, lines)` | An empty state: an icon and one or two centred lines |
 | `keys("⌘K")` | A shortcut as this platform writes it |
+
+## level_history
+
+`level_history(p, key, samples, width, color)`: a 24 pt strip of 2 pt bars, oldest first and
+the newest at the right, for a level someone checks over time: "has this side been coming
+through?". `samples` are meter positions from 0 to 1; the last one is the level now. Silence
+is a dot, and where `samples` runs out on the left the strip draws dots in `p.line`.
+
+- Use `level_bar` when only this instant matters (the sidebar's recording control), and
+  `level_history` when the last minute does (the live card).
+- `color` is `p.voice(None)` for you and `p.secondary` for everyone else. Both are over 3:1
+  on paper in both themes. Don't pass `p.tertiary` or `p.line`: the dots would vanish.
+- Give it a name and a value in words; the bars are only seen.
+- It never animates. A bar is a measurement, and easing one would show a level that wasn't.
+
+```rust
+// Correct (ui/transcript.rs): the minute so far, then the level now, named and described
+let mut samples: Vec<f32> = live.heard.mic.samples().collect();
+samples.push(live.mic);
+level_history(p, "mic", &samples, width, p.voice(None))
+    .role("meter")
+    .label("Me")
+    .a11y_value("Sound coming through")
+
+// Incorrect: only the level now, in a colour that fails 3:1, with nothing to read out
+level_history(p, "mic", &[live.mic], width, p.tertiary)
+```
 
 ## Every pressable thing
 

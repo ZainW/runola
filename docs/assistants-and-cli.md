@@ -97,7 +97,7 @@ so an assistant can't raise its own access.
 
 | Level | Tools | Notes |
 | --- | --- | --- |
-| `read` | list, search, read notes and transcript | The default when you connect. No audio, no file paths. |
+| `read` | list and search meetings, read notes and transcripts, list action items with their ticks | The default when you connect. No audio, no file paths. |
 | `edit` | rename a speaker, retitle a meeting | Local, reversible. Never writes into *your* notes: they are bolded as your words. |
 | `write_up` | transcribe, write or rewrite the notes | May upload, depending on Settings: audio to Soniox, text to the notes provider. The tool description says which, worked out at startup. Costs money. |
 | `record` | recording status, start, stop | Only through the running service. The tray turns red and a notification says "Claude Code started recording", with Stop. |
@@ -170,17 +170,22 @@ on blocking threads. Clients show the tools as `mcp__runola__…`.
 
 | Tool | Level | Returns |
 | --- | --- | --- |
-| `list_meetings` | read | Newest first: uid, title, start, length, status, speakers, whether notes are ready or out of date. Filters for `since`, `until` and `status`. 20 by default, up to 100, with a cursor. |
-| `search` | read | Matches across titles, notes and transcripts, each with the meeting, a snippet of about 160 characters, the speaker and a timestamp. Up to 50. |
+| `runola_status` | none | Whether assistants are on, what levels are allowed, how many meetings there are, and where transcription and notes happen. |
+| `list_meetings` | read | Newest first: uid, title, start, length, status, speakers, whether notes are ready or out of date. Filters for `since`, `until` and `title`. 20 by default, up to 100, with a cursor. |
+| `list_action_items` | read | Action items from finished notes, open ones by default (`status`: `open`, `done`, `all`), with owner, whether done, the meeting, and cited transcript times. Filters for `mine`, `meeting` and `limit` (50 by default). |
+| `search_meetings` | read | Matches across titles, notes, finished notes and transcripts, each with the meeting, a snippet of about 160 characters, the speaker and a timestamp. Filters for `since` and `limit` (20 by default, up to 50). |
 | `read_meeting` | read | Your notes, the finished notes, speakers with suggested names, and which engine and model produced them. The transcript's length is given, but not its text. |
 | `read_transcript` | read | `[12:04] Priya: …` lines, about 20,000 characters a page, by time range or speaker, with a cursor. |
-| `rename_speaker`, `set_title` | edit | The changed meeting, and whether the notes now predate the names. |
-| `write_up`, `rewrite_notes` | write_up | Runs in the service, reports progress through MCP progress notifications, and can be cancelled. |
-| `recording_status`, `start_recording`, `stop_recording` | record | Through the service only. |
+| `rename_speaker`, `retitle_meeting` | edit | The changed meeting, and whether the notes now predate the names. |
+| `write_up_meeting`, `rewrite_notes` | write_up | Runs in the service, reports progress through MCP progress notifications, and can be cancelled. |
+| `start_recording` | record | Asks the service to start. Once accepted, returns `starting: true` and the meeting's stable ID. |
+| `recording_status` | record | Reports whether Runola is starting, recording, or failed to start. A failed start includes the reason. |
+| `stop_recording` | record | Cancels a pending start or stops the active recording and leaves Runola to write it up. |
 
 Tools are annotated (`readOnlyHint`, `destructiveHint: false` everywhere, and `openWorldHint`
-when a write-up will upload). They return structured content with an output schema. `list` and
-`search` share their schema with `runola … --json`, from one set of types in the core.
+when a write-up will upload). They return structured content with an output schema.
+`list_meetings` and `search_meetings` share their schema with `runola … --json`, from one set of
+types in the core.
 
 **Prompts** show as slash commands in clients that support them (in Claude Code,
 `/mcp__runola__catch-up`):
@@ -203,33 +208,53 @@ that attach context with `@`. They come after the tools, since fewer clients use
 
 ## The command line
 
+`runola start` and `runola --start` print “Recording is starting…” and exit successfully when the
+running service accepts the request. Use `runola status` to see whether the microphone connected
+or why the start failed. `runola stop` cancels a pending start.
+
+`runola record` waits for the audio connection, then shows recording levels until you stop.
+Ctrl-C cancels a pending start. `--seconds` counts from when recording begins. After a recording
+stops, `runola record` waits for the write-up and shows the meeting. With `--no-wait`, it prints
+the meeting's folder and leaves the write-up to Runola.
+
 ```
 runola                       open the window (as today)
-runola status                library, latest meeting, service, recording, assistants
-runola setup                 first run in a terminal
-runola doctor                check the microphone, system audio, keys, models, service and assistants
+runola status [--json]
+runola setup [-y|--yes] [--engine local|soniox] [--local-model parakeet|cohere-nano|cohere]
+             [--language <code|auto>] [--library <dir>] [--notes <way>] [--notes-model <model>]
+             [--template <kind>] [--keep-audio forever|90d|30d|7d] [--offer-to-record on|off]
+runola doctor [--json]       check the microphone, keys, models, service and assistants
 
-runola record [title]        record through the service; Ctrl-C stops and writes up
-runola toggle | start | stop (--toggle and friends still work)
-runola list [--since 7d]
-runola search <words>
-runola ask <question> [--meeting <id>]
-runola show [meeting] [--notes | --transcript]
-runola export [meeting] [--format md|txt|json] [--transcript] [-o file]
-runola write-up [meeting] [--again]
-runola rewrite-notes [meeting]
-runola speaker <meeting> <id> <name>
-runola title <meeting> <title>
+runola record [title] [--seconds <n>] [--no-wait]
+runola toggle | start [title] | stop
+runola import [--title <title>] [--template <kind>] <file>
+runola list [--since <time>] [--limit <n>] [--json]
+runola search [--limit <n>] [--json] <words>...
+runola ask [--meeting <id>] [--json] <question>...
+runola todo [--all | --done] [--mine] [--json]
+runola show [meeting] [--notes | --mine | --transcript] [--json]
+runola export [meeting] [--format md|txt|json] [--transcript | --clean] [-o|--output <file>]
+runola write-up [meeting] [--again] [--template <kind>]
+runola rewrite-notes [meeting] [--template <kind>]
+runola transcribe [meeting]
+runola speaker <meeting> <id> [name]...
+runola title <meeting> <title>...
 runola hide | unhide <meeting>
-runola microphones
+runola keep [--off] <meeting>
+runola trash [--yes|-y] [--json] <meeting>
+runola open [meeting]
+runola microphones [--json]
 runola watch
 
-runola keys set soniox | notes
-runola assistants connect [client] | disconnect [client] | access <levels> | status | log
+runola keys set <soniox|notes> | clear <soniox|notes> | status
+runola assistants connect [--access <levels>] [--yes|-y] [--print] [client]...
+runola assistants disconnect [client]... | access [levels] | on | off | status | log [--limit <n>]
 runola cli install | uninstall
-runola completions bash | zsh | fish
-runola mcp                   the stdio server; what assistants run
-runola service               windowless; what start-at-login runs
+runola autostart [on|off]
+runola update [--check]
+runola completions bash | elvish | fish | powershell | zsh
+runola mcp [--access <levels>]
+runola service               windowless; what start-at-login runs (not listed by `runola help`)
 ```
 
 - **A meeting is** `last` (the default where one is optional), a uid, a folder name, or a unique

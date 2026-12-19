@@ -56,6 +56,7 @@ You turn a person's rough meeting notes and the meeting transcript into the note
 Rules:
 - The person's own notes are the backbone. Keep every point they wrote, in their order and their wording where it is clear, and build on it. What they chose to write down is what mattered to them.
 - Fill in from the transcript: the detail behind each point, decisions, numbers, names, dates, and anything important they missed.
+- A time in square brackets at the start of one of the person's lines, like `[13:32] `, is when they wrote that line, on the transcript's clock. Look at the transcript around that time for what the line is about, and write that. Never copy a bare time marker into the notes as a point.
 - Use only what the notes and the transcript say. If something is unclear or cut off, leave it out instead of guessing.
 - Attribute by name only when the transcript names the speaker. \"Speaker 2\" is not a name; write around it. \"Me\" is the person whose notes these are.
 - Write plain Markdown: a few `##` sections with short bullet points under each. No title heading, no preamble, no closing remarks.
@@ -391,7 +392,11 @@ impl Writer {
         let header = header(meeting, &meeting.notes()?);
         let lines = render_transcript(meeting, &transcript);
         let whole = || format!("{header}\n<transcript>\n{lines}</transcript>\n");
-        let kept = Checkpoints::open(meeting.dir().join(crate::store::NOTES_PARTS));
+        let checkpoint = meeting.dir().join(crate::store::NOTES_PARTS);
+        let kept = Checkpoints::open(
+            checkpoint,
+            meeting.read_inside_bytes(crate::store::NOTES_PARTS, "part notes").ok().flatten(),
+        );
         let text = match self.context {
             Some(context) if tokens(&system) + tokens(&whole()) > budget(context) => {
                 self.shrinking(context, &system, &header, &lines, &kept, report)?
@@ -569,11 +574,13 @@ impl Writer {
                 Backend::OpenCode { service, model } => service.generate(
                     &format!("{system}\n\n---\n\n{user}"),
                     model.as_ref().map(|(provider, id)| (provider.as_str(), id.as_str())),
+                    &self.cancel,
                 ),
                 Backend::Plan { plan, program, model } => {
                     plans::generate(*plan, program, model.as_deref(), system, user, &self.cancel)
                 }
             };
+            self.cancel.check().map_err(Failure::Fatal)?;
             match result {
                 Ok(text) => {
                     let text = strip_fence(text.trim());
@@ -613,6 +620,8 @@ impl Writer {
         output: Output,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<String, Failure> {
+        let abort = agent.clone();
+        let _interrupt = self.cancel.on_cancel(move || abort.shutdown()).map_err(Failure::Fatal)?;
         let request = json!({
             "model": model,
             "stream": true,
@@ -704,8 +713,7 @@ impl Writer {
     ) -> Result<(String, Option<String>), Failure> {
         // A few lines in hand at most: a reader that gets ahead waits for this side.
         let (tx, rx) = mpsc::sync_channel(16);
-        // The reader blocks on the network; one left behind ends at its read timeout, or as soon
-        // as it next has a line and finds nobody listening.
+        // Cancelling closes the connection underneath this reader, even if it is waiting for data.
         std::thread::spawn(move || {
             let mut body = BufReader::new(body);
             loop {
@@ -839,9 +847,8 @@ struct Checkpoints {
 }
 
 impl Checkpoints {
-    fn open(path: PathBuf) -> Checkpoints {
-        let answers =
-            std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    fn open(path: PathBuf, kept: Option<Vec<u8>>) -> Checkpoints {
+        let answers = kept.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         Checkpoints { path, answers: std::sync::Mutex::new(answers) }
     }
 
@@ -858,6 +865,84 @@ impl Checkpoints {
         if let Err(e) = saved {
             log::warn!("couldn't keep a part's notes for a retry: {e:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+    use crate::store::Library;
+    use crate::stt::{Segment, Transcript};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_linked_part_notes_checkpoint_is_absent_to_an_assistant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut meeting = library.create("Long", "2026-11-10T09:00:00[UTC]".parse().unwrap()).unwrap();
+        meeting.set_notes("- mine").unwrap();
+        let said = "We talked through the rollout plan for the new pricing page and who owns each step of it.";
+        let segments: Vec<Segment> = (0..120)
+            .map(|i| Segment {
+                speaker: "s1".into(),
+                start_ms: i * 10_000,
+                end_ms: i * 10_000 + 1000,
+                text: format!("{said} ({i})"),
+            })
+            .collect();
+        meeting.set_transcript(&Transcript { engine: "test".into(), segments }).unwrap();
+
+        let part_requests = Arc::new(AtomicUsize::new(0));
+        let seen = part_requests.clone();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", server.server_addr());
+        std::thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let user = value["messages"][1]["content"].as_str().unwrap_or_default();
+                let content = if user.contains("<transcript_notes>") {
+                    "## Done"
+                } else {
+                    if user.contains("Part 1 of") {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    "- part"
+                };
+                let reply = serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]
+                });
+                let _ = request.respond(tiny_http::Response::from_string(reply.to_string()));
+            }
+        });
+        let writer = Writer::new(&base, "k", "m").context(Some(2400));
+        assert_eq!(
+            writer.enhance(&meeting).unwrap(),
+            "## Done
+"
+        );
+        assert_eq!(part_requests.load(Ordering::SeqCst), 1, "the first run asked for part 1");
+
+        let checkpoint = meeting.dir().join(crate::store::NOTES_PARTS);
+        assert!(checkpoint.is_file(), "the parts' answers were kept");
+        let outside = tmp.path().join("outside-parts.json");
+        std::fs::rename(&checkpoint, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &checkpoint).unwrap();
+
+        let assistant = Library::open(tmp.path()).unwrap().load_exact_for_assistants(&meeting.id()).unwrap().unwrap();
+        part_requests.store(0, Ordering::SeqCst);
+        assert_eq!(
+            writer.enhance(&assistant).unwrap(),
+            "## Done
+"
+        );
+        assert_eq!(
+            part_requests.load(Ordering::SeqCst),
+            1,
+            "an assistant doesn't take answers from a linked checkpoint; it asks for the part again"
+        );
     }
 }
 
@@ -880,7 +965,11 @@ struct Message {
 
 /// Roughly how many tokens a text takes. Errs high, so a part never overflows.
 fn tokens(text: &str) -> u64 {
-    text.len() as u64 / 3 + 1
+    tokens_for_len(text.len())
+}
+
+fn tokens_for_len(bytes: usize) -> u64 {
+    bytes as u64 / 3 + 1
 }
 
 /// The tokens left for the prompt once the answer has room.

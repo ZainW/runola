@@ -1,8 +1,52 @@
+# Static files don't pass through the Worker, so they get the security headers here too.
+/*
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Frame-Options: DENY
+  Permissions-Policy: accelerometer=(), autoplay=(), camera=(), clipboard-write=(self), display-capture=(), encrypted-media=(), fullscreen=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), xr-spatial-tracking=()
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+
+# Vite puts a content hash in every file name here, so a changed asset gets a new URL.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# The font files keep their names when a face changes (src/app.css links /fonts/<name>.woff2), so
+# they get a month rather than immutable.
+/fonts/*
+  Cache-Control: public, max-age=2592000
+
+# Screenshots and release-note images are re-rendered in place under the same name.
+/shots/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/whats-new/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+# The social card, favicon and app icons keep their names too; a week is enough.
+/og.png
+  Cache-Control: public, max-age=604800
+
+/favicon.svg
+  Cache-Control: public, max-age=604800
+
+/icon-192.png
+  Cache-Control: public, max-age=604800
+
+/icon-512.png
+  Cache-Control: public, max-age=604800
+
+/apple-touch-icon.png
+  Cache-Control: public, max-age=604800
+
+/sitemap.xml
+  Cache-Control: public, max-age=3600
+
+/robots.txt
+  Cache-Control: public, max-age=3600
+
 # "Read the script" on the download page opens it in the browser. As application/x-sh, the
 # type a .sh file gets by default, the browser would save it instead.
 /install.sh
   Content-Type: text/plain; charset=utf-8
-
-# Without this every page view asks whether each font has changed before it can use it.
-/fonts/*
-  Cache-Control: public, max-age=2592000
+  Cache-Control: no-cache

@@ -1,0 +1,303 @@
+{
+  "machine": {
+    "host": "Artemis",
+    "os": "7.2.15-4-omarchy",
+    "cpus": 32
+  },
+  "binary": "app-pending",
+  "sha256": "46edd13436814709bf58156b48fafc6c4b1626c453861ed937be6978b2cb4323",
+  "runs": [
+    {
+      "load": "08:23:10 up 25 days, 21:52,  1 user,  load average: 13.77, 8.78, 6.72",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 22.484,
+        "shm commit ms": 22.484,
+        "frame callback ms": 23.293,
+        "dma-buf commit ms": 44.827
+      }
+    },
+    {
+      "load": "08:23:12 up 25 days, 21:52,  1 user,  load average: 12.67, 8.63, 6.68",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 22.197,
+        "shm commit ms": 22.197,
+        "frame callback ms": 22.975,
+        "dma-buf commit ms": 115.991
+      }
+    },
+    {
+      "load": "08:23:15 up 25 days, 21:52,  1 user,  load average: 12.67, 8.63, 6.68",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 22.762,
+        "shm commit ms": 22.762,
+        "frame callback ms": 23.529,
+        "dma-buf commit ms": 44.904
+      }
+    },
+    {
+      "load": "08:23:17 up 25 days, 21:52,  1 user,  load average: 11.74, 8.51, 6.65",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 22.533,
+        "shm commit ms": 22.533,
+        "frame callback ms": 23.36,
+        "dma-buf commit ms": 117.079
+      }
+    },
+    {
+      "load": "08:23:18 up 25 days, 21:52,  1 user,  load average: 11.74, 8.51, 6.65",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 22.027,
+        "shm commit ms": 22.027,
+        "frame callback ms": 22.839,
+        "dma-buf commit ms": 43.953
+      }
+    },
+    {
+      "load": "08:23:20 up 25 days, 21:52,  1 user,  load average: 11.74, 8.51, 6.65",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 23.553,
+        "shm commit ms": 23.553,
+        "frame callback ms": 24.296,
+        "dma-buf commit ms": 119.465
+      }
+    },
+    {
+      "load": "08:23:24 up 25 days, 21:52,  1 user,  load average: 11.04, 8.41, 6.63",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 21.739,
+        "shm commit ms": 21.739,
+        "frame callback ms": 22.463,
+        "dma-buf commit ms": 43.257
+      }
+    },
+    {
+      "load": "08:23:26 up 25 days, 21:52,  1 user,  load average: 10.23, 8.29, 6.60",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 22.265,
+        "shm commit ms": 22.265,
+        "frame callback ms": 23.098,
+        "dma-buf commit ms": 119.702
+      }
+    },
+    {
+      "load": "08:23:27 up 25 days, 21:52,  1 user,  load average: 10.23, 8.29, 6.60",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 22.435,
+        "shm commit ms": 22.435,
+        "frame callback ms": 23.248,
+        "dma-buf commit ms": 44.392
+      }
+    },
+    {
+      "load": "08:23:29 up 25 days, 21:52,  1 user,  load average: 10.23, 8.29, 6.60",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 21.861,
+        "shm commit ms": 21.861,
+        "frame callback ms": 22.664,
+        "dma-buf commit ms": 116.133
+      }
+    },
+    {
+      "load": "08:23:32 up 25 days, 21:52,  1 user,  load average: 9.41, 8.15, 6.57",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 22.828,
+        "shm commit ms": 22.828,
+        "frame callback ms": 23.576,
+        "dma-buf commit ms": 44.38
+      }
+    },
+    {
+      "load": "08:23:34 up 25 days, 21:53,  1 user,  load average: 9.41, 8.15, 6.57",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 23.525,
+        "shm commit ms": 23.525,
+        "frame callback ms": 24.353,
+        "dma-buf commit ms": 118.318
+      }
+    },
+    {
+      "load": "08:23:35 up 25 days, 21:53,  1 user,  load average: 9.41, 8.15, 6.57",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 21.041,
+        "shm commit ms": 21.041,
+        "frame callback ms": 21.886,
+        "dma-buf commit ms": 43.766
+      }
+    },
+    {
+      "load": "08:23:37 up 25 days, 21:53,  1 user,  load average: 8.82, 8.05, 6.54",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 22.957,
+        "shm commit ms": 22.957,
+        "frame callback ms": 23.677,
+        "dma-buf commit ms": 122.723
+      }
+    },
+    {
+      "load": "08:23:40 up 25 days, 21:53,  1 user,  load average: 8.82, 8.05, 6.54",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 21.648,
+        "shm commit ms": 21.648,
+        "frame callback ms": 22.402,
+        "dma-buf commit ms": 44.489
+      }
+    },
+    {
+      "load": "08:23:42 up 25 days, 21:53,  1 user,  load average: 8.11, 7.92, 6.51",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 22.435,
+        "shm commit ms": 22.435,
+        "frame callback ms": 23.224,
+        "dma-buf commit ms": 115.999
+      }
+    },
+    {
+      "load": "08:23:43 up 25 days, 21:53,  1 user,  load average: 8.11, 7.92, 6.51",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 22.275,
+        "shm commit ms": 22.275,
+        "frame callback ms": 23.073,
+        "dma-buf commit ms": 44.101
+      }
+    },
+    {
+      "load": "08:23:45 up 25 days, 21:53,  1 user,  load average: 8.11, 7.92, 6.51",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 22.072,
+        "shm commit ms": 22.072,
+        "frame callback ms": 22.803,
+        "dma-buf commit ms": 115.713
+      }
+    },
+    {
+      "load": "08:23:48 up 25 days, 21:53,  1 user,  load average: 7.46, 7.78, 6.47",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 22.512,
+        "shm commit ms": 22.512,
+        "frame callback ms": 23.305,
+        "dma-buf commit ms": 44.062
+      }
+    },
+    {
+      "load": "08:23:50 up 25 days, 21:53,  1 user,  load average: 7.46, 7.78, 6.47",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 23.112,
+        "shm commit ms": 23.112,
+        "frame callback ms": 23.942,
+        "dma-buf commit ms": 116.535
+      }
+    },
+    {
+      "load": "08:23:51 up 25 days, 21:53,  1 user,  load average: 6.94, 7.67, 6.44",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 23.204,
+        "shm commit ms": 23.204,
+        "frame callback ms": 24.001,
+        "dma-buf commit ms": 44.516
+      }
+    },
+    {
+      "load": "08:23:53 up 25 days, 21:53,  1 user,  load average: 6.94, 7.67, 6.44",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 21.933,
+        "shm commit ms": 21.933,
+        "frame callback ms": 22.717,
+        "dma-buf commit ms": 120.474
+      }
+    },
+    {
+      "load": "08:23:56 up 25 days, 21:53,  1 user,  load average: 6.39, 7.54, 6.41",
+      "case": "warm cache",
+      "rows": {
+        "first commit ms": 21.579,
+        "shm commit ms": 21.579,
+        "frame callback ms": 22.47,
+        "dma-buf commit ms": 44.781
+      }
+    },
+    {
+      "load": "08:23:59 up 25 days, 21:53,  1 user,  load average: 6.39, 7.54, 6.41",
+      "case": "cold cache",
+      "rows": {
+        "first commit ms": 22.322,
+        "shm commit ms": 22.322,
+        "frame callback ms": 23.152,
+        "dma-buf commit ms": 118.983
+      }
+    }
+  ],
+  "errors": 0,
+  "summary": {
+    "warm cache first commit ms": {
+      "n": 12,
+      "median": 22.354999999999997,
+      "min": 21.041,
+      "max": 23.204
+    },
+    "warm cache shm commit ms": {
+      "n": 12,
+      "median": 22.354999999999997,
+      "min": 21.041,
+      "max": 23.204
+    },
+    "warm cache frame callback ms": {
+      "n": 12,
+      "median": 23.1605,
+      "min": 21.886,
+      "max": 24.001
+    },
+    "warm cache dma-buf commit ms": {
+      "n": 12,
+      "median": 44.386,
+      "min": 43.257,
+      "max": 44.904
+    },
+    "cold cache first commit ms": {
+      "n": 12,
+      "median": 22.3785,
+      "min": 21.861,
+      "max": 23.553
+    },
+    "cold cache shm commit ms": {
+      "n": 12,
+      "median": 22.3785,
+      "min": 21.861,
+      "max": 23.553
+    },
+    "cold cache frame callback ms": {
+      "n": 12,
+      "median": 23.188000000000002,
+      "min": 22.664,
+      "max": 24.353
+    },
+    "cold cache dma-buf commit ms": {
+      "n": 12,
+      "median": 117.6985,
+      "min": 115.713,
+      "max": 122.723
+    }
+  },
+  "sha": "370bf42"
+}

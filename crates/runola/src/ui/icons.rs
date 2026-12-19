@@ -200,3 +200,23 @@ icon!(
     "download",
     r#"<path d="M8 2.5v7.5M5 7.2L8 10.2l3-3M3 12.5h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
 );
+icon!(
+    KEYBOARD,
+    "keyboard",
+    r#"<rect x="1.8" y="3.8" width="12.4" height="8.4" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M4.6 6.6h.1M7.2 6.6h.1M9.8 6.6h.1M11.6 6.6h.1M4.6 9.4h6.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#
+);
+icon!(
+    TRASH,
+    "trash",
+    r#"<path d="M3 4.6h10M6.2 4.6V3.2h3.6v1.4M4.4 4.6l.5 8.2h6.2l.5-8.2M6.8 7v3.8M9.2 7v3.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);
+icon!(
+    LOCK,
+    "lock",
+    r#"<rect x="3.6" y="7" width="8.8" height="6.2" rx="1.6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M5.6 7V5.4a2.4 2.4 0 014.8 0V7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#
+);
+icon!(
+    PIN,
+    "pin",
+    r#"<path d="M6 2.8h4l-.6 3.6 2 2H4.6l2-2zM8 8.4v4.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);

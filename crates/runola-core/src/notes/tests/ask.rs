@@ -264,6 +264,28 @@ fn an_answer_too_long_for_the_model_is_asked_again_with_less() {
 }
 
 #[test]
+fn retrying_an_answer_across_meetings_uses_what_was_already_read() {
+    let (_tmp, meetings) = library();
+    let transcript = named(&meetings, "Pricing call").dir().join("transcript.json");
+    let mut first = true;
+    let (base, sent) = answering(move |_| {
+        Some(if std::mem::take(&mut first) {
+            std::fs::remove_file(&transcript).unwrap();
+            json_reply(400, json!({"error": {"message": "This model's maximum context length is 8192 tokens"}}))
+        } else {
+            completion("Twelve dollars a seat [M1 12:04].")
+        })
+    });
+    let answer = quick(Writer::new(base, "k", "m"))
+        .ask(Scope::All(&meetings), "What did we settle on pricing?", &mut |_| {})
+        .unwrap();
+    assert_eq!(answer.sources[0].title, "Pricing call");
+    let requests: Vec<Sent> = sent.try_iter().collect();
+    assert_eq!(requests.len(), 2);
+    assert!(user_prompt(&requests[1]).contains("[12:04] Priya: We settled the pricing"));
+}
+
+#[test]
 fn an_empty_library_is_answered_without_asking() {
     let tmp = tempfile::tempdir().unwrap();
     let library = Library::open(tmp.path()).unwrap();

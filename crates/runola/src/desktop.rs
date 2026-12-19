@@ -1,11 +1,11 @@
 //! Life outside the window: a control socket (so a hotkey can start and stop recording), a tray
 //! icon, and desktop notifications.
 
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rune::AppHandle;
-use runola_core::control::{self, Reply, Request};
+use runola_core::control::{self, Origin, Reply, Request};
 
 use crate::app::App;
 
@@ -59,18 +59,55 @@ static HANDLE: OnceLock<AppHandle<App>> = OnceLock::new();
 /// Remembers the app, so commands from outside can reach it.
 pub fn install(handle: AppHandle<App>) {
     let _ = HANDLE.set(handle);
-    // Ready before launch ends, so a button pressed while Runola wasn't running still lands.
+    // On macOS a button pressed while Runola wasn't running can launch it.
     #[cfg(target_os = "macos")]
     notifications::setup();
 }
 
+#[cfg(target_os = "linux")]
+pub enum TrayRegistration {
+    Absent,
+    Pending { closed: bool },
+    Ready(Tray),
+}
+
+#[cfg(target_os = "linux")]
+pub fn start_tray(s: &mut App) {
+    // Rune connects on its own thread. The tray waits for D-Bus to answer.
+    notifications::setup();
+    if let Some(now) = in_background(Tray::start, |s, tray| {
+        let closed = matches!(s.tray, TrayRegistration::Pending { closed: true });
+        s.tray = tray.map_or(TrayRegistration::Absent, TrayRegistration::Ready);
+        // A Show or a new recording may have arrived while the desktop was deciding.
+        if closed && !window_showing() && !s.outlives_its_window() {
+            run(Command::Quit);
+        }
+    }) {
+        now(s);
+    }
+}
+
 /// Takes back an offer to run `command` that no longer applies, such as Record once the call
-/// has ended. Only macOS keeps notifications around to take back.
+/// has ended.
 pub fn withdraw(command: Command) {
-    #[cfg(target_os = "macos")]
-    notifications::withdraw(command);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if HANDLE.get().is_some() {
+        notifications::withdraw(command);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = command;
+}
+
+pub fn finish_notifications() {
+    #[cfg(target_os = "linux")]
+    if HANDLE.get().is_some() && rune_notify::available() {
+        // Rune processes requests in order. Give the worker time to send the withdrawals.
+        let (done, ready) = std::sync::mpsc::channel();
+        rune_notify::delivered(move |_| {
+            let _ = done.send(());
+        });
+        let _ = ready.recv_timeout(Duration::from_millis(250));
+    }
 }
 
 /// Carries a command out in the running app.
@@ -78,11 +115,11 @@ pub fn run(command: Command) {
     let Some(handle) = HANDLE.get() else { return };
     match command {
         Command::Show => handle.open(),
-        Command::Quit => handle.quit(),
+        Command::Quit => handle.request_quit(),
         Command::Toggle | Command::Start | Command::Stop => handle.update(move |s: &mut App, _| {
-            let recording = s.live.is_some();
+            let recording = s.recording_or_starting();
             match command {
-                Command::Start | Command::Toggle if !recording => s.start(),
+                Command::Start | Command::Toggle if !recording => s.request_recording(None, None, |_| true),
                 Command::Stop | Command::Toggle if recording => s.stop(),
                 _ => {}
             }
@@ -102,6 +139,21 @@ pub fn another_is_running(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
 }
 
+/// The other process has the lock, but may not have bound its socket yet. Only retry
+/// a failed connection: once a toggle reaches the socket, repeating it could stop it.
+pub fn forward_to_winner(command: Command) -> Result<Reply, control::CallError> {
+    let request = command.request();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match control::call(&request) {
+            Err(control::CallError::NotRunning) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// How long a request may wait for the app to get to it.
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 
@@ -111,7 +163,7 @@ fn answer(request: Request) -> Reply {
     match request {
         Request::Ping => Reply::ok(),
         Request::Quit => {
-            handle.quit();
+            handle.request_quit();
             Reply::ok()
         }
         Request::Show { meeting } => {
@@ -123,26 +175,93 @@ fn answer(request: Request) -> Reply {
             reply
         }
         Request::Status => ask(handle, |s| Reply { status: Some(s.service_status()), ..Reply::ok() }),
-        Request::Toggle { origin } => ask(handle, move |s| match s.live.is_some() {
-            true => s.service_stop(origin),
-            false => s.service_start(None, origin),
+        Request::Toggle { origin } => ask_with_reply(handle, move |s, reply| {
+            if s.recording_or_starting() {
+                reply.send(s.service_stop(origin));
+            } else {
+                s.request_recording(None, origin, |answer| reply.send(answer));
+            }
         }),
-        Request::Start { title, origin } => ask(handle, move |s| s.service_start(title, origin)),
+        Request::Start { title, origin } => {
+            ask_with_reply(handle, move |s, reply| s.request_recording(title, origin, |answer| reply.send(answer)))
+        }
         Request::Stop { origin } => ask(handle, move |s| s.service_stop(origin)),
-        Request::WriteUp { meeting, again } => ask(handle, move |s| s.service_write_up(&meeting, again)),
-        Request::RewriteNotes { meeting } => ask(handle, move |s| s.service_rewrite(&meeting)),
-        Request::SetTitle { meeting, title } => ask(handle, move |s| s.service_retitle(&meeting, &title)),
+        Request::WriteUp { meeting, uid, again } => {
+            ask(handle, move |s| s.service_write_up_request(&meeting, &uid, again, None))
+        }
+        Request::RewriteNotes { meeting, uid } => ask(handle, move |s| s.service_rewrite_request(&meeting, &uid, None)),
+        Request::WriteUpForAssistant { meeting, uid, again, origin } => {
+            let origin = Some(assistant_origin(origin));
+            ask(handle, move |s| s.service_write_up_request(&meeting, &uid, again, origin))
+        }
+        Request::RewriteNotesForAssistant { meeting, uid, origin } => {
+            let origin = Some(assistant_origin(origin));
+            ask(handle, move |s| s.service_rewrite_request(&meeting, &uid, origin))
+        }
+        Request::SetTitle { meeting, uid, title } => {
+            ask(handle, move |s| s.service_retitle_request(&meeting, &uid, &title))
+        }
         Request::Changed { meeting } => ask(handle, move |s| s.service_changed(&meeting)),
+        Request::Trash { meeting, uid } => ask(handle, move |s| s.service_trash_request(&meeting, &uid)),
     }
 }
 
-/// Runs `f` on the app's thread and waits for what it says.
-fn ask(handle: &AppHandle<App>, f: impl FnOnce(&mut App) -> Reply + Send + 'static) -> Reply {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+/// The assistant variant is always an assistant's job, whatever an old client put in origin.
+fn assistant_origin(origin: Option<Origin>) -> Origin {
+    match origin {
+        Some(origin) => Origin { by: origin.by, assistant: true },
+        None => Origin::assistant("an assistant"),
+    }
+}
+
+/// Acceptance and timeout use the same lock. Once the reply is accepted, the waiter must
+/// return that reply even if it only wakes after the deadline.
+struct ReplyBy {
+    deadline: Instant,
+    reply: Mutex<Option<Reply>>,
+    ready: Condvar,
+}
+
+impl ReplyBy {
+    fn new(deadline: Instant) -> Self {
+        Self { deadline, reply: Default::default(), ready: Default::default() }
+    }
+
+    fn send(&self, answer: Reply) -> bool {
+        let mut reply = self.reply.lock().unwrap_or_else(|e| e.into_inner());
+        if Instant::now() >= self.deadline {
+            return false;
+        }
+        *reply = Some(answer);
+        self.ready.notify_one();
+        true
+    }
+
+    fn wait(&self) -> Reply {
+        let reply = self.reply.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut reply, _) = self
+            .ready
+            .wait_timeout_while(reply, self.deadline.saturating_duration_since(Instant::now()), |r| r.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        reply.take().unwrap_or_else(|| Reply::error(control::NO_ANSWER))
+    }
+}
+
+fn ask_with_reply(handle: &AppHandle<App>, f: impl FnOnce(&mut App, &ReplyBy) + Send + 'static) -> Reply {
+    let answer = Arc::new(ReplyBy::new(Instant::now() + ANSWER_WITHIN));
+    let waiting = answer.clone();
     handle.update(move |s: &mut App, _| {
-        let _ = tx.send(f(s));
+        if Instant::now() < waiting.deadline {
+            f(s, &waiting);
+        }
     });
-    rx.recv_timeout(ANSWER_WITHIN).unwrap_or_else(|_| Reply::error("Runola didn't answer in time"))
+    answer.wait()
+}
+
+fn ask(handle: &AppHandle<App>, f: impl FnOnce(&mut App) -> Reply + Send + 'static) -> Reply {
+    ask_with_reply(handle, move |s, reply| {
+        let _ = reply.send(f(s));
+    })
 }
 
 /// Does slow work (running another program, say) off the app's thread, then lands its result on
@@ -167,38 +286,40 @@ pub fn window_showing() -> bool {
     HANDLE.get().is_some_and(|handle| handle.is_visible())
 }
 
-/// Posts a desktop notification, with one button if `action` is given. Pressing the button runs
-/// the command; on Linux so does pressing the notification, and on macOS that opens Runola.
-/// Does nothing where `notify-send` is missing, or macOS isn't allowed to show them.
+/// Posts a desktop notice with an optional Show button. Start and Stop need a current target.
 pub fn notify(summary: &str, body: &str, action: Option<(&str, Command)>) {
     // Only a running app posts notifications; tests and headless renders have no handle.
-    if HANDLE.get().is_none() {
-        return;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if HANDLE.get().is_some() {
+        let button = action
+            .filter(|(_, command)| *command == Command::Show)
+            .map(|(label, _)| notifications::Button::Show(label));
+        notifications::post(summary, body, button);
     }
-    if cfg!(target_os = "macos") {
-        #[cfg(target_os = "macos")]
-        notifications::post(summary, body, action);
-        return;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (summary, body, action);
+}
+
+pub fn notify_call(app: &str, offer: u64) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if HANDLE.get().is_some() {
+        notifications::post(
+            &format!("{app} is on a call"),
+            "Record it with Runola?",
+            Some(notifications::Button::Record(offer)),
+        );
     }
-    if !cfg!(target_os = "linux") {
-        return;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (app, offer);
+}
+
+pub fn notify_stop(summary: &str, body: &str, uid: &str) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if HANDLE.get().is_some() {
+        notifications::post(summary, body, Some(notifications::Button::Stop(uid)));
     }
-    let (summary, body) = (summary.to_string(), body.to_string());
-    let action = action.map(|(label, command)| (label.to_string(), command));
-    let _ = std::thread::Builder::new().name("runola-notify".into()).spawn(move || {
-        let mut send = std::process::Command::new("notify-send");
-        send.args(["--app-name=Runola", "--icon=audio-input-microphone"]);
-        if let Some((label, _)) = &action {
-            // With an action, notify-send waits and prints which one was chosen.
-            send.arg(format!("--action=default={label}")).arg("--expire-time=20000");
-        }
-        let Ok(output) = send.arg(&summary).arg(&body).output() else { return };
-        if let Some((_, command)) = action
-            && String::from_utf8_lossy(&output.stdout).trim() == "default"
-        {
-            run(command);
-        }
-    });
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (summary, body, uid);
 }
 
 /// What the tray icon (Linux) or the menu bar item (macOS) shows.
@@ -515,105 +636,140 @@ mod tray {
     }
 }
 
-/// Notifications on macOS, through the User Notifications framework, so they come from Runola
-/// and can carry a button. macOS asks once whether Runola may show them, the first time one is
-/// posted.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod notifications {
+    use std::hash::{BuildHasher, RandomState};
+    #[cfg(target_os = "linux")]
     use std::sync::Mutex;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(target_os = "linux")]
+    use std::time::{Duration, Instant};
 
-    use block2::{DynBlock, RcBlock};
-    use objc2::rc::Retained;
-    use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
-    use objc2::{AnyThread, define_class, msg_send};
-    use objc2_foundation::{NSArray, NSBundle, NSError, NSSet, NSString};
-    use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
-        UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
-        UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions, UNNotificationRequest,
-        UNNotificationResponse, UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
-    };
+    use rune_notify::Notification;
 
-    use super::{Command, run};
+    use super::{App, Command, HANDLE};
 
-    define_class!(
-        /// Hears which notification was pressed, and lets them show while Runola is in front.
-        #[unsafe(super(NSObject))]
-        #[name = "RunolaNotificationDelegate"]
-        struct Delegate;
-
-        unsafe impl NSObjectProtocol for Delegate {}
-
-        unsafe impl UNUserNotificationCenterDelegate for Delegate {
-            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
-            fn will_present(
-                &self,
-                _center: &UNUserNotificationCenter,
-                _notification: &UNNotification,
-                done: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
-            ) {
-                done.call((UNNotificationPresentationOptions::Banner
-                    | UNNotificationPresentationOptions::List
-                    | UNNotificationPresentationOptions::Sound,));
-            }
-
-            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
-            fn did_receive(
-                &self,
-                _center: &UNUserNotificationCenter,
-                response: &UNNotificationResponse,
-                done: &DynBlock<dyn Fn()>,
-            ) {
-                // A button's identifier is its command's name; anything else is the notification
-                // itself being pressed, which opens Runola. Dismissing it is told too, and ignored.
-                let pressed = response.actionIdentifier().to_string();
-                if let Some(command) = Command::parse(&pressed) {
-                    run(command);
-                // SAFETY: a constant the framework defines.
-                } else if pressed == unsafe { UNNotificationDefaultActionIdentifier }.to_string() {
-                    run(Command::Show);
-                }
-                done.call(());
-            }
-        }
-    );
-
-    /// The buttons registered so far, by the command each runs.
-    static BUTTONS: Mutex<Vec<(Command, String)>> = Mutex::new(Vec::new());
     static POSTED: AtomicU64 = AtomicU64::new(0);
 
-    /// The buttons there are, so their categories are registered before anything is posted:
-    /// one registered just before posting can arrive too late, and the button is missing.
-    const BUTTONS_AT_LAUNCH: [(Command, &str); 3] =
-        [(Command::Start, "Record"), (Command::Stop, "Stop"), (Command::Show, "Show")];
+    #[cfg(target_os = "linux")]
+    static PENDING: Mutex<Pending> = Mutex::new(Pending { offer: None, alert: None, timer_running: false });
+    #[cfg(target_os = "linux")]
+    const WAIT_FOR_DAEMON: Duration = Duration::from_secs(3);
 
-    fn center() -> Option<Retained<UNUserNotificationCenter>> {
-        // Outside an app bundle (`cargo run`) the framework throws, so don't ask it.
-        NSBundle::mainBundle().bundleIdentifier()?;
-        Some(UNUserNotificationCenter::currentNotificationCenter())
+    #[cfg(target_os = "linux")]
+    struct Pending {
+        offer: Option<QueuedNote>,
+        alert: Option<QueuedNote>,
+        timer_running: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    struct QueuedNote {
+        note: Notification,
+        offer: Option<Command>,
+        deadline: Instant,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Pending {
+        fn expire(&mut self, now: Instant) -> Option<Instant> {
+            for slot in [&mut self.offer, &mut self.alert] {
+                slot.take_if(|queued| queued.deadline <= now);
+            }
+            self.offer.iter().chain(self.alert.iter()).map(|queued| queued.deadline).min()
+        }
+
+        fn flush(&mut self) {
+            self.expire(Instant::now());
+            for slot in [&mut self.offer, &mut self.alert] {
+                slot.take_if(|queued| rune_notify::post(&queued.note));
+            }
+        }
+    }
+
+    pub(super) enum Button<'a> {
+        Show(&'a str),
+        Record(u64),
+        Stop(&'a str),
+    }
+
+    fn session() -> &'static str {
+        static SESSION: OnceLock<String> = OnceLock::new();
+        SESSION.get_or_init(|| format!("{:016x}", RandomState::new().hash_one(())))
     }
 
     pub(super) fn setup() {
-        let Some(center) = center() else { return };
-        let delegate: Retained<Delegate> = {
-            let this = Delegate::alloc().set_ivars(());
-            // SAFETY: NSObject's plain initializer.
-            unsafe { msg_send![super(this), init] }
+        #[cfg(target_os = "linux")]
+        {
+            let id = "com.zain.runola";
+            let _ = rune_notify::register(&rune_notify::Identity::new(id, "Runola").icon_name(id));
+            rune_notify::on_permission_change(permission_changed);
+        }
+        rune_notify::on_click(clicked);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn permission_changed(permission: rune_notify::Permission) {
+        if permission == rune_notify::Permission::Allowed {
+            PENDING.lock().unwrap().flush();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn expire_pending() {
+        loop {
+            let deadline = {
+                let mut pending = PENDING.lock().unwrap();
+                let Some(deadline) = pending.expire(Instant::now()) else {
+                    pending.timer_running = false;
+                    return;
+                };
+                deadline
+            };
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn clicked(click: rune_notify::Click) {
+        let Some(handle) = HANDLE.get() else { return };
+        let token = click.activation_token().map(str::to_owned);
+        let show = move || match token {
+            Some(token) => handle.activate(token),
+            None => handle.open(),
         };
-        center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        // The center holds its delegate weakly, and this one is wanted for good.
-        std::mem::forget(delegate);
-        for (command, label) in BUTTONS_AT_LAUNCH {
-            register(&center, command, label);
+        if let Some((session_id, action)) = click.action().and_then(|id| id.split_once(':'))
+            && session_id == session()
+        {
+            let action = action.to_owned();
+            handle.update(move |app: &mut App, _| match action.split_once(':') {
+                Some(("start", offer))
+                    if !app.recording_or_starting() && offer.parse().is_ok_and(|number| app.matches_offer(number)) =>
+                {
+                    app.request_recording(None, None, |_| true);
+                }
+                Some(("stop", uid))
+                    if app.live.as_ref().and_then(|live| app.meeting(&live.id)).is_some_and(|m| m.uid == uid) =>
+                {
+                    app.stop();
+                }
+                _ => show(),
+            });
+        } else {
+            show();
         }
     }
 
     pub(super) fn withdraw(command: Command) {
-        if let Some(center) = center() {
-            let id = NSString::from_str(&offer_id(command));
-            center.removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&[id]));
+        let id = offer_id(command);
+        #[cfg(target_os = "linux")]
+        {
+            let mut pending = PENDING.lock().unwrap();
+            pending.offer.take_if(|queued| queued.offer == Some(command));
+            rune_notify::remove(&[&id]);
         }
+        #[cfg(target_os = "macos")]
+        rune_notify::remove(&[&id]);
     }
 
     /// Offers to start or stop are one of a kind: a newer one replaces the one before, and
@@ -622,70 +778,283 @@ mod notifications {
         format!("offer-{}", command.name())
     }
 
-    /// Makes sure macOS knows the button for `command`, which lives in a category of its name.
-    fn register(center: &UNUserNotificationCenter, command: Command, label: &str) {
-        let mut buttons = BUTTONS.lock().unwrap_or_else(|e| e.into_inner());
-        if buttons.iter().any(|(known, shown)| *known == command && shown == label) {
-            return;
+    pub(super) fn post(summary: &str, body: &str, button: Option<Button<'_>>) {
+        let (action, offer) = match button {
+            Some(Button::Show(label)) => (Some((label, "show".into())), None),
+            Some(Button::Record(number)) => {
+                (Some(("Record", format!("{}:start:{number}", session()))), Some(Command::Start))
+            }
+            Some(Button::Stop(uid)) => (Some(("Stop", format!("{}:stop:{uid}", session()))), Some(Command::Stop)),
+            None => (None, None),
+        };
+        let id = offer
+            .map(offer_id)
+            .unwrap_or_else(|| format!("note-{}-{}", std::process::id(), POSTED.fetch_add(1, Ordering::Relaxed)));
+        let mut note = Notification::new(id, summary).body(body).sound(true);
+        if let Some((label, id)) = action {
+            note = note.action(id, label);
+            #[cfg(target_os = "linux")]
+            {
+                note = note.expires_after(Duration::from_secs(20));
+            }
         }
-        buttons.retain(|(known, _)| *known != command);
-        buttons.push((command, label.to_string()));
-        let categories: Vec<_> = buttons
-            .iter()
-            .map(|(command, label)| {
-                let name = NSString::from_str(command.name());
-                let button = UNNotificationAction::actionWithIdentifier_title_options(
-                    &name,
-                    &NSString::from_str(label),
-                    UNNotificationActionOptions::empty(),
-                );
-                UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
-                    &name,
-                    &NSArray::from_retained_slice(&[button]),
-                    &NSArray::new(),
-                    UNNotificationCategoryOptions::empty(),
-                )
-            })
-            .collect();
-        center.setNotificationCategories(&NSSet::from_retained_slice(&categories));
+        #[cfg(target_os = "macos")]
+        let _ = rune_notify::post(&note);
+        #[cfg(target_os = "linux")]
+        {
+            let mut pending = PENDING.lock().unwrap();
+            let slot = if offer.is_some() { &mut pending.offer } else { &mut pending.alert };
+            *slot = Some(QueuedNote { note, offer, deadline: Instant::now() + WAIT_FOR_DAEMON });
+            pending.flush();
+            if !pending.timer_running && (pending.offer.is_some() || pending.alert.is_some()) {
+                pending.timer_running =
+                    std::thread::Builder::new().name("runola-notification-expiry".into()).spawn(expire_pending).is_ok();
+            }
+        }
     }
 
-    pub(super) fn post(summary: &str, body: &str, action: Option<(&str, Command)>) {
-        let Some(center) = center() else {
-            log::info!("not in an app bundle, so no notification: {summary}");
-            return;
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn waiting_notifications_expire_on_their_own_deadlines() {
+        let first = Instant::now() + WAIT_FOR_DAEMON;
+        let second = first + Duration::from_secs(1);
+        let mut pending = Pending {
+            offer: Some(QueuedNote {
+                note: Notification::new("offer-start", "Call started"),
+                offer: Some(Command::Start),
+                deadline: first,
+            }),
+            alert: Some(QueuedNote { note: Notification::new("alert", "Alert"), offer: None, deadline: second }),
+            timer_running: false,
         };
-        if let Some((label, command)) = action {
-            register(&center, command, label);
+        assert_eq!(pending.expire(first), Some(second));
+        assert!(pending.offer.is_none() && pending.alert.is_some());
+        assert_eq!(pending.expire(second), None);
+        assert!(pending.alert.is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod notification_tests {
+    use std::sync::Arc;
+    use std::sync::mpsc::{Sender, channel};
+    use std::time::Instant;
+
+    use rune_dbus::{
+        CallContext, Connection, DbusDecode, Decoder, EncodedBody, Interface, MethodError, PollSource, VarDict,
+    };
+    use rune_notify::Permission;
+
+    use super::*;
+
+    const NAME: &str = "org.freedesktop.Notifications";
+    const PATH: &str = "/org/freedesktop/Notifications";
+    const WAIT: Duration = Duration::from_secs(5);
+    const ID: u32 = 42;
+    const ALERT_ID: u32 = 43;
+
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Capabilities,
+        Notify { replaces: u32, title: String, body: String, actions: Vec<String>, expires: i32 },
+        Close(u32),
+    }
+
+    struct Daemon(Sender<Call>);
+
+    impl Interface for Daemon {
+        fn name(&self) -> &'static str {
+            NAME
         }
-        let (summary, body) = (summary.to_string(), body.to_string());
-        let category = action.map(|(_, command)| command.name());
-        let offer = action.map(|(_, command)| command).filter(|c| matches!(c, Command::Start | Command::Stop));
-        let poster = center.clone();
-        // Asking again once decided returns at once, without asking the person.
-        let then = RcBlock::new(move |allowed: Bool, _error: *mut NSError| {
-            if !allowed.as_bool() {
-                return;
+
+        fn call(&self, _: &CallContext<'_>, member: &str, args: &mut Decoder<'_>) -> Result<EncodedBody, MethodError> {
+            match member {
+                "GetCapabilities" => {
+                    self.0.send(Call::Capabilities).unwrap();
+                    Ok(EncodedBody::encode(&(vec!["actions", "body"],))?)
+                }
+                "Notify" => {
+                    assert_eq!(args.read_str()?, "Runola");
+                    let replaces = args.read_u32()?;
+                    assert_eq!(args.read_str()?, "com.zain.runola");
+                    let title = args.read_str()?.to_owned();
+                    let body = args.read_str()?.to_owned();
+                    let actions = Vec::<String>::decode(args)?;
+                    let hints = VarDict::decode(args)?;
+                    assert_eq!(hints.get("desktop-entry").and_then(|value| value.as_str()), Some("com.zain.runola"));
+                    assert_eq!(hints.get("urgency"), Some(&1u8.into()));
+                    let expires = args.read_i32()?;
+                    let id = if actions.len() == 2 { ALERT_ID } else { ID };
+                    self.0.send(Call::Notify { replaces, title, body, actions, expires }).unwrap();
+                    Ok(EncodedBody::encode(&(id,))?)
+                }
+                "CloseNotification" => {
+                    self.0.send(Call::Close(args.read_u32()?)).unwrap();
+                    Ok(EncodedBody::encode(&())?)
+                }
+                _ => Err(MethodError::unknown_method(member)),
             }
-            let content = UNMutableNotificationContent::new();
-            content.setTitle(&NSString::from_str(&summary));
-            content.setBody(&NSString::from_str(&body));
-            content.setSound(Some(&UNNotificationSound::defaultSound()));
-            if let Some(category) = category {
-                content.setCategoryIdentifier(&NSString::from_str(category));
-            }
-            let id = match offer {
-                Some(command) => offer_id(command),
-                None => format!("note-{}", POSTED.fetch_add(1, Ordering::Relaxed)),
-            };
-            let request =
-                UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&id), &content, None);
-            poster.addNotificationRequest_withCompletionHandler(&request, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a private D-Bus session: scripts/real-test.sh --notifications-only"]
+    fn notifications_use_the_private_session() {
+        let private = std::env::var("RUNOLA_TEST_NOTIFY_BUS").expect("run scripts/real-test.sh --notifications-only");
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+        assert!(private.starts_with("unix:abstract=runola-notify-") && address.split(',').next() == Some(&private));
+        let bus = Connection::session().unwrap();
+        assert!(!bus.name_has_owner(NAME, WAIT).unwrap());
+
+        let spec = rune::AppSpec::new("Runola", (400.0, 400.0), App::default, crate::ui::view);
+        let handle = rune::App::new(spec).handle();
+        let (wake, woken) = channel();
+        handle.shared.core.connect(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        install(handle.clone());
+        woken.recv_timeout(WAIT).unwrap();
+
+        let (ready, permission) = channel();
+        rune_notify::permission(move |status| ready.send(status).unwrap());
+        assert_eq!(permission.recv_timeout(WAIT).unwrap(), Permission::Unavailable);
+
+        let mut app = App::default();
+        app.offer_call("Dismissed call".into());
+        app.take_offer();
+        app.offer_call("Earlier call".into());
+        app.offer_call("Firefox".into());
+        notify("Earlier alert", "Example body", None);
+        notify("Latest alert", "Example body", None);
+
+        let (sent, calls) = channel();
+        assert!(bus.serve_at(PATH, Daemon(sent)));
+        let pump = |deadline| {
+            assert!(
+                rune_dbus::poll_until(&mut [PollSource::read(bus.as_fd())], Some(deadline)).unwrap(),
+                "timed out waiting for a notification daemon call"
+            );
+            bus.pump_incoming().unwrap();
+        };
+        let (ready, permission) = channel();
+        rune_notify::on_permission_change(move |status| {
+            notifications::permission_changed(status);
+            let _ = ready.send(status);
         });
-        center.requestAuthorizationWithOptions_completionHandler(
-            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-            &then,
+        let next_call = || {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                if let Ok(call) = calls.try_recv() {
+                    return call;
+                }
+                pump(deadline);
+            }
+        };
+        let deadline = Instant::now() + WAIT;
+        assert_eq!(bus.request_name(NAME, 0, WAIT).unwrap(), 1);
+        assert_eq!(next_call(), Call::Capabilities);
+        while permission.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap()
+            != Permission::Allowed
+        {}
+
+        let button = |title: &str, body: &str, label: &str, replacement| {
+            let Call::Notify { replaces, title: posted, body: message, actions, expires } = next_call() else {
+                panic!("expected a notification for {title}");
+            };
+            assert_eq!((replaces, posted.as_str(), message.as_str(), expires), (replacement, title, body, 20_000));
+            assert_eq!((&actions[..2], actions[3].as_str()), (&["default".to_string(), String::new()][..], label));
+            actions[2].clone()
+        };
+        let invoke = |action: &str| {
+            bus.emit_signal(None, PATH, NAME, "ActionInvoked", &(ID, action)).unwrap();
+            woken.recv_timeout(WAIT).unwrap();
+        };
+        let updates = |app: &mut App| {
+            for update in handle.shared.take_updates() {
+                update(app, &mut rune::Tx::default());
+            }
+            while woken.try_recv().is_ok() {}
+            handle.shared.core.take_window().window.is_some()
+        };
+        let offer = |app: &mut App, caller: &str, replaces| {
+            app.offer_call(caller.into());
+            button(&format!("{caller} is on a call"), "Record it with Runola?", "Record", replaces)
+        };
+        let first = button("Firefox is on a call", "Record it with Runola?", "Record", 0);
+        assert_eq!(
+            next_call(),
+            Call::Notify {
+                replaces: 0,
+                title: "Latest alert".into(),
+                body: "Example body".into(),
+                actions: vec!["default".into(), String::new()],
+                expires: -1,
+            },
         );
+        let current = offer(&mut app, "Firefox", ID);
+        assert_ne!(first, current, "a new call gets a new button even for the same app");
+        invoke(&first);
+        assert!(updates(&mut app) && app.live.is_none(), "the previous call's button only shows the window");
+        invoke(&current.replacen(':', "-previous:", 1));
+        assert!(updates(&mut app) && app.live.is_none(), "a previous launch's button only shows the window");
+        invoke(&current);
+        updates(&mut app);
+        assert!(app.live.is_some(), "Record runs the Start command");
+        assert_eq!(next_call(), Call::Close(ID));
+
+        let uid = app.meeting(&app.live.as_ref().unwrap().id).unwrap().uid.clone();
+        notify_stop("Stop the first recording", "Example body", &uid);
+        let stop = button("Stop the first recording", "Example body", "Stop", 0);
+        invoke(&stop);
+        app.stop();
+        app.start();
+        assert!(updates(&mut app) && app.live.is_some(), "a delayed Stop must not stop the next recording");
+        assert_eq!(next_call(), Call::Close(ID));
+
+        let uid = app.meeting(&app.live.as_ref().unwrap().id).unwrap().uid.clone();
+        notify_stop("Stop the live recording", "Example body", &uid);
+        let stop = button("Stop the live recording", "Example body", "Stop", 0);
+        invoke(&stop);
+        updates(&mut app);
+        assert!(app.live.is_none(), "Stop runs for the recording it names");
+        assert_eq!(next_call(), Call::Close(ID));
+
+        let dismissed = offer(&mut app, "Teams", 0);
+        invoke(&dismissed);
+        crate::ui::actions::dismiss_offer(&mut app, &mut rune::Tx::default());
+        assert!(updates(&mut app) && app.live.is_none(), "a dismissed call's button only shows the window");
+        assert_eq!(next_call(), Call::Close(ID));
+
+        notify("Recording alert", "Example body", None);
+        assert_eq!(
+            next_call(),
+            Call::Notify {
+                replaces: 0,
+                title: "Recording alert".into(),
+                body: "Example body".into(),
+                actions: vec!["default".into(), String::new()],
+                expires: -1
+            },
+        );
+        bus.emit_signal(None, PATH, NAME, "ActionInvoked", &(ALERT_ID, "default")).unwrap();
+        woken.recv_timeout(WAIT).unwrap();
+        assert!(handle.shared.core.take_window().window.is_some(), "clicking the body requests the window");
+
+        let file = std::path::Path::new("/private/folder/meeting.wav");
+        app.import = Some(crate::app::Import::of(file));
+        let error = format!("reading {}: permission denied", file.display());
+        app.apply(crate::engine::Update::Imported(Err(error.clone())));
+        assert_eq!(
+            next_call(),
+            Call::Notify {
+                replaces: 0,
+                title: "meeting.wav wasn’t imported".into(),
+                body: "Open Runola for details.".into(),
+                actions: ["default", "", "show", "Show"].map(String::from).into(),
+                expires: 20_000,
+            },
+        );
+        assert_eq!(app.import.unwrap().failed.as_deref(), Some(error.as_str()));
     }
 }
 
@@ -905,6 +1274,19 @@ pub mod menu_bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_waiting_past_its_deadline_never_connects() {
+        let folder = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(folder.path()).unwrap();
+        let engine = crate::engine::Engine::on_library(library, Arc::new(|| {}));
+        let mut app = App { engine: Some(engine), ..App::default() };
+        let answer = ReplyBy::new(Instant::now());
+        assert_eq!(answer.wait().error.as_deref(), Some(control::NO_ANSWER));
+        app.request_recording(None, None, |reply| answer.send(reply));
+        assert!(!app.recording_or_starting());
+        assert!(app.engine.unwrap().meetings().unwrap().is_empty());
+    }
 
     #[test]
     fn commands_round_trip_through_their_names_and_flags() {

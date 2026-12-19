@@ -5,14 +5,18 @@ pub mod action_items;
 pub mod actions;
 pub mod assistants;
 pub mod components;
+pub mod confirm;
+mod containment;
 pub mod home;
 pub mod icons;
 pub mod import;
 pub mod meeting;
+pub mod menu;
 pub mod onboarding;
 pub mod palette;
 pub mod people;
 pub mod settings;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod theme;
 pub mod transcript;
@@ -61,7 +65,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     cx.press_on_return();
     cx.focus_ring(2.0, 2.0, p.focus_ring);
     cx.help_look(rune::HelpLook::system(dark).skip_delay(0.3));
-    if let Some(width) = cx.layout_with("root", |[_, _, w, _]| w.round()) {
+    // The window's own width, which is known before anything is laid out. Reading the root's
+    // rect instead answers only after a layout, so the first frame built everything twice.
+    let width = cx.window_width().round();
+    if width > 0.0 {
         s.laid_out_at(width);
     }
     let [sidebar_docked, transcript_docked] = s.docked();
@@ -130,6 +137,18 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.whats_new && s.onboarding.is_none() {
         root = root.children(whats_new::sheet(p));
     }
+    if let Some((rename, person)) =
+        s.person_rename.as_ref().filter(|r| r.confirming).and_then(|r| Some((r, s.person(&r.key)?)))
+    {
+        let body = people::confirmation(s, p, person, rename);
+        root = root.children(confirm::modal(p, "rename-confirm", "Rename everywhere?", body, people::cancel_rename));
+    }
+    if let Some(confirm) = &s.confirm {
+        root = root.children(confirm::layers(p, confirm));
+    }
+    if s.shortcuts && s.onboarding.is_none() {
+        root = root.children(shortcuts::sheet(s, p, k));
+    }
     if let Some(palette) = &s.palette {
         for layer in palette::layers(s, p, k, palette) {
             root = root.child(layer);
@@ -139,7 +158,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some((message, _)) = &s.toast {
         root = root.child(toast(s, p, message));
     }
-    root
+    // A menu hangs over whatever opened it, a sheet included.
+    root.children(menu::layers(s, p, k, cx))
 }
 
 /// A panel called up in a window too narrow for it, over the card. A click outside it, or
@@ -207,13 +227,13 @@ fn offer(p: &Pal, app: &str) -> El {
                 .child(
                     components::action_button(p, "offer-record", None, "Record", true, true)
                         .radius(15.0)
-                        .on_press_tx(actions::record_offer),
+                        .on_press(actions::record_offer),
                 )
                 .child(
                     ChromeButton::new("offer-dismiss", "Not this one")
                         .icon(&I::CLOSE, 12.0)
                         .build(p)
-                        .on_press_tx(actions::dismiss_offer),
+                        .on_press(actions::dismiss_offer),
                 ),
         )
 }
@@ -254,7 +274,7 @@ fn ended_in_header(p: &Pal) -> El {
                 .h(24.0)
                 .px(10.0)
                 .radius(12.0)
-                .on_press_tx(actions::stop),
+                .on_press(actions::stop),
         )
         .child(keep_recording(p))
 }
@@ -296,7 +316,7 @@ fn toast(s: &App, p: &Pal, message: &str) -> El {
                     .build(p)
                     .h(24.0)
                     .radius(12.0)
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                    .on_press(|s: &mut App, tx: &mut Tx| {
                         tx.instant();
                         s.undo();
                     }),
@@ -338,7 +358,7 @@ fn header(s: &App, p: &Pal) -> El {
                 .hint(keys("⌘\\"))
                 .on(s.showing(Panel::Sidebar))
                 .build(p)
-                .on_press_tx(actions::toggle_sidebar),
+                .on_press(actions::toggle_sidebar),
         )
         .child(el().grow(1.0))
         .children((ended_place(s) == Some(Ended::Header)).then(|| ended_in_header(p)))
@@ -351,7 +371,7 @@ fn header(s: &App, p: &Pal) -> El {
                 .width(200.0)
                 .build(p)
                 .mr(6.0)
-                .on_press_tx(crate::palette::open),
+                .on_press(crate::palette::open),
         )
         .child(
             ChromeButton::new("transcript-toggle", "Transcript")
@@ -360,7 +380,7 @@ fn header(s: &App, p: &Pal) -> El {
                 .on(open && s.showing(Panel::Transcript))
                 .enabled(open)
                 .build(p)
-                .on_press_tx(actions::toggle_transcript),
+                .on_press(actions::toggle_transcript),
         )
 }
 
@@ -370,6 +390,7 @@ fn card(s: &App, p: &Pal, k: &Kit) -> El {
         (None, crate::app::View::ActionItems, _) => action_items::page(s, p),
         (None, crate::app::View::People, _) => people::list(s, p),
         (None, crate::app::View::Person(key), _) => people::page(s, p, k, key),
+        (None, crate::app::View::Unsaved(uid), _) => meeting::unsaved_page(s, p, k, uid),
         (None, crate::app::View::Meetings, Some(import)) => import::card(p, k, import),
         (None, crate::app::View::Meetings, None) => home::home(s, p, k),
     };
@@ -396,15 +417,16 @@ fn sidebar_handle() -> El {
             Phase::Down => s.drag_from = s.sidebar_width,
             Phase::Move if d.dx.abs() < 2.0 && s.sidebar_width == s.drag_from => {}
             Phase::Move => {
+                use crate::window_state::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
                 // Not so wide that the card, or the transcript beside it, would have to give way.
                 let transcript = if s.docked()[1] { s.transcript_width + GUTTER } else { 0.0 };
                 let window = s.window_width.get();
                 let widest = if window > 0.0 {
-                    (window - GUTTER - CARD_MIN_WIDTH - transcript).clamp(240.0, 440.0)
+                    (window - GUTTER - CARD_MIN_WIDTH - transcript).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
                 } else {
-                    440.0
+                    SIDEBAR_MAX_WIDTH
                 };
-                s.sidebar_width = (s.drag_from + d.dx).clamp(240.0, widest);
+                s.sidebar_width = (s.drag_from + d.dx).clamp(SIDEBAR_MIN_WIDTH, widest);
             }
             Phase::Up => {
                 // Escape, or the window losing the pointer, puts the width back.
@@ -415,3 +437,6 @@ fn sidebar_handle() -> El {
         },
     )
 }
+
+#[cfg(test)]
+mod first_frame_tests;

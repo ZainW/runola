@@ -1,4 +1,113 @@
-# Backend benchmarks
+# Benchmarks
+
+## Window, processes and audio (Linux)
+
+```sh
+scripts/perf.sh --out target/before.json
+# Make the change, then:
+scripts/perf.sh --out target/after.json
+scripts/perf.sh --compare target/before.json target/after.json
+```
+
+Allow about 20 minutes plus a release build on the machine in [results.md](results.md#release-baseline-2026-12-18).
+`--only window backend size` takes about five minutes. Other groups: `recording` (window
+fixture), `capture` (real encoder), `pipeline`, `attribution`. Default: five runs, `target/perf.json`.
+`--runs 1` checks the setup. Use Python 3.10+, GNU strip, ffmpeg, the normal build tools and
+a working offscreen wgpu adapter. No display is needed. Each Runola process gets a temporary
+HOME, XDG folders and library, with the keyring off. The script stops on failed checks.
+Rune's frame hooks and Linux process counters supply the timings and memory figures directly;
+no Strobe installation or background service is needed.
+
+For the extra round-two cases run `scripts/perf.sh --only details --out target/details.json`
+on Linux with glibc and a C compiler. This group is opt-in so a default run still has the
+same rows as the baseline. It includes:
+
+- The `first_search` test on 600 one-hour meetings. Linux `rchar` counts logical bytes,
+  including cache hits. CPU sums all child threads. Separately, `latency` times a cold
+  `pricing` query through opening its top match on the standard library with a two-hour
+  newest meeting. It excludes debounce, rendering and the delay until the next frame.
+  `sequence` uses that same library to measure logical reads per prefix. Compare its
+  ordered-hit SHA256 on stderr across builds, including places, snippets and highlights.
+- A sweep through all 600 pages, then Home and reopening the most recent 20 in reverse.
+  Source, display and document counters are string capacities, excluding container overhead.
+- Home, full live level history, the palette with the 30-command catalogue (normal availability
+  rules apply), and a 40-row pop-up. Timings use 120 rebuilds after 30 warmups. Each scene
+  runs again with `perf-calls.c` preloaded **only in the isolated test**. It counts successful
+  `malloc`, `calloc` and `realloc` calls and requested bytes on the frame thread between
+  consecutive frame markers. This includes runtime overhead and excludes worker threads,
+  direct mappings and aligned allocations. It doesn't measure retained memory.
+
+**Launch means the first complete frame.** Prefer the real window, timed from spawn
+to its first buffered Wayland commit. See [the private Sway comparison](launch.md)
+for commands, cache conditions, blocking-service tests and the loader profile. The
+next DMA-BUF commit measures GPU takeover separately. Without a compositor, use the
+`CPU painter` row when present. The older `start 600 pixels ms` and `fonts start 600
+pixels ms` keys still compare directly; the table labels them **headless, waits for
+GPU**. They include readback and are not the window launch number.
+
+`scripts/perf.sh --only launch` alternates the normal and font-free headless builds of
+the first frame, then the pipeline cache on and off. With `Xvfb` on PATH it also starts
+a private X11 display to compare Rune's automatic and CPU-only startup. These timestamps
+start inside the test, unlike the spawn-to-pixels timer.
+
+Launch has two numbers and they are different things. **First pixels** is when anything of
+the real window is on screen. **First complete frame** is when everything is. On Linux Rune
+paints a window's first frame on the CPU before a GPU exists, and that frame is the whole
+window, so in a window the two are one moment; the GPU takes the window over later without
+changing a pixel anyone can see. The headless harness has no window and waits for the GPU,
+which is what `fonts start 600 pixels ms` times. `CPU painter start 600 pixels ms` times the
+same test with `RUNE_CPU_FIRST=only`: the frame a window shows first, through a one-pixel
+readback, with no GPU made. Neither is a time on a monitor. `X11 … first CPU frame ms` is
+that frame in a real X11 window, and `X11 … GPU takes over ms` the hand-over, where the
+display lets a GPU present (Xvfb doesn't).
+
+For packet timings apply `git apply docs/benchmarks/import-timing.patch` in a clean checkout,
+then run `scripts/perf.sh --only pipeline`. The example emits `stages` followed by seconds
+of thread CPU for decode/mix, conversion and peak/encode, then elapsed seconds for the final
+track sync. Undo with `git apply -R docs/benchmarks/import-timing.patch` before other runs.
+For a separate correctness run use `RUNOLA_PERF_COMPARE=1 scripts/perf.sh --only pipeline`.
+It emits the digest of the whole timed transcript on stderr. The extra write happens
+after transcription but still counts toward child wall time and peak RSS.
+
+- Each row gives N, median and min–max across runs. Compare like machines and matching groups.
+  Overlapping ranges or a change no larger than either spread count as **within noise**.
+  Check `runs[].load` (uptime before each trial) and alternate builds to check a close result.
+- **Start**: fresh process, warm files and GPU disk cache. From spawn through Rune's first
+  offscreen submission and a blocking one-pixel readback, including test startup, `Engine::open`,
+  summaries, fonts and GPU setup. No compositor, scanout, tray or updater. Only the ignored
+  release test enables `rune/tooling`. Rune never sends a headless presentation timestamp.
+- **Frames**: 1240×820 at 1×, 600 meetings, newest two hours. CPU wall time through wgpu
+  submission, excluding later GPU completion, pacing and PNG encoding. Update includes input,
+  poll, view, layout and paint; text overlaps those stages. Don't add nested times. A zero
+  means Rune reused work. Static pages force rebuilds; idle windows don't draw at that rate.
+  Per run: nearest-rank p50/p95/p99, worst and counts above each budget. The worst catches
+  a single delayed search that p99 can miss. Wheels: 120 events over two virtual seconds.
+  Typing: `pilot`, 80 ms apart, including the debounce. Playback advances every frame;
+  recording runs for 60 wall seconds at 10 Hz. Both simulate audio in the view.
+- **Attribution** replays that same minute without waiting between frames to check the effect
+  of pacing. In another process it times filtering and sorting 1,800 action items (two warmups,
+  median of nine), then counts the bytes held in both transcript representations after `pilot`.
+- **Memory**: `/proc/self/smaps_rollup` MiB at frame boundaries, including mapped libraries
+  and driver memory. PSS divides shared pages among processes. On glibc ≥2.33 `mallinfo2`
+  samples arena bytes in use plus malloc mappings, including allocator caches, without
+  per-allocation hooks. Samples briefly lock arenas. Compare within each process: open 20,
+  then search 20 and clear; separately close both overlays 10 and 20 times using fixture
+  device settings. A high-water mark alone doesn't prove a leak.
+- **Backend** keeps `bench`'s inner medians on 600 one-hour meetings (3–9 core passes, seven
+  CLI processes or MCP requests). The historical “read every meeting in full” row includes
+  serial name guessing, unlike the current window. Separate process peaks
+  use Linux `getrusage` from a small launcher. MCP lists, searches and checks all 1,200 lines.
+  **Pipeline** imports an hour of stereo AAC tone to mono Opus, then writes it up against
+  the real-test loopback services (two returned lines; peak includes the server buffering the
+  upload). Speech uses five minutes of looped two-speaker audio and local Parakeet + Sortformer
+  copies only if installed. RTF = wall seconds / 300. No model downloads.
+- **Capture** runs up to five independent five-minute private PipeWire graphs together, with
+  WirePlumber's policy-only profile, a silent virtual mic and a null sink playing a tone.
+  It needs `pipewire`, `wireplumber`, `pw-cli`, `pw-dump`, `pw-play`. Only the recorder is
+  sampled: CPU as a percentage of one core and median resident memory at 1 Hz after the first
+  second. **Size** reports both the files `package.sh` actually copies and stripped copies.
+
+## Backend audit
 
 Before-and-after measurements for the backend audit fixes described in
 [`../backend-reliability.md`](../backend-reliability.md). The side-by-side tables are in
@@ -68,7 +177,7 @@ git -C ../bench-baseline apply "$PWD/docs/benchmarks/baseline-866eb73-capture-me
   scripts/bench-backend.sh "$OLDPWD/docs/benchmarks/raw/baseline-866eb73.jsonl" baseline-866eb73)
 
 python3 -I scripts/bench-compare.py docs/benchmarks/raw/baseline-866eb73.jsonl \
-  docs/benchmarks/raw/after-<sha>.jsonl > docs/benchmarks/results.md
+  docs/benchmarks/raw/after-<sha>.jsonl > target/backend-comparison.md
 ```
 
 That baseline setup was checked from a fresh clone at 866eb73 with the harness from 801e0f9: both

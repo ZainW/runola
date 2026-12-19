@@ -341,7 +341,7 @@ pub(crate) fn snippet(p: &Pal, key: &str, body: &str) -> El {
                 .icon(&I::COPY, 13.0)
                 .style(Chrome::Text)
                 .build(p)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                .on_press(move |s: &mut App, tx: &mut Tx| {
                     tx.copy(copied.clone());
                     s.say("Copied");
                 }),

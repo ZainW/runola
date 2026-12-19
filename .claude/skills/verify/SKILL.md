@@ -117,6 +117,13 @@ A script is a JSON array of events, timed in seconds:
   registered global shortcut and die with "unknown shortcut registration".
 - Also available: `"type": "drag"` with `dx`/`dy`, `"type": "wheel"`, `{"paste": "text"}`, and
   `"button": "secondary"` for a right click.
+- A menu (More, a picker in Settings) is drawn in the window on Linux, so drive it as the
+  user does: tap the control, then tap a row by its key, `menu-item-<id>` (`rv keys` lists
+  them as `menuitem`), or press `ArrowDown`, `Enter`, `Escape`. Don't use
+  `{"type": "menu-pick"}` or `"menu-cancel"`: they answer Rune's queue directly and skip the
+  drawn menu, so the action runs but the menu stays on screen and nothing about the menu
+  itself is proved. The scenes `menu-more`, `menu-model` and `menu-template` start with one
+  open. On a Mac these are native menus, which no scene shows.
 
 Rune's own complaints about the run print as lines starting `rune:` (for example "an item has an
 empty id"). `rv scene` keeps them on screen. When a tap seems to do nothing, read them first.
@@ -162,9 +169,10 @@ rv mcp call retitle_meeting '{"meeting":"Design crit","title":"Design review"}'
 
 `rv mcp` initializes a session, makes one request and prints the result's text, with
 `isError: true` first when the tool refused. The tools listed depend on access: `read` gives
-`runola_status`, `list_meetings`, `search_meetings`, `read_meeting` and `read_transcript`.
-`edit` adds `rename_speaker` and `retitle_meeting`, `write_up` adds `write_up_meeting` and
-`rewrite_notes`, and `record` adds the recording tools. Every call, including refused ones,
+`runola_status`, `list_meetings`, `list_action_items`, `search_meetings`, `read_meeting` and
+`read_transcript`. `list_action_items` lists the action items from finished notes with their
+ticks. `edit` adds `rename_speaker` and `retitle_meeting`, `write_up` adds `write_up_meeting`
+and `rewrite_notes`, and `record` adds the recording tools. Every call, including refused ones,
 shows up in `rv cli assistants log`.
 
 ## Evidence

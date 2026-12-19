@@ -12,10 +12,12 @@ pnpm run deploy   # build, then wrangler deploy (needs `wrangler login`)
 
 ## What changes without a deploy
 
-The site asks GitHub for the latest release's `latest.json`, the manifest the Release workflow
-publishes. While there is none (or the repository is private) the download page says Runola
-isn't out yet. Once a release is published it shows the version, the install command, the
-archives and their checksums. The answer is kept for five minutes.
+The site reads the latest release's `latest.json` from the `runola-releases` R2 bucket, the
+manifest `scripts/mirror-release.sh` copies there after the Release workflow publishes it.
+While there is none the download page says Runola isn't out yet. Once a release is published it
+shows the version, the install command, the archives and their checksums. A failed read, a
+malformed manifest or a read slower than 1.5 s counts as no release, and the parsed manifest
+is kept in the Worker's Cache API for five minutes.
 
 `VITE_SAMPLE_RELEASE=1 pnpm dev` shows the site as it looks with a release.
 
@@ -42,11 +44,32 @@ They are headless renders of the app's built-in scenes, so everyone in them is m
 runola --scene after --size 1240x820 --theme light --snap after-light.png
 ```
 
-`public/shots` holds `after` and `during` in both themes at 1240 and 2480 pixels wide, `during`
-rendered at 420x600 for phones (`during-narrow-*`, at 420 and 840 pixels wide), and the
-transcript card cropped from `playing` rendered at 1240x640. All are AVIF (`avifenc -q 62`).
+`public/shots` holds, in both themes and as AVIF (`avifenc -q 62`):
+
+- `after` and `during` at 1240x820, saved 2480 pixels wide as rendered and resized to 1240.
+- `during-narrow-*`: `during` at 420x600 for phones, 840 pixels wide as rendered and 420.
+- `transcript-*`: the transcript card from `playing` at 1240x640,
+  `magick … -crop 756x1194+1706+75` of the render.
+- `ask-*`: the ⌘K palette from `ask-all` at 1240x820, without its one-point border,
+  `-crop 1276x810+602+178`, and that resized to 638.
+- `ask-narrow-*`: the same from `ask-all` at 344x600, `-crop 636x972+26+178`, and that resized
+  to 318. The page shows it below 670 px, where the wide palette stops fitting. 344 points is the
+  narrowest window that shows the whole question, so the picture is close to full size at 320 px.
+
+`docs/screenshots` (the repository README's pictures) are `after` in light and `during` in dark
+as rendered. Regenerate every shot from one build, so they all match. `public/og.png` is not a
+render: it is a composed card with an older window in it.
+
+The terminal figure on the home page is text, not a screenshot. It is what `runola-cli` printed
+for the same made-up meeting; run the commands again and paste when their output changes.
 
 ## Fonts
 
-Inter, Geist Mono and Charter, the faces the app bundles, as `woff2`. Charter is subset to
-Latin with `pyftsubset`. The licences are beside them in `public/fonts`.
+Inter, Geist Mono and Charter, the faces the app bundles, as `woff2`. Charter is a Latin
+subset. Inter and Geist Mono are now subset with `pyftsubset --layout-features='*'` to Latin
+(`U+0020-007E`, `U+00A0-00FF`) plus the non-Latin-1 marks the site uses: Δ, curly quotes,
+dashes, `•`, `…`, arrows (`←`–`↓`), `≥`, `€` and `™` (Inter also keeps `✓`). They keep their
+`wght` axis (400–700) and every OpenType feature their originals had (`calt`, `case`, `locl`,
+`tnum`, `kern` for Inter; `locl` for Geist Mono). Inter went from 90.8 kB to 27.9 kB and Geist
+Mono from 33.2 kB to 14.2 kB. `⌘` (U+2318) is in none of the original faces, so it still comes
+from the system fallback. The licences are beside them in `public/fonts`.

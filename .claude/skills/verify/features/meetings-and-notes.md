@@ -13,6 +13,18 @@ from the terminal.
 - `cli-list-show`: `runola list` and `runola show` print meetings, notes and transcripts.
 - `retitle`: `runola title` (or MCP `retitle_meeting`) renames a meeting and its folder.
 - `speaker-name`: `runola speaker` (or MCP `rename_speaker`) names a speaker throughout the transcript.
+- `keep-recording`: **Keep This Recording** in the More menu (a separator after Notes For…), or
+  "Keep this recording" / "Let this recording expire" in ⌘K. Scene `kept-recording` has it kept
+  with a 30-day setting, so the facts row shows a "Recording kept" chip; under Forever there is
+  no chip, and the menu says "Recordings are kept forever now". `rv scene kept-recording k
+  --script <[{"t":0.3,"key":"more"}]>` shows the checked item.
+- `stop-write-up`: ⌘K "Stop writing up" in scene `working`, reached by an arrow key and Enter,
+  never by Enter alone. The write-up's own **Stop** button is `stop-write-up`.
+- `shortcuts-sheet`: `?` (or ⌘K "Keyboard shortcuts") opens scene `shortcuts`; **Done**
+  (`shortcuts-done`) or Escape closes it. It lists every key, from one table.
+- `find-keys`: Ctrl+F in a meeting with a transcript goes to **Find in transcript** (key
+  `transcript-find`), and Ctrl+Shift+F to the sidebar's filter.
+- `palette-choice`: ⌘K "Notes for…" shows its choices as palette rows (scene `palette-choice`).
 - `todo`: `runola todo` lists open action items from every meeting's notes.
 
 ## How to get to it (user POV)
@@ -38,6 +50,18 @@ Preconditions:
   (Edit), `copy` (Copy notes), `folder` (Show in folder), the transcript's `Go to MM:SS` buttons
   and a `guess-3` chip (Call Speaker 3 Jonas). `rv text m-after enhanced` shows the **Pricing**
   and **Hamburg pilot** sections.
+- **The More menu, with the pointer.** Run `rv scene menu-more m-more`: the menu hangs under
+  the More button, and `rv keys m-more` lists its rows as `menuitem` (`menu-item-rename`,
+  `menu-item-copy-notes`…). To pick one, write
+  `[{"t":0.3,"key":"more"},{"t":0.8,"key":"menu-item-copy-notes"}]` to `m-pick.json` in the
+  evidence folder and run `rv scene after m-pick --script target/verify/evidence/m-pick.json
+  --at 2`. `rv text m-pick toast` prints `Notes copied`, and no `menuitem` is left.
+- **The More menu, with the keyboard.** Tab reaches More on the eighteenth press in the
+  `after` scene (check with a capture: the tree marks one element `focused`). Follow those
+  with `{"type":"key","name":"Enter"}`, `ArrowDown` and `Enter` again, 0.2 s apart, and
+  capture a second after the last: the toast says `Notes copied` and `more` is focused
+  again. With `Escape` in place of the last two keys there is no toast, no `menuitem`, and
+  `more` is focused.
 - **List and show.** Run `rv cli list`. It prints three rows, newest first: `Weekly sync`,
   `Design crit`, `Pricing call`, each marked `notes ready`. Run
   `rv cli show "Pricing call" --notes`. It prints `## Pricing` with `**Twelve dollars per seat**`

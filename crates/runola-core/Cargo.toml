@@ -24,7 +24,6 @@ sha2 = "0.11"
 ed25519-dalek = { version = "3", default-features = false }
 # Reads recordings made elsewhere, for importing: pure Rust, no ffmpeg. Opus it only unwraps;
 # libopus, already linked for recording, decodes it.
-# 0.5, as Rune's rune-media uses: 0.6 would link a second copy of every codec into the app.
 symphonia = { version = "0.5.5", default-features = false, features = ["aac", "adpcm", "aiff", "alac", "caf", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 
 [features]
@@ -33,6 +32,8 @@ default = ["local"]
 local = ["dep:transcribe-cpp"]
 # Use cpal instead of PipeWire on Linux. For testing the path macOS takes.
 cpal-backend = ["dep:cpal", "dep:rtrb"]
+# Exposes note-write failure injection to the window's tests.
+test-notes-io = []
 
 # macOS builds libopus from source (CMake is needed for the on-device engine anyway), so nothing
 # has to be installed first, and runs the on-device engine on the GPU through Metal.
@@ -46,11 +47,13 @@ block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSUUID", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSFileManager", "NSError", "NSString", "NSURL", "NSUUID", "NSValue"] }
 
 # Elsewhere libopus comes from the system, and the on-device engine runs on the processor.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 opusic-sys = { version = "0.7", default-features = false }
+# Moves a meeting's folder to the trash on Linux and the BSDs.
+trash = "5"
 transcribe-cpp = { version = "=0.6.0", default-features = false, optional = true }
 
 # Everywhere but Linux, audio goes through cpal (Core Audio on macOS). On Linux it is PipeWire;

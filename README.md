@@ -45,8 +45,10 @@ has to run as the app bundle for macOS to ask at all, so use the script rather t
 If system audio isn't allowed, only your side is recorded, and after five seconds the recording
 says so and where to turn it on: System Settings → Privacy & Security → Screen & System Audio
 Recording, then quit and reopen Runola.
-The menu bar item has the same commands as the Linux tray, and Runola offers to record when a
-meeting app opens the microphone (the first offer asks to send notifications).
+The menu bar item has the same commands as the Linux tray. Runola offers to record when a
+meeting app opens the microphone. On macOS the first offer asks to send notifications. On
+Linux the offer uses your desktop’s notification service. Press **Record** to start recording or
+click the notification itself to open Runola.
 
 ### Without building
 
@@ -87,7 +89,9 @@ Last, `scripts/site-release.sh` deploys the website from the new tag, then has C
 (`claude -p`) read what changed since the previous release and check the site's copy and this
 README against it. If anything is out of date it opens a pull request with the fixes; once that
 is merged, `scripts/site-release.sh --deploy-master` puts it live. Without `claude` installed,
-or with `SITE_COPY=0`, it only deploys.
+or with `SITE_COPY=0`, it only deploys. After a deploy, `scripts/site-smoke.sh` checks that
+every page in the sitemap, the installer, the social card, `robots.txt`, `/assistants.md` and
+every release-note image answer 200 with the right content type.
 
 The Mac app is signed with a Developer ID, notarized and stapled by the private action
 [`ZainW/macos-sign`](https://github.com/ZainW/macos-sign), with the same certificate as Mdow. It
@@ -187,12 +191,35 @@ The first launch walks through choosing where meetings are kept, the transcripti
 who writes the notes; change them in Settings (Ctrl+,), or use the environment variables below.
 A meeting that fails to write up keeps its recording and can be retried. ⌘K (Ctrl+K on Linux)
 finds meetings, runs commands and asks the notes model about them.
+The window comes back at the size you left it, with the sidebar and transcript as they were
+and the meeting you had open. Menus are drawn in the window on Linux.
+
+⇧⌘M (Ctrl+Shift+M) while recording marks the moment in your notes, `[13:32] `, to come back to.
+The notes are written with what was said around it in mind, and afterwards the time in My notes
+goes to that moment in the transcript. ⌘F (Ctrl+F) finds words in the transcript of the meeting
+you are reading, or filters the list when no meeting with a transcript is open; ⇧⌘F always
+filters the list. `?`, or **Keyboard shortcuts** in ⌘K, lists every key.
+
+A write-up can be stopped, from the Stop button on the meeting's page or from ⌘K. The recording
+is kept, and so are the notes you had: stopping **Write up again** leaves them as they were.
+
+If a recording runs into trouble while Runola isn't in front (the disk fills, the microphone is
+unplugged, the call isn't heard), it posts a notification.
+
+Notes you typed that the disk won't take are kept on the page, with the reason and a **Try
+again** button, until they can be saved. Settings → Experimental also has **Spellcheck in your
+notes**, off by default: it marks misspelt words in the notepad during a call, in the language of
+your system, with the system's dictionaries (hunspell on Linux, so one must be installed).
 
 Recordings are kept forever unless Settings → Recording (or `runola setup --keep-audio 30d`)
 says 90, 30 or 7 days. After that the running Runola deletes a meeting's audio and keeps its
 transcript, notes and details; it checks when it starts and every few hours. Audio is never
 deleted from a meeting not yet written up, one whose write-up failed, one being recorded or
-worked on, or one kept from assistants; an imported one counts from when it was imported.
+worked on, one kept from assistants, or one whose recording is kept: **Keep This Recording** in
+the meeting's More menu, or `runola keep <meeting>` (`runola keep <meeting> --off` lets it follow
+the setting again). A kept recording shows a "Recording kept" chip on its page when a period is
+set. An imported one counts from when it was imported. Older versions of Runola don't know about a per-meeting keep and can drop
+it when they rewrite the meeting.
 Settings asks before a shorter time deletes anything, and shows how much room the meetings
 folder takes. The same page turns off the offer to record when a call starts
 (`runola setup --offer-to-record off`).
@@ -273,12 +300,19 @@ runola search pricing          # titles, notes and what was said
 runola todo                    # open action items from every meeting (--all, --done, --mine)
 runola ask "what did we agree on pricing?"  # the notes model answers, citing meetings
 runola export last -o notes.md # notes as Markdown (--format txt|json, --transcript)
+runola export last --clean      # a recap to paste: plain text, no times, no bold, no transcript
 runola speaker last s1 Priya   # name a voice
+runola keep last               # keep this recording, whatever Settings says (--off lets it go)
+runola trash last              # asks first, then moves the meeting to the system trash
 runola doctor                  # check everything, and say how to fix what won't work
+runola doctor --json           # the same checks as JSON, for scripts
 ```
 
 A meeting is `last`, its id, its folder name, or part of the folder name. Reading commands
-take `--json`. While Runola runs, recording and writing up happen in it, so the window shows
+take `--json`. `runola trash <meeting>` asks first and moves the meeting to the system trash;
+`--yes` skips the question, and it refuses a meeting being recorded, edited, played or written
+up. `runola keep <meeting>` keeps a recording whatever Settings says (`--off` lets it follow
+Settings again). While Runola runs, recording and writing up happen in it, so the window shows
 them; on a machine with no desktop, `runola record` records by itself. Keys come from
 `runola keys set soniox` (typed or piped, never an argument) or the environment, which wins:
 
@@ -314,9 +348,11 @@ runola assistants off              # stop them all at once
 ```
 
 Or Settings → Assistants. Connected assistants may only read until you allow more, and never
-delete, hear audio, see file paths or read keys. Recording by an assistant only happens through
-the running Runola, which shows who started it. *Keep from Assistants* in a meeting's More menu
-(`runola hide`) leaves it out of everything they see. The design is in
+delete, hear audio, see file paths or read keys. They can search meetings, read notes and
+transcripts, and list action items with who owns each and whether it is ticked off. Recording by
+an assistant only happens through the running Runola, which shows who started it. *Keep from
+Assistants* in a meeting's More menu (`runola hide`) leaves it out of everything they see. The
+design is in
 [docs/assistants-and-cli.md](docs/assistants-and-cli.md).
 
 Meetings are plain folders under `~/Documents/Runola`, or the folder chosen on first launch or

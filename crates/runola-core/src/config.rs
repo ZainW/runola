@@ -38,6 +38,9 @@ pub struct Experimental {
     pub action_items: bool,
     /// The People pages: everyone named in your meetings, and each one's meetings.
     pub people: bool,
+    /// Mark misspelt words in the notepad during a call, as the system's dictionaries (hunspell
+    /// on Linux, the Mac's checker) know them. Which language follows the system's.
+    pub spellcheck: bool,
 }
 
 impl Experimental {
@@ -355,10 +358,19 @@ impl Config {
                 *key_field_mut(&mut config, secret) = key;
             }
         }
-        if let Some(dir) = set("RUNOLA_LIBRARY") {
-            config.library = Some(dir.into());
+        Ok(config.with_library(env("RUNOLA_LIBRARY")))
+    }
+
+    fn with_library(mut self, dir: Option<String>) -> Self {
+        if let Some(dir) = dir.filter(|v| !v.trim().is_empty()) {
+            self.library = Some(dir.into());
         }
-        Ok(config)
+        self
+    }
+
+    /// Open the right library without asking the keyring or waiting for a settings writer.
+    pub fn for_launch() -> Result<Self> {
+        Ok(Self::peek()?.with_library(std::env::var("RUNOLA_LIBRARY").ok()))
     }
 
     /// Keys missing from the file, from the keyring.
@@ -697,6 +709,17 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn spellcheck_in_the_notepad_is_off_until_turned_on_and_is_kept_once_it_is() {
+        assert!(!load(None, &[]).unwrap().experimental.spellcheck);
+        assert!(!load(Some("[experimental]\npeople = true\n"), &[]).unwrap().experimental.spellcheck);
+        let on = load(Some("[experimental]\nspellcheck = true\n"), &[]).unwrap();
+        assert!(on.experimental.spellcheck);
+        let text = toml::to_string(&on).unwrap();
+        assert!(text.contains("spellcheck = true"), "{text}");
+        assert!(!toml::to_string(&Config::default()).unwrap().contains("spellcheck"));
+    }
 
     fn load(toml: Option<&str>, env: &[(&str, &str)]) -> Result<Config> {
         let dir = tempfile::tempdir().unwrap();

@@ -1,9 +1,10 @@
 import * as stylex from '@stylexjs/stylex'
 import { createFileRoute } from '@tanstack/react-router'
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { ButtonLink, Code, Command, TextLink } from '../components/ui'
 import { getRelease, type Asset, type Release } from '../release'
 import { INSTALL_COMMAND, REPO_URL, SITE_URL } from '../site'
+import { softwareApplication } from '../structured-data'
 import { color, font, media, radius, shadow } from '../tokens.stylex'
 
 const TITLE = 'Download Runola'
@@ -12,15 +13,18 @@ const ABOUT = 'Runola for Apple silicon Macs on macOS 27 or later, and for x86_6
 export const Route = createFileRoute('/download')({
   loader: () => getRelease(),
   staleTime: 60_000,
-  head: () => ({
+  head: ({ loaderData }) => ({
     meta: [
       { title: TITLE },
       { name: 'description', content: ABOUT },
       { property: 'og:title', content: TITLE },
       { property: 'og:description', content: ABOUT },
       { property: 'og:url', content: `${SITE_URL}/download` },
+      { name: 'twitter:title', content: TITLE },
+      { name: 'twitter:description', content: ABOUT },
     ],
     links: [{ rel: 'canonical', href: `${SITE_URL}/download` }],
+    scripts: [softwareApplication(loaderData)],
   }),
   component: Download,
 })
@@ -59,9 +63,11 @@ const styles = stylex.create({
     textWrap: 'balance',
   },
   body: { color: color.text2, fontSize: 16, lineHeight: 1.6, textWrap: 'pretty' },
-  steps: { display: 'grid', gap: 8 },
   list: { display: 'grid', gap: 10, paddingInlineStart: 20, listStyleType: 'disc', color: color.text2, lineHeight: 1.6 },
 
+  swap: { display: 'grid' },
+  swapItem: { gridArea: '1 / 1' },
+  swapHidden: { visibility: 'hidden' },
   card: { overflow: 'hidden', borderRadius: radius.window, backgroundColor: color.paper, boxShadow: shadow.raised },
   platform: {
     display: 'grid',
@@ -73,7 +79,23 @@ const styles = stylex.create({
     paddingBlock: 18,
   },
   ruled: { borderTopWidth: 1, borderTopStyle: 'solid', borderTopColor: color.line },
+  // The name and, once the page knows, the tag that says this is the visitor's platform.
+  platformHead: { display: 'flex', alignItems: 'center', gap: 8, minHeight: 22 },
   platformName: { fontSize: 17, fontWeight: 600, lineHeight: 1.3 },
+  // Shorter than the name's line, so the row is the same height with it and without.
+  yours: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    height: 20,
+    paddingInline: 8,
+    borderRadius: 999,
+    backgroundColor: color.accentSoft,
+    color: color.text,
+    fontSize: 12,
+    fontWeight: 500,
+    lineHeight: 1,
+    whiteSpace: 'nowrap',
+  },
   platformNeeds: { marginTop: 2, color: color.text2, fontSize: 14, lineHeight: 1.5 },
   action: { justifySelf: 'start' },
   // Where a download button will be. It isn't a control, so it doesn't look like one you can press.
@@ -101,21 +123,48 @@ const styles = stylex.create({
   sumLabel: { fontFamily: font.sans, fontSize: 13 },
 })
 
+type Visitor = 'macos' | 'linux' | 'other'
+
+/**
+ * Which of the two builds the visitor's browser says it is running on, or `other` for
+ * Windows, a phone or a tablet. Null on the server and until the page has hydrated. It reads
+ * the platform only: a browser doesn't reliably say which chip a Mac has.
+ */
+function useVisitor(): Visitor | null {
+  const [visitor, setVisitor] = useState<Visitor | null>(null)
+  useEffect(() => {
+    const hinted = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform
+    const agent = navigator.userAgent
+    const where = hinted || navigator.platform || agent
+    const mac = /mac/i.test(where)
+    // Android and ChromeOS call themselves Linux, and an iPad calls itself a Mac with a touch screen.
+    if (/Android|iPhone|iPad|iPod|CrOS/.test(agent) || (mac && navigator.maxTouchPoints > 1)) setVisitor('other')
+    else if (mac) setVisitor('macos')
+    else setVisitor(/linux|x11/i.test(where) ? 'linux' : 'other')
+  }, [])
+  return visitor
+}
+
 function Platform({
   name,
   needs,
   asset,
+  yours,
   first = false,
 }: {
   name: string
   needs: ReactNode
   asset: Asset | undefined
+  yours: boolean
   first?: boolean
 }) {
   return (
     <div {...stylex.props(styles.platform, !first && styles.ruled)}>
       <div>
-        <h3 {...stylex.props(styles.platformName)}>{name}</h3>
+        <div {...stylex.props(styles.platformHead)}>
+          <h3 {...stylex.props(styles.platformName)}>{name}</h3>
+          {yours && <span {...stylex.props(styles.yours)}>Your computer</span>}
+        </div>
         <p {...stylex.props(styles.platformNeeds)}>{needs}</p>
       </div>
       <div {...stylex.props(styles.action)}>
@@ -136,7 +185,7 @@ function Platform({
   )
 }
 
-function Platforms({ release }: { release: Release | null }) {
+function Platforms({ release, visitor }: { release: Release | null; visitor: Visitor | null }) {
   return (
     <div {...stylex.props(styles.card)}>
       <Platform
@@ -144,8 +193,14 @@ function Platforms({ release }: { release: Release | null }) {
         name="macOS"
         needs="Apple silicon, macOS 27 or later"
         asset={release?.assets['macos-aarch64']}
+        yours={visitor === 'macos'}
       />
-      <Platform name="Linux" needs="x86_64, with PipeWire" asset={release?.assets['linux-x86_64']} />
+      <Platform
+        name="Linux"
+        needs="x86_64, with PipeWire"
+        asset={release?.assets['linux-x86_64']}
+        yours={visitor === 'linux'}
+      />
     </div>
   )
 }
@@ -160,6 +215,7 @@ function Download() {
 }
 
 function NotYet() {
+  const visitor = useVisitor()
   return (
     <>
       <h1 {...stylex.props(styles.title)}>Runola isn’t out yet</h1>
@@ -172,7 +228,7 @@ function NotYet() {
         <h2 id="platforms" {...stylex.props(styles.heading)}>
           What it will run on
         </h2>
-        <Platforms release={null} />
+        <Platforms release={null} visitor={visitor} />
       </section>
 
       <section aria-labelledby="install" {...stylex.props(styles.section)}>
@@ -192,9 +248,10 @@ function NotYet() {
   )
 }
 
-const BUILD_STEPS = [`git clone ${REPO_URL}.git`, 'cd runola', 'scripts/install.sh']
+const BUILD_COMMAND = `git clone ${REPO_URL}.git && cd runola && scripts/install.sh`
 
 function Released({ release }: { release: Release }) {
+  const visitor = useVisitor()
   return (
     <>
       <h1 {...stylex.props(styles.title)}>Download Runola</h1>
@@ -226,7 +283,17 @@ function Released({ release }: { release: Release }) {
         <h2 id="archives" {...stylex.props(styles.heading)}>
           Or download it yourself
         </h2>
-        <Platforms release={release} />
+        {/* Both sentences share one cell, so the one a Windows or phone visitor gets after hydration moves nothing. */}
+        <div {...stylex.props(styles.swap)}>
+          <p {...stylex.props(styles.body, styles.swapItem, visitor === 'other' && styles.swapHidden)}>
+            Under each download is its SHA-256. Compare it with the file you get before you open it, using{' '}
+            <Code>shasum -a 256</Code> on a Mac or <Code>sha256sum</Code> on Linux.
+          </p>
+          <p {...stylex.props(styles.body, styles.swapItem, visitor !== 'other' && styles.swapHidden)}>
+            Runola runs on Apple silicon Macs and x86_64 Linux, so the downloads here are for another computer.
+          </p>
+        </div>
+        <Platforms release={release} visitor={visitor} />
         <p {...stylex.props(styles.body)}>
           The Mac download is a disk image, signed and notarised by Apple: open it and drag <Code>Runola.app</Code>{' '}
           onto Applications.
@@ -279,11 +346,7 @@ function Released({ release }: { release: Release }) {
           You need Rust, CMake and a C++ compiler. Linux also needs the PipeWire and Opus development packages and
           clang.
         </p>
-        <div {...stylex.props(styles.steps)}>
-          {BUILD_STEPS.map((step) => (
-            <Command key={step}>{step}</Command>
-          ))}
-        </div>
+        <Command>{BUILD_COMMAND}</Command>
         <p {...stylex.props(styles.body)}>
           <TextLink alone href={REPO_URL}>
             Source on GitHub

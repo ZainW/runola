@@ -26,12 +26,32 @@ pub struct Summary {
     pub has_notes: bool,
     /// Speakers were renamed after the notes were written, so the notes use the old names.
     pub notes_out_of_date: bool,
+    /// The recording is kept whatever the recording retention setting says.
+    pub keep_audio: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcribed_with: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes_written_with: Option<String>,
+    /// The notes were written and the window hasn't opened the meeting since. Only the command
+    /// line's own `--json` carries it ([`summary_for_person`]): it is the window's state, and
+    /// an assistant reading a meeting doesn't see or change it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
+/// [`summary`], with whether the notes are still unopened, for a person's own scripts.
+pub fn summary_for_person(m: &Meeting) -> Summary {
+    Summary { unread: m.meta.notes_unread, ..summary(m) }
+}
+
+/// [`detail`], with whether the notes are still unopened, for a person's own scripts.
+pub fn detail_for_person(m: &Meeting) -> Result<Detail> {
+    let mut d = detail(m)?;
+    d.summary.unread = m.meta.notes_unread;
+    Ok(d)
+}
+
+/// A meeting as an assistant sees it: never says whether the window has been to it.
 pub fn summary(m: &Meeting) -> Summary {
     Summary {
         id: m.uid(),
@@ -43,8 +63,10 @@ pub fn summary(m: &Meeting) -> Summary {
         has_transcript: m.has_transcript(),
         has_notes: m.has_enhanced(),
         notes_out_of_date: m.notes_predate_names(),
+        keep_audio: m.meta.keep_audio,
         transcribed_with: m.meta.transcribed_with.clone(),
         notes_written_with: m.meta.enhanced_with.clone(),
+        unread: false,
     }
 }
 

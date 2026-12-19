@@ -20,17 +20,33 @@ use anyhow::{Context, Result};
 /// `private` makes the file readable by this user only from the moment it exists, for files
 /// that may hold keys. Otherwise it gets the usual permissions, like any file you save.
 pub fn write_atomic(path: &Path, contents: &[u8], private: bool) -> Result<()> {
+    replace_checked(path, contents, private, || Ok(()))?;
+    sync_replacement(path)
+}
+
+/// Stages and flushes the contents, then verifies and replaces the destination. The caller
+/// still needs to flush the directory with [`sync_replacement`].
+pub(crate) fn replace_checked(
+    path: &Path,
+    contents: &[u8],
+    private: bool,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let (tmp, mut file) = create_beside(path, private)?;
     let written = (|| -> Result<()> {
         file.write_all(contents).with_context(|| format!("writing {}", tmp.display()))?;
         file.sync_all().with_context(|| format!("flushing {} to disk", tmp.display()))?;
         drop(file);
+        verify()?;
         fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
     })();
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
-        return written;
     }
+    written
+}
+
+pub(crate) fn sync_replacement(path: &Path) -> Result<()> {
     sync_dir(path.parent().unwrap_or(Path::new("."))).with_context(|| {
         format!("{} was replaced, but may not survive a power cut: its folder couldn't be flushed", path.display())
     })
@@ -69,6 +85,18 @@ pub fn create_beside(path: &Path, private: bool) -> Result<(PathBuf, File)> {
 /// How the temporary files [`write_atomic`] makes end, so ones left by a crash can be found.
 pub const TEMP_SUFFIX: &str = ".runola-tmp";
 
+#[cfg(all(unix, any(test, feature = "test-notes-io")))]
+thread_local! {
+    /// The error the next [`sync_dir`] on this thread fails with, as an OS error number.
+    pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(unix, feature = "test-notes-io"))]
+#[doc(hidden)]
+pub fn fail_next_dir_sync() {
+    FAIL_DIR_SYNC.with(|fail| fail.set(Some(libc::EIO)));
+}
+
 /// Flushes a folder's list of files, so a rename in it survives a power cut. A file system
 /// that says it doesn't flush folders (`EINVAL`, `ENOTSUP`: some network and FUSE ones) makes
 /// a rename as durable as it can, and that is not an error; anything else, `EIO` above all, is.
@@ -77,8 +105,8 @@ pub const TEMP_SUFFIX: &str = ".runola-tmp";
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        #[cfg(test)]
-        if let Some(code) = tests::FAIL_DIR_SYNC.with(|fail| fail.take()) {
+        #[cfg(any(test, feature = "test-notes-io"))]
+        if let Some(code) = FAIL_DIR_SYNC.with(|fail| fail.take()) {
             return unsupported_or(std::io::Error::from_raw_os_error(code), dir);
         }
         let folder = File::open(dir).with_context(|| format!("opening {} to flush it", dir.display()))?;
@@ -233,10 +261,8 @@ pub fn fnv1a_more(hash: u64, bytes: &[u8]) -> u64 {
 pub(crate) mod tests {
     use super::*;
 
-    thread_local! {
-        /// The error the next [`sync_dir`] on this thread fails with, as an OS error number.
-        pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
-    }
+    #[cfg(unix)]
+    pub(crate) use super::FAIL_DIR_SYNC;
 
     #[test]
     fn a_folder_that_cant_be_flushed_is_an_error_after_the_new_version_is_in_place() {

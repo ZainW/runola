@@ -4,6 +4,13 @@ import { color, media, radius, shadow } from '../tokens.stylex'
 // The size of the narrow renders, in points. They are saved at 1x and 2x.
 const NARROW = { width: 420, height: 600 } as const
 
+// The palette without its one-point border, which the frame's ring stands in for: from a
+// 1240-point window, and from one 344 points wide, the narrowest that shows the whole question.
+const ASK = { width: 638, height: 405 } as const
+const ASK_NARROW = { width: 318, height: 486 } as const
+// The wide palette and the page's 16px margins fit from here up.
+const ASK_FITS = '(min-width: 670px)'
+
 const styles = stylex.create({
   frame: {
     overflow: 'hidden',
@@ -33,6 +40,14 @@ const styles = stylex.create({
     marginInline: { default: 'auto', [media.wide]: 0 },
     backgroundColor: color.paper,
   },
+  // Below 670px the wide palette would have to shrink to letters nobody can read, so a
+  // phone gets the palette as a 344-point window draws it, at its own size or a little under.
+  palette: {
+    maxWidth: { default: ASK_NARROW.width, '@media (min-width: 670px)': ASK.width },
+    marginInline: { default: 'auto', '@media (min-width: 670px)': 0 },
+    backgroundColor: color.elevated,
+  },
+  paletteImage: { width: '100%' },
 })
 
 export const WINDOW_SIZES = '(min-width: 1212px) 1180px, (min-width: 700px) calc(100vw - 32px), 190vw'
@@ -60,6 +75,7 @@ export function windowPreloads(name: WindowName) {
     media: `(prefers-color-scheme: ${theme})`,
     imageSrcSet: windowSrcSet(name, theme),
     imageSizes: WINDOW_SIZES,
+    fetchPriority: 'high' as const,
   }))
 }
 
@@ -144,6 +160,47 @@ export function TranscriptShot({ alt }: { alt: string }) {
       <picture>
         <source media="(prefers-color-scheme: dark)" type="image/avif" srcSet="/shots/transcript-dark.avif" />
         <img src="/shots/transcript-light.avif" width={378} height={597} alt={alt} loading="lazy" decoding="async" />
+      </picture>
+    </div>
+  )
+}
+
+/** The ⌘K palette with an answer in it, cropped from `ask-all`, at the size it has in the app. */
+export function AskShot({ alt }: { alt: string }) {
+  return (
+    <div {...stylex.props(styles.frame, styles.palette)}>
+      <picture>
+        <source
+          media={`${ASK_FITS} and (prefers-color-scheme: dark)`}
+          type="image/avif"
+          srcSet="/shots/ask-dark-638.avif 1x, /shots/ask-dark-1276.avif 2x"
+          width={ASK.width}
+          height={ASK.height}
+        />
+        <source
+          media={ASK_FITS}
+          type="image/avif"
+          srcSet="/shots/ask-light-638.avif 1x, /shots/ask-light-1276.avif 2x"
+          width={ASK.width}
+          height={ASK.height}
+        />
+        <source
+          media="(prefers-color-scheme: dark)"
+          type="image/avif"
+          srcSet="/shots/ask-narrow-dark-318.avif 1x, /shots/ask-narrow-dark-636.avif 2x"
+          width={ASK_NARROW.width}
+          height={ASK_NARROW.height}
+        />
+        <img
+          src="/shots/ask-narrow-light-318.avif"
+          srcSet="/shots/ask-narrow-light-318.avif 1x, /shots/ask-narrow-light-636.avif 2x"
+          width={ASK_NARROW.width}
+          height={ASK_NARROW.height}
+          alt={alt}
+          loading="lazy"
+          decoding="async"
+          {...stylex.props(styles.paletteImage)}
+        />
       </picture>
     </div>
   )

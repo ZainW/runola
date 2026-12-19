@@ -5,11 +5,11 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, rich, row, text};
-use rune_kit::{Kit, TextInput};
+use rune_kit::{Kit, Spinner, TextInput};
 
 use crate::app::{App, Meeting, Panel, Stage, View};
 use crate::ui::actions;
-use crate::ui::components::{Chrome, ChromeButton, clock, keys, length, level_bar, message};
+use crate::ui::components::{Chrome, ChromeButton, clock, keys, length, level_bar, message, unread_ring};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, shortcut, ui};
@@ -17,7 +17,7 @@ use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, shortcut, ui};
 pub fn sidebar(s: &App, p: &Pal, k: &Kit, dark: bool) -> El {
     let mut c = col().key("sidebar").w(s.sidebar_width).h_full().min_h(0.0).fill(p.chrome);
     let mut start = col().px(8.0).pt(2.0).pb(6.0).gap(1.0);
-    start = match s.live.is_some() {
+    start = match s.recording_or_starting() {
         true => start.child(recording(s, p)),
         false => start.child(new_meeting(p)).child(import_recording(p)),
     };
@@ -29,6 +29,11 @@ pub fn sidebar(s: &App, p: &Pal, k: &Kit, dark: bool) -> El {
         c = c.child(pages(s, p));
     }
     c = c.child(row().key("filter-row").pl(10.0).pr(10.0).pt(4.0).center_y().child(filter_box(s, p, k)));
+    if s.filter_failed() {
+        c = c.child(
+            text(crate::search::STOPPED).font(ui(11.5, MEDIUM)).color(p.secondary).px(12.0).py(6.0).role("status"),
+        );
+    }
     c = c.child(list(s, p));
     c.child(footer(s, p, dark))
 }
@@ -54,7 +59,7 @@ fn new_meeting(p: &Pal) -> El {
         .child(text("New meeting").font(ui(13.0, SEMIBOLD)).color(p.text).single_line())
         .child(el().grow(1.0))
         .child(text(keys("⌘N")).font(shortcut(11.0)).color(p.secondary).single_line())
-        .on_press_tx(actions::new_meeting)
+        .on_press(actions::new_meeting)
 }
 
 /// The other way in: a recording made elsewhere, made into a meeting.
@@ -79,7 +84,7 @@ fn import_recording(p: &Pal) -> El {
         .child(text("Import recording…").font(ui(12.5, MEDIUM)).color(p.secondary).group_color(p.text).single_line())
         .child(el().grow(1.0))
         .child(text(keys("⌘O")).font(shortcut(11.0)).color(p.secondary).single_line())
-        .on_press_tx(actions::import_recording)
+        .on_press(actions::import_recording)
 }
 
 /// The pages across the whole library: what is to be done, and who you meet.
@@ -87,7 +92,7 @@ fn pages(s: &App, p: &Pal) -> El {
     let on_people = matches!(s.view, View::People | View::Person(_)) && s.selected.is_none();
     let mut pages = col().key("pages").w_full().px(8.0).pb(4.0).gap(1.0);
     if s.experimental.action_items {
-        let (open, _) = s.overview.open_count();
+        let open = s.overview.entries.iter().flat_map(|e| &e.done).filter(|done| !**done).count();
         pages = pages.child(
             page_row(
                 p,
@@ -97,14 +102,14 @@ fn pages(s: &App, p: &Pal) -> El {
                 open,
                 s.view == View::ActionItems && s.selected.is_none(),
             )
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.show_view(View::ActionItems);
             }),
         );
     }
     if s.experimental.people {
-        pages = pages.child(page_row(p, "nav-people", &I::PEOPLE, "People", s.people.len(), on_people).on_press_tx(
+        pages = pages.child(page_row(p, "nav-people", &I::PEOPLE, "People", s.people.len(), on_people).on_press(
             |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.show_view(View::People);
@@ -154,7 +159,17 @@ fn recording(s: &App, p: &Pal) -> El {
         .press(p.hover)
         .help("Stop recording")
         .child(icon(&I::STOP, 12.0).color(p.red))
-        .on_press_tx(actions::stop);
+        .on_press(actions::stop);
+    if s.starting.is_some() {
+        return row()
+            .w_full()
+            .h(38.0)
+            .px(8.0)
+            .center_y()
+            .child(text("Starting recording…").font(ui(12.0, MEDIUM)).color(p.secondary).single_line())
+            .child(el().grow(1.0))
+            .child(stop);
+    }
     row()
         .key("recording")
         .w_full()
@@ -192,7 +207,7 @@ fn recording(s: &App, p: &Pal) -> El {
         )
         .child(el().grow(1.0))
         .child(stop)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.select(&id);
         })
@@ -238,7 +253,11 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
         .center_y()
         .radius(7.0)
         .fill(p.hover)
-        .child(icon(&I::FILTER, 12.0).color(p.tertiary))
+        .child(el().size(12.0, 12.0).center().child(if s.filter_searching() {
+            Spinner::new().size(11.0).build(k).role("status").label("Searching")
+        } else {
+            icon(&I::FILTER, 12.0).color(p.tertiary)
+        }))
         .child(input.grow(1.0).shrink().min_w(0.0));
     if !s.filter.text.is_empty() {
         b = b.child(
@@ -260,8 +279,13 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
 fn list(s: &App, p: &Pal) -> El {
     let meetings = s.visible();
     if meetings.is_empty() {
+        if s.filter_failed() {
+            return el().key("library").grow(1.0);
+        }
         let line = if s.meetings.is_empty() || s.filter.text.trim().is_empty() {
             "No meetings yet. Start one, or join a call and Runola will offer to record it.".to_string()
+        } else if !s.filter_current() {
+            "Searching…".to_string()
         } else {
             format!("Nothing matches “{}”", s.filter.text.trim())
         };
@@ -350,16 +374,17 @@ enum Line {
 /// A meeting in the list, built again only when something it shows changes.
 fn library_row(s: &App, p: &Pal, m: &Meeting) -> El {
     let live = s.is_recording(&m.id);
+    let unsaved = s.unsaved_of(m).is_some();
     let version = (
         (&m.title, &m.when, m.minutes, m.stage as u8, m.interrupted, m.unread, m.has_you),
-        (m.others.len(), m.others.first(), s.selected.as_deref() == Some(m.id.as_str())),
+        (s.sidebar_people(m), s.selected.as_deref() == Some(m.id.as_str())),
         (live, live.then(|| s.elapsed()), s.hits.get(&m.id).and_then(Option::as_ref).map(|f| (&f.text, f.hit))),
-        p.dark,
+        (p.dark, unsaved),
     );
-    memo(m.id.clone(), version, || meeting_row(s, p, m))
+    memo(m.id.clone(), version, || meeting_row(s, p, m, unsaved))
 }
 
-fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
+fn meeting_row(s: &App, p: &Pal, m: &Meeting, unsaved: bool) -> El {
     let selected = s.selected.as_deref() == Some(m.id.as_str());
     let live = s.is_recording(&m.id);
     let title_row = row()
@@ -381,19 +406,20 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
     let length_text = if live { clock(s.elapsed()) } else { length(m.minutes) };
     let mut meta =
         row().gap(6.0).center_y().child(text(length_text).font(mono(11.0, 400.0)).color(p.secondary).single_line());
-    let (note, tint) = match m.stage {
-        Stage::Recording => ("Recording", p.red),
-        Stage::Transcribing => ("Transcribing…", p.secondary),
-        Stage::Writing => ("Writing notes…", p.secondary),
-        Stage::Unfinished if m.interrupted => ("Recording interrupted", p.amber),
-        Stage::Unfinished => ("Not written up", p.amber),
-        Stage::Done => ("", p.secondary),
+    let (note, tint) = if unsaved {
+        ("Notes not saved", p.amber)
+    } else {
+        match m.stage {
+            Stage::Recording => ("Recording", p.red),
+            Stage::Transcribing => ("Transcribing…", p.secondary),
+            Stage::Writing => ("Writing notes…", p.secondary),
+            Stage::Unfinished if m.write_up_stopped => ("Write-up stopped", p.secondary),
+            Stage::Unfinished if m.interrupted => ("Recording interrupted", p.amber),
+            Stage::Unfinished => ("Not written up", p.amber),
+            Stage::Done => ("", p.secondary),
+        }
     };
-    let people = match m.voices().len() {
-        0 | 1 => String::new(),
-        2 if m.has_you && m.is_named(crate::app::Voice::Other(0)) => m.voice_name(crate::app::Voice::Other(0)),
-        n => format!("{n} people"),
-    };
+    let people = s.sidebar_people(m);
     let detail = if note.is_empty() { people } else { note.to_string() };
     if !detail.is_empty() {
         meta = meta
@@ -401,8 +427,10 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
             .child(text(detail).font(ui(11.5, 400.0)).color(tint).single_line().truncate().shrink().min_w(0.0));
     }
     meta = meta.child(el().grow(1.0).min_w(4.0));
-    if m.stage == Stage::Unfinished {
-        let why = if m.interrupted {
+    if unsaved || (m.stage == Stage::Unfinished && !m.write_up_stopped) {
+        let why = if unsaved {
+            "Open the meeting to see the notes that couldn’t be saved."
+        } else if m.interrupted {
             "The recording stopped early. What was captured is kept."
         } else {
             "The recording is safe, but it has no notes yet."
@@ -435,7 +463,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
             ),
         )
     } else if m.unread {
-        dot.border(1.5, p.accent)
+        unread_ring(p).mt(5.5)
     } else {
         dot
     };
@@ -447,8 +475,13 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         card.hover(p.hover)
     };
     let (id, menu_id) = (m.id.clone(), m.id.clone());
-    // The ring is only seen, so the row says it too.
-    let label = if m.unread && !live { format!("{}, unread notes", m.title) } else { m.title.clone() };
+    let mut label = m.title.clone();
+    if m.unread && !live {
+        label.push_str(", unread notes");
+    }
+    if unsaved {
+        label.push_str(", notes not saved");
+    }
     el().key(m.id.clone())
         .role("listitem")
         .label(label)
@@ -456,7 +489,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         .px(8.0)
         .pb(1.0)
         .child(card)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             if actions::pick_from_list(s, &id) {
                 tx.focus("library", false);
@@ -480,10 +513,10 @@ fn footer(s: &App, p: &Pal, dark: bool) -> El {
                 .style(Chrome::Text)
                 .hint(keys("⌘,"))
                 .build(p)
-                .on_press_tx(actions::open_settings),
+                .on_press(actions::open_settings),
         )
         .child(el().grow(1.0))
-        .child(ChromeButton::new("appearance", "Switch Appearance").icon(&I::APPEARANCE, 14.0).build(p).on_press_tx(
+        .child(ChromeButton::new("appearance", "Switch Appearance").icon(&I::APPEARANCE, 14.0).build(p).on_press(
             move |s: &mut App, tx: &mut Tx| {
                 // Every colour in the window changes at once; springing them all is noise.
                 tx.instant();
@@ -514,5 +547,5 @@ fn update_button(p: &Pal, version: &str) -> El {
         .press_fill(p.accent.alpha(0.22))
         .child(text("Restart to update").font(ui(12.0, SEMIBOLD)).color(p.accent_ink).single_line())
         .help(format!("Runola {version} is downloaded. Restarting puts it in place."))
-        .on_press_tx(actions::restart_to_update)
+        .on_press(actions::restart_to_update)
 }
