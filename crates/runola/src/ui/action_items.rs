@@ -53,7 +53,7 @@ fn controls(s: &App, p: &Pal) -> El {
     {
         let count = s.overview.items(show, s.mine).len();
         let title = if show == Show::All || count == 0 { title.to_string() } else { format!("{title} {count}") };
-        r = r.child(ChromeButton::new(key, title).style(Chrome::Text).on(s.show == show).build(p).on_press_tx(
+        r = r.child(ChromeButton::new(key, title).style(Chrome::Text).on(s.show == show).build(p).on_press(
             move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.lingering.clear();
@@ -70,7 +70,7 @@ fn controls(s: &App, p: &Pal) -> El {
             .enabled(open)
             .build(p)
             .help("Copy the open items as a Markdown checklist")
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 let count = s.overview.items(Show::Open, s.mine).len();
                 tx.copy(s.open_items_markdown());
                 s.say(format!("{} copied", plural(count, "open item")));
@@ -107,7 +107,7 @@ fn mine_toggle(s: &App, p: &Pal) -> El {
             .hover(p.hover)
             .child(text("Mine").font(ui(12.5, MEDIUM)).color(p.secondary).single_line())
     };
-    pill.press(p.selected).on_press_tx(|s: &mut App, tx: &mut Tx| {
+    pill.press(p.selected).on_press(|s: &mut App, tx: &mut Tx| {
         tx.instant();
         s.lingering.clear();
         s.mine = !s.mine;
@@ -214,7 +214,7 @@ fn meeting_heading(s: &App, p: &Pal, entry: usize, done: bool) -> El {
         )
         .child(text(date(&e.started_at)).font(mono(11.0, 400.0)).color(p.secondary).single_line())
         .child(icon(&I::CHEVRON_RIGHT, 11.0).color(p.tertiary).group_color(p.accent))
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.open_from_page(&id, back.clone());
         })
@@ -249,7 +249,7 @@ pub fn item_row(s: &App, p: &Pal, at: At, from: bool) -> El {
             )
             .child(text("·").font(ui(12.0, 400.0)).color(p.tertiary))
             .child(text(date(&e.started_at)).font(mono(11.0, 400.0)).color(p.secondary).single_line())
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.open_from_page(&id, back.clone());
             })
@@ -316,7 +316,7 @@ pub fn action_row(p: &Pal, id: &str, index: usize, item: &Item, look: Look, belo
         .gap(6.0)
         .items_start()
         .pb(6.0)
-        .child(checkbox(p, format!("tick-{id}-{index}"), &item.line(), done).ml(-4.0).mt(1.0).on_press_tx(
+        .child(checkbox(p, format!("tick-{id}-{index}"), &item.line(), done).ml(-4.0).mt(1.0).on_press(
             move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.mark_item(&meeting, index, owner.as_deref(), &words, !done);

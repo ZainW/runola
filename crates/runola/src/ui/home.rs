@@ -61,7 +61,7 @@ fn waits(m: &Meeting) -> bool {
 fn start(s: &App, p: &Pal) -> El {
     if let Some(id) = s.live.as_ref().map(|l| l.id.clone()) {
         return row().child(
-            action_button(p, "home-recording", Some(&I::DISC), "Back to the recording", true, true).on_press_tx(
+            action_button(p, "home-recording", Some(&I::DISC), "Back to the recording", true, true).on_press(
                 move |s: &mut App, tx: &mut Tx| {
                     tx.instant();
                     s.select(&id);
@@ -72,7 +72,7 @@ fn start(s: &App, p: &Pal) -> El {
     let mut r = row().gap(10.0).center_y().child(
         action_button(p, "home-start", Some(&I::DISC), "Start recording", true, s.unavailable.is_none())
             .help(keys("Start recording  ⌘N"))
-            .on_press_tx(crate::ui::actions::new_meeting),
+            .on_press(crate::ui::actions::new_meeting),
     );
     r = r.child(text(keys("⌘N")).font(shortcut(11.0)).color(p.secondary).single_line());
     match &s.unavailable {
@@ -141,7 +141,7 @@ fn waiting_row(p: &Pal, k: &Kit, m: &Meeting) -> El {
         .hover(p.hover)
         .child(el().w(14.0).center().child(lead))
         .child(words)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.select(&id);
         });
@@ -152,7 +152,7 @@ fn waiting_row(p: &Pal, k: &Kit, m: &Meeting) -> El {
             None => (&I::PEN, "Write up"),
         };
         let id = m.id.clone();
-        r = r.child(action_button(p, format!("retry-{}", m.id), Some(glyph), title, false, true).on_press_tx(
+        r = r.child(action_button(p, format!("retry-{}", m.id), Some(glyph), title, false, true).on_press(
             move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.write_up(&id);

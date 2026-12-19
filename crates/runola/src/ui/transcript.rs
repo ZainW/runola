@@ -44,7 +44,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
             ChromeButton::new("transcript-close", "Hide Transcript")
                 .icon(&I::CLOSE, 13.0)
                 .build(p)
-                .on_press_tx(actions::toggle_transcript),
+                .on_press(actions::toggle_transcript),
         );
     let body = match m.stage {
         Stage::Recording => listening(s, p, k),
@@ -241,7 +241,7 @@ fn follow_pill(
                 .press(p.selected)
                 .child(icon(glyph, 12.0).color(p.accent))
                 .child(text(label.to_string()).font(ui(12.5, MEDIUM)).color(p.text).single_line())
-                .on_press_tx(press),
+                .on_press(press),
         )
 }
 
@@ -499,14 +499,14 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
                 .inset("15")
                 .hint("←")
                 .build(p)
-                .on_press_tx(actions::skip_back),
+                .on_press(actions::skip_back),
         )
         .child(
             ChromeButton::new("play", if playing { "Pause" } else { "Play Recording" })
                 .icon(if playing { &I::PAUSE } else { &I::PLAY }, 13.0)
                 .hint("Space")
                 .build(p)
-                .on_press_tx(actions::toggle_play),
+                .on_press(actions::toggle_play),
         )
         .child(
             ChromeButton::new("skip-forward", "Forward 15 Seconds")
@@ -514,7 +514,7 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
                 .inset("15")
                 .hint("→")
                 .build(p)
-                .on_press_tx(actions::skip_forward),
+                .on_press(actions::skip_forward),
         );
     let speed = ChromeButton::new("speed", speed_label(s.speed))
         .style(Chrome::Text)
@@ -525,7 +525,7 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
         .justify_center()
         .label(format!("Playback Speed, {}", speed_label(s.speed)))
         .help("Playback speed")
-        .on_press_tx(actions::cycle_speed);
+        .on_press(actions::cycle_speed);
     row()
         .key("player")
         .w_full()

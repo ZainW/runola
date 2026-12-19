@@ -104,10 +104,10 @@ pub fn sheet(p: &Pal) -> Vec<El> {
             ChromeButton::new("whats-new-settings", "Choose a model…")
                 .style(Chrome::Text)
                 .build(p)
-                .on_press_tx(to_settings),
+                .on_press(to_settings),
         )
         .child(el().grow(1.0))
-        .child(action_button(p, "whats-new-done", None, "Got it", true, true).autofocus().on_press_tx(close));
+        .child(action_button(p, "whats-new-done", None, "Got it", true, true).autofocus().on_press(close));
 
     let body = col()
         .key("whats-new")

@@ -54,7 +54,7 @@ fn new_meeting(p: &Pal) -> El {
         .child(text("New meeting").font(ui(13.0, SEMIBOLD)).color(p.text).single_line())
         .child(el().grow(1.0))
         .child(text(keys("⌘N")).font(shortcut(11.0)).color(p.secondary).single_line())
-        .on_press_tx(actions::new_meeting)
+        .on_press(actions::new_meeting)
 }
 
 /// The other way in: a recording made elsewhere, made into a meeting.
@@ -79,7 +79,7 @@ fn import_recording(p: &Pal) -> El {
         .child(text("Import recording…").font(ui(12.5, MEDIUM)).color(p.secondary).group_color(p.text).single_line())
         .child(el().grow(1.0))
         .child(text(keys("⌘O")).font(shortcut(11.0)).color(p.secondary).single_line())
-        .on_press_tx(actions::import_recording)
+        .on_press(actions::import_recording)
 }
 
 /// The pages across the whole library: what is to be done, and who you meet.
@@ -97,14 +97,14 @@ fn pages(s: &App, p: &Pal) -> El {
                 open,
                 s.view == View::ActionItems && s.selected.is_none(),
             )
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.show_view(View::ActionItems);
             }),
         );
     }
     if s.experimental.people {
-        pages = pages.child(page_row(p, "nav-people", &I::PEOPLE, "People", s.people.len(), on_people).on_press_tx(
+        pages = pages.child(page_row(p, "nav-people", &I::PEOPLE, "People", s.people.len(), on_people).on_press(
             |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.show_view(View::People);
@@ -154,7 +154,7 @@ fn recording(s: &App, p: &Pal) -> El {
         .press(p.hover)
         .help("Stop recording")
         .child(icon(&I::STOP, 12.0).color(p.red))
-        .on_press_tx(actions::stop);
+        .on_press(actions::stop);
     row()
         .key("recording")
         .w_full()
@@ -192,7 +192,7 @@ fn recording(s: &App, p: &Pal) -> El {
         )
         .child(el().grow(1.0))
         .child(stop)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.select(&id);
         })
@@ -456,7 +456,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         .px(8.0)
         .pb(1.0)
         .child(card)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             if actions::pick_from_list(s, &id) {
                 tx.focus("library", false);
@@ -480,10 +480,10 @@ fn footer(s: &App, p: &Pal, dark: bool) -> El {
                 .style(Chrome::Text)
                 .hint(keys("⌘,"))
                 .build(p)
-                .on_press_tx(actions::open_settings),
+                .on_press(actions::open_settings),
         )
         .child(el().grow(1.0))
-        .child(ChromeButton::new("appearance", "Switch Appearance").icon(&I::APPEARANCE, 14.0).build(p).on_press_tx(
+        .child(ChromeButton::new("appearance", "Switch Appearance").icon(&I::APPEARANCE, 14.0).build(p).on_press(
             move |s: &mut App, tx: &mut Tx| {
                 // Every colour in the window changes at once; springing them all is noise.
                 tx.instant();
@@ -514,5 +514,5 @@ fn update_button(p: &Pal, version: &str) -> El {
         .press_fill(p.accent.alpha(0.22))
         .child(text("Restart to update").font(ui(12.0, SEMIBOLD)).color(p.accent_ink).single_line())
         .help(format!("Runola {version} is downloaded. Restarting puts it in place."))
-        .on_press_tx(actions::restart_to_update)
+        .on_press(actions::restart_to_update)
 }

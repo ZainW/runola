@@ -61,7 +61,7 @@ pub fn card(p: &Pal, k: &Kit, import: &Import) -> El {
                 )
                 .live_region(rune::LiveRegion::Off),
             );
-            let stop = action_button(p, "stop-import", None, "Stop importing", false, !import.stopping).on_press_tx(
+            let stop = action_button(p, "stop-import", None, "Stop importing", false, !import.stopping).on_press(
                 |s: &mut App, tx: &mut Tx| {
                     tx.instant();
                     s.dismiss_import();
@@ -80,8 +80,8 @@ pub fn card(p: &Pal, k: &Kit, import: &Import) -> El {
             ));
             let again = action_button(p, "import-again", Some(&I::IMPORT), "Choose another file…", true, true)
                 .help(keys("Import recording  ⌘O"))
-                .on_press_tx(actions::import_recording);
-            let dismiss = action_button(p, "dismiss-import", None, "Dismiss", false, true).on_press_tx(
+                .on_press(actions::import_recording);
+            let dismiss = action_button(p, "dismiss-import", None, "Dismiss", false, true).on_press(
                 |s: &mut App, tx: &mut Tx| {
                     tx.instant();
                     s.dismiss_import();
@@ -133,7 +133,7 @@ pub fn sidebar_row(s: &App, p: &Pal, import: &Import) -> El {
         .keyboard_focus_only()
         .w_full()
         .child(card)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.show_import();
         })
