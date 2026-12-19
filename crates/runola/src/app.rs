@@ -3183,4 +3183,7 @@ mod tests {
             println!("palette    typing \"{word}\" cold: mean {mean:>6.2} ms, worst {worst:>6.2} ms per keystroke");
         }
     }
+
+    #[cfg(target_os = "linux")]
+    mod perf;
 }
