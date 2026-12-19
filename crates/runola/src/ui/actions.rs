@@ -138,6 +138,14 @@ pub fn copy_notes_and_transcript(s: &mut App, tx: &mut Tx) {
     s.say("Notes and transcript copied");
 }
 
+/// Copies the open meeting's transcript as plain lines.
+pub fn copy_transcript(s: &mut App, tx: &mut Tx) {
+    if let Some(text) = s.transcript_text() {
+        tx.copy(text);
+        s.say("Transcript copied");
+    }
+}
+
 /// Saves the open meeting's notes and transcript as a Markdown file, where you choose. Without
 /// a save dialog it goes in the meeting's folder, and says so.
 pub fn save_markdown(s: &mut App, tx: &mut Tx) {
@@ -227,6 +235,27 @@ pub fn show_in_folder(s: &mut App, _: &mut Tx) {
     }
 }
 
+/// Writes the open meeting up from scratch, after asking first if you edited its notes.
+pub fn write_up_again(s: &mut App, tx: &mut Tx) {
+    if let Some(id) = s.selected.clone() {
+        unless_edited(s, tx, &id, "more", App::write_up_again);
+    }
+}
+
+/// Keeps the open meeting from assistants, or lets them see it again.
+pub fn toggle_keep(s: &mut App, _: &mut Tx) {
+    if let Some((id, kept)) = s.open().map(|m| (m.id.clone(), m.kept)) {
+        s.keep_from_assistants(&id, !kept);
+    }
+}
+
+/// Moves the open meeting to the Trash.
+pub fn trash_open(s: &mut App, _: &mut Tx) {
+    if let Some(id) = s.open().map(|m| m.id.clone()) {
+        s.trash(&id);
+    }
+}
+
 /// The rarer things to do with the open meeting.
 pub fn more(s: &mut App, tx: &mut Tx) {
     meeting_menu(s, tx, "more".into());
@@ -277,16 +306,11 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         Some("copy-both") => copy_notes_and_transcript(s, tx),
         Some("save") => save_markdown(s, tx),
         Some("folder") => show_in_folder(s, tx),
-        Some("copy-transcript") => {
-            if let Some(text) = s.transcript_text() {
-                tx.copy(text);
-                s.say("Transcript copied");
-            }
-        }
-        Some("again") => unless_edited(s, tx, &id, "more", App::write_up_again),
+        Some("copy-transcript") => copy_transcript(s, tx),
+        Some("again") => write_up_again(s, tx),
         Some("template") => pick_meeting_template(s, tx),
-        Some("keep") => s.keep_from_assistants(&id, !kept),
-        Some("trash") => s.trash(&id),
+        Some("keep") => toggle_keep(s, tx),
+        Some("trash") => trash_open(s, tx),
         _ => {}
     });
 }
@@ -547,7 +571,7 @@ pub fn pick_template(s: &mut App, tx: &mut Tx) {
 const SETTINGS_TEMPLATE: &str = "runola:settings-template";
 
 /// Offers the kinds of meeting this one's notes can be written for. Choosing writes them again.
-fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
+pub fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
     let Some(m) = s.open() else { return };
     let (id, chosen) = (m.id.clone(), m.template.clone());
     let dir = runola_core::notes::templates::dir();

@@ -93,11 +93,23 @@ pub enum Command {
     Sidebar,
     Appearance,
     Shortcuts,
+    Trash,
+    WriteUpAgain,
+    NotesFor,
+    SaveMarkdown,
+    ShowInFolder,
+    CopyTranscript,
+    Keep,
+    GoActionItems,
+    GoPeople,
+    Speed,
+    CheckForUpdates,
+    WhatsNew,
     Settings(Page),
 }
 
 impl Command {
-    const ALL: [Command; 17] = [
+    const ALL: [Command; 29] = [
         Command::NewMeeting,
         Command::Import,
         Command::Stop,
@@ -109,6 +121,18 @@ impl Command {
         Command::Sidebar,
         Command::Appearance,
         Command::Shortcuts,
+        Command::Trash,
+        Command::WriteUpAgain,
+        Command::NotesFor,
+        Command::SaveMarkdown,
+        Command::ShowInFolder,
+        Command::CopyTranscript,
+        Command::Keep,
+        Command::GoActionItems,
+        Command::GoPeople,
+        Command::Speed,
+        Command::CheckForUpdates,
+        Command::WhatsNew,
         Command::Settings(Page::Recording),
         Command::Settings(Page::Transcription),
         Command::Settings(Page::Notes),
@@ -132,6 +156,19 @@ impl Command {
             Command::Sidebar => "Show sidebar".into(),
             Command::Appearance => "Switch appearance".into(),
             Command::Shortcuts => "Keyboard shortcuts".into(),
+            Command::Trash => "Move to Trash".into(),
+            Command::WriteUpAgain => "Write up again".into(),
+            Command::NotesFor => "Notes for…".into(),
+            Command::SaveMarkdown => "Save as Markdown…".into(),
+            Command::ShowInFolder => "Show in folder".into(),
+            Command::CopyTranscript => "Copy transcript".into(),
+            Command::Keep if s.open().is_some_and(|m| m.kept) => "Let assistants see".into(),
+            Command::Keep => "Keep from assistants".into(),
+            Command::GoActionItems => "Go to Action items".into(),
+            Command::GoPeople => "Go to People".into(),
+            Command::Speed => "Playback speed".into(),
+            Command::CheckForUpdates => "Check for updates".into(),
+            Command::WhatsNew => "What’s new".into(),
             Command::Settings(Page::Recording) => "Settings".into(),
             Command::Settings(page) => format!("Settings → {}", page.title()),
         }
@@ -150,6 +187,18 @@ impl Command {
             Command::Sidebar => "toggle library",
             Command::Appearance => "dark light theme mode",
             Command::Shortcuts => "keys help hotkeys cheat sheet",
+            Command::Trash => "delete remove bin discard",
+            Command::WriteUpAgain => "redo regenerate rewrite retry again",
+            Command::NotesFor => "template kind type style format",
+            Command::SaveMarkdown => "export file download md",
+            Command::ShowInFolder => "reveal files finder open location",
+            Command::CopyTranscript => "clipboard",
+            Command::Keep => "private hide hidden assistants claude cursor mcp",
+            Command::GoActionItems => "tasks todo open page",
+            Command::GoPeople => "contacts attendees speakers page",
+            Command::Speed => "faster slower rate audio 1x 2x",
+            Command::CheckForUpdates => "upgrade version release",
+            Command::WhatsNew => "changelog release news",
             Command::Settings(_) => "preferences options",
         }
     }
@@ -181,6 +230,16 @@ impl Command {
             Command::Sidebar => &I::SIDEBAR,
             Command::Appearance => &I::APPEARANCE,
             Command::Shortcuts => &I::KEYBOARD,
+            Command::Trash => &I::TRASH,
+            Command::WriteUpAgain | Command::NotesFor => &I::NOTES,
+            Command::SaveMarkdown | Command::CopyTranscript => &I::COPY,
+            Command::ShowInFolder => &I::FOLDER,
+            Command::Keep => &I::LOCK,
+            Command::GoActionItems => &I::CHECKLIST,
+            Command::GoPeople => &I::PEOPLE,
+            Command::Speed => &I::CLOCK,
+            Command::CheckForUpdates => &I::DOWNLOAD,
+            Command::WhatsNew => &I::BOLT,
             Command::Settings(_) => &I::GEAR,
         }
     }
@@ -198,7 +257,21 @@ impl Command {
             Command::CopyNotes | Command::EditNotes => notes && s.editing.is_none(),
             Command::CopyAll => open.is_some_and(|m| !m.markdown.trim().is_empty() || !m.transcript.is_empty()),
             Command::Rename => open.is_some_and(|m| !m.working()),
-            Command::Sidebar | Command::Appearance | Command::Shortcuts | Command::Settings(_) => true,
+            Command::Trash | Command::NotesFor => open.is_some_and(|m| idle(s, m)),
+            Command::WriteUpAgain => {
+                open.is_some_and(|m| idle(s, m) && m.stage == crate::app::Stage::Done && m.audio_removed.is_none())
+            }
+            Command::SaveMarkdown => open.is_some_and(|m| !m.markdown.trim().is_empty() || !m.transcript.is_empty()),
+            Command::ShowInFolder => open.is_some_and(|m| m.dir.is_some()),
+            Command::CopyTranscript => open.is_some_and(|m| !m.transcript.is_empty()),
+            Command::Keep => open.is_some(),
+            Command::GoActionItems => s.experimental.action_items,
+            Command::GoPeople => s.experimental.people,
+            Command::Speed => open.is_some_and(|m| m.playable()),
+            Command::CheckForUpdates => runola_core::update::ENABLED,
+            Command::Sidebar | Command::Appearance | Command::Shortcuts | Command::WhatsNew | Command::Settings(_) => {
+                true
+            }
         }
     }
 
@@ -227,9 +300,35 @@ impl Command {
                 s.dark = Some(!dark);
             }
             Command::Shortcuts => crate::ui::shortcuts::open(s, tx),
+            Command::Trash => actions::trash_open(s, tx),
+            Command::WriteUpAgain => actions::write_up_again(s, tx),
+            Command::NotesFor => actions::pick_meeting_template(s, tx),
+            Command::SaveMarkdown => actions::save_markdown(s, tx),
+            Command::ShowInFolder => actions::show_in_folder(s, tx),
+            Command::CopyTranscript => actions::copy_transcript(s, tx),
+            Command::Keep => actions::toggle_keep(s, tx),
+            Command::GoActionItems => {
+                tx.instant();
+                s.show_view(crate::app::View::ActionItems);
+            }
+            Command::GoPeople => {
+                tx.instant();
+                s.show_view(crate::app::View::People);
+            }
+            Command::Speed => actions::cycle_speed(s, tx),
+            Command::CheckForUpdates => actions::check_for_updates(s, tx),
+            Command::WhatsNew => {
+                tx.instant();
+                s.whats_new = true;
+            }
             Command::Settings(page) => settings_at(s, tx, page),
         }
     }
+}
+
+/// Whether the meeting is at rest: no write-up reading its folder, and not the one recording.
+fn idle(s: &App, m: &crate::app::Meeting) -> bool {
+    !m.working() && !s.is_recording(&m.id)
 }
 
 /// Opens Settings at `page`.
@@ -908,6 +1007,94 @@ mod tests {
         assert!(rows.contains(&Item::Command(Command::CopyNotes)) && rows.contains(&Item::Command(Command::CopyAll)));
         typed(&mut app, "set no");
         assert!(items(&app).contains(&Item::Command(Command::Settings(Page::Notes))), "each word starts a word");
+    }
+
+    /// Whether typing `words` offers `command`.
+    fn offers(app: &mut App, words: &str, command: Command) -> bool {
+        typed(app, words);
+        items(app).contains(&Item::Command(command))
+    }
+
+    #[test]
+    fn what_the_meeting_menu_does_is_in_the_palette_for_the_words_a_person_would_type() {
+        let mut app = app();
+        app.select("roadmap");
+        app.meeting_mut("roadmap").unwrap().dir = Some(std::env::temp_dir());
+        app.experimental = runola_core::config::Experimental { action_items: true, people: true };
+        for (words, command) in [
+            ("delete", Command::Trash),
+            ("remove", Command::Trash),
+            ("trash", Command::Trash),
+            ("again", Command::WriteUpAgain),
+            ("redo", Command::WriteUpAgain),
+            ("template", Command::NotesFor),
+            ("notes for", Command::NotesFor),
+            ("markdown", Command::SaveMarkdown),
+            ("export", Command::SaveMarkdown),
+            ("folder", Command::ShowInFolder),
+            ("reveal", Command::ShowInFolder),
+            ("copy transcript", Command::CopyTranscript),
+            ("keep", Command::Keep),
+            ("private", Command::Keep),
+            ("speed", Command::Speed),
+            ("faster", Command::Speed),
+            ("action", Command::GoActionItems),
+            ("people", Command::GoPeople),
+            ("keyboard", Command::Shortcuts),
+            ("shortcuts", Command::Shortcuts),
+            ("new", Command::WhatsNew),
+            ("changelog", Command::WhatsNew),
+        ] {
+            assert!(offers(&mut app, words, command), "{words:?} should find {command:?}");
+        }
+        if runola_core::update::ENABLED {
+            assert!(offers(&mut app, "updates", Command::CheckForUpdates));
+        }
+        assert_eq!(Command::Keep.title(&app), "Keep from assistants");
+        app.meeting_mut("roadmap").unwrap().kept = true;
+        assert_eq!(Command::Keep.title(&app), "Let assistants see");
+        assert!(offers(&mut app, "let assistants", Command::Keep));
+    }
+
+    #[test]
+    fn what_the_open_meeting_cant_do_is_left_out_of_the_palette() {
+        let mut app = app();
+        let meeting_only = [
+            ("delete", Command::Trash),
+            ("again", Command::WriteUpAgain),
+            ("template", Command::NotesFor),
+            ("markdown", Command::SaveMarkdown),
+            ("folder", Command::ShowInFolder),
+            ("copy transcript", Command::CopyTranscript),
+            ("keep", Command::Keep),
+            ("speed", Command::Speed),
+        ];
+        for (words, command) in meeting_only {
+            assert!(!offers(&mut app, words, command), "no meeting is open, so not {command:?}");
+        }
+        for (words, command) in [("action", Command::GoActionItems), ("people", Command::GoPeople)] {
+            assert!(!offers(&mut app, words, command), "its experimental switch is off: {command:?}");
+        }
+        // The made-up meeting has no folder, and one not written up has nothing to copy or save.
+        app.select("roadmap");
+        assert!(!offers(&mut app, "folder", Command::ShowInFolder), "a made-up meeting has no folder");
+        app.select("retro");
+        assert!(!offers(&mut app, "copy transcript", Command::CopyTranscript));
+        assert!(!offers(&mut app, "markdown", Command::SaveMarkdown));
+        assert!(!offers(&mut app, "again", Command::WriteUpAgain), "it isn't written up yet");
+        app.select("roadmap");
+        app.meeting_mut("roadmap").unwrap().audio_removed = Some(1);
+        assert!(!offers(&mut app, "speed", Command::Speed), "there is no audio to play");
+        assert!(!offers(&mut app, "again", Command::WriteUpAgain), "there is no audio to transcribe again");
+    }
+
+    #[test]
+    fn a_meeting_being_written_up_cant_be_trashed_or_given_another_kind_of_notes() {
+        let mut app = app();
+        app.select("roadmap");
+        app.meeting_mut("roadmap").unwrap().stage = crate::app::Stage::Writing;
+        assert!(!offers(&mut app, "delete", Command::Trash));
+        assert!(!offers(&mut app, "template", Command::NotesFor));
     }
 
     #[test]
