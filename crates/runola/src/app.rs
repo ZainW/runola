@@ -2195,7 +2195,25 @@ impl App {
         if self.renaming.is_some() {
             self.renaming = None;
         }
+        self.forget_undo_for(id);
         self.invalidate_search();
+    }
+
+    /// An Undo that points at meeting `id`, which is no longer there, has nothing to undo: it
+    /// goes, and so does its toast. A rename that reached other meetings too keeps them.
+    fn forget_undo_for(&mut self, id: &str) {
+        use crate::overview::Undo;
+        let stale = match &mut self.undo {
+            Some(Undo::Tick { id: ticked, .. }) => ticked == id,
+            Some(Undo::Rename { changed, .. }) => {
+                changed.retain(|c| c.id != id);
+                changed.is_empty()
+            }
+            _ => false,
+        };
+        if stale {
+            (self.undo, self.toast, self.toast_held) = (None, None, false);
+        }
     }
 
     /// Moves a meeting to the trash. Not while it is being recorded or written up.

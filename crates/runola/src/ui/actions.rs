@@ -1029,6 +1029,18 @@ pub fn pick_from_list(s: &mut App, id: &str) -> bool {
     s.floating() != Some(Panel::Transcript)
 }
 
+/// ⌘Z while the toast offers Undo: the toast is drawn above a sheet, and its key works there.
+fn undo_chord(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.undo.is_none() || ev.mods.shift || chord_key(ev).as_deref() != Some("z") {
+        return false;
+    }
+    if !tx.key_repeat() {
+        tx.instant();
+        s.undo();
+    }
+    true
+}
+
 /// What the keys do while something modal is open, which is only what that thing needs: `None`
 /// when nothing is, and the window's shortcuts go on. A menu, a sheet or the palette's choice
 /// answers its own keys (the kit's menu takes arrows, Enter, Space, typeahead and Tab itself)
@@ -1058,6 +1070,9 @@ fn modal_keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         return Some(false);
     }
     if s.whats_new || s.shortcuts {
+        if undo_chord(s, ev, tx) {
+            return Some(true);
+        }
         if escape {
             if s.whats_new {
                 crate::ui::whats_new::close(s, tx);
@@ -1069,6 +1084,9 @@ fn modal_keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         return Some(false);
     }
     if s.settings.is_some() {
+        if undo_chord(s, ev, tx) {
+            return Some(true);
+        }
         if escape {
             tx.instant();
             // A question asked inside the sheet goes first.
@@ -1462,6 +1480,57 @@ mod tests {
         app.shortcuts = true;
         assert!(on_key(&mut app, &KeyEvent { key: Key::Escape, mods: Mods::default() }, &mut Tx::default()));
         assert!(!app.shortcuts);
+    }
+
+    #[test]
+    fn command_z_undoes_from_the_toast_while_a_sheet_is_open() {
+        let tick = || crate::overview::Undo::Tick {
+            id: "roadmap".into(),
+            index: 0,
+            owner: None,
+            text: "confirm the margin".into(),
+            done: false,
+        };
+        let z = KeyEvent { key: Key::Command('z'), mods: Mods { cmd: true, ctrl: true, ..Mods::default() } };
+        for cover in
+            [|a: &mut App| a.whats_new = true, |a: &mut App| a.shortcuts = true, |a: &mut App| crate::scene_settings(a)]
+        {
+            let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+            cover(&mut app);
+            app.say_undoably("Marked done", tick());
+            assert!(on_key(&mut app, &z, &mut Tx::default()), "the toast's key works over a sheet");
+            assert!(app.undo.is_none() && app.toast.is_none(), "and it undid");
+        }
+        // With nothing to undo, it is the field's, and the sheet's key stays unhandled.
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.shortcuts = true;
+        assert!(!on_key(&mut app, &z, &mut Tx::default()));
+    }
+
+    #[test]
+    fn an_undo_for_a_meeting_that_was_removed_goes_with_it() {
+        let tick = |id: &str| crate::overview::Undo::Tick {
+            id: id.into(),
+            index: 0,
+            owner: None,
+            text: "send it".into(),
+            done: true,
+        };
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        app.say_undoably("Marked done", tick("dana"));
+        app.removed_from_library("roadmap");
+        assert!(app.undo.is_some(), "another meeting's removal leaves it");
+        app.removed_from_library("dana");
+        assert!(app.undo.is_none() && app.toast.is_none(), "this one's takes it and its toast");
+        // A rename that reached two meetings still undoes the other.
+        let changed = |id: &str| runola_core::people::Changed { id: id.into(), ..Default::default() };
+        let rename =
+            crate::overview::Undo::Rename { to: "Priya".into(), changed: vec![changed("crit"), changed("kickoff")] };
+        app.say_undoably("Renamed", rename);
+        app.removed_from_library("crit");
+        assert!(matches!(&app.undo, Some(crate::overview::Undo::Rename { changed, .. }) if changed.len() == 1));
+        app.removed_from_library("kickoff");
+        assert!(app.undo.is_none());
     }
 
     #[test]
