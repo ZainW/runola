@@ -1034,10 +1034,10 @@ pub struct App {
     /// A search waits for a pause in typing.
     pub typed: Typing,
     /// The meeting the filter opened by itself, which it replaces with a better match as the
-    /// words grow, and the words it last opened one for. Any other way of opening a meeting
-    /// clears it.
+    /// words grow. Opening a meeting by hand clears this.
     pub auto_opened: Option<String>,
-    pub auto_for: String,
+    /// The filter text for which auto-open completed. A refresh cancels only the pending load.
+    pub auto_opened_for: Option<String>,
     pub search_worker: Option<Worker>,
     pub search_entries: Option<Arc<[search::Entry]>>,
     pub pending_filter: Option<Pending>,
@@ -1177,7 +1177,7 @@ impl Default for App {
             filter_rows_for: String::new(),
             typed: Typing::default(),
             auto_opened: None,
-            auto_for: String::new(),
+            auto_opened_for: None,
             search_worker: None,
             search_entries: None,
             pending_filter: None,

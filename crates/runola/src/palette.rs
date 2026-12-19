@@ -821,12 +821,12 @@ pub fn jump_to_moment(s: &mut App, id: &str, at_ms: Option<u64>) {
 /// trashed, a recording thrown away).
 pub fn open_top_hit(s: &mut App) {
     let words = s.filter.text.trim().to_lowercase();
-    if words == s.auto_for {
+    if s.filtered_for.as_deref() != Some(words.as_str()) || s.auto_opened_for.as_deref() == Some(words.as_str()) {
         return;
     }
-    s.auto_for = words.clone();
+    s.auto_opened_for = None;
     let ours = s.selected.is_none() || s.selected == s.auto_opened;
-    if words.is_empty() || !ours {
+    if words.is_empty() || !ours || s.pending_search_open.as_ref().is_some_and(|(_, pending)| pending.text == words) {
         return;
     }
     let Some(id) = s.visible().first().map(|m| m.id.clone()) else { return };
@@ -838,7 +838,7 @@ pub fn open_top_hit(s: &mut App) {
         s.pending_search_open = Some((id, pending));
         return;
     }
-    select_top_hit(s, id, None);
+    select_top_hit(s, id, words, None);
 }
 
 pub fn poll_top_hit(s: &mut App) -> bool {
@@ -854,8 +854,7 @@ pub fn poll_top_hit(s: &mut App) -> bool {
     let (id, pending) = s.pending_search_open.take().expect("the sidebar requested details");
     match result {
         Ok(Some(meeting)) if s.meeting(&id).is_some_and(|m| m.uid == meeting.uid) => {
-            select_top_hit(s, id, Some(meeting));
-            true
+            select_top_hit(s, id, pending.text.clone(), Some(meeting))
         }
         Ok(_) => false,
         Err(_) => {
@@ -865,13 +864,18 @@ pub fn poll_top_hit(s: &mut App) -> bool {
     }
 }
 
-fn select_top_hit(s: &mut App, id: String, prepared: Option<crate::app::Meeting>) {
+fn select_top_hit(s: &mut App, id: String, words: String, prepared: Option<crate::app::Meeting>) -> bool {
     if s.selected.as_deref() != Some(id.as_str()) {
         let line = s.hit_lines.get(&id).copied();
         s.select_with_details(&id, prepared);
+        if s.selected.as_deref() != Some(id.as_str()) {
+            return false;
+        }
         show_hit(s, &id, line, false, s.engine.is_some());
     }
     s.auto_opened = Some(id);
+    s.auto_opened_for = Some(words);
+    true
 }
 
 /// The meeting a cited source is, by its stable id: a renamed meeting is still found.
@@ -1158,6 +1162,132 @@ mod tests {
         if app.refilter() {
             open_top_hit(app);
         }
+    }
+
+    fn sidebar_with_held_worker() -> (tempfile::TempDir, App) {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let mut meetings = crate::fixtures::library();
+        for meeting in &mut meetings {
+            meeting.dir = Some(tmp.path().join(&meeting.id));
+            meeting.loaded = false;
+        }
+        let engine = crate::engine::Engine::on_library(library, std::sync::Arc::new(|| {}));
+        (tmp, App { engine: Some(engine), search_worker: Some(search::Worker::held()), meetings, ..App::default() })
+    }
+
+    fn deliver_filter(app: &mut App, words: &str, ids: &[&str]) {
+        app.filter = TextEdit::new(words);
+        assert!(!app.refilter(), "the filter requested results");
+        let hits = ids
+            .iter()
+            .map(|id| {
+                (
+                    id.to_string(),
+                    Match { place: Place::Title, snippet: None, line: None, at_seconds: None, people: None },
+                )
+            })
+            .collect();
+        app.search_worker.as_ref().unwrap().answer_sidebar(search::Results { hits });
+        assert!(app.refilter());
+        open_top_hit(app);
+    }
+
+    fn deliver_details(app: &mut App, id: &str) -> bool {
+        let meeting = app.meeting(id).unwrap().clone();
+        app.search_worker.as_ref().unwrap().answer_details(meeting);
+        poll_top_hit(app)
+    }
+
+    #[test]
+    fn invalidating_a_requested_auto_open_lets_the_refreshed_hit_open() {
+        let (_tmp, mut app) = sidebar_with_held_worker();
+        deliver_filter(&mut app, "hamburg", &["roadmap"]);
+        assert!(app.pending_search_open.is_some());
+        assert!(app.selected.is_none());
+        app.invalidate_search();
+        assert!(app.pending_search_open.is_none());
+        deliver_filter(&mut app, "hamburg", &["dana"]);
+        assert!(app.pending_search_open.is_some(), "the cancelled attempt never opened anything");
+        assert!(deliver_details(&mut app, "dana"));
+        assert_eq!(app.selected.as_deref(), Some("dana"));
+    }
+
+    #[test]
+    fn a_landed_auto_open_survives_refreshes_but_clearing_allows_the_same_search() {
+        let (_tmp, mut app) = sidebar_with_held_worker();
+        deliver_filter(&mut app, "hamburg", &["roadmap"]);
+        assert!(deliver_details(&mut app, "roadmap"));
+        for _ in 0..10 {
+            app.invalidate_search();
+            deliver_filter(&mut app, "hamburg", &["dana"]);
+            assert!(app.pending_search_open.is_none());
+            assert_eq!(app.selected.as_deref(), Some("roadmap"));
+        }
+        filter(&mut app, "");
+        deliver_filter(&mut app, "hamburg", &["dana"]);
+        assert!(deliver_details(&mut app, "dana"));
+        assert_eq!(app.selected.as_deref(), Some("dana"));
+    }
+
+    #[test]
+    fn a_manual_pick_survives_a_pending_open_and_refreshed_results() {
+        let (_tmp, mut app) = sidebar_with_held_worker();
+        deliver_filter(&mut app, "hamburg", &["roadmap"]);
+        app.meeting_mut("dana").unwrap().loaded = true;
+        app.select("dana");
+        assert!(!deliver_details(&mut app, "roadmap"), "the reply cannot replace a manual pick");
+        app.invalidate_search();
+        deliver_filter(&mut app, "hamburg", &["roadmap"]);
+        assert!(app.pending_search_open.is_none());
+        assert_eq!(app.selected.as_deref(), Some("dana"));
+        deliver_filter(&mut app, "hamburg pilot", &["kickoff"]);
+        assert!(app.pending_search_open.is_none());
+        assert_eq!(app.selected.as_deref(), Some("dana"));
+    }
+
+    #[test]
+    fn a_changed_filter_drops_old_details_even_if_the_worker_has_replied() {
+        let (_tmp, mut app) = sidebar_with_held_worker();
+        deliver_filter(&mut app, "hamburg", &["roadmap"]);
+        app.filter = TextEdit::new("hamburg pilot");
+        assert!(!deliver_details(&mut app, "roadmap"));
+        assert!(app.selected.is_none());
+        deliver_filter(&mut app, "hamburg pilot", &["kickoff"]);
+        assert!(deliver_details(&mut app, "kickoff"));
+        assert_eq!(app.selected.as_deref(), Some("kickoff"));
+    }
+
+    #[test]
+    fn pending_details_keep_the_identity_of_the_top_hit_when_requested() {
+        let (_tmp, mut app) = sidebar_with_held_worker();
+        deliver_filter(&mut app, "hamburg", &["roadmap", "dana"]);
+        app.meetings.swap(0, 1);
+        assert_eq!(app.visible()[0].id, "dana");
+        assert!(deliver_details(&mut app, "roadmap"));
+        assert_eq!(app.selected.as_deref(), Some("roadmap"));
+    }
+
+    #[test]
+    fn details_for_a_hit_that_disappeared_do_not_open_a_substitute() {
+        let (_tmp, mut app) = sidebar_with_held_worker();
+        deliver_filter(&mut app, "hamburg", &["roadmap", "dana"]);
+        let at = app.meetings.iter().position(|m| m.id == "roadmap").unwrap();
+        let gone = app.meetings.remove(at);
+        app.search_worker.as_ref().unwrap().answer_details(gone);
+        assert!(!poll_top_hit(&mut app));
+        assert!(app.selected.is_none());
+    }
+
+    #[test]
+    fn palette_searches_do_not_count_as_sidebar_auto_opens() {
+        let (_tmp, mut app) = sidebar_with_held_worker();
+        app.palette = Some(Palette::new(&app));
+        app.palette.as_mut().unwrap().query = TextEdit::new("hamburg");
+        app.palette.as_mut().unwrap().searched_for = Some("hamburg".into());
+        deliver_filter(&mut app, "hamburg", &["roadmap"]);
+        assert!(deliver_details(&mut app, "roadmap"));
+        assert_eq!(app.selected.as_deref(), Some("roadmap"));
     }
 
     #[test]

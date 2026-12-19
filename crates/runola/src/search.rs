@@ -214,6 +214,24 @@ impl Inbox {
 pub struct Worker(Arc<Inbox>);
 
 impl Worker {
+    #[cfg(test)]
+    pub fn held() -> Self {
+        Self(Arc::new(Inbox::default()))
+    }
+
+    #[cfg(test)]
+    pub fn answer_sidebar(&self, results: Results) {
+        let Some(Work::Search(query)) = self.0.lock().pop() else { panic!("the sidebar requested results") };
+        assert!(matches!(query.surface, Surface::Sidebar));
+        assert!(query.reply.send(results).is_ok());
+    }
+
+    #[cfg(test)]
+    pub fn answer_details(&self, meeting: Meeting) {
+        let Some(Work::Details { reply, .. }) = self.0.lock().pop() else { panic!("the sidebar requested details") };
+        assert!(reply.send(Some(meeting)).is_ok());
+    }
+
     pub fn start(wake: Waker) -> Self {
         let inbox = Arc::new(Inbox::default());
         let work = inbox.clone();
@@ -711,5 +729,38 @@ mod tests {
         history.remember(Prior { text: "hamburg".into(), examined: 8, matched: vec![4] }, &Results::default());
         assert!(history.exact("hamb").is_some(), "backspacing reuses the exact prior result");
         assert_eq!(history.candidates("hamburg needs", 8), [4]);
+    }
+
+    #[test]
+    fn extending_sidebar_previews_keeps_the_same_top_hit_as_a_full_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(tmp.path()).unwrap();
+        let entries: Arc<[Entry]> = ["Pilot review", "Pilot pricing", "Pilot pricing"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, note)| {
+                let meeting = library.create("Call", format!("2026-11-1{i}T09:00:00[UTC]").parse().unwrap()).unwrap();
+                meeting.set_notes(note).unwrap();
+                Entry { id: meeting.id(), title: meeting.meta.title.clone(), dir: meeting.dir().to_path_buf() }
+            })
+            .collect();
+        let query = |text: &str| Query {
+            entries: entries.clone(),
+            text: text.into(),
+            surface: Surface::Sidebar,
+            cancel: Cancel::default(),
+            reply: channel().0,
+        };
+        let pool = Pool::start();
+        let mut history = History::default();
+        let short = Cache::default().search(&pool, &query("pilot"), &mut history);
+        assert_eq!(short.hits[0].0, entries[0].id);
+
+        let mut warm = Cache::default();
+        let extended = warm.search(&pool, &query("pilot pricing"), &mut history);
+        let full = Cache::default().search(&pool, &query("pilot pricing"), &mut History::default());
+        assert_eq!(extended.hits, full.hits);
+        assert_eq!(extended.hits[0].0, entries[1].id);
+        assert!(!warm.files.contains_key(&entries[1].dir), "the promoted hit came from its preview");
     }
 }
