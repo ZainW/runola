@@ -274,10 +274,17 @@ impl Palette {
         self.searched_for.as_deref() == Some(self.query.text.trim().to_lowercase().as_str())
     }
 
+    pub fn searching(&self) -> bool {
+        !self.query.text.trim().is_empty() && !self.current()
+    }
+
+    pub fn shown_query(&self) -> &str {
+        if self.searching() { &self.shown_for } else { self.query.text.trim() }
+    }
+
     pub fn invalidate_search(&mut self) {
         self.pending = None;
         self.searched_for = None;
-        self.found.clear();
     }
 
     pub fn hit(&self, item: &Item) -> Option<&(String, Match)> {
@@ -303,8 +310,7 @@ fn who_answers() -> Result<String, String> {
 /// first.
 pub fn items(s: &App) -> Vec<Item> {
     let Some(palette) = &s.palette else { return Vec::new() };
-    let found = if palette.current() { palette.found.as_slice() } else { &[] };
-    items_for(s, palette.query.text.trim(), found)
+    items_for(s, palette.shown_query(), &palette.found)
 }
 
 fn items_for(s: &App, typed: &str, found: &[(String, Match)]) -> Vec<Item> {
@@ -383,6 +389,7 @@ pub enum Enter {
 /// What Enter should do, bringing the palette up to date with the typing first: an answer
 /// typed over is dropped, and results a pause behind the typing are searched again.
 pub fn what_enter_does(s: &mut App) -> Enter {
+    let picked = picked_row(s);
     let Some(palette) = &mut s.palette else { return Enter::Nothing };
     let typed = palette.query.text.trim().to_string();
     // Typed over since it was asked, it is a new search, or a new question.
@@ -392,7 +399,7 @@ pub fn what_enter_does(s: &mut App) -> Enter {
     if let Some(asking) = &palette.ask {
         return if asking.done { Enter::AskAgain } else { Enter::Nothing };
     }
-    let picked = palette.selected.clone().filter(|item| *item != Item::Ask || palette.shown_for == typed);
+    let picked = picked.filter(|item| *item != Item::Ask || palette.shown_for == typed);
     if !palette.current() {
         search_now(s);
     }
@@ -402,9 +409,15 @@ pub fn what_enter_does(s: &mut App) -> Enter {
     picked.filter(|item| items(s).contains(item)).map_or(Enter::Nothing, Enter::Row)
 }
 
+fn picked_row(s: &App) -> Option<Item> {
+    let picked = s.palette.as_ref()?.selected.as_ref()?;
+    items(s).contains(picked).then(|| picked.clone())
+}
+
 /// Enter: the picked row, or asking again once an answer is done. `dark` is how the window
 /// looks now.
 pub fn enter(s: &mut App, tx: &mut Tx, dark: bool) {
+    let picked = picked_row(s);
     match what_enter_does(s) {
         Enter::AskAgain => ask_now(s, tx),
         Enter::Row(item) => activate(s, tx, &item, dark),
@@ -412,7 +425,7 @@ pub fn enter(s: &mut App, tx: &mut Tx, dark: bool) {
             if let Some(palette) = &mut s.palette
                 && !palette.current()
                 && palette.ask.is_none()
-                && let Some(picked) = palette.selected.clone()
+                && let Some(picked) = picked
                 // An Ask from another query is an entirely different question.
                 && (picked != Item::Ask || palette.shown_for == palette.query.text.trim())
             {
@@ -445,6 +458,26 @@ pub fn back_or_close(s: &mut App, tx: &mut Tx) {
 }
 
 pub fn activate(s: &mut App, tx: &mut Tx, item: &Item, dark: bool) {
+    let Some(palette) = &s.palette else { return };
+    if !items(s).contains(item) {
+        return;
+    }
+    if palette.searching() {
+        let typed = palette.query.text.clone();
+        if *item == Item::Ask && palette.shown_for != typed.trim() {
+            return;
+        }
+        search_now(s);
+        if let Some(palette) = &mut s.palette
+            && palette.searching()
+        {
+            palette.enter_when_ready = Some((typed, item.clone(), dark));
+            return;
+        }
+        if !items(s).contains(item) {
+            return;
+        }
+    }
     match item {
         Item::Ask => ask_now(s, tx),
         Item::Recent(id) => {
@@ -901,6 +934,24 @@ mod tests {
         typed(&mut app, question);
         assert_eq!(items(&app), [Item::Ask]);
         assert_eq!(what_enter_does(&mut app), Enter::Nothing);
+    }
+
+    #[test]
+    fn waiting_keeps_the_previous_rows_and_the_same_highlight() {
+        let mut app = app();
+        typed(&mut app, "hamburg");
+        filter(&mut app, "hamburg");
+        let rows = items(&app);
+        let picked = picked_row(&app);
+        let visible = app.visible().iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert!(!visible.is_empty());
+        app.invalidate_search();
+        app.palette.as_mut().unwrap().query = TextEdit::new("pricing");
+        app.filter = TextEdit::new("pricing");
+        assert_eq!(items(&app), rows);
+        assert_eq!(picked_row(&app), picked);
+        assert_eq!(app.visible().iter().map(|m| m.id.clone()).collect::<Vec<_>>(), visible);
+        assert_eq!(app.palette.as_ref().unwrap().shown_query(), "hamburg");
     }
 
     #[test]

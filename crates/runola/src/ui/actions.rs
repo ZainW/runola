@@ -682,7 +682,7 @@ pub fn select_offset(s: &mut App, by: isize) {
 /// Opens a meeting picked in the sidebar: at the line the filter found, while it filters.
 /// `float` as for [`crate::palette::jump`]: true for a press, false for the arrow keys.
 pub fn open_from_list(s: &mut App, id: &str, float: bool) {
-    let line = s.hit_lines.get(id).copied().filter(|_| !s.filter.text.trim().is_empty());
+    let line = s.hit_lines.get(id).copied().filter(|_| s.filter_current() && !s.filter.text.trim().is_empty());
     match line {
         Some(line) if s.selected.as_deref() != Some(id) => crate::palette::jump(s, id, Some(line), float),
         _ => s.select(id),

@@ -983,6 +983,7 @@ pub struct App {
     /// The transcript line the filter found in a meeting, where that is what matched.
     pub hit_lines: std::collections::HashMap<String, usize>,
     pub filtered_for: Option<String>,
+    pub filter_rows_for: String,
     /// A search waits for a pause in typing.
     pub typed: Typing,
     /// The meeting the filter opened by itself, which it replaces with a better match as the
@@ -1098,6 +1099,7 @@ impl Default for App {
             hits: Default::default(),
             hit_lines: Default::default(),
             filtered_for: None,
+            filter_rows_for: String::new(),
             typed: Typing::default(),
             auto_opened: None,
             auto_for: String::new(),
@@ -1200,21 +1202,21 @@ impl App {
     }
 
     /// Meetings the sidebar's filter matches, newest first: by title, notes or anything said.
-    /// The last list stays during the typing pause. Once a new search is sent, only its
-    /// results can bring filtered rows back.
+    /// The last list stays visible while the new query runs.
     pub fn visible(&self) -> Vec<&Meeting> {
         let text = self.filter.text.trim();
-        if text.is_empty() || (self.pending_filter.is_none() && self.filtered_for.as_deref() == Some("")) {
+        if text.is_empty() || self.filter_rows_for.is_empty() {
             return self.meetings.iter().collect();
-        }
-        if !self.filter_current() && (self.pending_filter.is_some() || self.filtered_for.is_none()) {
-            return Vec::new();
         }
         self.meetings.iter().filter(|m| self.hits.contains_key(&m.id)).collect()
     }
 
     pub fn filter_current(&self) -> bool {
         self.filtered_for.as_deref() == Some(self.filter.text.trim().to_lowercase().as_str())
+    }
+
+    pub fn filter_searching(&self) -> bool {
+        !self.filter.text.trim().is_empty() && !self.filter_current()
     }
 
     /// Whether the filter should search now, at `clock`, or else when to look again. Clearing
@@ -1260,6 +1262,7 @@ impl App {
             })
             .collect();
         self.search_first = results.first;
+        self.filter_rows_for = text.clone();
         self.filtered_for = Some(text);
         true
     }
@@ -2862,7 +2865,7 @@ mod tests {
         app.filter = TextEdit::new("zebra");
         assert!(!app.refilter(), "the update only sends the query");
         app.filter = TextEdit::new("penguin");
-        assert!(app.visible().is_empty());
+        assert_eq!(app.visible().len(), 2, "the library remains visible while the first search runs");
         settle(&mut app);
         assert_eq!(app.visible().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [recent.id()]);
         assert_eq!(app.hit_lines[&recent.id()], 0);

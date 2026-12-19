@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, rich, row, text};
-use rune_kit::{Kit, TextInput};
+use rune_kit::{Kit, Spinner, TextInput};
 
 use crate::app::{App, Meeting, Panel, Stage, View};
 use crate::ui::actions;
@@ -238,7 +238,11 @@ fn filter_box(s: &App, p: &Pal, k: &Kit) -> El {
         .center_y()
         .radius(7.0)
         .fill(p.hover)
-        .child(icon(&I::FILTER, 12.0).color(p.tertiary))
+        .child(el().size(12.0, 12.0).center().child(if s.filter_searching() {
+            Spinner::new().size(11.0).build(k).role("status").label("Searching")
+        } else {
+            icon(&I::FILTER, 12.0).color(p.tertiary)
+        }))
         .child(input.grow(1.0).shrink().min_w(0.0));
     if !s.filter.text.is_empty() {
         b = b.child(

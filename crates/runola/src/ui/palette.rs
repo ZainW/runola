@@ -116,7 +116,11 @@ fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
         .pr(12.0)
         .gap(10.0)
         .center_y()
-        .child(icon(if palette.ask.is_some() { &I::ASK } else { &I::SEARCH }, 15.0).color(p.tertiary))
+        .child(el().size(15.0, 15.0).center().child(if palette.searching() && palette.ask.is_none() {
+            Spinner::new().size(13.0).build(k).role("status").label("Searching")
+        } else {
+            icon(if palette.ask.is_some() { &I::ASK } else { &I::SEARCH }, 15.0).color(p.tertiary)
+        }))
         .child(input.grow(1.0).shrink().min_w(0.0))
         .child(text(keys("esc")).font(shortcut(11.0)).color(p.secondary).single_line())
 }
@@ -133,7 +137,7 @@ fn heading(item: &Item) -> &'static str {
 
 fn results(s: &App, p: &Pal, palette: &Palette) -> El {
     let items = palette::items(s);
-    let typed = palette.query.text.trim();
+    let typed = palette.shown_query();
     let dark = p.dark;
     let mut list = col().key("palette-results").w_full().px(6.0).py(6.0);
     let searched = !typed.is_empty() && palette.current();
@@ -247,7 +251,7 @@ fn found_row(s: &App, p: &Pal, found: &(String, crate::app::Match)) -> El {
 }
 
 fn ask_row(s: &App, p: &Pal, palette: &Palette) -> El {
-    let typed = palette.query.text.trim();
+    let typed = palette.shown_query();
     if let Some(Err(why)) = &palette.model {
         let r = line(
             p,
