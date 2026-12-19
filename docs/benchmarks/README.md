@@ -15,6 +15,8 @@ fixture), `capture` (real encoder), `pipeline`, `attribution`. Default: five run
 `--runs 1` checks the setup. Use Python 3.10+, GNU strip, ffmpeg, the normal build tools and
 a working offscreen wgpu adapter. No display is needed. Each Runola process gets a temporary
 HOME, XDG folders and library, with the keyring off. The script stops on failed checks.
+Rune's frame hooks and Linux process counters supply the timings and memory figures directly;
+no Strobe installation or background service is needed.
 
 - Each row gives N, median and min–max across runs. Compare like machines and matching groups.
   Overlapping ranges or a change no larger than either spread count as **within noise**.
