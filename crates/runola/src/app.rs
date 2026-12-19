@@ -1878,12 +1878,7 @@ impl App {
         if m.working() {
             return;
         }
-        m.problem = None;
-        m.write_up_stopped = false;
-        // With a transcript already, only the notes are written.
-        m.stage = if m.heard_by.is_some() { Stage::Writing } else { Stage::Transcribing };
-        m.here_once = here;
-        (m.step, m.time_left) = (None, TimeLeft::default());
+        Self::show_write_up(m, here);
         match &self.engine {
             Some(engine) if here => {
                 engine.write_up_here(id);
@@ -1895,6 +1890,32 @@ impl App {
                 engine.write_up(id);
             }
             None => self.stage_ends = Some(self.now + 1.6),
+        }
+    }
+
+    fn show_write_up(m: &mut Meeting, here: bool) {
+        m.problem = None;
+        m.write_up_stopped = false;
+        // With a transcript already, only the notes are written.
+        m.stage = if m.heard_by.is_some() { Stage::Writing } else { Stage::Transcribing };
+        m.here_once = here;
+        (m.step, m.time_left) = (None, TimeLeft::default());
+    }
+
+    fn resume_after_recovery(&mut self, uid: &str) {
+        let Some(m) = self.meetings.iter().find(|m| m.uid == uid && !m.working()) else { return };
+        let Some(id) = self.engine.as_mut().and_then(|engine| engine.resume_after_recovery(uid, &m.id)) else {
+            return;
+        };
+        if id != m.id {
+            let was_open = self.selected.as_deref() == Some(m.id.as_str());
+            self.refresh();
+            if was_open {
+                self.select(&id);
+            }
+        }
+        if let Some(m) = self.meeting_mut(&id).filter(|m| m.uid == uid) {
+            Self::show_write_up(m, false);
         }
     }
 
@@ -2697,6 +2718,7 @@ impl App {
                 }
                 self.invalidate_search();
                 if recovered {
+                    self.resume_after_recovery(uid);
                     self.say(if outcome == NotesWritten::AlreadySaved {
                         "These notes are already saved"
                     } else {
@@ -2761,9 +2783,14 @@ impl App {
 
     /// Brings back the buffers a Runola that quit left in recovery files: on their meeting if it
     /// is in the library, else for Home to offer.
+    #[cfg(test)]
     pub fn restore_unsaved_notes(&mut self) {
-        let Some(dir) = self.state_dir.clone() else { return };
-        let (found, unreadable) = unsaved::recovered(&dir);
+        let Some(dir) = self.state_dir.as_deref() else { return };
+        let (found, unreadable) = unsaved::recovered(dir);
+        self.install_recovered_notes(found, unreadable);
+    }
+
+    pub fn install_recovered_notes(&mut self, found: Vec<unsaved::Recovered>, unreadable: usize) {
         self.unreadable_recovery = unreadable;
         for unsaved::Recovered { uid, mut buffer } in found {
             let here = self.meetings.iter().find(|m| m.uid == uid);
@@ -2824,6 +2851,7 @@ impl App {
     }
 
     pub fn discard_unsaved(&mut self, uid: &str) {
+        let recovered = self.unsaved.get(uid).is_some_and(|u| u.recovered_on.is_some());
         if self.unsaved.get(uid).is_some_and(|u| u.recovered_on.is_none()) {
             if self.live.is_some() && self.pad_owner.as_ref().is_some_and(|owner| owner.uid == uid) {
                 self.pad.text.clone_from(&self.pad_saved);
@@ -2835,6 +2863,9 @@ impl App {
             }
         }
         self.drop_unsaved(uid);
+        if recovered {
+            self.resume_after_recovery(uid);
+        }
     }
 
     /// Makes a meeting of notes whose own meeting is gone, and opens it.
@@ -3319,6 +3350,89 @@ mod tests {
         app.save_edited_notes().unwrap();
         assert!(!app.unsaved.contains_key(&uid));
         assert_eq!(std::fs::read_to_string(folder.join("enhanced.md")).unwrap(), "already on disk");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_leaves_the_recovered_notepad_unreserved() {
+        use runola_core::store::{Meeting as Stored, Status};
+        let (dir, mut app, first, second, uid) = with_unsaved_first();
+        for (id, status) in [(&first, Status::Recording), (&second, Status::Recorded)] {
+            let mut meeting = Stored::load(dir.path().join("Runola").join(id)).unwrap();
+            meeting
+                .modify(|meta| {
+                    meta.status = status;
+                    meta.mic.peak = 0.5;
+                })
+                .unwrap();
+        }
+        app.state_dir = Some(dir.path().into());
+        assert!(app.keep_recovery_files());
+        app.unsaved.clear();
+        let (recovered, unreadable) = unsaved::recovered(dir.path());
+        let waiting = recovered.iter().map(|draft| draft.uid.as_str()).collect();
+        app.meetings = app.engine.as_mut().unwrap().initial_meetings(&waiting).unwrap();
+        app.install_recovered_notes(recovered, unreadable);
+        assert!(app.unsaved.contains_key(&uid));
+        assert_eq!(
+            app.meeting(&first).unwrap().stage,
+            Stage::Unfinished,
+            "a crashed recording with recovered notes must not be reserved"
+        );
+        assert_eq!(app.meeting(&second).unwrap().stage, Stage::Transcribing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appending_or_discarding_recovered_notes_releases_the_deferred_write_up() {
+        use runola_core::store::{Library, Meeting as Stored, Status};
+        for append in [true, false] {
+            let (dir, mut app, first, _, uid) = with_unsaved_first();
+            let root = dir.path().join("Runola");
+            let folder = root.join(&first);
+            let mut meeting = Stored::load(folder.clone()).unwrap();
+            meeting.modify(|meta| meta.status = Status::Transcribed).unwrap();
+            meeting.set_notes("saved pad").unwrap();
+            // The queued worker can run but must stop locally when it reads the bad transcript.
+            std::fs::write(folder.join("transcript.json"), "{").unwrap();
+            let (wake, updates) = std::sync::mpsc::channel();
+            let mut engine = Engine::on_library(
+                Library::open(root).unwrap(),
+                Arc::new(move || {
+                    let _ = wake.send(());
+                }),
+            );
+            app.state_dir = Some(dir.path().into());
+            assert!(app.keep_recovery_files());
+            app.unsaved.clear();
+            app.meetings = engine.initial_meetings(&std::collections::HashSet::from([uid.as_str()])).unwrap();
+            app.engine = Some(engine);
+            app.restore_unsaved_notes();
+
+            if append {
+                app.append_recovered(&uid);
+            } else {
+                app.discard_unsaved(&uid);
+            }
+            assert!(app.meeting(&first).unwrap().working());
+            assert!(!app.unsaved.contains_key(&uid));
+            let pad = std::fs::read_to_string(folder.join("notes.md")).unwrap();
+            if append {
+                assert!(pad.starts_with("saved pad\n\nRecovered notes from "));
+                assert!(pad.ends_with("the important point"));
+            } else {
+                assert_eq!(pad, "saved pad");
+            }
+            updates.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                app.engine
+                    .as_ref()
+                    .unwrap()
+                    .updates()
+                    .into_iter()
+                    .any(|update| { matches!(update, Update::Finished(id, Err(_)) if id == first) })
+            );
+        }
     }
 
     #[cfg(unix)]
