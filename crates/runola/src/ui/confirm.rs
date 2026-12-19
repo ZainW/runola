@@ -49,19 +49,13 @@ fn accept(s: &mut App, tx: &mut Tx) {
     }
 }
 
-/// The scrim and the question, as layers over the window.
-pub fn layers(p: &Pal, confirm: &Confirm) -> Vec<El> {
-    let buttons = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(el().grow(1.0))
-        .child(action_button(p, "confirm-cancel", None, "Cancel", false, true).autofocus().on_press(cancel))
-        .child(destructive_button(p, "confirm-accept", &confirm.button).on_press(accept));
-    let body = col()
-        .key("confirm")
+/// The scrim and a card over the window with `body` in it, the keyboard kept inside; `close`
+/// is what Escape and a click outside do.
+pub fn modal(p: &Pal, key: &str, label: &str, body: El, close: fn(&mut App, &mut Tx)) -> Vec<El> {
+    let card = col()
+        .key(key.to_string())
         .role("alertdialog")
-        .label(confirm.title.clone())
+        .label(label.to_string())
         .w_full()
         .max_w(460.0)
         .shrink()
@@ -72,14 +66,30 @@ pub fn layers(p: &Pal, confirm: &Confirm) -> Vec<El> {
         .fill(p.elevated)
         .border(1.0, p.line)
         .shadow(12.0, 40.0, shade(if p.dark { 0.5 } else { 0.18 }))
+        .child(body)
+        .modal_tx(false, close);
+    vec![
+        el().key(format!("{key}-scrim")).absolute(0.0, 0.0).w_full().h_full().fill(shade(0.25)).a11y_hidden(),
+        col().key(format!("{key}-layer")).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(card),
+    ]
+}
+
+/// The scrim and the question, as layers over the window.
+pub fn layers(p: &Pal, confirm: &Confirm) -> Vec<El> {
+    let buttons = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(el().grow(1.0))
+        .child(action_button(p, "confirm-cancel", None, "Cancel", false, true).autofocus().on_press(cancel))
+        .child(destructive_button(p, "confirm-accept", &confirm.button).on_press(accept));
+    let body = col()
+        .w_full()
+        .gap(14.0)
         .child(text(confirm.title.clone()).font(ui(15.0, SEMIBOLD)).color(p.text).wrap())
         .child(text(confirm.body.clone()).font(ui(12.5, 400.0).lines(1.5)).color(p.secondary).wrap())
-        .child(buttons)
-        .modal_tx(false, cancel);
-    vec![
-        el().key("confirm-scrim").absolute(0.0, 0.0).w_full().h_full().fill(shade(0.25)).a11y_hidden(),
-        col().key("confirm-layer").absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(body),
-    ]
+        .child(buttons);
+    modal(p, "confirm", &confirm.title, body, cancel)
 }
 
 /// "A, B and C": titles for a sentence.

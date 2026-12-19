@@ -145,13 +145,9 @@ pub fn page(s: &App, p: &Pal, k: &Kit, key: &str) -> El {
         return scroll("person-scroll", page);
     };
     page = page.child(heading(s, p, k, person));
-    // A merge offered here may rename the other person into this one.
-    let renaming = s.person_rename.as_ref().filter(|r| {
-        r.confirming && (r.key == person.key || runola_core::action_items::key(&r.edit.text) == person.key)
-    });
-    if let Some((rename, renamed)) = renaming.and_then(|r| Some((r, s.person(&r.key)?))) {
-        page = page.child(confirmation(s, p, renamed, rename).mt(18.0));
-    } else {
+    // The question about renaming everywhere is a layer over the window (see `confirmation`),
+    // so the page behind it can't be reached while it is asked.
+    if !s.person_rename.as_ref().is_some_and(|r| r.confirming) {
         let alike = people::alike(&s.people, index);
         if !alike.is_empty() {
             page = page.child(same_as(s, p, person, &alike).pt(14.0));
@@ -311,7 +307,8 @@ fn same_as(s: &App, p: &Pal, person: &Person, alike: &[usize]) -> El {
 }
 
 /// What renaming someone everywhere will change, to say yes or no to.
-fn confirmation(s: &App, p: &Pal, person: &Person, rename: &PersonRename) -> El {
+/// What renaming someone everywhere would do, asked over the window; Escape or Cancel leaves it.
+pub(crate) fn confirmation(s: &App, p: &Pal, person: &Person, rename: &PersonRename) -> El {
     let to = rename.edit.text.trim().to_string();
     let (ids, busy) = s.rename_reach(person);
     let joins = s.people.iter().find(|other| other.key == key(&to) && other.key != person.key);
@@ -384,28 +381,19 @@ fn confirmation(s: &App, p: &Pal, person: &Person, rename: &PersonRename) -> El 
                 s.confirm_person_rename();
             }),
         )
-        .child(ChromeButton::new("cancel-rename", "Cancel").style(Chrome::Text).build(p).on_press(
-            |s: &mut App, tx: &mut Tx| {
-                tx.instant();
-                s.person_rename = None;
-            },
-        ));
-    col()
-        .key("rename-confirm")
-        .role("alertdialog")
+        .child(ChromeButton::new("cancel-rename", "Cancel").style(Chrome::Text).build(p).on_press(cancel_rename));
+    row()
         .w_full()
-        .padding(14.0)
-        .radius(10.0)
-        .fill(p.well)
-        .border(1.0, p.line)
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .items_start()
-                .child(icon(&I::PEOPLE, 15.0).color(p.secondary).mt(1.0))
-                .child(said.child(listed).child(buttons)),
-        )
+        .gap(12.0)
+        .items_start()
+        .child(icon(&I::PEOPLE, 15.0).color(p.secondary).mt(1.0))
+        .child(said.child(listed).child(buttons))
+}
+
+/// Puts the question away, renaming no one.
+pub fn cancel_rename(s: &mut App, tx: &mut Tx) {
+    tx.instant();
+    s.person_rename = None;
 }
 
 fn meeting_row(s: &App, p: &Pal, e: usize) -> El {

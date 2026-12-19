@@ -1221,6 +1221,7 @@ impl App {
             || self.shortcuts
             || self.palette.is_some()
             || self.confirm.is_some()
+            || self.person_rename.as_ref().is_some_and(|r| r.confirming)
             || crate::ui::menu::is_open(self)
     }
 

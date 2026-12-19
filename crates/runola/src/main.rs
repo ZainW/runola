@@ -530,6 +530,12 @@ fn scene_notes_unsaved_trying(s: &mut App) {
     }
 }
 
+/// Moving a meeting to the trash while notes of it can't be saved: the question first.
+fn scene_confirm_unsaved_trash(s: &mut App) {
+    scene_notes_unsaved(s);
+    s.trash("roadmap");
+}
+
 /// The same, with the meeting's folder gone.
 fn scene_notes_unsaved_gone(s: &mut App) {
     scene_notes_unsaved(s);
@@ -1344,6 +1350,7 @@ const SCENES: &[Scene] = &[
     ("after", scene_after),
     ("notes-unsaved", scene_notes_unsaved),
     ("notes-unsaved-gone", scene_notes_unsaved_gone),
+    ("confirm-unsaved-trash", scene_confirm_unsaved_trash),
     ("notes-unsaved-trying", scene_notes_unsaved_trying),
     ("home-unsaved", scene_home_unsaved),
     ("kept-recording", scene_kept_recording),

@@ -6,6 +6,7 @@ pub mod actions;
 pub mod assistants;
 pub mod components;
 pub mod confirm;
+mod containment;
 pub mod home;
 pub mod icons;
 pub mod import;
@@ -132,6 +133,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.whats_new && s.onboarding.is_none() {
         root = root.children(whats_new::sheet(p));
+    }
+    if let Some((rename, person)) =
+        s.person_rename.as_ref().filter(|r| r.confirming).and_then(|r| Some((r, s.person(&r.key)?)))
+    {
+        let body = people::confirmation(s, p, person, rename);
+        root = root.children(confirm::modal(p, "rename-confirm", "Rename everywhere?", body, people::cancel_rename));
     }
     if let Some(confirm) = &s.confirm {
         root = root.children(confirm::layers(p, confirm));
