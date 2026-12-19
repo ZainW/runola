@@ -200,3 +200,8 @@ icon!(
     "download",
     r#"<path d="M8 2.5v7.5M5 7.2L8 10.2l3-3M3 12.5h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
 );
+icon!(
+    KEYBOARD,
+    "keyboard",
+    r#"<rect x="1.8" y="3.8" width="12.4" height="8.4" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M4.6 6.6h.1M7.2 6.6h.1M9.8 6.6h.1M11.6 6.6h.1M4.6 9.4h6.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#
+);

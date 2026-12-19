@@ -92,11 +92,12 @@ pub enum Command {
     Rename,
     Sidebar,
     Appearance,
+    Shortcuts,
     Settings(Page),
 }
 
 impl Command {
-    const ALL: [Command; 16] = [
+    const ALL: [Command; 17] = [
         Command::NewMeeting,
         Command::Import,
         Command::Stop,
@@ -107,6 +108,7 @@ impl Command {
         Command::Rename,
         Command::Sidebar,
         Command::Appearance,
+        Command::Shortcuts,
         Command::Settings(Page::Recording),
         Command::Settings(Page::Transcription),
         Command::Settings(Page::Notes),
@@ -129,6 +131,7 @@ impl Command {
             Command::Sidebar if s.showing(Panel::Sidebar) => "Hide sidebar".into(),
             Command::Sidebar => "Show sidebar".into(),
             Command::Appearance => "Switch appearance".into(),
+            Command::Shortcuts => "Keyboard shortcuts".into(),
             Command::Settings(Page::Recording) => "Settings".into(),
             Command::Settings(page) => format!("Settings → {}", page.title()),
         }
@@ -146,6 +149,7 @@ impl Command {
             Command::Rename => "title",
             Command::Sidebar => "toggle library",
             Command::Appearance => "dark light theme mode",
+            Command::Shortcuts => "keys help hotkeys cheat sheet",
             Command::Settings(_) => "preferences options",
         }
     }
@@ -160,6 +164,7 @@ impl Command {
             Command::EditNotes => Some("⌘E"),
             Command::Sidebar => Some("⌘\\"),
             Command::Settings(Page::Recording) => Some("⌘,"),
+            Command::Shortcuts => Some("?"),
             _ => None,
         }
     }
@@ -175,6 +180,7 @@ impl Command {
             Command::EditNotes | Command::Rename => &I::PEN,
             Command::Sidebar => &I::SIDEBAR,
             Command::Appearance => &I::APPEARANCE,
+            Command::Shortcuts => &I::KEYBOARD,
             Command::Settings(_) => &I::GEAR,
         }
     }
@@ -192,7 +198,7 @@ impl Command {
             Command::CopyNotes | Command::EditNotes => notes && s.editing.is_none(),
             Command::CopyAll => open.is_some_and(|m| !m.markdown.trim().is_empty() || !m.transcript.is_empty()),
             Command::Rename => open.is_some_and(|m| !m.working()),
-            Command::Sidebar | Command::Appearance | Command::Settings(_) => true,
+            Command::Sidebar | Command::Appearance | Command::Shortcuts | Command::Settings(_) => true,
         }
     }
 
@@ -220,6 +226,7 @@ impl Command {
                 tx.instant();
                 s.dark = Some(!dark);
             }
+            Command::Shortcuts => crate::ui::shortcuts::open(s, tx),
             Command::Settings(page) => settings_at(s, tx, page),
         }
     }

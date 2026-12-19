@@ -849,6 +849,12 @@ fn scene_whats_new(s: &mut App) {
     s.whats_new = true;
 }
 
+/// The sheet of keyboard shortcuts, over a finished meeting.
+fn scene_shortcuts(s: &mut App) {
+    scene_after(s);
+    s.shortcuts = true;
+}
+
 /// The first-run walkthrough at `step`, over an empty library.
 fn onboarding(s: &mut App, step: app::WalkStep) {
     scene_home(s);
@@ -1122,6 +1128,7 @@ const SCENES: &[Scene] = &[
     ("settings-upgraded", scene_settings_upgraded),
     ("settings-upgrading", scene_settings_upgrading),
     ("whats-new", scene_whats_new),
+    ("shortcuts", scene_shortcuts),
     ("settings-live", scene_settings_live),
     ("settings-live-failed", scene_settings_live_failed),
     ("onboarding", scene_onboarding),

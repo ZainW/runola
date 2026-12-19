@@ -700,18 +700,6 @@ pub fn pick_from_list(s: &mut App, id: &str) -> bool {
     s.floating() != Some(Panel::Transcript)
 }
 
-/// Whether `key` (lowercase, with ⌘ or Ctrl held) is one of the window's shortcuts.
-fn is_shortcut(key: &str, shift: bool, editing: bool, undo: bool) -> bool {
-    match key {
-        "k" | "f" | "l" | "n" | "o" | "," | "\\" | "1" | "2" => true,
-        "r" | "c" => shift,
-        "e" => !editing,
-        // Only while the toast offers to undo; otherwise ⌘Z is the field's.
-        "z" => undo && !shift,
-        _ => false,
-    }
-}
-
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.onboarding.is_some() {
         tx.instant();
@@ -726,6 +714,14 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.whats_new {
         if ev.key == Key::Escape {
             crate::ui::whats_new::close(s, tx);
+            return true;
+        }
+        return false;
+    }
+    // And the shortcuts sheet.
+    if s.shortcuts {
+        if ev.key == Key::Escape {
+            crate::ui::shortcuts::close(s, tx);
             return true;
         }
         return false;
@@ -782,13 +778,25 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    // `?` is for the sheet of keys, when no field is taking the typing and nothing is over the page.
+    if matches!(&ev.key, Key::Text(t) if t == "?")
+        && !(ev.mods.ctrl || ev.mods.cmd || ev.mods.alt)
+        && s.settings.is_none()
+        && s.palette.is_none()
+        && !s.person_rename.as_ref().is_some_and(|r| r.confirming)
+    {
+        if !tx.key_repeat() {
+            crate::ui::shortcuts::open(s, tx);
+        }
+        return true;
+    }
     // ⌘ with a character arrives as `Command`; Ctrl with one as `Text` carrying the modifier.
     let key = match &ev.key {
         Key::Command(c) => c.to_string(),
         Key::Text(t) if ev.mods.ctrl => t.to_lowercase(),
         _ => return false,
     };
-    if !is_shortcut(&key, ev.mods.shift, s.editing.is_some(), s.undo.is_some()) {
+    if !crate::ui::shortcuts::is_chord(&key, ev.mods.shift, s.editing.is_some(), s.undo.is_some()) {
         return false;
     }
     if tx.key_repeat() {
@@ -829,18 +837,72 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::ui::shortcuts::{TABLE, is_chord};
+    use rune::Mods;
+
+    /// What `on_key` makes of ⌘ and `key`, on a window in the state given.
+    fn pressed(key: char, shift: bool, editing: bool, undo: bool) -> bool {
+        let mut app = App::default();
+        if editing {
+            let (edit, saved) = (TextEdit::new("notes"), "notes".to_string());
+            app.editing =
+                Some(crate::app::NotesEdit { id: "x".into(), edit, before: saved.clone(), saved, was_edited: false });
+        }
+        if undo {
+            app.undo = Some(crate::overview::Undo::Tick {
+                id: "x".into(),
+                index: 0,
+                owner: None,
+                text: String::new(),
+                done: true,
+            });
+        }
+        let mods = Mods { cmd: true, ctrl: true, shift, ..Mods::default() };
+        let ev = KeyEvent { key: Key::Command(key), mods };
+        on_key(&mut app, &ev, &mut Tx::default())
+    }
+
+    #[test]
+    fn a_command_key_the_window_handles_is_in_the_table_of_shortcuts() {
+        let keys = ('a'..='z').chain('0'..='9').chain(",.;/\\[]-=`'".chars());
+        for key in keys {
+            for (shift, editing, undo) in
+                [(false, false, false), (true, false, false), (false, true, true), (true, false, true)]
+            {
+                if pressed(key, shift, editing, undo) {
+                    assert!(
+                        is_chord(&key.to_string(), shift, editing, undo),
+                        "on_key handles ⌘{key} (shift {shift}) but the table of shortcuts lacks it"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_command_key_in_the_table_is_handled() {
+        for e in TABLE {
+            let Some(c) = e.chord else { continue };
+            let key = c.key.chars().next().unwrap();
+            let shift = c.shift == crate::ui::shortcuts::Shift::Held;
+            let undo = c.when == crate::ui::shortcuts::When::Undoable;
+            assert!(pressed(key, shift, false, undo), "{} is listed, but on_key lets ⌘{key} through", e.label);
+        }
+    }
+
     #[test]
     fn the_shortcuts_are_known_so_the_palette_closes_before_them() {
         for key in ["k", "f", "l", "n", "o", ",", "\\", "1", "2", "e"] {
-            assert!(super::is_shortcut(key, false, false, false), "{key}");
+            assert!(is_chord(key, false, false, false), "{key}");
         }
-        assert!(super::is_shortcut("r", true, false, false) && super::is_shortcut("c", true, false, false));
+        assert!(is_chord("r", true, false, false) && is_chord("c", true, false, false));
         // ⌘C, ⌘V and ⌘A are the field's; ⌘E is the editor's while editing; ⌘Z is the field's
         // unless the toast offers to undo.
         for key in ["c", "v", "a", "r", "x", "z"] {
-            assert!(!super::is_shortcut(key, false, false, false), "{key}");
+            assert!(!is_chord(key, false, false, false), "{key}");
         }
-        assert!(!super::is_shortcut("e", false, true, false));
-        assert!(super::is_shortcut("z", false, false, true) && !super::is_shortcut("z", true, false, true));
+        assert!(!is_chord("e", false, true, false));
+        assert!(is_chord("z", false, false, true) && !is_chord("z", true, false, true));
     }
 }

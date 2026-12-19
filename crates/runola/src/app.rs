@@ -1090,6 +1090,8 @@ pub struct App {
     pub onboarding: Option<Onboarding>,
     /// What's new in this release, while it shows.
     pub whats_new: bool,
+    /// The keyboard shortcuts sheet, while it shows.
+    pub shortcuts: bool,
     /// The ⌘K palette, while it is open.
     pub palette: Option<crate::palette::Palette>,
     /// The line to scroll to once the transcript is on screen, after a search jumped to it
@@ -1179,6 +1181,7 @@ impl Default for App {
             settings: None,
             onboarding: None,
             whats_new: false,
+            shortcuts: false,
             palette: None,
             scroll_to_line: None,
             dark: None,
