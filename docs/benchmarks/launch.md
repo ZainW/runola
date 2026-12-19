@@ -338,3 +338,90 @@ the 44-utterance reference. RTF is wall seconds / audio seconds.
 | One codegen unit | 64,156,928 | 32.76 (27.56–61.21) | .0318 (.0312–.0323) |
 
 No clear native improvement; retain the release profile and eager linking.
+
+## What the first frame costs, master against the merged tree
+
+Release builds of `6ca21ca` (master, Rune `f7c0022`) and `463f67f` (merged, Rune `1ad86917`)
+in the private Sway above, 600 meetings, Home. Uninstrumented, 12 alternating pairs, load
+2.9–4.2: first complete buffer **15.03 (13.52–17.06)** on master, **22.43 (21.65–24.23)**
+merged. The same binaries with a probe that prints Rune's marks and the first frame's stage
+times (a thread that sleeps 350 ms, then writes them; frame stages through
+`App::on_frame_observation_when`), 12 pairs, load 9.5, ms from spawn unless a duration:
+
+| Median (range) | master | merged |
+|---|---:|---:|
+| `main` entered | 2.06 (1.55–2.85) | 2.09 (1.63–3.11) |
+| Event loop built, after `main` | 2.50 | 1.53 |
+| Fonts registered (`text.begin` → `text.fonts`), all six | 0.23 | 0.18 |
+| **`setup` (`app.setup` → `app.setup.done`)** | **4.49** | **8.71** |
+| Window made (`window.create` → `window.created`) | 0.59 | 0.67 |
+| **Window made → first layout done** | **6.51** | **8.44** |
+| of it, view | 0.65, 2 passes | 0.74, 2 passes |
+| of it, layout, text included | 2.19, 2 passes | 3.62, 2 passes |
+| of it, text shaping | 1.26, 52 runs, 219 glyphs | 2.99, 42 runs, 255 glyphs |
+| of it, paint (the draw list) | 1.92 | 2.02 |
+| Masks, then the CPU's paint | 0.29, 0.43 | 0.30, 0.29 |
+
+Durations are differences of medians. Of the 7.4 ms between the two, 4.2 is inside `setup`
+and 1.9 in the first frame; the event loop is 1 ms quicker than it was. The frame's 1.9 is
+text: fewer runs take 1.7 ms longer to shape.
+
+**Why shaping costs more.** Rune's old pin shaped with HarfRust and Parley. The new one has
+its own engine, which builds a table per font instance (`rune-text/src/engine/ascii_table`,
+"`rune-font`-verified per-`ShapePlan` ASCII shaping fast path") the fourth time that
+instance shapes a run, or the first time it shapes one of 64 bytes or more
+(`ASCII_WARMUP_RUNS`, `ASCII_WARMUP_BYTES` in `engine/shaper/mod.rs`). Building it walks the
+font's GSUB and GPOS over ASCII. Each weight of Inter is its own instance. On a launch the
+tables are built inside the first frame: `perf record -F 25000 -e cpu-clock:u` on the
+window's main thread puts 1.47 ms a launch (9 launches) in the table's build on Home, and
+about 4.7 ms on a restored meeting page (7 launches), which has more faces. An app has no
+switch for it. It is in the Rune issue draft in [results.md](results.md).
+
+**A restored meeting** (newest, two hours, transcript open; master has no restore to compare
+with), merged, 10 runs, load 3.9: first buffer 31.18 (30.38–34.09). Window made → layout
+14.32: view 0.77, layout 7.83 with 6.92 of shaping in 114 runs, paint 3.65. `setup` is
+10.35 there. The transcript is a virtual list and only its rows in sight are built; the
+notes are not, and every paragraph is shaped to know its height. How that grows with a long
+document wasn't measured: the generated meeting's notes fit on a screen.
+
+**What isn't the cost.** The six font files: 0.18 ms to register all of them; a face costs
+when it first shapes, not when it is registered. Layers for menus, confirmations and unsaved
+notes: they return nothing while closed, and the whole view is 0.45 ms. The sidebar is a
+virtual list. The CPU's painting is 0.6 ms. The new backend makes 12 `wl_registry`
+connections and 14 `sync` round-trips before the first buffer against 5 and 8, most of them
+the GPU's thread asking for the compositor's device (`zwp_linux_dmabuf_v1.get_default_feedback`
+×7) beside the frame, not ahead of it.
+
+### The first frame builds the window once, `3bb1b52`
+
+The view read the root's rect for the window's width, which only a layout can answer, so
+Rune ran the first view and layout twice. `Cx::window_width` is known beforehand. With the
+probe, 12 pairs, load 2.6: view 0.67 → 0.45 ms and layout 3.52 → 3.28, one pass each, window
+made → layout 8.50 → 7.31. First buffer 23.17 (22.32–24.35) → 22.34 (21.01–23.66) with the
+probe, and without it 22.43 (21.65–24.23) → 22.18 (20.81–24.57), N=12, load 2.5–6.8: the
+ranges overlap, so the window is not shown to be faster, only to do less. The restored
+meeting: 31.18 (30.38–34.09) → 30.75 (29.24–34.40). All 342 scene renders are byte for byte
+what they were, and the first frame still matches the settled one (`first_frame_tests`).
+
+Against master, same run as the first line above: 15.03 (13.52–17.06) → 22.24
+(21.14–24.97). The target is not met by anything in the frame's content.
+
+### Tried and dropped
+
+- **Registering Charter's italics later.** Nothing to win: all six files register in
+  0.18 ms, and a face that arrives late would move text.
+- **`App::layout_seed`** (the last run's layout reads, kept in a state file): the one read
+  the first view made is gone, so there is nothing to seed.
+- **Skipping closed layers, sidebar rows below the fold:** already so.
+- **Fewer font instances on the first frame** (one weight of Inter where three are used),
+  to build fewer shaping tables: it changes what the window looks like.
+
+### The floor on this machine, today's Rune
+
+Adding the stages: `main` 2.1, event loop 1.5, fonts 0.2, window 0.7, the first frame of Home
+7.3 after `3bb1b52`, masks and paint 0.6: 12.4 ms with no `setup` at all. Master's `setup`
+took 4.5, which would give 16.9; the merged one takes 8.7 and gives 21.1, close to the 22.2
+measured. Reaching master's 15.0 needs `setup` at about 2.6 ms, or 4.1 if Rune stops
+building shaping tables in the first frame. These are sums of medians from separate stages,
+an estimate and not a measurement.
+
