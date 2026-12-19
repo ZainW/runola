@@ -268,7 +268,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit) -> Vec<El> {
         .gap(8.0)
         .center_y()
         .child(el().grow(1.0))
-        .child(action_button(p, "shortcuts-done", None, "Done", true, true).autofocus().on_press_tx(close));
+        .child(action_button(p, "shortcuts-done", None, "Done", true, true).autofocus().on_press(close));
 
     let body = col()
         .key("shortcuts")

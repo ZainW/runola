@@ -16,20 +16,7 @@ serde_json = "1"
 opt-level = 2
 
 [patch.crates-io]
-# Rune patches these, and a dependency's `[patch]` doesn't reach this workspace, so they are
-# patched here from the rev Rune is pinned at (see "Depending on Rune" in Rune's README; Rune's
-# root Cargo.toml says what each one fixes). Keep the list equal to Rune's at that rev, and keep
-# the wgpu crates at the version Rune's own Cargo.lock has (`cargo update` moves them past it,
-# and wgpu-hal's patch then goes unused, with a warning).
-winit = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+# Rune no longer needs downstream patches or uses wgpu. See "Depending on Rune" in its README.
 # The local engine builds transcribe.cpp 0.6.0 (Cohere Transcribe 2) from Anomaly's fork, with
 # Hex's Parakeet vocabulary work on top (branch hex/0.6.0-cohere-v2).
 transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "5c01a045f55ba0068b61f1a82a2628aa7bf8919f" }

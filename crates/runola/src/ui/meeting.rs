@@ -80,7 +80,7 @@ fn back(s: &App, p: &Pal) -> El {
         _ => "People".to_string(),
     };
     el().ml(-10.0).mt(-12.0).pb(10.0).child(
-        ChromeButton::new("back-to-page", title).icon(&I::CHEVRON_LEFT, 12.0).style(Chrome::Text).build(p).on_press_tx(
+        ChromeButton::new("back-to-page", title).icon(&I::CHEVRON_LEFT, 12.0).style(Chrome::Text).build(p).on_press(
             |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.back_to_page(tx);
@@ -305,7 +305,7 @@ fn outdated_names(p: &Pal, k: &Kit, m: &Meeting) -> El {
                     .color(p.text)
                     .single_line(),
             )
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 if let Some(id) = s.selected.clone() {
                     actions::unless_edited(s, tx, &id, "rewrite-notes", App::rewrite_notes);
                 }
@@ -385,13 +385,13 @@ fn facts(s: &App, p: &Pal, m: &Meeting) -> El {
 fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
     let mut r = row().key("actions").gap(8.0).center_y().flex_wrap();
     let folder = || {
-        action_button(p, "folder", Some(&I::FOLDER), "Show in folder", false, true).on_press_tx(actions::show_in_folder)
+        action_button(p, "folder", Some(&I::FOLDER), "Show in folder", false, true).on_press(actions::show_in_folder)
     };
     match m.stage {
         Stage::Recording => {
             let stop = action_button(p, "stop", Some(&I::STOP), "Stop and write notes", true, true)
                 .help(keys("Stop and write notes  ⇧⌘R"))
-                .on_press_tx(actions::stop);
+                .on_press(actions::stop);
             // Once the call is over, the Stop button itself carries the prompt.
             let ended = crate::ui::ended_place(s) == Some(crate::ui::Ended::Page);
             r = r.child(if ended {
@@ -446,8 +446,7 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
             // under the tabs leads with that, and trying again unchanged steps back.
             if m.problem.as_deref() != Some(SILENT) {
                 let lead = !needs_settings(m);
-                r = r
-                    .child(action_button(p, "write-up", Some(glyph), title, lead, true).on_press_tx(actions::write_up));
+                r = r.child(action_button(p, "write-up", Some(glyph), title, lead, true).on_press(actions::write_up));
             }
             r = r.child(folder());
         }
@@ -456,13 +455,13 @@ fn action_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                 .child(
                     action_button(p, "copy", Some(&I::COPY), "Copy notes", true, !m.doc.is_empty())
                         .help(keys("Copy notes  ⇧⌘C"))
-                        .on_press_tx(actions::copy_notes),
+                        .on_press(actions::copy_notes),
                 )
                 .child(folder());
         }
     }
     if m.stage != Stage::Recording {
-        r = r.child(ChromeButton::new("more", "More").icon(&I::ELLIPSIS, 15.0).build(p).on_press_tx(actions::more));
+        r = r.child(ChromeButton::new("more", "More").icon(&I::ELLIPSIS, 15.0).build(p).on_press(actions::more));
     }
     r
 }
@@ -483,7 +482,7 @@ fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                 .on(!done || s.tab == tab)
                 .build(p)
                 .help(keys(&format!("{title}  {key}")))
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| actions::set_tab(s, tx, tab)),
+                .on_press(move |s: &mut App, tx: &mut Tx| actions::set_tab(s, tx, tab)),
         );
     }
     let editing = s.editing.as_ref().is_some_and(|e| e.id == m.id);
@@ -493,7 +492,7 @@ fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                 .style(Chrome::Text)
                 .hint(keys("⇧⌘M"))
                 .build(p)
-                .on_press_tx(actions::mark_moment),
+                .on_press(actions::mark_moment),
         );
     }
     if done && s.tab == NotesTab::Notes && !editing && !m.markdown.trim().is_empty() {
@@ -504,7 +503,7 @@ fn tab_bar(s: &App, p: &Pal, m: &Meeting) -> El {
                 .hint(keys("⌘E"))
                 .enabled(!m.working())
                 .build(p)
-                .on_press_tx(actions::edit_notes),
+                .on_press(actions::edit_notes),
         );
     }
     col().w_full().pt(26.0).child(r).child(rule(p))
@@ -549,12 +548,12 @@ fn notes_editor(s: &App, p: &Pal, k: &Kit) -> El {
                 .enabled(changed)
                 .build(p)
                 .help("Put the notes back as they were before editing")
-                .on_press_tx(actions::discard_note_edits),
+                .on_press(actions::discard_note_edits),
         )
         .child(
             action_button(p, "done-editing", Some(&I::CHECK), "Done", true, true)
                 .help("Done  Esc")
-                .on_press_tx(actions::finish_editing_notes),
+                .on_press(actions::finish_editing_notes),
         );
     let field = text_input(&editing.edit, mono(13.0, 400.0).lines(1.65))
         .key("notes-editor")
@@ -865,7 +864,7 @@ fn item_times(p: &Pal, index: usize, moments: &[Moment]) -> El {
                 .fill(fill)
                 .hover(if moment.here { fill } else { p.hover })
                 .child(text(moment.label.clone()).font(mono(11.5, 400.0)).color(ink).single_line())
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| transcript::show_moment(s, tx, ms)),
+                .on_press(move |s: &mut App, tx: &mut Tx| transcript::show_moment(s, tx, ms)),
         );
     }
     r
@@ -920,7 +919,7 @@ fn marked_line(p: &Pal, i: usize, ms: u64, words: El) -> El {
                 .radius(5.0)
                 .hover(p.hover)
                 .child(text(label).font(mono(11.5, 400.0)).color(p.secondary).single_line())
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| transcript::show_moment(s, tx, ms)),
+                .on_press(move |s: &mut App, tx: &mut Tx| transcript::show_moment(s, tx, ms)),
         )
         .child(words.grow(1.0).shrink().min_w(0.0))
 }
@@ -1053,7 +1052,7 @@ fn writing_up(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                 false,
                 !m.stopping_write_up,
             )
-            .on_press_tx(actions::stop_write_up),
+            .on_press(actions::stop_write_up),
         )
 }
 
@@ -1103,7 +1102,7 @@ fn unfinished(s: &App, p: &Pal, m: &Meeting) -> El {
         fixes = fixes.child(
             action_button(p, "open-settings", Some(&I::GEAR), &format!("{} settings", page.title()), true, true)
                 .help(format!("Open Settings at {}", page.title()))
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| actions::open_settings_at(s, tx, page)),
+                .on_press(move |s: &mut App, tx: &mut Tx| actions::open_settings_at(s, tx, page)),
         );
         any = true;
     }
@@ -1115,7 +1114,7 @@ fn unfinished(s: &App, p: &Pal, m: &Meeting) -> El {
         fixes = fixes.child(
             action_button(p, "transcribe-here", Some(&I::MIC), "Transcribe on this computer instead", false, true)
                 .help(why)
-                .on_press_tx(actions::write_up_here),
+                .on_press(actions::write_up_here),
         );
         any = true;
     }

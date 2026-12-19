@@ -53,7 +53,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         .child(icon(&I::MIC, 13.0).color(p.secondary))
         .child(text(chosen).font(ui(13.0, 400.0)).color(p.text).single_line().truncate().grow(1.0).shrink().min_w(0.0))
         .child(icon(&I::CHEVRON_UP_DOWN, 11.0).color(p.tertiary))
-        .on_press_tx(crate::ui::actions::pick_microphone);
+        .on_press(crate::ui::actions::pick_microphone);
     let system_audio = if cfg!(target_os = "macos") {
         "You are recorded from this microphone. Everyone else is recorded from what the Mac plays, which needs your permission the first time."
     } else {
@@ -98,7 +98,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
     ));
     let again = row().w_full().pt(6.0).child(
         action_button(p, "onboarding-again", None, "Walk through setup again", false, true)
-            .on_press_tx(crate::ui::onboarding::again),
+            .on_press(crate::ui::onboarding::again),
     );
     let transcription = if draft.local {
         let model = draft.local_model;
@@ -210,7 +210,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
         (None, Some(_)) => footer.child(el().grow(1.0)),
     };
     footer = footer.child(
-        action_button(p, "settings-done", None, "Done", true, true).on_press_tx(crate::ui::actions::close_settings),
+        action_button(p, "settings-done", None, "Done", true, true).on_press(crate::ui::actions::close_settings),
     );
 
     let page: Vec<El> = match draft.page {
@@ -263,7 +263,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             item = item.child(text(connected.to_string()).font(mono(11.0, 400.0)).color(p.secondary));
         }
         item = if current { item.fill(p.selected).autofocus() } else { item.hover(p.hover).press(p.hover) };
-        nav = nav.child(item.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        nav = nav.child(item.on_press(move |s: &mut App, tx: &mut Tx| {
             // Pages swap at once; a crossfade would show two pages of text together.
             tx.instant();
             if let Some(d) = &mut s.settings {
@@ -291,7 +291,7 @@ pub fn sheet(s: &App, p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
                     ChromeButton::new("close-settings", "Close")
                         .icon(&I::CLOSE, 13.0)
                         .build(p)
-                        .on_press_tx(crate::ui::actions::close_settings),
+                        .on_press(crate::ui::actions::close_settings),
                 ),
         )
         .child(rule(p))
@@ -374,12 +374,12 @@ fn updates_page(s: &App, p: &Pal, k: &Kit) -> Vec<El> {
     }
     let button = if u.ready().is_some() {
         action_button(p, "restart-update-settings", None, "Restart to update", true, s.live.is_none())
-            .on_press_tx(crate::ui::actions::restart_to_update)
+            .on_press(crate::ui::actions::restart_to_update)
     } else {
         action_button(p, "check-updates", None, "Check now", false, update::ENABLED && !u.busy())
-            .on_press_tx(crate::ui::actions::check_for_updates)
+            .on_press(crate::ui::actions::check_for_updates)
     };
-    let whats_new = ChromeButton::new("whats-new-again", "What’s new").style(Chrome::Text).build(p).on_press_tx(
+    let whats_new = ChromeButton::new("whats-new-again", "What’s new").style(Chrome::Text).build(p).on_press(
         |s: &mut App, tx: &mut Tx| {
             crate::ui::actions::close_settings(s, tx);
             // Unless saving failed, which the sheet says.
@@ -763,7 +763,7 @@ fn recording_page(p: &Pal, k: &Kit, draft: &SettingsDraft) -> Vec<El> {
             .child(shortcut("Stop and write notes", "⇧⌘R"))
             .child(
                 row().w_full().child(
-                    ChromeButton::new("all-shortcuts", "All shortcuts…").style(Chrome::Text).build(p).on_press_tx(
+                    ChromeButton::new("all-shortcuts", "All shortcuts…").style(Chrome::Text).build(p).on_press(
                         |s: &mut App, tx: &mut Tx| {
                             crate::ui::actions::close_settings(s, tx);
                             // Unless saving failed, which the sheet says.
@@ -1051,7 +1051,7 @@ pub(crate) fn picker(
     if let Some((status, color)) = status {
         r = r.child(text(status).font(ui(12.0, 400.0)).color(color).single_line());
     }
-    r.child(icon(&I::CHEVRON_UP_DOWN, 11.0).color(p.tertiary)).on_press_tx(press)
+    r.child(icon(&I::CHEVRON_UP_DOWN, 11.0).color(p.tertiary)).on_press(press)
 }
 
 /// The folder meetings are kept in, as a button that opens the system's folder picker.
@@ -1076,7 +1076,7 @@ pub(crate) fn folder_picker(p: &Pal, key: &str, dir: &Path, press: impl Fn(&mut 
         .child(icon(&I::FOLDER, 13.0).color(p.secondary))
         .child(text(shown).font(mono(12.0, 400.0)).color(p.text).single_line().truncate().grow(1.0).shrink().min_w(0.0))
         .child(text("Change…").font(ui(12.0, MEDIUM)).color(p.secondary).single_line())
-        .on_press_tx(press)
+        .on_press(press)
 }
 
 /// Where a draft keeps its chosen folder, and where it says why one can't be chosen.

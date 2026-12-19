@@ -65,8 +65,8 @@ What the in-window menu looks like, all of it set in `ui/menu.rs`:
 - A floating surface ([surfaces.md](surfaces.md)): `p.elevated`, radius 12, the floating
   shadow, a `p.line` border. 5 pt of padding, so a row's radius 7 is concentric.
 - Rows 28 pt high in `ui(12.5, 400.0)`, `p.text`. A row that can't be picked is
-  `p.tertiary`. The current value has a check at the trailing edge, in line with the
-  picker's chevron. Separators are a `p.line` rule from edge to edge.
+  `p.tertiary`. Picker menus put the current value's check before its label, with room
+  reserved so labels line up. Separators are a `p.line` rule from edge to edge.
 - One highlight, `p.selected`, for the pointer and the arrow keys alike: it marks the row
   Return picks. There is no separate hover fill and no focus ring.
 - No row is red. The Mac's menu can't mark "Move to Trash" as destructive, and the two

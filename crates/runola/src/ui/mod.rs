@@ -213,13 +213,13 @@ fn offer(p: &Pal, app: &str) -> El {
                 .child(
                     components::action_button(p, "offer-record", None, "Record", true, true)
                         .radius(15.0)
-                        .on_press_tx(actions::record_offer),
+                        .on_press(actions::record_offer),
                 )
                 .child(
                     ChromeButton::new("offer-dismiss", "Not this one")
                         .icon(&I::CLOSE, 12.0)
                         .build(p)
-                        .on_press_tx(actions::dismiss_offer),
+                        .on_press(actions::dismiss_offer),
                 ),
         )
 }
@@ -260,7 +260,7 @@ fn ended_in_header(p: &Pal) -> El {
                 .h(24.0)
                 .px(10.0)
                 .radius(12.0)
-                .on_press_tx(actions::stop),
+                .on_press(actions::stop),
         )
         .child(keep_recording(p))
 }
@@ -302,7 +302,7 @@ fn toast(s: &App, p: &Pal, message: &str) -> El {
                     .build(p)
                     .h(24.0)
                     .radius(12.0)
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                    .on_press(|s: &mut App, tx: &mut Tx| {
                         tx.instant();
                         s.undo();
                     }),
@@ -344,7 +344,7 @@ fn header(s: &App, p: &Pal) -> El {
                 .hint(keys("⌘\\"))
                 .on(s.showing(Panel::Sidebar))
                 .build(p)
-                .on_press_tx(actions::toggle_sidebar),
+                .on_press(actions::toggle_sidebar),
         )
         .child(el().grow(1.0))
         .children((ended_place(s) == Some(Ended::Header)).then(|| ended_in_header(p)))
@@ -357,7 +357,7 @@ fn header(s: &App, p: &Pal) -> El {
                 .width(200.0)
                 .build(p)
                 .mr(6.0)
-                .on_press_tx(crate::palette::open),
+                .on_press(crate::palette::open),
         )
         .child(
             ChromeButton::new("transcript-toggle", "Transcript")
@@ -366,7 +366,7 @@ fn header(s: &App, p: &Pal) -> El {
                 .on(open && s.showing(Panel::Transcript))
                 .enabled(open)
                 .build(p)
-                .on_press_tx(actions::toggle_transcript),
+                .on_press(actions::toggle_transcript),
         )
 }
 

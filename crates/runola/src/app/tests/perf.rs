@@ -2,9 +2,9 @@
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use rune::{AppSpec, FrameGate, FrameObservation, FrameStage, StageBoundary, TextEdit, Tx};
+use rune::{AppSpec, FrameGate, FrameObservation, FrameStage, StageBoundary, TextEdit, Tx, Waker};
 use runola_core::config::{Config, SttEngine};
 use runola_core::store::Library;
 use serde_json::json;
@@ -69,8 +69,8 @@ fn attribution() {
     assert!(s.lingering.is_empty() && all.len() == 1800);
     let shown = median(&|| s.shown_items(Show::Open, s.overview.items(Show::All, false)).len());
     let lingers = median(&|| all.iter().filter(|at| s.lingers(**at)).count());
-    s.filter = TextEdit::new("pilot");
-    assert!(s.refilter() && !s.hits.is_empty());
+    filter_for_memory_sample(&mut s, "pilot");
+    assert!(!s.hits.is_empty());
     let said: usize = s.meetings.iter().flat_map(|m| &m.said).map(|v| v.text.len()).sum();
     let turns: usize = s.meetings.iter().flat_map(|m| &m.transcript).map(|v| v.text.len()).sum();
     println!(
@@ -85,7 +85,13 @@ fn attribution() {
 
 fn open() -> App {
     let start = Instant::now();
-    let engine = Engine::open(Arc::new(|| {})).unwrap();
+    let wake: Waker = if matches!(mode(), "memory" | "items") {
+        let test_thread = std::thread::current();
+        Arc::new(move || test_thread.unpark())
+    } else {
+        Arc::new(|| {})
+    };
+    let engine = Engine::open(wake).unwrap();
     let meetings = engine.meetings().unwrap();
     let mut s = App { meetings, engine: Some(engine), ..App::default() };
     println!("open {} {}", s.meetings.len(), start.elapsed().as_secs_f64() * 1000.);
@@ -131,6 +137,18 @@ const WORDS: [&str; 20] = [
     "budget", "hiring", "timeline", "launch", "customer", "hamburg", "growth", "review", "margin",
 ];
 
+/// Memory samples count completed searches; the timed typing scenarios let the worker run freely.
+fn filter_for_memory_sample(s: &mut App, word: &str) {
+    s.filter = TextEdit::new(word);
+    let until = Instant::now() + Duration::from_secs(5);
+    while !s.refilter() && !s.filter_current() {
+        assert!(!s.filter_failed(), "search worker failed for {word}");
+        let remaining = until.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "search worker did not finish {word}");
+        std::thread::park_timeout(remaining);
+    }
+}
+
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let frame = (clock * 60.).round() as usize;
     let started = Instant::now();
@@ -153,8 +171,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         "memory" if (80..100).contains(&frame) => {
             let word = WORDS[frame - 80];
-            s.filter = TextEdit::new(word);
-            assert!(s.refilter());
+            filter_for_memory_sample(s, word);
             assert_eq!(s.hits.is_empty(), word == "zebra");
             changed = true;
         }

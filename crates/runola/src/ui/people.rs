@@ -116,7 +116,7 @@ fn person_row(s: &App, p: &Pal, person: &Person) -> El {
         r = r.child(chip(p, None, &format!("{open} open"), p.secondary, None, false));
     }
     let key = person.key.clone();
-    r.child(icon(&I::CHEVRON_RIGHT, 11.0).color(p.tertiary)).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+    r.child(icon(&I::CHEVRON_RIGHT, 11.0).color(p.tertiary)).on_press(move |s: &mut App, tx: &mut Tx| {
         tx.instant();
         s.show_view(View::Person(key.clone()));
     })
@@ -128,7 +128,7 @@ pub fn page(s: &App, p: &Pal, k: &Kit, key: &str) -> El {
         .style(Chrome::Text)
         .build(p)
         .help("Everyone in your meetings")
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.show_view(View::People);
         });
@@ -215,7 +215,7 @@ fn heading(s: &App, p: &Pal, k: &Kit, person: &Person) -> El {
                 .style(Chrome::Text)
                 .build(p)
                 .help("Rename them in every meeting they were in")
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                .on_press(move |s: &mut App, tx: &mut Tx| {
                     tx.instant();
                     let mut edit = TextEdit::new(name.clone());
                     edit.focused = true;
@@ -297,7 +297,7 @@ fn same_as(s: &App, p: &Pal, person: &Person, alike: &[usize]) -> El {
                 .press(p.accent.alpha(0.16))
                 .help(format!("Put {} and {} together, as {into}", person.name, other.name))
                 .child(text(format!("{}?", other.name)).font(ui(12.0, MEDIUM)).color(p.accent).single_line())
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                .on_press(move |s: &mut App, tx: &mut Tx| {
                     tx.instant();
                     s.person_rename = Some(PersonRename {
                         key: renamed.clone(),
@@ -379,12 +379,12 @@ fn confirmation(s: &App, p: &Pal, person: &Person, rename: &PersonRename) -> El 
                 !ids.is_empty(),
             )
             .focusable(true)
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.confirm_person_rename();
             }),
         )
-        .child(ChromeButton::new("cancel-rename", "Cancel").style(Chrome::Text).build(p).on_press_tx(
+        .child(ChromeButton::new("cancel-rename", "Cancel").style(Chrome::Text).build(p).on_press(
             |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.person_rename = None;
@@ -440,7 +440,7 @@ fn meeting_row(s: &App, p: &Pal, e: usize) -> El {
         .child(
             text(length((entry.duration_ms / 60_000) as u32)).font(mono(11.0, 400.0)).color(p.secondary).single_line(),
         )
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             let back = format!("met-{id}");
             s.open_from_page(&id, back);

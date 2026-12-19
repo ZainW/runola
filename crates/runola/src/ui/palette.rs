@@ -201,7 +201,7 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
                 // Inside the list's 6 pt inset of a 12 pt panel.
                 .radius(6.0)
                 .child(content)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                .on_press(move |s: &mut App, tx: &mut Tx| {
                     if ask_for.as_ref().is_none_or(|text| {
                         s.palette.as_ref().is_some_and(|p| p.query.text.trim().to_lowercase() == *text)
                     }) {
@@ -358,14 +358,14 @@ fn scope(s: &App, p: &Pal, asking: &Asking) -> El {
                     .on(here)
                     .build(p)
                     .help(m.title.clone())
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| palette::toggle_scope(s, tx, false)),
+                    .on_press(|s: &mut App, tx: &mut Tx| palette::toggle_scope(s, tx, false)),
             )
             .child(
                 ChromeButton::new("scope-all", "All meetings")
                     .style(Chrome::Text)
                     .on(!here)
                     .build(p)
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| palette::toggle_scope(s, tx, true)),
+                    .on_press(|s: &mut App, tx: &mut Tx| palette::toggle_scope(s, tx, true)),
             );
     } else {
         r = r.child(text("All meetings").font(ui(12.5, MEDIUM)).color(p.secondary).single_line().px(10.0));
@@ -561,7 +561,7 @@ fn sources(s: &App, p: &Pal, all: &[Source], cited: &[(usize, Option<u64>)]) -> 
             .child(text(source.date.clone()).font(mono(11.5, 400.0)).color(p.secondary).single_line())
             .child(el().grow(1.0))
             .child(text(at.unwrap_or_default()).font(mono(11.0, 400.0)).color(p.accent_ink).single_line());
-        c = c.child(r.on_press_tx(move |s: &mut App, tx: &mut Tx| follow(s, tx, n, at_ms)));
+        c = c.child(r.on_press(move |s: &mut App, tx: &mut Tx| follow(s, tx, n, at_ms)));
     }
     c
 }
@@ -594,7 +594,7 @@ fn failure(p: &Pal, problem: &str) -> El {
             .icon(&I::GEAR, 12.0)
             .build(p)
             .ml(-10.0)
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 palette::close(s, tx);
                 palette::settings_at(s, tx, Page::Notes);
             }),
@@ -625,7 +625,7 @@ fn footer(p: &Pal, palette: &Palette) -> El {
                         .icon(&I::COPY, 12.0)
                         .build(p)
                         .h(24.0)
-                        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
                             tx.copy(copy.clone());
                             s.say("Answer copied");
                         }),

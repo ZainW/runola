@@ -41,7 +41,7 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
                         ChromeButton::new("onboard-library-default", "Use the default folder")
                             .style(Chrome::Text)
                             .build(p)
-                            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
                                 tx.instant();
                                 if let Some(walk) = &mut s.onboarding {
                                     walk.library = default.clone();
@@ -192,9 +192,10 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
 
     let mut footer = row().w_full().gap(8.0).center_y();
     footer = match walk.step {
-        WalkStep::Welcome => footer
-            .child(ChromeButton::new("onboard-skip", "Skip for now").style(Chrome::Text).build(p).on_press_tx(skip)),
-        _ => footer.child(ChromeButton::new("onboard-back", "Back").style(Chrome::Text).build(p).on_press_tx(back)),
+        WalkStep::Welcome => {
+            footer.child(ChromeButton::new("onboard-skip", "Skip for now").style(Chrome::Text).build(p).on_press(skip))
+        }
+        _ => footer.child(ChromeButton::new("onboard-back", "Back").style(Chrome::Text).build(p).on_press(back)),
     };
     footer = match &walk.problem {
         Some(problem) => {
@@ -203,12 +204,13 @@ pub fn sheet(p: &Pal, k: &Kit, walk: &Onboarding) -> Vec<El> {
         None => footer.child(el().grow(1.0)),
     };
     footer = match walk.step {
-        WalkStep::Welcome => footer
-            .child(action_button(p, "onboard-next", None, "Get started", true, true).autofocus().on_press_tx(next)),
-        WalkStep::Ready => {
-            footer.child(action_button(p, "onboard-next", None, "Start using Runola", true, true).on_press_tx(finish))
+        WalkStep::Welcome => {
+            footer.child(action_button(p, "onboard-next", None, "Get started", true, true).autofocus().on_press(next))
         }
-        _ => footer.child(action_button(p, "onboard-next", None, "Continue", true, true).on_press_tx(next)),
+        WalkStep::Ready => {
+            footer.child(action_button(p, "onboard-next", None, "Start using Runola", true, true).on_press(finish))
+        }
+        _ => footer.child(action_button(p, "onboard-next", None, "Continue", true, true).on_press(next)),
     };
 
     // The step keeps its own height, so a tall one grows the sheet; what is left over goes above
@@ -326,7 +328,7 @@ fn choice(
         .child(words);
     // The chosen card keeps its fill under the pointer, as the current Settings page does.
     let card = if chosen { card } else { card.hover(p.hover).press(p.hover) };
-    card.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+    card.on_press(move |s: &mut App, tx: &mut Tx| {
         tx.instant();
         if let Some(walk) = &mut s.onboarding {
             pick(walk);
@@ -465,7 +467,7 @@ fn notes_step(p: &Pal, notes: &WalkNotes) -> Vec<El> {
     if !missing.is_empty() {
         body.push(add_a_plan(p, &missing, notes.looking.is_some()));
     } else if found.plans.iter().any(|f| f.signed_in == Some(false)) {
-        body.push(row().w_full().child(look_again(notes.looking.is_some()).build(p).on_press_tx(look)));
+        body.push(row().w_full().child(look_again(notes.looking.is_some()).build(p).on_press(look)));
     }
     body
 }
@@ -518,7 +520,7 @@ fn plan_model(p: &Pal, notes: &WalkNotes, app: &plans::Found) -> El {
         .gap(10.0)
         .center_y()
         .pt(2.0)
-        .child(ChromeButton::new("onboard-notes-try", "Try it").style(Chrome::Text).build(p).on_press_tx(try_it));
+        .child(ChromeButton::new("onboard-notes-try", "Try it").style(Chrome::Text).build(p).on_press(try_it));
     if let Some((words, color)) = status {
         trial = trial.child(text(words).font(ui(12.0, 400.0)).color(color).wrap().grow(1.0).shrink().min_w(0.0));
     }
@@ -555,7 +557,7 @@ fn add_a_plan(p: &Pal, missing: &[Plan], looking: bool) -> El {
                 ),
         );
     }
-    c.child(row().w_full().pt(2.0).child(look_again(looking).build(p).on_press_tx(look)))
+    c.child(row().w_full().pt(2.0).child(look_again(looking).build(p).on_press(look)))
 }
 
 fn look_again(looking: bool) -> ChromeButton {

@@ -9,7 +9,7 @@
 use std::cell::Cell;
 
 use rune::{Cx, El, Key, KeyEvent, PopupAnchor, PopupMenuRequest, Shadow, Tx};
-use rune_kit::{Kit, Menu};
+use rune_kit::{Kit, Menu, MenuCheckPlacement};
 
 use crate::app::App;
 use crate::ui::icons as I;
@@ -26,8 +26,7 @@ pub struct Open {
     request: PopupMenuRequest,
     /// Where the control that opened it was when the menu was first drawn.
     anchored_at: Cell<Option<[f32; 4]>>,
-    /// That control has since moved or gone (the window was resized, the page changed under
-    /// the menu), so the menu points at nothing and is put away.
+    /// That control has moved, so the menu no longer points at it.
     adrift: Cell<bool>,
 }
 
@@ -44,7 +43,7 @@ fn opened(s: &mut App, request: PopupMenuRequest, _: &mut Tx) {
 
 /// Puts the open menu away unanswered. False when there was none.
 pub fn dismiss(s: &mut App, tx: &mut Tx) -> bool {
-    if s.menu.take().is_none() {
+    if !s.menu.take().is_some_and(|open| open.request.is_open()) {
         return false;
     }
     tx.instant();
@@ -52,32 +51,30 @@ pub fn dismiss(s: &mut App, tx: &mut Tx) -> bool {
     true
 }
 
-/// Whether the window is the one being typed into, which the recording warnings ask. When it
-/// stops being so, Rune answers the menu itself; this stops drawing it, as a native menu closes
-/// when you click another window. Rune keeps one focus hook, so both live here.
+/// Records window focus for recording alerts.
 fn window_focus(s: &mut App, focused: bool, _: &mut Tx) {
     s.window_focused = focused;
-    if !focused {
-        s.menu = None;
-    }
 }
 
-/// Once a frame: a menu whose control moved or went away is answered as dismissed.
+/// Drops requests Rune closed and dismisses menus whose anchor moved.
 pub fn tidy(s: &mut App, tx: &mut Tx) -> bool {
-    s.menu.as_ref().is_some_and(|open| open.adrift.get()) && dismiss(s, tx)
+    let Some(open) = &s.menu else { return false };
+    if !open.request.is_open() {
+        s.menu = None;
+        return true;
+    }
+    open.adrift.get() && dismiss(s, tx)
 }
 
 /// The kit's menu in Runola's look: a floating thing, so `elevated`, the floating shadow and a
 /// hairline that stands in for the shadow in the dark.
 fn kit(p: &Pal, base: &Kit) -> Kit {
     let mut k = base.clone();
-    k.c.surface_raised = p.elevated;
     // One highlight follows both the pointer and the arrow keys, as in a native menu, and it
     // marks the row Return picks: the stronger of the two fills.
     k.c.surface_raised_hover = p.selected;
     k.c.text_strong = p.text;
     k.c.text_weak = p.tertiary;
-    k.c.std_icon = p.text;
     k.c.border_weak = p.line;
     k.elevation.md =
         vec![Shadow { y: 6.0, blur: 24.0, color: shade(if p.dark { 0.5 } else { 0.16 }), ..Shadow::default() }];
@@ -91,16 +88,15 @@ fn kit(p: &Pal, base: &Kit) -> Kit {
 
 /// The open menu's layers, for the top of the window: over a sheet and its scrim.
 pub fn layers(s: &App, p: &Pal, k: &Kit, cx: &Cx<App>) -> Vec<El> {
-    let Some(open) = &s.menu else { return Vec::new() };
-    // A menu hangs from its control. Rune puts it away when the control leaves the tree, but
-    // doesn't say so, and says nothing when the control moves.
-    if let PopupAnchor::Key(anchor) = open.request.anchor() {
-        // The first read of a rect answers on the next view, so nothing is known until one does.
-        let now = cx.layout_with(anchor, |rect| rect.map(f32::round));
-        match (open.anchored_at.get(), now) {
-            (None, Some(_)) => open.anchored_at.set(now),
-            (Some(_), _) if now != open.anchored_at.get() => open.adrift.set(true),
-            _ => {}
+    let Some(open) = s.menu.as_ref().filter(|open| open.request.is_open()) else { return Vec::new() };
+    // Rune dismisses the menu when its anchor disappears, but keeps it open when the anchor moves.
+    if let PopupAnchor::Key(anchor) = open.request.anchor()
+        && let Some(now) = cx.layout_with(anchor, |rect| rect.map(f32::round))
+    {
+        match open.anchored_at.get() {
+            None => open.anchored_at.set(Some(now)),
+            Some(was) if now != was => open.adrift.set(true),
+            Some(_) => {}
         }
     }
     if open.adrift.get() {
@@ -114,8 +110,10 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, cx: &Cx<App>) -> Vec<El> {
     })
     .standard()
     .padding(PADDING)
-    // The hairline is drawn below in `line`; the kit's own is another colour.
-    .inner_border(0.0);
+    .surface_fill(p.elevated)
+    .border_color(p.line)
+    .check_color(p.text)
+    .check_placement(MenuCheckPlacement::Leading);
     if window > 0.0 {
         menu = menu.max_width(window - 2.0 * GUTTER);
     }
@@ -123,7 +121,7 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, cx: &Cx<App>) -> Vec<El> {
     menu.build_overlay(&kit(p, k), &mut layer);
     // Last in is the menu's surface (these menus have no submenus).
     if let Some(surface) = layer.pop() {
-        layer.push(surface.border(1.0, p.line).on_key_preview(
+        layer.push(surface.on_key_preview(
             // Tab leaves a menu, as it leaves a native one. Focus goes back to the control.
             |s: &mut App, ev: &KeyEvent, tx: &mut Tx| ev.key == Key::Tab && dismiss(s, tx),
         ));
@@ -272,9 +270,11 @@ mod tests {
     fn the_menu_closes_when_another_window_takes_over() {
         let mut rt = window((1240.0, 820.0));
         rt.window_focus(true);
+        assert!(rt.state.window_focused);
         open_more(&mut rt);
         rt.window_focus(false);
         frames(&mut rt);
+        assert!(!rt.state.window_focused);
         assert!(rt.state.menu.is_none());
         assert!(rt.find(&row("rename")).is_none());
         // Rune answered it too: More opens a fresh menu, not one queued behind the old.
@@ -292,5 +292,17 @@ mod tests {
         frames(&mut rt);
         assert!(rt.state.menu.is_none());
         assert!(rt.find(&row("rename")).is_none());
+    }
+
+    #[test]
+    fn resizing_closes_the_menu_when_its_button_moves() {
+        let mut rt = window((1240.0, 820.0));
+        open_more(&mut rt);
+        rt.set_viewport((760.0, 560.0), 1.0);
+        frames(&mut rt);
+        frames(&mut rt);
+        assert!(rt.find("more").is_some());
+        assert!(rt.find(&row("rename")).is_none());
+        assert!(rt.state.menu.is_none());
     }
 }
