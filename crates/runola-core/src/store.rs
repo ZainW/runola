@@ -96,6 +96,9 @@ pub struct Meta {
     /// Left out of everything assistants can see, search included.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_from_assistants: bool,
+    /// Keeps the recording whatever the recording retention setting says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_audio: bool,
     /// What went wrong while recording without ending it, such as a track that couldn't be
     /// read back after a crash.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -131,6 +134,7 @@ impl Meta {
             enhanced_names: None,
             notes_edited: false,
             keep_from_assistants: false,
+            keep_audio: false,
             problems: Vec::new(),
             failed: None,
             template: None,
@@ -840,6 +844,13 @@ impl Meeting {
         self.modify(|meta| meta.keep_from_assistants = keep)
     }
 
+    /// Keeps the recording whatever the recording retention setting says, or lets it follow the
+    /// setting again. The caller holds the [`Claim`], so a sweep can't be part-way through
+    /// deleting the audio when this changes.
+    pub fn set_keep_audio(&mut self, keep: bool, _claim: &Claim) -> Result<()> {
+        self.modify(|meta| meta.keep_audio = keep)
+    }
+
     /// The notes template for this meeting; `None` follows Settings.
     pub fn set_template(&mut self, template: Option<&str>) -> Result<()> {
         self.modify(|meta| meta.template = template.map(str::to_owned))
@@ -1314,6 +1325,22 @@ mod tests {
         assert!(!fs::read_to_string(meeting.dir().join(META)).unwrap().contains("keep_from_assistants"));
         meeting.set_keep_from_assistants(true).unwrap();
         assert!(library.find("Call").unwrap().meta.keep_from_assistants);
+    }
+
+    #[test]
+    fn keeping_a_recording_is_saved_only_when_set() {
+        let (_tmp, library) = library();
+        let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        assert!(!meeting.meta.keep_audio);
+        assert!(!fs::read_to_string(meeting.dir().join(META)).unwrap().contains("keep_audio"));
+        let claim = meeting.claim().unwrap();
+        meeting.set_keep_audio(true, &claim).unwrap();
+        drop(claim);
+        assert!(library.find("Call").unwrap().meta.keep_audio);
+        let claim = meeting.claim().unwrap();
+        meeting.set_keep_audio(false, &claim).unwrap();
+        drop(claim);
+        assert!(!fs::read_to_string(meeting.dir().join(META)).unwrap().contains("keep_audio"));
     }
 
     #[test]

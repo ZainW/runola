@@ -225,6 +225,13 @@ enum Command {
     Hide { meeting: String },
     /// Let assistants see a meeting again.
     Unhide { meeting: String },
+    /// Keep a meeting's recording, whatever the recording retention setting says.
+    Keep {
+        meeting: String,
+        /// Let the recording follow the recording retention setting again.
+        #[arg(long)]
+        off: bool,
+    },
     /// Open a meeting in the window.
     Open {
         #[arg(default_value = "last")]
@@ -330,6 +337,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Title { meeting, title } => meetings::title(&meeting, &title.join(" ")),
         Command::Hide { meeting } => meetings::hide(&meeting, true),
         Command::Unhide { meeting } => meetings::hide(&meeting, false),
+        Command::Keep { meeting, off } => meetings::keep(&meeting, !off),
         Command::Open { meeting } => meetings::open(&meeting),
         Command::Microphones(json) => meetings::microphones(json.json),
         Command::Watch => meetings::watch(),

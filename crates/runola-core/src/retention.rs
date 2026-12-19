@@ -115,6 +115,8 @@ pub enum Stays {
     Unfinished,
     /// Kept from assistants. That is the one way a meeting is set apart, so it is left alone.
     Kept,
+    /// Kept by hand, whatever the recording retention setting says.
+    KeptAudio,
     /// Not old enough yet, or from the future as far as this clock knows.
     Recent,
 }
@@ -135,6 +137,9 @@ pub fn stays(meta: &Meta, files: Files, keep: KeepAudio, now: &ZonedDateTime) ->
     }
     if meta.keep_from_assistants {
         return Some(Stays::Kept);
+    }
+    if meta.keep_audio {
+        return Some(Stays::KeptAudio);
     }
     if ended(meta) > cutoff {
         return Some(Stays::Recent);
@@ -208,6 +213,11 @@ pub fn sweep<G>(
             continue;
         }
         let Some(_held) = hold(&id) else { continue };
+        // Read once more under the claim just before deleting: keeping the recording may have
+        // been set as the sweep reached this meeting.
+        if meeting.reload().is_err() || stays(&meeting.meta, Files::of(&meeting), keep, now).is_some() {
+            continue;
+        }
         match meeting.remove_audio(days, &claim) {
             Ok(freed) => {
                 log::info!("removed the recording of \"{}\", older than {days} days", meeting.meta.title);
@@ -437,6 +447,31 @@ mod tests {
         let mut kept = meta("2026-01-05T09:00:00[UTC]", 30);
         kept.keep_from_assistants = true;
         assert_eq!(stays(&kept, ALL_THERE, KeepAudio::Days7, &now), Some(Stays::Kept));
+    }
+
+    #[test]
+    fn a_meeting_kept_by_hand_keeps_its_audio() {
+        let now = at("2026-11-19T12:00:00[UTC]");
+        let mut kept = meta("2026-01-05T09:00:00[UTC]", 30);
+        kept.keep_audio = true;
+        assert_eq!(stays(&kept, ALL_THERE, KeepAudio::Days7, &now), Some(Stays::KeptAudio));
+    }
+
+    #[test]
+    fn a_sweep_rechecks_keeping_the_recording_under_the_claim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let now = at("2026-11-19T12:00:00[UTC]");
+        let old = written_up(&library, "Old", "2026-09-01T09:00:00[UTC]");
+        // Someone keeps the recording as the sweep reaches it.
+        let kept = std::sync::Mutex::new(Meeting::load(old.dir()).unwrap());
+        let swept = sweep(&library, KeepAudio::Days30, &now, None, |_| {
+            kept.lock().unwrap().modify(|meta| meta.keep_audio = true).unwrap();
+            Some(())
+        })
+        .unwrap();
+        assert!(swept.removed.is_empty());
+        assert!(!Meeting::load(old.dir()).unwrap().audio_files().is_empty(), "left alone");
     }
 
     #[test]

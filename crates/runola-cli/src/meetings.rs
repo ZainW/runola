@@ -1024,6 +1024,26 @@ pub fn hide(query: &str, keep: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn keep(query: &str, keep: bool) -> Result<()> {
+    let (_, library) = open_library()?;
+    let mut meeting = find(&library, query)?;
+    let claim = meeting.claim().with_context(|| {
+        format!(
+            "\"{}\" is being recorded or written up, so its recording can't be kept differently yet",
+            meeting.meta.title
+        )
+    })?;
+    meeting.set_keep_audio(keep, &claim)?;
+    drop(claim);
+    service::changed(&meeting.id());
+    println!(
+        "{} {}",
+        meeting.meta.title,
+        if keep { "keeps its recording" } else { "lets its recording follow the recording setting again" }
+    );
+    Ok(())
+}
+
 pub fn open(query: &str) -> Result<()> {
     let (_, library) = open_library()?;
     let meeting = find(&library, query)?;

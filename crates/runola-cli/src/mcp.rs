@@ -1183,6 +1183,7 @@ fn tools(config: &Config, policy: &Policy) -> Vec<Value> {
             "started_at": {"type": "string"}, "duration_seconds": {"type": "integer"},
             "status": {"type": "string", "enum": ["recording", "recorded", "transcribed", "enhanced"]},
             "has_transcript": {"type": "boolean"}, "has_notes": {"type": "boolean"}, "notes_out_of_date": {"type": "boolean"},
+            "keep_audio": {"type": "boolean"},
             "transcribed_with": {"type": "string"}, "notes_written_with": {"type": "string"},
         },
         "required": ["id", "folder", "title", "started_at", "status"],
