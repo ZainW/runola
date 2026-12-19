@@ -242,7 +242,8 @@ fn log(limit: usize) -> Result<()> {
             n => format!("{n} meetings"),
         };
         let outcome = match (&entry.ok, &entry.error) {
-            (true, _) => String::new(),
+            (true, Some(note)) => format!("  {note}"),
+            (true, None) => String::new(),
             (false, Some(error)) => format!("  refused: {}", error.lines().next().unwrap_or_default()),
             (false, None) => "  failed".to_string(),
         };

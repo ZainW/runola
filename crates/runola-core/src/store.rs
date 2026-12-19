@@ -264,16 +264,21 @@ impl Library {
     /// meeting whose `meeting.json` can't be read: one damaged folder must not hide the rest.
     /// A link in the library to a folder elsewhere counts: someone put it there on purpose.
     pub fn meetings(&self) -> Result<Vec<Meeting>> {
-        self.meetings_with(true)
+        Ok(self.meetings_with(true)?.0)
     }
 
     /// The meetings assistants may see in the library: folders that really sit inside it, with
     /// no link in the library standing for another folder. The library's own root may be a link.
-    pub fn assistant_meetings(&self) -> Result<Vec<Meeting>> {
+    /// Also says how many meetings' details couldn't be read, without naming any of them.
+    pub fn assistant_meetings_with_unreadable(&self) -> Result<(Vec<Meeting>, usize)> {
         self.meetings_with(false)
     }
 
-    fn meetings_with(&self, follow_folder_links: bool) -> Result<Vec<Meeting>> {
+    pub fn assistant_meetings(&self) -> Result<Vec<Meeting>> {
+        Ok(self.assistant_meetings_with_unreadable()?.0)
+    }
+
+    fn meetings_with(&self, follow_folder_links: bool) -> Result<(Vec<Meeting>, usize)> {
         let mut dirs = Vec::new();
         for entry in fs::read_dir(&self.root).with_context(|| format!("reading {}", self.root.display()))? {
             dirs.push(entry?.path());
@@ -281,37 +286,55 @@ impl Library {
         let root_canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
         // Every command and every assistant call starts here, so the files are read on all
         // cores at once.
-        let load = |part: &[PathBuf]| -> Vec<Meeting> {
-            part.iter()
+        let load = |part: &[PathBuf]| -> (Vec<Meeting>, usize) {
+            let mut meetings = Vec::new();
+            let mut unreadable = 0usize;
+            for dir in part {
                 // A meeting still being put together (see [`Library::stage`]) isn't one yet.
-                .filter(|dir| !dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(STAGING)))
-                .filter(|dir| follow_folder_links || real_entry(&root_canon, dir))
-                .filter_map(|dir| match Meeting::load_inner(dir, follow_folder_links) {
-                    Ok(Some(meeting)) => Some(meeting),
-                    Ok(None) => None,
+                if dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(STAGING)) {
+                    continue;
+                }
+                if !follow_folder_links && !real_entry(&root_canon, dir) {
+                    continue;
+                }
+                match Meeting::load_inner(dir, follow_folder_links) {
+                    Ok(Some(meeting)) => meetings.push(meeting),
+                    Ok(None) => {}
                     Err(e) => {
                         if follow_folder_links {
                             log::warn!("skipping {}: {e:#}", dir.display());
                         } else {
-                            log::warn!("{e:#}");
+                            // Visibility is in the unreadable file, so even its folder name is
+                            // kept from the assistant and its host.
+                            unreadable += 1;
                         }
-                        None
                     }
-                })
-                .collect()
+                }
+            }
+            (meetings, unreadable)
         };
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let chunk = dirs.len().div_ceil(threads).max(64);
-        let mut meetings: Vec<Meeting> = if dirs.len() <= chunk {
+        let (mut meetings, unreadable) = if dirs.len() <= chunk {
             load(&dirs)
         } else {
             std::thread::scope(|scope| {
                 let workers: Vec<_> = dirs.chunks(chunk).map(|part| scope.spawn(move || load(part))).collect();
-                workers.into_iter().flat_map(|w| w.join().expect("a thread reading meetings panicked")).collect()
+                let mut meetings = Vec::new();
+                let mut unreadable = 0;
+                for worker in workers {
+                    let (found, bad) = worker.join().expect("a thread reading meetings panicked");
+                    meetings.extend(found);
+                    unreadable += bad;
+                }
+                (meetings, unreadable)
             })
         };
         meetings.sort_by_key(|m| std::cmp::Reverse(m.meta.started_at.timestamp()));
-        Ok(meetings)
+        if !follow_folder_links && unreadable > 0 {
+            log::warn!("{}", unreadable_details_line(unreadable));
+        }
+        Ok((meetings, unreadable))
     }
 
     /// Finds a meeting by what people (and assistants) call it: `last` for the newest, its
@@ -490,6 +513,14 @@ fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
 /// A reference the resolver knows: `last`, or another word for the newest meeting.
 fn is_reserved(query: &str) -> bool {
     matches!(query.trim().to_lowercase().as_str(), "last" | "latest")
+}
+
+/// How an assistant is told, by count only, that some meetings' details couldn't be read.
+pub fn unreadable_details_line(count: usize) -> String {
+    match count {
+        1 => "1 meeting's details couldn't be read".to_string(),
+        n => format!("{n} meetings' details couldn't be read"),
+    }
 }
 
 /// A file name of its own, not a path: no separators, no `.` or `..`.
