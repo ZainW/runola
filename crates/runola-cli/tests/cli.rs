@@ -9,6 +9,20 @@ use std::time::{Duration, Instant};
 use runola_core::store::Library;
 use tempfile::TempDir;
 
+/// A runtime lock folder all tests in this process share, before any meeting lock is taken.
+fn shared_runtime() -> &'static Path {
+    static RUNTIME: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            // SAFETY: set once before any test takes a meeting lock, and only this test binary
+            // reads it in the parent process.
+            unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
+            dir
+        })
+        .path()
+}
+
 struct Sandbox {
     tmp: TempDir,
     home: PathBuf,
@@ -22,6 +36,7 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Sandbox {
+        let _ = shared_runtime();
         let tmp = tempfile::tempdir().unwrap();
         let dir = |name: &str| tmp.path().join(name);
         let sandbox = Sandbox {
@@ -88,6 +103,7 @@ fn assert_success(out: &Output) {
 }
 
 fn create_meeting(library: &Library, title: &str, at: &str) -> runola_core::store::Meeting {
+    let _ = shared_runtime();
     let mut meeting = library.create(title, at.parse().unwrap()).unwrap();
     meeting.set_notes("- my notes").unwrap();
     meeting
@@ -145,7 +161,7 @@ fn shell_word(word: &str) -> String {
 
 /// Runs the command line on a pseudo-terminal, so it asks its questions as it would for a
 /// person, and calls `on_prompt` once the question is waiting for an answer.
-fn interactive(sandbox: &Sandbox, args: &[&str], on_prompt: impl FnOnce()) -> (ExitStatus, String) {
+fn interactive(sandbox: &Sandbox, args: &[&str], answer: &str, on_prompt: impl FnOnce()) -> (ExitStatus, String) {
     let command = format!(
         "{} {}",
         shell_word(env!("CARGO_BIN_EXE_runola-cli")),
@@ -184,7 +200,7 @@ fn interactive(sandbox: &Sandbox, args: &[&str], on_prompt: impl FnOnce()) -> (E
         }
     }
     on_prompt();
-    writeln!(stdin, "y").unwrap();
+    writeln!(stdin, "{answer}").unwrap();
     let _ = stdin.flush();
     drop(stdin);
     let status = child.wait().unwrap();
@@ -249,6 +265,35 @@ fn mcp_errors_never_show_paths_and_list_action_items_reports_unreadable() {
 }
 
 #[test]
+fn trash_on_a_busy_meeting_exits_with_the_busy_code() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
+    let claimed = library.find(&meeting.id()).unwrap();
+    let _claim = claimed.claim().unwrap();
+    let mut command = sandbox.command(&["trash", &meeting.id(), "--yes"]);
+    command.env("XDG_RUNTIME_DIR", shared_runtime());
+    let out = command.output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "busy is exit 5\nstdout: {}\nstderr: {}", stdout(&out), stderr(&out));
+    assert!(meeting.dir().join("meeting.json").is_file(), "the meeting is still there");
+}
+
+#[test]
+fn declining_trash_with_json_says_nothing_was_moved_and_exits_zero() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
+    let (status, said) = interactive(&sandbox, &["trash", &meeting.id(), "--json"], "n", || {});
+    assert!(status.success(), "declining exits 0 as other confirm-first commands do: {said}");
+    let start = said.find('{').expect("a JSON answer");
+    let value: serde_json::Value =
+        serde_json::Deserializer::from_str(&said[start..]).into_iter().next().unwrap().unwrap();
+    assert_eq!(value["moved"], false, "{said}");
+    assert_eq!(value["message"], "Nothing was moved.", "{said}");
+    assert!(meeting.dir().join("meeting.json").is_file(), "nothing was moved");
+}
+
+#[test]
 fn trash_refuses_without_a_real_cross_process_lock() {
     let sandbox = Sandbox::new();
     let library = sandbox.library();
@@ -276,7 +321,7 @@ fn trash_refuses_when_the_folder_changed_while_deciding() {
     let swap_first = first_dir.clone();
     let swap_second = second_dir.clone();
     let swap_held = held.clone();
-    let (status, said) = interactive(&sandbox, &["trash", &first.id()], move || {
+    let (status, said) = interactive(&sandbox, &["trash", &first.id()], "y", move || {
         // Someone moves the meeting just shown away and puts another one in its folder.
         std::fs::rename(&swap_first, &swap_held).unwrap();
         std::fs::rename(&swap_second, &swap_first).unwrap();

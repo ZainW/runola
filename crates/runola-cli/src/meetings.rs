@@ -1046,6 +1046,7 @@ pub fn keep(query: &str, keep: bool) -> Result<()> {
 
 #[derive(Serialize)]
 struct TrashJson {
+    moved: bool,
     id: String,
     folder: String,
     title: String,
@@ -1062,7 +1063,10 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
         bail!("\"{title}\" is a link, not a folder in the library, so it wasn't moved");
     }
     if meeting.claimed_elsewhere() {
-        bail!("\"{title}\" is being recorded or written up, so it can't be moved to the trash");
+        return Err(runola_core::store::Busy(format!(
+            "\"{title}\" is being recorded or written up, so it can't be moved to the trash"
+        ))
+        .into());
     }
     if !yes {
         if !term::interactive() {
@@ -1070,7 +1074,17 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
         }
         let question = format!("Move \"{title}\" to the trash? You can still put it back from the Trash.");
         if !term::confirm(&question, false)? {
-            println!("Nothing was moved.");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "moved": false,
+                        "message": "Nothing was moved.",
+                    }))?
+                );
+            } else {
+                println!("Nothing was moved.");
+            }
             return Ok(());
         }
     }
@@ -1094,6 +1108,7 @@ pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
     let in_trash = moved?;
     if json {
         let out = TrashJson {
+            moved: true,
             id,
             folder,
             title,
