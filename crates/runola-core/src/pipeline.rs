@@ -91,7 +91,16 @@ pub fn write_up_with(
     cancel: &Cancel,
 ) -> Result<()> {
     let claim = meeting.claim()?;
+    jobs::remember_job_origin(meeting.dir(), meeting.reads_for_assistants())?;
     write_up_claimed_saving_failure(config, meeting, &claim, on_step, cancel)
+}
+
+/// Clears the "who started this job" marker once a write-up succeeds. A failure or a crash
+/// leaves it, so the next launch's resume knows an assistant's job is still an assistant's.
+fn job_finished(meeting: &Meeting) {
+    if let Err(e) = jobs::remember_job_origin(meeting.dir(), false) {
+        log::warn!("couldn't clear who started the write-up: {e:#}");
+    }
 }
 
 /// Writes a replacement off to the side, keeping the previous write-up until it is ready.
@@ -102,20 +111,27 @@ pub fn write_up_again(
     cancel: &Cancel,
 ) -> Result<()> {
     let claim = meeting.claim()?;
-    meeting.reload()?;
-    cancel.check()?;
-    let before = meeting.enhanced_revision()?;
-    let (stage, mut staged) = meeting.stage_rewrite(&claim)?;
-    recover_if_recording(meeting)?;
-    let transcript = transcribe_into(config, meeting, &staged, on_step, cancel)?;
-    cancel.check()?;
-    staged.set_transcript(&transcript)?;
-    let writer = write_notes_to(config, &mut staged, on_step, cancel)?;
-    cancel.check()?;
-    meeting.publish_rewrite(&staged, before, &claim)?;
-    drop(stage);
-    name_from_notes(meeting, &claim, &writer, cancel);
-    Ok(())
+    jobs::remember_job_origin(meeting.dir(), meeting.reads_for_assistants())?;
+    let outcome = (|| -> Result<()> {
+        meeting.reload()?;
+        cancel.check()?;
+        let before = meeting.enhanced_revision()?;
+        let (stage, mut staged) = meeting.stage_rewrite(&claim)?;
+        recover_if_recording(meeting)?;
+        let transcript = transcribe_into(config, meeting, &staged, on_step, cancel)?;
+        cancel.check()?;
+        staged.set_transcript(&transcript)?;
+        let writer = write_notes_to(config, &mut staged, on_step, cancel)?;
+        cancel.check()?;
+        meeting.publish_rewrite(&staged, before, &claim)?;
+        drop(stage);
+        name_from_notes(meeting, &claim, &writer, cancel);
+        Ok(())
+    })();
+    if outcome.is_ok() {
+        job_finished(meeting);
+    }
+    outcome
 }
 
 fn write_up_claimed_saving_failure(
@@ -143,6 +159,8 @@ fn write_up_claimed_saving_failure(
                 log::warn!("couldn't save why \"{}\" wasn't written up: {saving:#}", meeting.meta.title);
             }
         }
+    } else {
+        job_finished(meeting);
     }
     outcome
 }
@@ -231,9 +249,16 @@ pub fn write_notes_with(
     cancel: &Cancel,
 ) -> Result<()> {
     let claim = meeting.claim()?;
-    meeting.reload()?;
-    meeting.reconcile(&claim)?;
-    notes(config, meeting, &claim, on_step, cancel)
+    jobs::remember_job_origin(meeting.dir(), meeting.reads_for_assistants())?;
+    let outcome = (|| -> Result<()> {
+        meeting.reload()?;
+        meeting.reconcile(&claim)?;
+        notes(config, meeting, &claim, on_step, cancel)
+    })();
+    if outcome.is_ok() {
+        job_finished(meeting);
+    }
+    outcome
 }
 
 /// Transcribes a meeting and saves the transcript, replacing any it had.

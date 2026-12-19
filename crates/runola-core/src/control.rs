@@ -61,8 +61,26 @@ pub enum Request {
         meeting: Option<String>,
     },
     Quit,
-    /// Writes a meeting up in the service. With `again`, from a new transcript.
+    /// Writes a meeting up in the service, as a person's job. With `again`, from a new
+    /// transcript. An older service ignored the assistant `origin` field and ran an
+    /// assistant's job as a person's, so an assistant's request is a variant of its own; a new
+    /// service receiving an old MCP's plain request treats it as a person's for one restart,
+    /// which can't be told apart from a person's.
     WriteUp {
+        meeting: String,
+        #[serde(default)]
+        uid: String,
+        #[serde(default)]
+        again: bool,
+    },
+    RewriteNotes {
+        meeting: String,
+        #[serde(default)]
+        uid: String,
+    },
+    /// Writes a meeting up because an assistant asked. A distinct request so an older service
+    /// refuses it as one it doesn't know instead of opening files as a person's job would.
+    WriteUpForAssistant {
         meeting: String,
         #[serde(default)]
         uid: String,
@@ -71,7 +89,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<Origin>,
     },
-    RewriteNotes {
+    RewriteNotesForAssistant {
         meeting: String,
         #[serde(default)]
         uid: String,

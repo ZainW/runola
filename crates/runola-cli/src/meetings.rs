@@ -844,11 +844,7 @@ pub fn import(file: &std::path::Path, title: Option<String>, template: Option<&s
     if INTERRUPTS.load(Ordering::Relaxed) > 0 {
         bail!("stopped before writing it up; `runola write-up {}` does that", shell_quote(&folder));
     }
-    in_service_or_here(
-        &folder,
-        |meeting, uid| Request::WriteUp { meeting, uid, again: false, origin: None },
-        write_up_until_ctrl_c,
-    )
+    in_service_or_here(&folder, |meeting, uid| Request::WriteUp { meeting, uid, again: false }, write_up_until_ctrl_c)
 }
 
 /// Writes a meeting up here, stopping on Ctrl-C. Ctrl-C is counted rather than left to end
@@ -991,7 +987,7 @@ pub fn write_up(query: &str, again: bool, template: Option<&str>) -> Result<()> 
     }
     in_service_or_here(
         query,
-        |meeting, uid| Request::WriteUp { meeting, uid, again, origin: None },
+        |meeting, uid| Request::WriteUp { meeting, uid, again },
         |config, meeting| {
             let mut shown = Shown::new();
             let mut progress = |step| shown.step(step);
@@ -1008,7 +1004,7 @@ pub fn rewrite_notes(query: &str, template: Option<&str>) -> Result<()> {
     choose_template(query, template)?;
     in_service_or_here(
         query,
-        |meeting, uid| Request::RewriteNotes { meeting, uid, origin: None },
+        |meeting, uid| Request::RewriteNotes { meeting, uid },
         |config, meeting| {
             let mut shown = Shown::new();
             pipeline::write_notes(config, meeting, &mut |step| shown.step(step))

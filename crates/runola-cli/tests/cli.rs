@@ -594,6 +594,42 @@ fn trash_timeout_says_to_check_whether_the_meeting_moved() {
 }
 
 #[test]
+fn mcp_assistant_write_up_reports_an_old_service_and_does_not_fall_back() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+    let folder = meeting.id();
+    enable_assistants(&sandbox, "read,write_up");
+    let service = FakeService::start(&sandbox, move |request| match request["op"].as_str().unwrap_or_default() {
+        "status" => Some(status_reply(true)),
+        "write_up_for_assistant" | "rewrite_notes_for_assistant" => Some(serde_json::json!({
+            "ok": false,
+            "error": "this Runola doesn't understand that request (unknown variant); is it older?",
+        })),
+        "write_up" | "rewrite_notes" => {
+            Some(serde_json::json!({"ok": true, "meeting": request["meeting"], "started": false}))
+        }
+        _ => Some(serde_json::json!({"ok": true})),
+    });
+    let calls = vec![
+        (2, "write_up_meeting", serde_json::json!({"meeting": folder})),
+        (3, "rewrite_notes", serde_json::json!({"meeting": folder})),
+    ];
+    let (replies, out, err) = mcp_session(&sandbox, &calls);
+    for id in [2, 3] {
+        let reply = replies.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("no reply {id}: {out}\n{err}"));
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let said = reply["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(said.contains("restart Runola to finish updating"), "{said}");
+    }
+    let requests = service.requests();
+    assert!(
+        !requests.iter().any(|r| matches!(r["op"].as_str(), Some("write_up" | "rewrite_notes"))),
+        "the old plain request must not be tried after the assistant one: {requests:?}"
+    );
+}
+
+#[test]
 fn mcp_write_up_and_rewrite_ask_the_service_as_an_assistant() {
     let sandbox = Sandbox::new();
     let library = sandbox.library();
@@ -614,13 +650,14 @@ fn mcp_write_up_and_rewrite_ask_the_service_as_an_assistant() {
     let (_replies, out, err) = mcp_session(&sandbox, &calls);
     assert!(err.is_empty(), "{err}");
     let requests = service.requests();
-    for op in ["write_up", "rewrite_notes"] {
+    for op in ["write_up_for_assistant", "rewrite_notes_for_assistant"] {
         let sent = requests
             .iter()
             .find(|r| r["op"] == op)
             .unwrap_or_else(|| panic!("{op} wasn't sent to the service; {out}\n{requests:?}"));
         assert_eq!(sent["origin"]["assistant"], true, "{sent}");
         assert!(sent["origin"]["by"].as_str().is_some_and(|by| !by.is_empty()), "{sent}");
+        assert!(sent["uid"].as_str().is_some_and(|uid| uid.starts_with('m')), "{sent}");
     }
 }
 

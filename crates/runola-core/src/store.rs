@@ -571,6 +571,12 @@ impl Meeting {
         Self::load_with(dir, false)
     }
 
+    /// Whether this meeting was loaded for an assistant, so links out of its folder aren't
+    /// followed.
+    pub fn reads_for_assistants(&self) -> bool {
+        !self.follow_links
+    }
+
     fn load_with(dir: impl Into<PathBuf>, follow_links: bool) -> Result<Self> {
         let dir = dir.into();
         match Self::load_inner(dir.clone(), follow_links)? {

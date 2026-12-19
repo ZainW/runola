@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use rune::AppHandle;
-use runola_core::control::{self, Reply, Request};
+use runola_core::control::{self, Origin, Reply, Request};
 
 use crate::app::App;
 
@@ -143,10 +143,16 @@ fn answer(request: Request) -> Reply {
         }),
         Request::Start { title, origin } => ask(handle, move |s| s.service_start(title, origin)),
         Request::Stop { origin } => ask(handle, move |s| s.service_stop(origin)),
-        Request::WriteUp { meeting, uid, again, origin } => {
+        Request::WriteUp { meeting, uid, again } => {
+            ask(handle, move |s| s.service_write_up_request(&meeting, &uid, again, None))
+        }
+        Request::RewriteNotes { meeting, uid } => ask(handle, move |s| s.service_rewrite_request(&meeting, &uid, None)),
+        Request::WriteUpForAssistant { meeting, uid, again, origin } => {
+            let origin = Some(assistant_origin(origin));
             ask(handle, move |s| s.service_write_up_request(&meeting, &uid, again, origin))
         }
-        Request::RewriteNotes { meeting, uid, origin } => {
+        Request::RewriteNotesForAssistant { meeting, uid, origin } => {
+            let origin = Some(assistant_origin(origin));
             ask(handle, move |s| s.service_rewrite_request(&meeting, &uid, origin))
         }
         Request::SetTitle { meeting, uid, title } => {
@@ -154,6 +160,14 @@ fn answer(request: Request) -> Reply {
         }
         Request::Changed { meeting } => ask(handle, move |s| s.service_changed(&meeting)),
         Request::Trash { meeting, uid } => ask(handle, move |s| s.service_trash_request(&meeting, &uid)),
+    }
+}
+
+/// The assistant variant is always an assistant's job, whatever an old client put in origin.
+fn assistant_origin(origin: Option<Origin>) -> Origin {
+    match origin {
+        Some(origin) => Origin { by: origin.by, assistant: true },
+        None => Origin::assistant("an assistant"),
     }
 }
 
