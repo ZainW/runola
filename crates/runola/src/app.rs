@@ -1121,7 +1121,7 @@ pub struct App {
     pub day: crate::ui::home::Day,
     /// The tray icon, where the desktop has a tray. It remembers what it last showed.
     #[cfg(target_os = "linux")]
-    pub tray: Option<crate::desktop::Tray>,
+    pub tray: crate::desktop::TrayRegistration,
 }
 
 impl Default for App {
@@ -1224,7 +1224,7 @@ impl Default for App {
             sweep_at: 0.0,
             day: Default::default(),
             #[cfg(target_os = "linux")]
-            tray: None,
+            tray: crate::desktop::TrayRegistration::Absent,
         }
     }
 }
@@ -2000,7 +2000,7 @@ impl App {
     /// bar item to bring it back from, or a recording or write-up that must not be cut off.
     pub fn outlives_its_window(&self) -> bool {
         #[cfg(target_os = "linux")]
-        let tray = self.tray.is_some();
+        let tray = matches!(self.tray, crate::desktop::TrayRegistration::Ready(_));
         #[cfg(target_os = "macos")]
         let tray = crate::desktop::menu_bar::showing();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]

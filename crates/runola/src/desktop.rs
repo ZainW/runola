@@ -65,10 +65,24 @@ pub fn install(handle: AppHandle<App>) {
 }
 
 #[cfg(target_os = "linux")]
+pub enum TrayRegistration {
+    Absent,
+    Pending { closed: bool },
+    Ready(Tray),
+}
+
+#[cfg(target_os = "linux")]
 pub fn start_tray(s: &mut App) {
     // Rune connects on its own thread. The tray waits for D-Bus to answer.
     notifications::setup();
-    if let Some(now) = in_background(Tray::start, |s, tray| s.tray = tray) {
+    if let Some(now) = in_background(Tray::start, |s, tray| {
+        let closed = matches!(s.tray, TrayRegistration::Pending { closed: true });
+        s.tray = tray.map_or(TrayRegistration::Absent, TrayRegistration::Ready);
+        // A Show or a new recording may have arrived while the desktop was deciding.
+        if closed && !window_showing() && !s.outlives_its_window() {
+            run(Command::Quit);
+        }
+    }) {
         now(s);
     }
 }

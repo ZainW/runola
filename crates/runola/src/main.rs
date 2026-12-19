@@ -75,6 +75,10 @@ fn setup(s: &mut App, waker: Waker) {
                 s.starting = Some(Default::default());
             }
             s.transcribes_here = config.stt.engine == SttEngine::Local;
+            #[cfg(target_os = "linux")]
+            {
+                s.tray = desktop::TrayRegistration::Pending { closed: false };
+            }
             s.startup = Some(Startup {
                 // A key still in the file needs moving even when its provider isn't selected.
                 read_keys: !config.onboarded
@@ -206,7 +210,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if s.engine.is_some() {
         let state = desktop::TrayState::of(s);
         #[cfg(target_os = "linux")]
-        if let Some(tray) = &mut s.tray {
+        if let desktop::TrayRegistration::Ready(tray) = &mut s.tray {
             tray.show(state);
         }
         #[cfg(target_os = "macos")]
@@ -1638,6 +1642,12 @@ fn main() -> std::process::ExitCode {
             .keep_running()
             .on_close(|s: &mut App, tx: &mut Tx| {
                 if !SERVICE.load(Ordering::Relaxed) && !s.outlives_its_window() {
+                    #[cfg(target_os = "linux")]
+                    if let desktop::TrayRegistration::Pending { closed } = &mut s.tray {
+                        *closed = true;
+                        window_state::save(s);
+                        return;
+                    }
                     tx.request_quit();
                 } else {
                     window_state::save(s);
