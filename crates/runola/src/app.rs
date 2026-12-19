@@ -21,7 +21,7 @@ use crate::ui::theme::{CARD_MIN_WIDTH, GUTTER};
 use crate::unsaved::{self, Unsaved};
 pub use runola_core::search::Snippet;
 use runola_core::search::{Needle, Place};
-use runola_core::store::{NotesChange, NotesFile, NotesMeetingGone, NotesWritten};
+use runola_core::store::{NotesChange, NotesFile, NotesMeetingGone, NotesPublished, NotesWritten};
 
 /// Who said a line: you (the microphone), or one of the voices on the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2603,13 +2603,16 @@ impl App {
             return Ok(());
         }
         let (id, text) = (editing.id.clone(), editing.edit.text.clone());
-        if let Err(e) = self.set_markdown(&id, &text, true) {
+        let saved = self.set_markdown(&id, &text, true);
+        if (saved.is_ok() || saved.as_ref().is_err_and(|e| e.is::<NotesPublished>()))
+            && let Some(editing) = &mut self.editing
+        {
+            editing.saved = text;
+        }
+        if let Err(e) = saved {
             let why = format!("{e:#}");
             self.say(format!("Couldn’t save the notes: {why}"));
             return Err(why);
-        }
-        if let Some(editing) = &mut self.editing {
-            editing.saved = text;
         }
         Ok(())
     }
@@ -2687,10 +2690,14 @@ impl App {
             return;
         }
         let text = self.pad.text.clone();
-        match self.save_current_notes(owner, NotesFile::Pad, &text) {
-            Ok(()) => self.pad_saved = text,
-            Err(why) if !waiting => self.say(format!("Couldn’t save your notes: {why:#}")),
-            Err(_) => {}
+        let saved = self.save_current_notes(owner, NotesFile::Pad, &text);
+        if saved.is_ok() || saved.as_ref().is_err_and(|e| e.is::<NotesPublished>()) {
+            self.pad_saved = text;
+        }
+        if let Err(why) = saved
+            && !waiting
+        {
+            self.say(format!("Couldn’t save your notes: {why:#}"));
         }
     }
 
@@ -2761,6 +2768,9 @@ impl App {
                 let u = self.unsaved.get_mut(uid).unwrap();
                 u.gone = why.is::<NotesMeetingGone>();
                 u.why = format!("{why:#}");
+                if let Some(published) = why.downcast_ref::<NotesPublished>() {
+                    self.show_published_notes(uid, file, &published.text, false);
+                }
             }
         }
     }
@@ -2980,18 +2990,8 @@ impl App {
         });
         match saved {
             Ok(NotesWritten::Saved | NotesWritten::AlreadySaved) => {
-                if let Some(m) = self.meetings.iter_mut().find(|m| m.uid == *uid) {
-                    match file {
-                        NotesFile::Pad => m.notes = text.into(),
-                        NotesFile::Finished { edited } => {
-                            m.markdown = text.into();
-                            m.read_doc();
-                            m.edited = edited;
-                        }
-                    }
-                }
                 self.drop_unsaved(uid);
-                self.invalidate_search();
+                self.show_published_notes(uid, file, text, true);
                 Ok(())
             }
             Err(why) => {
@@ -3001,10 +3001,28 @@ impl App {
                     .entry(uid.clone())
                     .or_insert_with(|| Unsaved::new(&owner.id, &owner.title, text, "", gone));
                 (u.text, u.why, u.gone, u.hidden, u.file) = (text.into(), format!("{why:#}"), gone, hidden, file);
+                if let Some(published) = why.downcast_ref::<NotesPublished>() {
+                    self.show_published_notes(uid, file, &published.text, false);
+                }
                 Err(why)
             }
             Ok(NotesWritten::Superseded) => anyhow::bail!("a newer version of the notes is waiting"),
         }
+    }
+
+    fn show_published_notes(&mut self, uid: &str, file: NotesFile, text: &str, complete: bool) {
+        if let Some(m) = self.meetings.iter_mut().find(|m| m.uid == uid) {
+            match file {
+                NotesFile::Pad => m.notes = text.into(),
+                NotesFile::Finished { edited } => {
+                    m.markdown = text.into();
+                    m.read_doc();
+                    // Until the flag is saved, keep treating visible hand edits as edits.
+                    m.edited = edited || (m.edited && !complete);
+                }
+            }
+        }
+        self.invalidate_search();
     }
 }
 
@@ -3508,6 +3526,46 @@ mod tests {
         app.editing.as_mut().unwrap().edit = TextEdit::new("discard me");
         app.state_dir = Some(dir.path().into());
         (dir, app, first, uid)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_after_a_failed_edit_flag_puts_back_the_original_notes() {
+        let (dir, mut app, first, uid) = editing_finished_notes();
+        let folder = dir.path().join("Runola").join(first);
+        let path = folder.join("enhanced.md");
+        runola_core::store::fail_next_modify();
+        assert!(app.save_edited_notes().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "discard me");
+        assert!(!runola_core::store::Meeting::load(&folder).unwrap().meta.notes_edited);
+
+        app.discard_note_edits();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+        assert!(!app.unsaved.contains_key(&uid));
+        assert!(!runola_core::store::Meeting::load(folder).unwrap().meta.notes_edited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_pad_file_is_the_baseline_even_when_its_folder_cannot_be_flushed() {
+        let (dir, mut app, first, _) = library_with_two_meetings();
+        let owner = unsaved::Owner::from(app.meeting(&first).unwrap());
+        let uid = owner.uid.clone();
+        let path = dir.path().join("Runola").join(&first).join("notes.md");
+        app.live = Some(recording(&first));
+        app.pad_owner = Some(owner);
+        app.pad = TextEdit::new("first draft");
+
+        runola_core::fsx::fail_next_dir_sync();
+        app.save_pad();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first draft");
+        assert!(app.unsaved.contains_key(&uid), "keep a copy until the write is durable");
+        assert_eq!(app.pad_saved, "first draft", "the rename already replaced the old text");
+
+        app.pad = TextEdit::new("newer draft");
+        app.retry_unsaved_now(&uid);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "newer draft");
+        assert!(!app.unsaved.contains_key(&uid));
     }
 
     #[cfg(unix)]
