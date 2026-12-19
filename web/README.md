@@ -50,5 +50,11 @@ transcript card cropped from `playing` rendered at 1240x640. All are AVIF (`avif
 
 ## Fonts
 
-Inter, Geist Mono and Charter, the faces the app bundles, as `woff2`. Charter is subset to
-Latin with `pyftsubset`. The licences are beside them in `public/fonts`.
+Inter, Geist Mono and Charter, the faces the app bundles, as `woff2`. Charter is a Latin
+subset. Inter and Geist Mono are now subset with `pyftsubset --layout-features='*'` to Latin
+(`U+0020-007E`, `U+00A0-00FF`) plus the non-Latin-1 marks the site uses: Δ, curly quotes,
+dashes, `•`, `…`, arrows (`←`–`↓`), `≥`, `€` and `™` (Inter also keeps `✓`). They keep their
+`wght` axis (400–700) and every OpenType feature their originals had (`calt`, `case`, `locl`,
+`tnum`, `kern` for Inter; `locl` for Geist Mono). Inter went from 90.8 kB to 27.9 kB and Geist
+Mono from 33.2 kB to 14.2 kB. `⌘` (U+2318) is in none of the original faces, so it still comes
+from the system fallback. The licences are beside them in `public/fonts`.
