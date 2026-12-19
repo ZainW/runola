@@ -15,7 +15,7 @@ use crate::search::{self, Pending, Surface};
 const RECENT: usize = 5;
 
 pub struct Palette {
-    /// A short list to choose from in place of the search, where a pop-up menu can't open.
+    /// A short list to choose from in place of the search.
     pub choice: Option<Choice>,
     pub query: TextEdit,
     /// The row Enter does, even if a refresh changes where it sits.
@@ -540,7 +540,7 @@ pub struct ChoiceOption {
 }
 
 /// What the palette shows in place of its search while one of a few things is to be picked:
-/// the way to choose where the window can't open a pop-up menu (Linux has none).
+/// how a command of the palette asks which of a few: the keyboard is already there.
 pub struct Choice {
     pub title: String,
     pub options: Vec<ChoiceOption>,
@@ -1661,12 +1661,9 @@ mod tests {
         }
     }
 
-    /// Where a pop-up menu can't open, the palette's own rows stand in for it.
+    /// A choice made from the palette is rows of the palette, wherever menus can open.
     #[test]
-    fn notes_for_is_a_choice_in_the_palette_where_no_menu_can_open() {
-        if rune::popup_menu_supported() {
-            return;
-        }
+    fn notes_for_is_a_choice_in_the_palette() {
         let mut app = app();
         app.select("roadmap");
         typed(&mut app, "notes for");
@@ -1692,10 +1689,7 @@ mod tests {
     }
 
     #[test]
-    fn write_up_again_asks_in_the_palette_before_replacing_edits_where_no_menu_can_open() {
-        if rune::popup_menu_supported() {
-            return;
-        }
+    fn write_up_again_asks_in_the_palette_before_replacing_edits() {
         let mut app = app();
         app.select("roadmap");
         app.meeting_mut("roadmap").unwrap().edited = true;

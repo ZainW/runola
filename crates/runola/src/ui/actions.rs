@@ -299,12 +299,6 @@ pub fn unless_edited(s: &mut App, tx: &mut Tx, id: &str, anchor: &str, replace: 
     unless_edited_as(s, tx, id, anchor, false, replace);
 }
 
-/// Whether a choice is to be offered as rows in the palette: where there are no pop-up menus
-/// to open (Linux has none), a menu would answer nothing at once.
-fn rows() -> bool {
-    !rune::popup_menu_supported()
-}
-
 /// [`unless_edited`], asking in the palette's rows when `rows`.
 fn unless_edited_as(
     s: &mut App,
@@ -382,10 +376,11 @@ pub fn write_up_again_of(s: &mut App, tx: &mut Tx, id: &str) {
 }
 
 /// Writes the meeting that is open as the palette's command is pressed up again, asking in
-/// the palette's rows where menus can't open.
+/// the palette's own rows: the keyboard is there already, and a menu hanging off the palette
+/// would be two floating things.
 pub fn write_up_again(s: &mut App, tx: &mut Tx) {
     if let Some(id) = s.selected.clone() {
-        unless_edited_as(s, tx, &id, "more", rows(), App::write_up_again);
+        unless_edited_as(s, tx, &id, "more", true, App::write_up_again);
     }
 }
 
@@ -769,10 +764,10 @@ const SETTINGS_TEMPLATE: &str = "runola:settings-template";
 
 /// Offers the kinds of meeting this one's notes can be written for. Choosing writes them again.
 ///
-/// This is the palette's command, so where menus can't open the kinds are rows of the palette.
+/// This is the palette's command, so the kinds are rows of the palette, on every platform.
 pub fn pick_meeting_template(s: &mut App, tx: &mut Tx) {
     if let Some(id) = s.selected.clone() {
-        pick_template_as(s, tx, &id, rows());
+        pick_template_as(s, tx, &id, true);
     }
 }
 
