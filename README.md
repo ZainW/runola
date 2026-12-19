@@ -194,7 +194,8 @@ transcript, notes and details; it checks when it starts and every few hours. Aud
 deleted from a meeting not yet written up, one whose write-up failed, one being recorded or
 worked on, one kept from assistants, or one whose recording is kept with `runola keep <meeting>`
 (`runola keep <meeting> --off` lets it follow the setting again); an imported one counts from
-when it was imported.
+when it was imported. Older versions of Runola don't know about a per-meeting keep and can drop
+it when they rewrite the meeting.
 Settings asks before a shorter time deletes anything, and shows how much room the meetings
 folder takes. The same page turns off the offer to record when a call starts
 (`runola setup --offer-to-record off`).

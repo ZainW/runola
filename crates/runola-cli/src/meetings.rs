@@ -1033,6 +1033,10 @@ pub fn keep(query: &str, keep: bool) -> Result<()> {
             meeting.meta.title
         )
     })?;
+    meeting.reload()?;
+    if keep && meeting.meta.audio_removed.is_some() {
+        bail!("the recording of \"{}\" is already gone, so it can't be kept", meeting.meta.title);
+    }
     meeting.set_keep_audio(keep, &claim)?;
     drop(claim);
     service::changed(&meeting.id());

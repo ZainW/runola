@@ -265,6 +265,30 @@ fn mcp_errors_never_show_paths_and_list_action_items_reports_unreadable() {
 }
 
 #[test]
+fn keep_refuses_when_the_recording_is_already_gone() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let mut gone = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
+    std::fs::write(gone.mic_track(), b"audio").unwrap();
+    gone.modify(|meta| {
+        meta.audio_removed = Some(runola_core::store::AudioRemoved { at: jiff::Timestamp::now(), after_days: 30 });
+    })
+    .unwrap();
+    let out = sandbox.run(&["keep", &gone.id()]);
+    assert!(!out.status.success(), "nothing to keep: {out:?}");
+    let said = stderr(&out);
+    assert!(said.contains("recording") && said.contains("already gone"), "{said}");
+    assert!(!library.find(&gone.id()).unwrap().meta.keep_audio);
+
+    let kept = create_meeting(&library, "Design crit", "2026-11-11T09:00:00[UTC]");
+    assert_success(&sandbox.run(&["keep", &kept.id()]));
+    let shown = sandbox.run(&["show", &kept.id(), "--json"]);
+    assert_success(&shown);
+    let value: serde_json::Value = serde_json::from_str(&stdout(&shown)).unwrap();
+    assert_eq!(value["keep_audio"], true);
+}
+
+#[test]
 fn trash_on_a_busy_meeting_exits_with_the_busy_code() {
     let sandbox = Sandbox::new();
     let library = sandbox.library();
