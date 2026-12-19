@@ -393,6 +393,13 @@ pub fn toggle_keep_of(s: &mut App, id: &str) {
     }
 }
 
+/// Keeps meeting `id` from assistants (or lets them see it) as `keep`, if it isn't so already.
+pub fn set_keep_of(s: &mut App, id: &str, keep: bool) {
+    if s.meeting(id).is_some_and(|m| m.kept != keep) {
+        s.keep_from_assistants(id, keep);
+    }
+}
+
 /// [`toggle_keep_of`] the meeting that is open as it is pressed.
 pub fn toggle_keep(s: &mut App, _: &mut Tx) {
     if let Some(id) = s.selected.clone() {
@@ -410,6 +417,13 @@ fn has_audio(s: &App, id: &str) -> bool {
 pub fn toggle_keep_recording_of(s: &mut App, id: &str) {
     if let Some(kept) = s.meeting(id).map(|m| m.keep_audio) {
         s.keep_recording(id, !kept);
+    }
+}
+
+/// Keeps meeting `id`'s recording (or lets it follow Settings) as `keep`, if it isn't so already.
+pub fn set_keep_recording_of(s: &mut App, id: &str, keep: bool) {
+    if s.meeting(id).is_some_and(|m| m.keep_audio != keep) {
+        s.keep_recording(id, keep);
     }
 }
 
@@ -502,8 +516,10 @@ fn meeting_menu(s: &mut App, tx: &mut Tx, anchor: rune::PopupAnchor) {
         Some("copy-transcript") => copy_transcript(s, tx),
         Some("again") if can_write_up_again(s, &id) => write_up_again_of(s, tx, &id),
         Some("template") if at_rest(s, &id) => pick_meeting_template_of(s, tx, &id),
-        Some("keep") if s.meeting(&id).is_some() => toggle_keep_of(s, &id),
-        Some("keep-audio") if at_rest(s, &id) && has_audio(s, &id) => toggle_keep_recording_of(s, &id),
+        // What the menu showed decides: checked was shown, so unchecking is what was asked,
+        // even if the command line changed it while the menu was open.
+        Some("keep") if s.meeting(&id).is_some() => set_keep_of(s, &id, !kept),
+        Some("keep-audio") if at_rest(s, &id) && has_audio(s, &id) => set_keep_recording_of(s, &id, !keep_audio),
         Some("trash") if at_rest(s, &id) => s.trash(&id),
         _ => {}
     });
@@ -1305,6 +1321,25 @@ mod tests {
         assert!(app.meeting("roadmap").unwrap().kept && !app.meeting("dana").unwrap().kept);
         app.meeting_mut("roadmap").unwrap().stage = Stage::Writing;
         assert!(!at_rest(&app, "roadmap") && !can_write_up_again(&app, "roadmap"));
+    }
+
+    #[test]
+    fn a_menu_sets_the_value_it_showed_not_the_opposite_of_what_is_now() {
+        let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
+        // The menu was opened showing both unchecked; meanwhile the command line set both.
+        app.meeting_mut("roadmap").unwrap().kept = true;
+        app.meeting_mut("roadmap").unwrap().keep_audio = true;
+        app.toast = None;
+        set_keep_of(&mut app, "roadmap", true);
+        set_keep_recording_of(&mut app, "roadmap", true);
+        assert!(app.meeting("roadmap").unwrap().kept && app.meeting("roadmap").unwrap().keep_audio, "still on");
+        assert!(app.toast.is_none(), "already so: nothing to do, nothing to say");
+        // Shown checked and picked: it goes off, from whatever it is.
+        set_keep_of(&mut app, "roadmap", false);
+        set_keep_recording_of(&mut app, "roadmap", false);
+        assert!(!app.meeting("roadmap").unwrap().kept && !app.meeting("roadmap").unwrap().keep_audio);
+        set_keep_of(&mut app, "roadmap", false);
+        assert!(!app.meeting("roadmap").unwrap().kept);
     }
 
     #[test]
