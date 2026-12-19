@@ -306,13 +306,24 @@ impl Library {
                 .next()
                 .with_context(|| format!("no meetings in {} yet", self.root.display()));
         }
-        if is_plain_name(query) {
-            let exact = self.root.join(query);
-            if exact.is_dir() && exact.join(META).is_file() {
-                return Meeting::load(exact);
-            }
+        if let Some(meeting) = self.load_exact(query)? {
+            return Ok(meeting);
         }
         resolve_in(&self.meetings()?, query)
+    }
+
+    /// Loads the meeting whose folder is exactly `query`, without reading the other folders.
+    /// Nothing outside the library is ever reached: the name must be one plain folder name.
+    pub fn load_exact(&self, query: &str) -> Result<Option<Meeting>> {
+        let query = query.trim();
+        if !is_plain_name(query) {
+            return Ok(None);
+        }
+        let exact = self.root.join(query);
+        if exact.is_dir() && exact.join(META).is_file() {
+            return Meeting::load(exact).map(Some);
+        }
+        Ok(None)
     }
 }
 

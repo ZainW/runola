@@ -238,6 +238,22 @@ fn list_action_items_is_offered_with_read_access() {
 }
 
 #[test]
+fn a_kept_meeting_by_its_exact_folder_is_still_refused() {
+    let world = World::new(true, &[Access::Read]);
+    let hidden = "2026-11-11 09.00 Weekly sync HR";
+    for tool in ["read_meeting", "read_transcript"] {
+        let reply = world.call(None, tool, json!({"meeting": hidden}));
+        assert!(failed(&reply) && text_of(&reply).contains("no meeting matches"), "{tool}: {reply}");
+    }
+    let visible = world.call(None, "read_meeting", json!({"meeting": "2026-11-10 09.00 Weekly sync"}));
+    assert!(!failed(&visible) && text_of(&visible).contains("Weekly sync"), "{visible}");
+
+    let editing = World::new(true, &[Access::Read, Access::Edit]);
+    let renamed = editing.call(None, "rename_speaker", json!({"meeting": hidden, "speaker": "s1", "name": "X"}));
+    assert!(failed(&renamed) && text_of(&renamed).contains("no meeting matches"), "{renamed}");
+}
+
+#[test]
 fn meeting_text_comes_back_quoted_and_cannot_close_its_own_tag() {
     let world = World::new(true, &[Access::Read]);
     let page = text_of(&world.call(None, "read_transcript", json!({"meeting": "last"})));

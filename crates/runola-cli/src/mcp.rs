@@ -624,12 +624,12 @@ impl Server {
                 })))
             }
             "read_meeting" => {
-                let m = resolve(&self.visible(config, policy)?, required_str(args, "meeting")?)?;
+                let m = self.visible_meeting(config, policy, required_str(args, "meeting")?)?;
                 touched.push(m.id());
                 Ok(text(read_meeting(&m)?))
             }
             "read_transcript" => {
-                let m = resolve(&self.visible(config, policy)?, required_str(args, "meeting")?)?;
+                let m = self.visible_meeting(config, policy, required_str(args, "meeting")?)?;
                 touched.push(m.id());
                 let transcript = m.transcript()?.with_context(|| {
                     format!(
@@ -690,7 +690,7 @@ impl Server {
                 Ok(text(out))
             }
             "rename_speaker" => {
-                let found = resolve(&self.visible(config, policy)?, required_str(args, "meeting")?)?;
+                let found = self.visible_meeting(config, policy, required_str(args, "meeting")?)?;
                 let mut m = found;
                 touched.push(m.id());
                 let wanted = required_str(args, "speaker")?.trim().to_string();
@@ -731,7 +731,7 @@ impl Server {
                 })))
             }
             "retitle_meeting" => {
-                let mut m = resolve(&self.visible(config, policy)?, required_str(args, "meeting")?)?;
+                let mut m = self.visible_meeting(config, policy, required_str(args, "meeting")?)?;
                 touched.push(m.id());
                 let title = required_str(args, "title")?;
                 if title.trim().is_empty() || title.chars().count() > 120 {
@@ -746,7 +746,7 @@ impl Server {
                 Ok(structured(json!({"id": m.uid(), "folder": m.id(), "title": m.meta.title})))
             }
             "write_up_meeting" | "rewrite_notes" => {
-                let mut m = resolve(&self.visible(config, policy)?, required_str(args, "meeting")?)?;
+                let mut m = self.visible_meeting(config, policy, required_str(args, "meeting")?)?;
                 touched.push(m.id());
                 let again = name == "write_up_meeting" && args["again"].as_bool().unwrap_or(false);
                 if name == "rewrite_notes" && !m.has_enhanced() {
@@ -847,6 +847,19 @@ impl Server {
         Ok(json!({"resources": resources}))
     }
 
+    /// A meeting this assistant may see, by `last`, id, folder name, or a fragment only one has.
+    /// An exact folder name is loaded on its own without reading the rest of the library, and
+    /// checked against the same policy as the scanned list.
+    fn visible_meeting(&self, config: &Config, policy: &Policy, query: &str) -> Result<Meeting> {
+        let now = ZonedDateTime::now();
+        if let Ok(Some(meeting)) = self.library(config)?.load_exact(query)
+            && policy.shows(&meeting, &now)
+        {
+            return Ok(meeting);
+        }
+        resolve(&self.visible(config, policy)?, query)
+    }
+
     /// Whether the meeting in `folder` is one this assistant may see.
     fn shown(&self, config: &Config, policy: &Policy, folder: &str) -> bool {
         let Ok(library) = self.library(config) else { return false };
@@ -871,7 +884,7 @@ impl Server {
         let uri = params["uri"].as_str().context("which resource?")?;
         let rest = uri.strip_prefix("runola://meetings/").context("Runola has no such resource")?;
         let (id, part) = rest.split_once('/').unwrap_or((rest, ""));
-        let m = resolve(&self.visible(&config, &policy)?, id)?;
+        let m = self.visible_meeting(&config, &policy, id)?;
         let body = match part {
             "" => read_meeting(&m)?,
             "notes" => {
