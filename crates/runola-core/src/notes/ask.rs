@@ -13,7 +13,9 @@ use anyhow::Result;
 use serde::Serialize;
 
 use super::{FALLBACK_CONTEXT, Failure, SHRINK_TRIES, Writer, budget, tokens};
+use crate::jobs::Cancel;
 use crate::store::Meeting;
+use crate::stt::Transcript;
 
 pub(crate) const ASK_PROMPT: &str = "\
 You answer a person's question about their meetings, from the meeting excerpts given with it.
@@ -97,9 +99,12 @@ impl Writer {
             Scope::Meeting(_) => None,
             Scope::All(_) => Some(FALLBACK_CONTEXT),
         });
+        let chosen = select(scope, question, &self.cancel)?;
+        let lines = transcript_lines(&chosen);
         let mut tries = 0;
         loop {
-            let prompt = gather(scope, question, context.map(room))?;
+            self.cancel.check()?;
+            let prompt = prompt(&chosen, &lines, context.map(room));
             if prompt.sources.is_empty() {
                 let said = match scope {
                     Scope::All(meetings) if meetings.iter().any(|m| m.has_transcript() || m.has_enhanced()) => {
@@ -176,7 +181,7 @@ struct Read<'a> {
     meeting: &'a Meeting,
     /// The finished notes, else your own.
     notes: String,
-    lines: Vec<String>,
+    transcript: Option<Transcript>,
     /// For each line, how many of the words what was said holds.
     scores: Vec<usize>,
     /// Distinct words found anywhere in the meeting, and in how many places.
@@ -189,32 +194,36 @@ impl<'a> Read<'a> {
         let enhanced = meeting.enhanced()?.unwrap_or_default();
         let notes = if enhanced.trim().is_empty() { meeting.notes()? } else { enhanced };
         let transcript = meeting.transcript()?;
-        let lines: Vec<String> = match &transcript {
-            Some(transcript) => super::render_transcript(meeting, transcript).lines().map(str::to_owned).collect(),
-            None => Vec::new(),
-        };
-        let found = |text: &str| -> BTreeSet<usize> {
-            let lower = text.replace("**", "").to_lowercase();
-            words.iter().enumerate().filter(|(_, w)| holds(&lower, w)).map(|(i, _)| i).collect()
+        let mut everywhere = vec![false; words.len()];
+        let mut score = |text: &str| -> usize {
+            let lower = crate::search::unbold(text).to_lowercase();
+            words
+                .iter()
+                .zip(&mut everywhere)
+                .map(|(word, seen)| {
+                    let here = holds(&lower, word);
+                    *seen |= here;
+                    usize::from(here)
+                })
+                .sum()
         };
         // What was said, not the time and name in front of it.
         let said = transcript.iter().flat_map(|t| t.segments.iter().map(|s| s.text.as_str()));
-        let mut everywhere = found(&meeting.meta.title);
-        let mut places = everywhere.len();
-        let mut scores = Vec::with_capacity(lines.len());
-        for (line, is_said) in notes.lines().map(|l| (l, false)).chain(said.map(|l| (l, true))) {
-            let here = found(line);
-            places += here.len();
-            if is_said {
-                scores.push(here.len());
-            }
-            everywhere.extend(here);
-        }
-        Ok(Read { meeting, notes, lines, scores, words: everywhere.len(), places })
+        let places = score(&meeting.meta.title) + notes.lines().map(&mut score).sum::<usize>();
+        let scores: Vec<usize> = said.map(score).collect();
+        let places = places + scores.iter().sum::<usize>();
+        Ok(Read {
+            meeting,
+            notes,
+            transcript,
+            scores,
+            words: everywhere.into_iter().filter(|seen| *seen).count(),
+            places,
+        })
     }
 
     fn is_empty(&self) -> bool {
-        self.notes.trim().is_empty() && self.lines.is_empty()
+        self.notes.trim().is_empty() && self.scores.is_empty()
     }
 }
 
@@ -243,11 +252,21 @@ pub fn about_recent(question: &str) -> bool {
 /// The excerpts to answer `question` from, within `room` tokens, or everything in the scope
 /// when there is no limit.
 pub fn gather(scope: Scope, question: &str, room: Option<u64>) -> Result<Prompt> {
+    let chosen = select(scope, question, &Cancel::never())?;
+    let lines = transcript_lines(&chosen);
+    Ok(prompt(&chosen, &lines, room))
+}
+
+fn select<'a>(scope: Scope<'a>, question: &str, cancel: &Cancel) -> Result<Vec<Read<'a>>> {
+    cancel.check()?;
     let words = keywords(question);
-    let chosen: Vec<Read> = match scope {
-        Scope::Meeting(m) => vec![Read::of(m, &words)?].into_iter().filter(|r| !r.is_empty()).collect(),
-        Scope::All(meetings) => choose(meetings, question, &words),
-    };
+    match scope {
+        Scope::Meeting(m) => Ok(vec![Read::of(m, &words)?].into_iter().filter(|r| !r.is_empty()).collect()),
+        Scope::All(meetings) => choose(meetings, question, &words, cancel),
+    }
+}
+
+fn prompt(chosen: &[Read], lines: &[Vec<Line>], room: Option<u64>) -> Prompt {
     let sources: Vec<Source> = chosen
         .iter()
         .enumerate()
@@ -259,15 +278,15 @@ pub fn gather(scope: Scope, question: &str, room: Option<u64>) -> Result<Prompt>
             date: read.meeting.meta.started_at.strftime("%a %-d %b").to_string(),
         })
         .collect();
-    let excerpts = excerpts(&chosen, room);
-    Ok(Prompt { excerpts, sources })
+    let excerpts = excerpts(chosen, lines, room);
+    Prompt { excerpts, sources }
 }
 
 /// The meetings most about the question's words, best first. A question none of them
 /// mention gets none, unless it is about the latest meetings, which are read by their notes.
 /// Meetings kept from assistants are left out: an answer across meetings is an assistant's
 /// work, even one in the window. A meeting that can't be read is passed over.
-fn choose<'a>(meetings: &'a [Meeting], question: &str, words: &[String]) -> Vec<Read<'a>> {
+fn choose<'a>(meetings: &'a [Meeting], question: &str, words: &[String], cancel: &Cancel) -> Result<Vec<Read<'a>>> {
     let shown = || meetings.iter().filter(|m| !m.meta.keep_from_assistants);
     let read = |m: &'a Meeting| match Read::of(m, words) {
         Ok(read) => Some(read),
@@ -277,34 +296,85 @@ fn choose<'a>(meetings: &'a [Meeting], question: &str, words: &[String]) -> Vec<
         }
     };
     // The files are looked at quickly first: most meetings hold none of the words.
-    let mut found: Vec<Read> = if words.is_empty() {
-        Vec::new()
-    } else {
-        shown()
-            .filter(|m| {
-                let title = m.meta.title.to_lowercase();
-                words.iter().any(|w| holds(&title, w) || crate::search::might_contain(m, w))
-            })
-            .filter_map(read)
-            .filter(|r| r.words > 0)
-            .collect()
-    };
-    if found.is_empty() {
-        if !about_recent(question) {
-            return Vec::new();
+    let mut found: Vec<Read> = Vec::with_capacity(MOST_MEETINGS);
+    if !words.is_empty() {
+        for m in shown() {
+            cancel.check()?;
+            let title = m.meta.title.to_lowercase();
+            if !words.iter().any(|w| holds(&title, w) || crate::search::might_contain(m, w)) {
+                continue;
+            }
+            let Some(read) = read(m).filter(|r| r.words > 0) else { continue };
+            // More distinct words, then more places. Ties stay in newest-first library order.
+            let at = found.partition_point(|r| (r.words, r.places) >= (read.words, read.places));
+            if at < MOST_MEETINGS {
+                if found.len() == MOST_MEETINGS {
+                    found.pop();
+                }
+                found.insert(at, read);
+            }
         }
-        return shown().filter_map(read).filter(|r| !r.is_empty()).take(LATEST).collect();
     }
-    // More of the words first, then more places they appear; newer first between equals,
-    // which the library's order already is.
-    found.sort_by(|a, b| b.words.cmp(&a.words).then(b.places.cmp(&a.places)));
-    found.truncate(MOST_MEETINGS);
-    found
+    if found.is_empty() && about_recent(question) {
+        for m in shown() {
+            cancel.check()?;
+            if let Some(read) = read(m).filter(|r| !r.is_empty()) {
+                found.push(read);
+                if found.len() == LATEST {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Borrow the text and put the time and speaker on the first line, as `render_transcript` does.
+/// Excerpts can be budgeted by length without copying lines that won't be sent.
+struct Line<'a> {
+    head: String,
+    text: &'a str,
+}
+
+impl Line<'_> {
+    fn len(&self) -> usize {
+        self.head.len() + self.text.len()
+    }
+
+    fn write(&self, out: &mut String) {
+        out.push_str(&self.head);
+        out.push_str(self.text);
+        out.push('\n');
+    }
+}
+
+fn transcript_lines<'a>(chosen: &'a [Read]) -> Vec<Vec<Line<'a>>> {
+    chosen
+        .iter()
+        .map(|read| {
+            let mut lines = Vec::with_capacity(read.scores.len());
+            for segment in read.transcript.iter().flat_map(|t| &t.segments) {
+                let at = crate::api::clock(segment.start_ms);
+                let name = read.meeting.speaker_name(&segment.speaker);
+                let mut head = format!("[{at}] {name}: ");
+                // `split` also keeps an empty last line: rendering appends a newline of its own.
+                let mut text = segment.text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line));
+                if let Some(newline) = head.rfind('\n') {
+                    let last = head.split_off(newline + 1);
+                    lines.extend(head.lines().map(|line| Line { head: line.to_owned(), text: "" }));
+                    head = last;
+                }
+                lines.push(Line { head, text: text.next().unwrap_or_default() });
+                lines.extend(text.map(|text| Line { head: String::new(), text }));
+            }
+            lines
+        })
+        .collect()
 }
 
 /// Each meeting as the prompt shows it: its notes, then what was said, whole when there is
 /// room and otherwise only around the lines that matched best.
-fn excerpts(chosen: &[Read], room: Option<u64>) -> String {
+fn excerpts(chosen: &[Read], lines: &[Vec<Line>], room: Option<u64>) -> String {
     let head = |n: usize, read: &Read| {
         format!(
             "<meeting n=\"M{n}\" title=\"{}\" date=\"{}\">\n",
@@ -312,29 +382,47 @@ fn excerpts(chosen: &[Read], room: Option<u64>) -> String {
             read.meeting.meta.started_at.strftime("%A, %B %-d, %Y %H:%M")
         )
     };
-    let whole = |n: usize, read: &Read| {
-        let mut out = head(n, read);
-        push_notes(&mut out, &read.notes);
-        if !read.lines.is_empty() {
-            let _ = writeln!(out, "<transcript>\n{}\n</transcript>", read.lines.join("\n"));
+    let heads: Vec<_> = chosen.iter().enumerate().map(|(i, read)| head(i + 1, read)).collect();
+    let whole_len: usize = chosen
+        .iter()
+        .zip(lines)
+        .zip(&heads)
+        .map(|((read, lines), head)| {
+            let notes = read.notes.trim();
+            let notes_len = if notes.is_empty() { 0 } else { "<notes>\n\n</notes>\n".len() + notes.len() };
+            let transcript_len = if lines.is_empty() {
+                0
+            } else {
+                "<transcript>\n</transcript>\n".len() + lines.iter().map(|line| line.len() + 1).sum::<usize>()
+            };
+            head.len() + notes_len + transcript_len + "</meeting>\n".len()
+        })
+        .sum();
+    if room.is_none_or(|room| super::tokens_for_len(whole_len) <= room) {
+        let mut out = String::with_capacity(whole_len);
+        for ((read, lines), head) in chosen.iter().zip(lines).zip(&heads) {
+            out.push_str(head);
+            push_notes(&mut out, &read.notes);
+            if !lines.is_empty() {
+                out.push_str("<transcript>\n");
+                for line in lines {
+                    line.write(&mut out);
+                }
+                out.push_str("</transcript>\n");
+            }
+            out.push_str("</meeting>\n");
         }
-        out.push_str("</meeting>\n");
-        out
-    };
-    let everything: String = chosen.iter().enumerate().map(|(i, read)| whole(i + 1, read)).collect();
-    let Some(room) = room else { return everything };
-    if tokens(&everything) <= room {
-        return everything;
+        return out;
     }
+    let room = room.expect("the whole transcript fits when there is no limit");
     // Notes first, each given a fair share of the room; then lines, best matches first,
     // wherever they are.
     let share = room / (2 * chosen.len().max(1) as u64);
     let notes: Vec<String> = chosen.iter().map(|read| cut(&read.notes, share)).collect();
     // The tags around each meeting, its notes and its excerpts.
     const WRAPPING: &str = "<notes>\n</notes>\n<transcript_excerpts>\n</transcript_excerpts>\n</meeting>\n";
-    let mut used: u64 =
-        chosen.iter().enumerate().map(|(i, read)| tokens(&head(i + 1, read)) + tokens(WRAPPING)).sum::<u64>()
-            + notes.iter().map(|n| tokens(n)).sum::<u64>();
+    let mut used: u64 = heads.iter().map(|head| tokens(head) + tokens(WRAPPING)).sum::<u64>()
+        + notes.iter().map(|n| tokens(n)).sum::<u64>();
     let mut kept: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); chosen.len()];
     let mut best: Vec<(usize, usize, usize)> = chosen
         .iter()
@@ -344,14 +432,14 @@ fn excerpts(chosen: &[Read], room: Option<u64>) -> String {
     best.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     // A meeting with nothing that matched, asked about alone, is read from the start.
     if best.is_empty() && chosen.len() == 1 {
-        best = (0..chosen[0].lines.len()).map(|l| (0, 0, l)).collect();
+        best = (0..lines[0].len()).map(|l| (0, 0, l)).collect();
     }
     for (_, m, line) in best {
-        let lines = &chosen[m].lines;
+        let lines = &lines[m];
         let window = line.saturating_sub(AROUND)..(line + AROUND + 1).min(lines.len());
         let new: Vec<usize> = window.filter(|l| !kept[m].contains(l)).collect();
         // Each line with its line end, and the mark of a gap before it.
-        let cost: u64 = new.iter().map(|l| tokens(&lines[*l]) + 2).sum();
+        let cost: u64 = new.iter().map(|l| super::tokens_for_len(lines[*l].len()) + 2).sum();
         if used + cost > room {
             continue;
         }
@@ -359,8 +447,8 @@ fn excerpts(chosen: &[Read], room: Option<u64>) -> String {
         kept[m].extend(new);
     }
     let mut out = String::new();
-    for (i, read) in chosen.iter().enumerate() {
-        out.push_str(&head(i + 1, read));
+    for (i, head) in heads.iter().enumerate() {
+        out.push_str(head);
         push_notes(&mut out, &notes[i]);
         if !kept[i].is_empty() {
             out.push_str("<transcript_excerpts>\n");
@@ -369,7 +457,7 @@ fn excerpts(chosen: &[Read], room: Option<u64>) -> String {
                 if last.is_some_and(|last| l > last + 1) {
                     out.push_str("…\n");
                 }
-                let _ = writeln!(out, "{}", read.lines[l]);
+                lines[i][l].write(&mut out);
                 last = Some(l);
             }
             out.push_str("</transcript_excerpts>\n");

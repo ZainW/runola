@@ -880,7 +880,11 @@ struct Message {
 
 /// Roughly how many tokens a text takes. Errs high, so a part never overflows.
 fn tokens(text: &str) -> u64 {
-    text.len() as u64 / 3 + 1
+    tokens_for_len(text.len())
+}
+
+fn tokens_for_len(bytes: usize) -> u64 {
+    bytes as u64 / 3 + 1
 }
 
 /// The tokens left for the prompt once the answer has room.

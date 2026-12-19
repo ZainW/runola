@@ -66,7 +66,7 @@ impl Snippet {
 }
 
 /// `text` without its `**` bold markers, copied only when it has some.
-fn unbold(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn unbold(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains("**") { text.replace("**", "").into() } else { text.into() }
 }
 
