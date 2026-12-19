@@ -91,6 +91,7 @@ pub enum Command {
     NewMeeting,
     Import,
     Stop,
+    StopWritingUp,
     Transcript,
     CopyNotes,
     CopyAll,
@@ -117,10 +118,11 @@ pub enum Command {
 }
 
 impl Command {
-    const ALL: [Command; 31] = [
+    const ALL: [Command; 32] = [
         Command::NewMeeting,
         Command::Import,
         Command::Stop,
+        Command::StopWritingUp,
         Command::Transcript,
         Command::CopyNotes,
         Command::CopyAll,
@@ -156,6 +158,7 @@ impl Command {
             Command::NewMeeting => "New meeting".into(),
             Command::Import => "Import recording…".into(),
             Command::Stop => "Stop recording".into(),
+            Command::StopWritingUp => "Stop writing up".into(),
             Command::Transcript if s.showing(Panel::Transcript) => "Hide transcript".into(),
             Command::Transcript => "Show transcript".into(),
             Command::CopyNotes => "Copy notes".into(),
@@ -193,6 +196,7 @@ impl Command {
             Command::NewMeeting => "record start call",
             Command::Import => "open file audio video zoom meet memo",
             Command::Stop => "end finish",
+            Command::StopWritingUp => "cancel abort halt notes transcript",
             Command::Transcript => "toggle",
             Command::CopyNotes | Command::CopyAll => "clipboard export markdown",
             Command::CopyPlain => "clipboard email slack paste recap summary clean",
@@ -242,6 +246,7 @@ impl Command {
             Command::NewMeeting => &I::PLUS,
             Command::Import => &I::IMPORT,
             Command::Stop => &I::STOP,
+            Command::StopWritingUp => &I::STOP,
             Command::Transcript => &I::TRANSCRIPT,
             Command::CopyNotes | Command::CopyAll | Command::CopyPlain => &I::COPY,
             Command::EditNotes | Command::Rename => &I::PEN,
@@ -267,7 +272,10 @@ impl Command {
     /// lists these after everything else, and never does one on Enter alone: it takes an arrow
     /// key or the pointer to pick it, as with Ask.
     pub fn destructive(self) -> bool {
-        matches!(self, Command::Trash | Command::WriteUpAgain | Command::NotesFor | Command::Keep)
+        matches!(
+            self,
+            Command::Trash | Command::WriteUpAgain | Command::NotesFor | Command::Keep | Command::StopWritingUp
+        )
     }
 
     /// Whether it is listed after every other command and is never the row Enter takes by
@@ -296,6 +304,7 @@ impl Command {
             // One import at a time, and not while recording.
             Command::Import => s.live.is_none() && s.import.as_ref().is_none_or(|i| i.failed.is_some()),
             Command::Stop => s.live.is_some(),
+            Command::StopWritingUp => open.is_some_and(|m| m.working() && !m.rewriting && !m.stopping_write_up),
             Command::Transcript => open.is_some(),
             Command::CopyNotes | Command::CopyPlain | Command::EditNotes => notes && s.editing.is_none(),
             Command::CopyAll => open.is_some_and(|m| !m.markdown.trim().is_empty() || !m.transcript.is_empty()),
@@ -337,6 +346,7 @@ impl Command {
             Command::NewMeeting => actions::new_meeting(s, tx),
             Command::Import => actions::import_recording(s, tx),
             Command::Stop => actions::stop(s, tx),
+            Command::StopWritingUp => actions::stop_write_up(s, tx),
             Command::Transcript => actions::toggle_transcript(s, tx),
             Command::CopyNotes => actions::copy_notes(s, tx),
             Command::CopyAll => actions::copy_notes_and_transcript(s, tx),
@@ -1568,6 +1578,32 @@ mod tests {
             }
             assert!(tried > 50, "{tried}");
         }
+    }
+
+    #[test]
+    fn stopping_a_write_up_is_offered_only_while_one_runs_and_never_by_enter_alone() {
+        let mut app = app();
+        app.select("retro");
+        for words in ["stop", "cancel", "abort", "writing"] {
+            assert!(!offers(&mut app, words, Command::StopWritingUp), "{words}: nothing is being written up");
+        }
+        app.meeting_mut("retro").unwrap().stage = crate::app::Stage::Writing;
+        for words in ["stop writing", "cancel", "abort", "halt"] {
+            assert!(offers(&mut app, words, Command::StopWritingUp), "{words}");
+        }
+        // It throws away minutes of work: for "stop" the default is the other stop, or nothing.
+        typed(&mut app, "stop");
+        assert!(items(&app).contains(&Item::Command(Command::StopWritingUp)));
+        assert!(!matches!(
+            first_row(&app).map(|at| items(&app)[at].clone()),
+            Some(Item::Command(Command::StopWritingUp))
+        ));
+        // Once it is stopping, or is only rewriting the notes, there is nothing left to stop.
+        app.meeting_mut("retro").unwrap().stopping_write_up = true;
+        assert!(!offers(&mut app, "stop writing", Command::StopWritingUp));
+        app.meeting_mut("retro").unwrap().stopping_write_up = false;
+        app.meeting_mut("retro").unwrap().rewriting = true;
+        assert!(!offers(&mut app, "stop writing", Command::StopWritingUp));
     }
 
     #[test]
