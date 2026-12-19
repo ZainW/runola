@@ -23,10 +23,12 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
     let needle = needle(s);
     // Each by its place in the whole transcript, which a filter doesn't change.
     let shown = shown(m, &needle);
-    let count = match (m.transcript.len(), needle.is_empty()) {
+    let turns = m.transcript.len();
+    let rows_shown = shown.as_ref().map_or(turns, |found| found.len());
+    let count = match (turns, &shown) {
         (0, _) => String::new(),
-        (n, true) => format!("{n} turns"),
-        (n, false) => format!("{} of {n}", shown.len()),
+        (n, None) => format!("{n} turns"),
+        (n, Some(found)) => format!("{} of {n}", found.len()),
     };
     let head = row()
         .key("transcript-head")
@@ -58,7 +60,7 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                 "There is no transcript for this meeting."
             }],
         )),
-        _ if shown.is_empty() => el().w_full().grow(1.0).center().child(message(
+        _ if rows_shown == 0 => el().w_full().grow(1.0).center().child(message(
             p,
             None,
             &[&format!("Nothing in the transcript matches “{}”", s.find.text.trim())],
@@ -66,10 +68,11 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
         _ => {
             // Only the turns near the screen are built: a long meeting has thousands.
             // The line being played, when the find box leaves it showing.
-            let current = playing_line(s, m).filter(|line| shown.binary_search(line).is_ok());
+            let current =
+                playing_line(s, m).filter(|line| shown.as_ref().is_none_or(|f| f.binary_search(line).is_ok()));
             let (id, dark) = (m.id.clone(), p.dark);
             let keys = shown.clone();
-            let version = (m.id.as_str(), m.transcript.as_ptr() as usize, needle.as_str(), shown.len());
+            let version = (m.id.as_str(), m.transcript.as_ptr() as usize, needle.as_str(), rows_shown);
             // Each turn pads itself, so the one being played has room for its wash.
             let rows = col()
                 .key(TURNS)
@@ -80,11 +83,15 @@ pub fn panel(s: &App, p: &Pal, k: &Kit, m: &Meeting) -> El {
                 .growth(GrowthSpec::default())
                 .virtual_rows_version(version)
                 .virtual_rows(
-                    shown.len(),
+                    rows_shown,
                     ROW_ESTIMATE,
-                    move |_: &App, i| Cow::Owned(turn_key(keys[i])),
+                    move |_: &App, i| Cow::Owned(turn_key(keys.as_ref().map_or(i, |keys| keys[i]))),
                     move |s: &App, i| {
-                        let (Some(m), Some(&line)) = (s.meeting(&id), shown.get(i)) else { return el() };
+                        let Some(m) = s.meeting(&id) else { return el() };
+                        let line = shown.as_ref().map_or(i, |lines| lines[i]);
+                        if line >= m.transcript.len() {
+                            return el();
+                        }
                         let look = crate::ui::look(dark);
                         let lit = s.cited.as_ref().filter(|c| c.id == m.id && c.line == line).map(|c| c.fading);
                         turn(s, &look.p, &look.k, m, line, Some(line) == current, lit)
@@ -186,7 +193,9 @@ pub fn follow(s: &mut App, tx: &mut Tx) {
     let line = s
         .open()
         .filter(|_| s.showing(Panel::Transcript) && s.following && (playing || reveal.is_some()))
-        .and_then(|m| playing_line(s, m).filter(|line| shown(m, &needle(s)).binary_search(line).is_ok()));
+        .and_then(|m| {
+            playing_line(s, m).filter(|line| shown(m, &needle(s)).is_none_or(|lines| lines.binary_search(line).is_ok()))
+        });
     if let Some(line) = line
         && (reveal.is_some() || Some(line) != s.followed)
     {
@@ -264,7 +273,7 @@ pub fn show_moment(s: &mut App, tx: &mut Tx, ms: u64) {
     }
     // A find that hides the line would make it impossible to show.
     if let Some(m) = s.open()
-        && shown(m, &needle(s)).binary_search(&line).is_err()
+        && shown(m, &needle(s)).is_some_and(|lines| lines.binary_search(&line).is_err())
     {
         s.find.clear();
     }
@@ -282,9 +291,11 @@ pub fn show_moment(s: &mut App, tx: &mut Tx, ms: u64) {
     tx.wake_at(until);
 }
 
-/// Which lines of the transcript to show for what is typed in the find box, by position.
-/// The transcript's lines are lowercased once and kept while it stays the same.
-fn shown(m: &Meeting, needle: &str) -> Rc<Vec<usize>> {
+/// The matching turn positions, or `None` when the find box is empty and every turn shows.
+fn shown(m: &Meeting, needle: &str) -> Option<Rc<Vec<usize>>> {
+    if needle.is_empty() {
+        return None;
+    }
     let names: Vec<String> = m.voices().into_iter().map(|v| m.voice_name(v).to_lowercase()).collect();
     let key = (m.id.clone(), m.transcript.as_ptr() as usize, m.transcript.len());
     FOUND.with(|found| {
@@ -301,18 +312,18 @@ fn shown(m: &Meeting, needle: &str) -> Rc<Vec<usize>> {
             && for_needle == needle
             && *for_names == names
         {
-            return lines.clone();
+            return Some(lines.clone());
         }
         let finder = Needle::new(needle);
         let voices = m.voices();
         let named = |voice: Voice| voices.iter().position(|v| *v == voice).is_some_and(|i| names[i].contains(needle));
         let lines: Rc<Vec<usize>> = Rc::new(
             (0..m.transcript.len())
-                .filter(|&i| needle.is_empty() || finder.is_in(&cache.lower[i]) || named(m.transcript[i].voice))
+                .filter(|&i| finder.is_in(&cache.lower[i]) || named(m.transcript[i].voice))
                 .collect(),
         );
         cache.last = Some((needle.to_string(), names, lines.clone()));
-        lines
+        Some(lines)
     })
 }
 
@@ -830,6 +841,16 @@ mod tests {
     use crate::app::Playback;
 
     #[test]
+    fn opening_the_transcript_does_not_build_its_find_index() {
+        let meeting = crate::fixtures::library().remove(0);
+        assert!(shown(&meeting, "").is_none());
+        FOUND.with(|cache| assert!(cache.borrow().is_none()));
+        let found = shown(&meeting, "pricing").unwrap();
+        assert!(!found.is_empty());
+        FOUND.with(|cache| assert!(cache.borrow().is_some()));
+    }
+
+    #[test]
     fn a_citation_reveals_its_turn_in_the_panel() {
         let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
         app.select("roadmap");
@@ -877,11 +898,11 @@ mod tests {
         let mut app = App { meetings: crate::fixtures::library(), ..App::default() };
         app.select("roadmap");
         let m = app.open().unwrap();
-        assert_eq!(shown(m, "").len(), m.transcript.len());
-        let found = shown(m, "discount");
+        assert!(shown(m, "").is_none());
+        let found = shown(m, "discount").unwrap();
         assert_eq!(*found, [9, 10]);
-        assert!(Rc::ptr_eq(&found, &shown(m, "discount")), "asked again, it is the same list");
-        let by_name = shown(m, "priya");
+        assert!(Rc::ptr_eq(&found, &shown(m, "discount").unwrap()), "asked again, it is the same list");
+        let by_name = shown(m, "priya").unwrap();
         assert!(by_name.iter().all(
             |&i| m.transcript[i].voice == Voice::Other(0) || m.transcript[i].text.to_lowercase().contains("priya")
         ));
@@ -889,6 +910,6 @@ mod tests {
         // Naming a voice is noticed though the transcript is the same.
         app.accept_guess(2);
         let m = app.open().unwrap();
-        assert!(shown(m, "jonas").iter().any(|&i| m.transcript[i].voice == Voice::Other(2)));
+        assert!(shown(m, "jonas").unwrap().iter().any(|&i| m.transcript[i].voice == Voice::Other(2)));
     }
 }
