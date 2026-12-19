@@ -15,11 +15,20 @@ use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{HEADER_HEIGHT, MEDIUM, Pal, SEMIBOLD, mono, shade, shortcut, ui};
 
 const WIDTH: f32 = 640.0;
+/// The room kept between the palette and the window's edge, on each side.
+const MARGIN: f32 = 12.0;
+
+/// How wide the palette is in a window `window` points wide: 640, or what the window leaves
+/// after its margins. 0 before the window has been laid out.
+pub fn width_in(window: f32) -> f32 {
+    if window <= 0.0 { WIDTH } else { WIDTH.min((window - 2.0 * MARGIN).max(0.0)) }
+}
 /// The longest a cited meeting's title is shown inline, in characters.
 const SHORT_TITLE: usize = 16;
 
 /// The scrim and the palette, as layers over the window.
 pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
+    let width = width_in(s.window_width.get());
     let body = match &palette.ask {
         Some(asking) => answer(s, p, asking),
         None => results(s, p, palette),
@@ -34,12 +43,12 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
         .child(rule(p))
         .child(body)
         .child(rule(p))
-        .child(footer(p, palette));
+        .child(footer(p, palette, width));
     let panel = col()
         .key("palette")
         .role("dialog")
         .label(if palette.choice.is_some() { "Choose" } else { "Search and ask" })
-        .w(WIDTH)
+        .w(width)
         .max_h(520.0)
         .shrink()
         .min_h(0.0)
@@ -64,7 +73,7 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .px(16.0)
+            .px(MARGIN)
             .pt(HEADER_HEIGHT + 48.0)
             .pb(24.0)
             .items_center()
@@ -605,8 +614,69 @@ fn failure(p: &Pal, problem: &str) -> El {
     )
 }
 
+/// What the footer says, and in what order it gives way as the palette narrows. Each is
+/// dropped when the line is too long for its panel, the first of these first: who answers
+/// (it only repeats Settings), then "Move" (the arrows are known), then "Ask" (Tab), then
+/// "Ask again". What stays last is what gets you out or on: "Open" and "Back".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hint {
+    Who,
+    Move,
+    Ask,
+    AskAgain,
+    Open,
+    Back,
+    Copy,
+}
+
+/// The hints a panel `width` points wide has room for, in the order they are shown.
+pub fn hints(asking: Option<&Asking>, choosing: bool, width: f32) -> Vec<Hint> {
+    let mut shown: Vec<Hint> = match asking {
+        // A choice isn't asked about, and nobody answers it.
+        None if choosing => vec![Hint::Move, Hint::Open, Hint::Back],
+        None => vec![Hint::Move, Hint::Open, Hint::Ask],
+        Some(a) => {
+            let mut v = Vec::new();
+            if a.done {
+                v.push(Hint::AskAgain);
+            }
+            v.push(Hint::Back);
+            if a.done && a.problem.is_none() && !a.answer.trim().is_empty() {
+                v.push(Hint::Copy);
+            }
+            v
+        }
+    };
+    // "Answers from <model>" takes what the others leave, down to nothing, so it is shown only
+    // when there is plenty.
+    if !choosing {
+        shown.push(Hint::Who);
+    }
+    let room = |shown: &[Hint]| shown.iter().map(|h| hint_width(*h)).sum::<f32>() + 14.0 * shown.len() as f32;
+    for drop in [Hint::Who, Hint::Move, Hint::Ask, Hint::AskAgain, Hint::Copy] {
+        if room(&shown) <= width - 32.0 {
+            break;
+        }
+        shown.retain(|h| *h != drop);
+    }
+    shown
+}
+
+/// About how wide a hint is, in points.
+fn hint_width(hint: Hint) -> f32 {
+    match hint {
+        Hint::Who => 150.0,
+        Hint::Move => 54.0,
+        Hint::Open => 56.0,
+        Hint::Ask => 44.0,
+        Hint::AskAgain => 82.0,
+        Hint::Back => 66.0,
+        Hint::Copy => 104.0,
+    }
+}
+
 /// The keys, and who answers.
-fn footer(p: &Pal, palette: &Palette) -> El {
+fn footer(p: &Pal, palette: &Palette, width: f32) -> El {
     let hint = |key: &str, what: &str| {
         row()
             .gap(5.0)
@@ -615,15 +685,18 @@ fn footer(p: &Pal, palette: &Palette) -> El {
             .child(text(what.to_string()).font(ui(11.5, 400.0)).color(p.secondary).single_line())
     };
     let mut r = row().key("palette-footer").w_full().h(36.0).px(16.0).gap(14.0).center_y();
-    match &palette.ask {
-        Some(asking) => {
-            if asking.done {
-                r = r.child(hint("↩", "Ask again"));
-            }
-            r = r.child(hint("esc", "Back"));
-            if asking.done && asking.problem.is_none() && !asking.answer.trim().is_empty() {
+    let shown = hints(palette.ask.as_ref(), palette.choice.is_some(), width);
+    for h in &shown {
+        r = match h {
+            Hint::Move => r.child(hint("↑↓", "Move")),
+            Hint::Open => r.child(hint("↩", if palette.choice.is_some() { "Choose" } else { "Open" })),
+            Hint::Ask => r.child(hint("⇥", "Ask")),
+            Hint::AskAgain => r.child(hint("↩", "Ask again")),
+            Hint::Back => r.child(hint("esc", "Back")),
+            Hint::Copy => {
+                let Some(asking) = &palette.ask else { continue };
                 let copy = ask::plain(&asking.answer, &asking.sources);
-                r = r.child(
+                r.child(
                     ChromeButton::new("palette-copy", "Copy answer")
                         .style(Chrome::Text)
                         .icon(&I::COPY, 12.0)
@@ -633,12 +706,10 @@ fn footer(p: &Pal, palette: &Palette) -> El {
                             tx.copy(copy.clone());
                             s.say("Answer copied");
                         }),
-                );
+                )
             }
-        }
-        None => {
-            r = r.child(hint("↑↓", "Move")).child(hint("↩", "Open")).child(hint("⇥", "Ask"));
-        }
+            Hint::Who => r,
+        };
     }
     r = r.child(el().grow(1.0));
     let who = match &palette.model {
@@ -646,12 +717,37 @@ fn footer(p: &Pal, palette: &Palette) -> El {
         Some(Err(_)) => "No notes model set up".to_string(),
         None => String::new(),
     };
-    r.child(text(who).font(ui(11.5, 400.0)).color(p.secondary).single_line().truncate().shrink().min_w(0.0))
+    if shown.contains(&Hint::Who) {
+        r = r.child(text(who).font(ui(11.5, 400.0)).color(p.secondary).single_line().truncate().shrink().min_w(0.0));
+    }
+    r
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_palette_is_640_wide_or_what_the_window_leaves_after_its_margins() {
+        assert_eq!(width_in(0.0), 640.0, "before layout");
+        assert_eq!(width_in(1240.0), 640.0);
+        assert_eq!(width_in(664.0), 640.0);
+        assert_eq!(width_in(420.0), 396.0);
+        assert_eq!(width_in(crate::window_state::MIN_SIZE.0), 640.0, "the smallest window has room");
+        assert_eq!(width_in(10.0), 0.0);
+    }
+
+    #[test]
+    fn the_footer_gives_way_from_the_least_useful_hint_and_keeps_open_and_back() {
+        use Hint::*;
+        assert_eq!(hints(None, false, 640.0), [Move, Open, Ask, Who]);
+        assert_eq!(hints(None, false, 396.0), [Move, Open, Ask, Who]);
+        assert_eq!(hints(None, false, 340.0), [Move, Open, Ask]);
+        assert_eq!(hints(None, false, 220.0), [Open, Ask]);
+        assert_eq!(hints(None, false, 150.0), [Open]);
+        assert_eq!(hints(None, false, 0.0), [Open], "never fewer than what gets you on");
+        assert_eq!(hints(None, true, 640.0), [Move, Open, Back], "a choice has no asking and no answers");
+    }
 
     #[test]
     fn a_citation_is_shown_short_and_goes_where_it_says() {

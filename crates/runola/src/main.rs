@@ -575,6 +575,14 @@ fn scene_palette_results(s: &mut App) {
     type_in_palette(s, "pilot");
 }
 
+/// Choosing among kinds of notes, as the palette's rows.
+fn scene_palette_choice(s: &mut App) {
+    scene_after(s);
+    let options = ["As in Settings (General)", "General", "1:1", "Standup", "Interview", "Customer call"]
+        .map(|label| palette::ChoiceOption { id: label.into(), label: label.into(), checked: label == "General" });
+    palette::open_choice(s, &mut rune::Tx::default(), "Notes for…", options.into(), |_, _, _| {});
+}
+
 fn type_in_palette(s: &mut App, words: &str) {
     let p = s.palette.as_mut().expect("the scene opened the palette");
     p.query = TextEdit::new(words);
@@ -1269,6 +1277,7 @@ const SCENES: &[Scene] = &[
     ("search-line", scene_search_line),
     ("palette", scene_palette),
     ("palette-results", scene_palette_results),
+    ("palette-choice", scene_palette_choice),
     ("ask-answering", scene_ask_answering),
     ("ask-answer", scene_ask_answer),
     ("ask-all", scene_ask_all),
