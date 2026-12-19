@@ -86,7 +86,7 @@ fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
         .text_style(ui(15.0, 400.0))
         .placeholder(placeholder)
         .label("Search and ask")
-        .active_descendant(palette.selected.filter(|_| palette.ask.is_none()).map(palette::row_key))
+        .active_descendant(palette::selected_index(s).filter(|_| palette.ask.is_none()).map(palette::row_key))
         .on_edit(|s: &mut App| &mut s.palette.as_mut().expect("the palette is open").query)
         .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
             rune::Key::Up => {
@@ -126,7 +126,7 @@ fn heading(item: &Item) -> &'static str {
     match item {
         Item::Ask => "Ask",
         Item::Recent(_) => "Recent",
-        Item::Found(_) => "Meetings",
+        Item::Found { .. } => "Meetings",
         Item::Command(_) => "Commands",
     }
 }
@@ -164,14 +164,14 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
                     .pb(4.0),
             );
         }
-        let selected = Some(at) == palette.selected;
+        let selected = palette.selected.as_ref() == Some(item);
         let content = match item {
             Item::Ask => ask_row(s, p, palette),
             Item::Recent(id) => match s.meeting(id) {
                 Some(m) => line(p, &I::NOTES, plain(p, &m.title), Some(m.date.clone()), None),
                 None => continue,
             },
-            Item::Found(i) => match palette.found.get(*i) {
+            Item::Found { .. } => match palette.hit(item) {
                 Some(found) => found_row(s, p, found),
                 None => continue,
             },
