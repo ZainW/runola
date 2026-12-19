@@ -1102,6 +1102,8 @@ pub struct App {
     pub shortcuts: bool,
     /// The ⌘K palette, while it is open.
     pub palette: Option<crate::palette::Palette>,
+    /// A pop-up menu drawn in the window, where the system has none to show.
+    pub menu: Option<crate::ui::menu::Open>,
     /// The line to scroll to once the transcript is on screen, after a search jumped to it
     /// (which lights it as `cited`).
     pub scroll_to_line: Option<usize>,
@@ -1195,6 +1197,7 @@ impl Default for App {
             whats_new: false,
             shortcuts: false,
             palette: None,
+            menu: None,
             scroll_to_line: None,
             dark: None,
             now: 0.0,

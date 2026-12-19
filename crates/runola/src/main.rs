@@ -36,6 +36,13 @@ static HEADLESS: AtomicBool = AtomicBool::new(false);
 /// Set when launched by `runola --toggle` or `--start`: record as soon as the window is up.
 static START_RECORDING: AtomicBool = AtomicBool::new(false);
 /// Set for `runola service`: no window to start with, and closing one never quits.
+/// The button a menu scene presses on its first frame. A scene only sets state, and a menu
+/// must be asked for the way a press asks, so that Rune opens it as it would in a window.
+static SCENE_PRESS: std::sync::Mutex<Option<Press>> = std::sync::Mutex::new(None);
+
+/// What a button does when it is pressed.
+type Press = fn(&mut App, &mut Tx);
+
 static SERVICE: AtomicBool = AtomicBool::new(false);
 
 fn setup(s: &mut App, waker: Waker) {
@@ -95,7 +102,13 @@ fn setup(s: &mut App, waker: Waker) {
 
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     s.now = clock;
-    let mut changed = false;
+    let mut changed = ui::menu::tidy(s, tx);
+    // A menu scene presses its button on its first frame; Rune opens the menu once the
+    // button has been laid out.
+    if let Some(press) = SCENE_PRESS.lock().ok().and_then(|mut press| press.take()) {
+        press(s, tx);
+        changed = true;
+    }
     // Read while the pointer is on it, or while nobody can see it, it waits.
     let unseen = !HEADLESS.load(Ordering::Relaxed) && !desktop::window_showing();
     if let Some((_, until)) = &mut s.toast
@@ -482,6 +495,35 @@ fn scene_home_empty(s: &mut App) {
 fn scene_after(s: &mut App) {
     library(s);
     s.select("roadmap");
+}
+
+/// The meeting's More menu, open.
+fn scene_menu_more(s: &mut App) {
+    scene_after(s);
+    press_in_scene(ui::actions::more);
+}
+
+/// Settings' model menu with more models than a small window has room for.
+fn scene_menu_model(s: &mut App) {
+    scene_settings_notes(s);
+    let draft = s.settings.as_mut().expect("the scene opened settings");
+    if let Some(Ok((_, catalog))) = draft.notes.found.as_mut().map(|found| &mut found.opencode) {
+        catalog.models.extend(fixtures::many_models());
+    }
+    draft.notes.opencode_model = "opencode-go/glm-5.3-flash".into();
+    press_in_scene(ui::actions::pick_notes_model);
+}
+
+/// The menu of kinds of meeting, over the Settings sheet.
+fn scene_menu_template(s: &mut App) {
+    scene_settings_notes(s);
+    press_in_scene(ui::actions::pick_template);
+}
+
+fn press_in_scene(press: Press) {
+    if let Ok(mut waiting) = SCENE_PRESS.lock() {
+        *waiting = Some(press);
+    }
 }
 
 fn scene_mine(s: &mut App) {
@@ -1207,6 +1249,9 @@ const SCENES: &[Scene] = &[
     ("restored-window", scene_restored_window),
     ("restored-sidebar", scene_restored_sidebar),
     ("after", scene_after),
+    ("menu-more", scene_menu_more),
+    ("menu-model", scene_menu_model),
+    ("menu-template", scene_menu_template),
     ("mine", scene_mine),
     ("find", scene_find),
     ("search", scene_search),
@@ -1416,10 +1461,9 @@ fn main() -> std::process::ExitCode {
         on_key: Some(ui::actions::on_key),
         ..AppSpec::new("Runola", size, App::default, ui::view)
     };
-    let mut app = rune::App::new(spec)
+    let mut app = ui::menu::install(rune::App::new(spec))
         .init(move || App { window_memory, ..App::default() })
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((13.0, 13.0)), drag_regions: true })
-        .on_focus(|s, focused, _| s.window_focused = focused)
         .standard_menus()
         // Closing the window mid-call must not lose the recording.
         .on_quit(|s: &mut App, _: &mut Tx| {

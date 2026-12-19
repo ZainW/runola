@@ -9,6 +9,7 @@ pub mod home;
 pub mod icons;
 pub mod import;
 pub mod meeting;
+pub mod menu;
 pub mod onboarding;
 pub mod palette;
 pub mod people;
@@ -143,7 +144,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some((message, _)) = &s.toast {
         root = root.child(toast(s, p, message));
     }
-    root
+    // A menu hangs over whatever opened it, a sheet included.
+    root.children(menu::layers(s, p, k, cx))
 }
 
 /// A panel called up in a window too narrow for it, over the card. A click outside it, or

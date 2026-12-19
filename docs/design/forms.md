@@ -40,6 +40,52 @@ How many choices, and do they need explaining?
 `rune::PopupMenu` and opens it with `tx.popup_menu(menu, key, …)`; `pick_keep_audio` in
 `ui/settings.rs` is the one to copy. Don't build a second kind of dropdown.
 
+## Menus
+
+A menu is a `rune::PopupMenu`, opened with `tx.popup_menu(menu, key, …)` from the press of
+the control it hangs from: a picker, or the meeting's More button. Never draw a list of
+choices by hand.
+
+On the Mac that opens the system's menu. Linux has no system menu to open, so Rune hands the
+request to `ui/menu.rs`, which draws it in the window with rune-kit's `Menu`. The call is the
+same on both; nothing in a view checks the platform.
+
+```rust
+// Correct (ui/settings.rs): the picker's key is the anchor, the current value is checked
+let menu = rune::PopupMenu::new()
+    .items(KeepAudio::ALL.iter().map(|k| rune::PopupItem::new(k.id(), k.name()).checked(*k == chosen)));
+tx.popup_menu(menu, "keep-audio", |s: &mut App, picked, tx| { … });
+
+// Incorrect: a column of rows under the picker. It has no keyboard, no role, and no Mac menu
+col().children(KeepAudio::ALL.iter().map(|k| row().child(text(k.name())).on_press(…)))
+```
+
+What the in-window menu looks like, all of it set in `ui/menu.rs`:
+
+- A floating surface ([surfaces.md](surfaces.md)): `p.elevated`, radius 12, the floating
+  shadow, a `p.line` border. 5 pt of padding, so a row's radius 7 is concentric.
+- Rows 28 pt high in `ui(12.5, 400.0)`, `p.text`. A row that can't be picked is
+  `p.tertiary`. The current value has a check at the trailing edge, in line with the
+  picker's chevron. Separators are a `p.line` rule from edge to edge.
+- One highlight, `p.selected`, for the pointer and the arrow keys alike: it marks the row
+  Return picks. There is no separate hover fill and no focus ring.
+- No row is red. The Mac's menu can't mark "Move to Trash" as destructive, and the two
+  should read the same; the confirmation, where there is one, carries the red.
+- It opens under its control, leading edges in line, 4 pt away. Without room below it opens
+  above; it never comes nearer than 8 pt to the window's edge, and a list longer than the
+  room scrolls inside.
+- It opens and closes at once, with no motion. A menu is used dozens of times a day.
+
+How it behaves: it takes the keyboard as it opens, on the checked row if there is one. Up
+and Down move and wrap, Home and End jump, a letter jumps to the next row starting with it,
+Return and Space pick. Escape, Tab and a press outside close it and pick nothing; the press
+outside doesn't reach what is under it, and Escape closes the menu before the sheet it is
+over. Focus goes back to the control that opened it. It also closes when the window stops
+being the active one, and when its control moves or goes away.
+
+Write an item's title as a Mac menu command: "Copy Notes", "Move to Trash", an ellipsis when
+it asks something more first.
+
 ## Fields and spinners
 
 - **Text field**: rune-kit's `TextInput`, built with the kit. Give it a `.label(…)`. On a

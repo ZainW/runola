@@ -922,6 +922,10 @@ pub fn pick_from_list(s: &mut App, id: &str) -> bool {
 }
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // An open menu is the topmost thing: Escape closes it before the sheet or palette under it.
+    if ev.key == Key::Escape && crate::ui::menu::dismiss(s, tx) {
+        return true;
+    }
     if ev.key == Key::Escape && s.onboarding.is_some() {
         tx.instant();
         crate::ui::onboarding::skip(s, tx);
