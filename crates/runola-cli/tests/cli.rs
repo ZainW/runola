@@ -360,6 +360,70 @@ struct FakeService {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+#[test]
+fn the_cli_and_mcp_tell_the_caller_when_recording_has_only_been_accepted() {
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    let sandbox = Sandbox::new();
+    enable_assistants(&sandbox, "record");
+    let attempt = Mutex::new((false, None));
+    let _service = FakeService::start(&sandbox, move |request| {
+        let (starting, failed) = &mut *attempt.lock().unwrap();
+        Some(match request["op"].as_str()? {
+            "ping" => json!({"ok": true}),
+            "start" | "toggle" => {
+                *starting = true;
+                *failed = (request["title"] == "Fail").then_some("no audio device");
+                json!({"ok": true, "meeting": "mtest", "pending": true})
+            }
+            "status" => {
+                let status = match *failed {
+                    Some(message) if !*starting => json!({
+                        "version": "test", "start_failed": {"meeting": "mtest", "message": message}
+                    }),
+                    _ if *starting => json!({"version": "test", "starting": "mtest"}),
+                    _ => json!({"version": "test"}),
+                };
+                if failed.is_some() {
+                    *starting = false;
+                }
+                json!({"ok": true, "status": status})
+            }
+            "stop" => {
+                *starting = false;
+                json!({"ok": true, "meeting": "mtest", "cancelled_start": true})
+            }
+            _ => return None,
+        })
+    });
+    for command in ["start", "toggle"] {
+        let out = sandbox.run(&[command]);
+        assert_success(&out);
+        assert_eq!(stdout(&out).trim(), "Recording is starting…");
+        assert!(stdout(&sandbox.run(&["status"])).contains("starting recording…"));
+        assert_eq!(stdout(&sandbox.run(&["stop"])).trim(), "Recording start cancelled.");
+    }
+    let out = sandbox.run(&["record", "Fail"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("Recording is starting…"));
+    assert!(stderr(&out).contains("no audio device"));
+    assert!(stdout(&sandbox.run(&["status"])).contains("no audio device"));
+
+    let tool = |name| {
+        let (replies, _, _) = mcp_session(&sandbox, &[(2, name, json!({}))]);
+        let reply = replies.iter().find(|reply| reply["id"] == 2).unwrap();
+        assert!(reply["result"]["structuredContent"].is_object(), "{reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+    let accepted = tool("start_recording");
+    assert_eq!(accepted["starting"], true);
+    assert_eq!(accepted["recording"], false);
+    assert_eq!(tool("recording_status")["meeting"], accepted["meeting"]);
+    assert_eq!(tool("stop_recording")["note"], "Recording start cancelled.");
+    assert_eq!(tool("recording_status")["recording"], false);
+}
+
 impl FakeService {
     fn start(
         sandbox: &Sandbox,

@@ -15,7 +15,7 @@ use runola_core::config::{Config, LocalModel};
 use runola_core::detect::{MeetingDetector, MicEvent, Watcher};
 use runola_core::import;
 use runola_core::jobs::{Cancel, Cancelled};
-use runola_core::pipeline::{self, Step};
+use runola_core::pipeline::{self, JobOrigin, MeetingJob, Step};
 use runola_core::playback::Player;
 use runola_core::retention::{self, KeepAudio};
 use runola_core::store::{self, DEFAULT_TITLE, Library, Status};
@@ -181,7 +181,7 @@ pub enum Update {
     /// How much of the file being imported has been read, 0 to 1.
     Importing(f32),
     /// The import is done: the new meeting's id, or why there is none.
-    Imported(Result<String, String>),
+    Imported(Result<MeetingJob, String>),
     /// The import was stopped, and left nothing.
     ImportStopped,
     /// These meetings' recordings were deleted, after so many days; those `restored` were
@@ -235,24 +235,45 @@ pub struct Started {
     hearing: Option<runola_core::capture::Hearing>,
 }
 
-/// The window may close before it takes the capture. Dropping a Capture alone doesn't stop it.
-struct Connecting(Option<Capture>);
+#[derive(Clone)]
+pub struct RecordingStart {
+    pub cancel: Cancel,
+    at: ZonedDateTime,
+}
+
+impl Default for RecordingStart {
+    fn default() -> Self {
+        Self { cancel: Cancel::default(), at: ZonedDateTime::now() }
+    }
+}
+
+impl RecordingStart {
+    pub fn uid(&self) -> String {
+        store::uid_for(&self.at)
+    }
+}
+
+/// A connection that is cancelled or never attaches keeps neither audio nor a meeting.
+struct Connecting {
+    capture: Option<Capture>,
+    dir: PathBuf,
+}
 
 impl Drop for Connecting {
     fn drop(&mut self) {
-        if let Some(capture) = self.0.take() {
+        if let Some(capture) = self.capture.take() {
             let _ = capture.stop();
+            if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+                log::warn!("couldn't discard an unstarted recording: {e:#}");
+            }
         }
     }
 }
 
-#[derive(Default)]
 struct WriteUp {
     cancel: Arc<Cancel>,
     running: bool,
-    /// The meeting is being written up because an assistant asked, so its files are read
-    /// without following links out of its folder.
-    assistant: bool,
+    target: MeetingJob,
 }
 
 pub struct Engine {
@@ -422,13 +443,13 @@ impl Engine {
     }
 
     /// The hotkey can start Runola itself. Connect on a worker in that case.
-    pub fn connect(&self, cancel: Cancel) -> impl FnOnce() -> Result<Started> + use<> {
+    pub fn connect(&self, start: RecordingStart, title: Option<String>) -> impl FnOnce() -> Result<Started> + use<> {
         let library = self.library.clone();
-        move || Self::start_in(&library, &cancel)
+        move || Self::start_in(&library, &start, title.as_deref().unwrap_or(DEFAULT_TITLE))
     }
 
-    fn start_in(library: &Library, cancel: &Cancel) -> Result<Started> {
-        cancel.check()?;
+    fn start_in(library: &Library, start: &RecordingStart, title: &str) -> Result<Started> {
+        start.cancel.check()?;
         // Only a live transcript with Soniox selected depends on whether a key exists.
         let config = Config::peek().ok().and_then(|file| {
             if file.stt.local.live && file.stt.engine == runola_core::config::SttEngine::Soniox {
@@ -437,9 +458,8 @@ impl Engine {
                 Some(file)
             }
         });
-        cancel.check()?;
-        let now = ZonedDateTime::now();
-        let on_disk = library.create(DEFAULT_TITLE, now.clone())?;
+        start.cancel.check()?;
+        let on_disk = library.create(title, start.at.clone())?;
         // Nothing was recorded, so the folder made a moment ago would only be clutter.
         let discard = |e: anyhow::Error| {
             let _ = std::fs::remove_dir_all(on_disk.dir());
@@ -451,28 +471,30 @@ impl Engine {
         // The rough transcript never holds the recording up: it hears only what the recording
         // offers it, and gets its models and starts on a thread of its own.
         let (listener, hearing) = config.filter(Config::live_transcript).and_then(|_| live::listener()).unzip();
-        let capture = Capture::start_heard_by(on_disk.dir(), microphone.as_deref(), listener).map_err(discard)?;
-        let mut m = summary(&on_disk, &now);
+        start.cancel.check().map_err(discard)?;
+        let capture = Capture::connect_paused(on_disk.dir(), microphone.as_deref(), listener).map_err(discard)?;
+        let capture = Connecting { capture: Some(capture), dir: on_disk.dir().to_owned() };
+        start.cancel.check()?;
+        let mut m = summary(&on_disk, &start.at);
         m.stage = Stage::Recording;
         m.interrupted = false;
         m.when = "now".into();
         m.loaded = true;
-        Ok(Started { meeting: m, capture: Connecting(Some(capture)), claim, hearing })
+        Ok(Started { meeting: m, capture, claim, hearing })
     }
 
     pub fn start(&mut self) -> Result<Meeting> {
-        let started = Self::start_in(&self.library, &Cancel::never())?;
-        Ok(self.attach(started, true))
+        let started = Self::start_in(&self.library, &RecordingStart::default(), DEFAULT_TITLE)?;
+        Ok(self.attach(started))
     }
 
-    pub fn attach(&mut self, mut started: Started, transcribe: bool) -> Meeting {
+    pub fn attach(&mut self, mut started: Started) -> Meeting {
         self.claim = Some(started.claim);
-        let capture = started.capture.0.take().expect("a capture is handed over only once");
+        let capture = started.capture.capture.take().expect("a capture is handed over only once");
+        capture.begin();
         self.capture = Some((started.meeting.id.clone(), capture));
         // Only once the recording has started, so a recording that couldn't start downloads nothing.
-        if transcribe {
-            self.live = started.hearing.and_then(live::start);
-        }
+        self.live = started.hearing.and_then(live::start);
         started.meeting
     }
 
@@ -587,7 +609,7 @@ impl Engine {
         // Saved: the write-up claims it for itself.
         drop(_claim);
         if !silent && notes_saved {
-            self.write_up(&on_disk.id());
+            self.write_up(MeetingJob::new(on_disk.id(), uid, JobOrigin::Person));
         }
         Ok(Stopped { problems: recording.problems, silent, discarded: false })
     }
@@ -624,7 +646,7 @@ impl Engine {
                 &cancel,
             );
             ended.update = Some(match outcome {
-                Ok(meeting) => Update::Imported(Ok(meeting.id())),
+                Ok(meeting) => Update::Imported(Ok(MeetingJob::new(meeting.id(), meeting.uid(), JobOrigin::Person))),
                 Err(e) if e.is::<Cancelled>() => Update::ImportStopped,
                 Err(e) => {
                     log::warn!("couldn't import {}: {e:#}", file.display());
@@ -647,8 +669,8 @@ impl Engine {
 
     /// Writes a meeting up on another thread. Progress and the outcome arrive as [`Update`]s.
     /// Does nothing if this process is already writing it up.
-    pub fn write_up(&self, id: &str) -> bool {
-        self.in_background(id, write_up_job)
+    pub fn write_up(&self, target: MeetingJob) -> bool {
+        self.in_background(target, write_up_job)
     }
 
     /// Asks the write-up to stop. The window waits for the worker to release the files.
@@ -663,16 +685,15 @@ impl Engine {
         }
         // The resume worker hasn't started it. Remove its place in line before taking the
         // meeting's claim, and save the stop before the window can quit.
+        let target = work.target.clone();
         working.remove(id);
         drop(working);
-        let outcome = (|| -> Result<()> {
-            let mut meeting = self.find(id)?;
-            let _claim = meeting.claim()?;
+        let outcome = target.with_claim(self.library.root(), |meeting, _| {
             meeting.modify(|meta| {
                 meta.failed = None;
                 meta.write_up_stopped = true;
             })
-        })();
+        });
         let _ = self.updates_tx.send(match outcome {
             Ok(()) => Update::WriteUpStopped(id.to_owned()),
             Err(e) if e.is::<store::Busy>() => Update::Elsewhere(id.to_owned()),
@@ -683,11 +704,11 @@ impl Engine {
     }
 
     /// [`Engine::write_up`], transcribing on this computer this once, whatever Settings choose.
-    pub fn write_up_here(&self, id: &str) -> bool {
-        self.in_background(id, |meeting, on_step, cancel| {
+    pub fn write_up_here(&self, target: MeetingJob) -> bool {
+        self.in_background(target, |meeting, claim, on_step, cancel| {
             let mut config = Config::load()?;
             config.stt.engine = runola_core::config::SttEngine::Local;
-            pipeline::write_up_with(&config, meeting, on_step, cancel)
+            pipeline::write_up_claimed_saving_failure(&config, meeting, claim, on_step, cancel)
         })
     }
 
@@ -697,28 +718,10 @@ impl Engine {
     }
 
     /// Writes a meeting's notes again, with its speakers' names as they are now, on another thread.
-    pub fn rewrite_notes(&self, id: &str) {
-        self.in_background(id, |meeting, on_step, cancel| {
-            pipeline::write_notes_with(&Config::load()?, meeting, on_step, cancel)
+    pub fn rewrite_notes(&self, target: MeetingJob) {
+        self.in_background(target, |meeting, claim, on_step, cancel| {
+            pipeline::write_notes_claimed(&Config::load()?, meeting, claim, on_step, cancel)
         });
-    }
-
-    /// Writes a meeting up, from scratch (`again`), or only its notes (`notes_only`) because
-    /// an assistant asked. The worker loads the meeting as an assistant reads it, so linked
-    /// files inside it are absent or refused throughout the pipeline.
-    pub fn write_up_as_assistant(&self, id: &str, again: bool, notes_only: bool) -> bool {
-        let job: Job = match (notes_only, again) {
-            (true, _) => {
-                |meeting, on_step, cancel| pipeline::write_notes_with(&Config::load()?, meeting, on_step, cancel)
-            }
-            (false, true) => {
-                |meeting, on_step, cancel| pipeline::write_up_again(&Config::load()?, meeting, on_step, cancel)
-            }
-            (false, false) => {
-                |meeting, on_step, cancel| pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel)
-            }
-        };
-        self.in_background_as(id, job, true)
     }
 
     /// Reads the library once for both the sidebar and the write-ups left unfinished last time.
@@ -732,7 +735,7 @@ impl Engine {
             }
             if waiting.contains(row.uid.as_str()) {
                 self.deferred_write_ups.insert(row.uid.clone());
-            } else if let Some(cancel) = self.take_on_as(&row.id, runola_core::jobs::job_is_assistant(meeting.dir())) {
+            } else if let Some(cancel) = self.take_on(MeetingJob::new(&row.id, &row.uid, JobOrigin::Resume)) {
                 (row.stage, row.problem) = (Stage::Transcribing, None);
                 self.recovery.push((cancel, row.id.clone()));
             }
@@ -761,9 +764,8 @@ impl Engine {
         }
         let meeting = self.library.find_by_uid(uid, hint).ok()?;
         let id = meeting.id();
-        (pipeline::should_resume(&meeting)
-            && self.in_background_as(&id, job, runola_core::jobs::job_is_assistant(meeting.dir())))
-        .then_some(id)
+        let target = MeetingJob::new(&id, uid, JobOrigin::Resume);
+        (pipeline::should_resume(&meeting) && self.in_background(target, job)).then_some(id)
     }
 
     fn resume_with(&mut self, job: Job) {
@@ -782,21 +784,17 @@ impl Engine {
     }
 
     /// Marks a meeting as this process's to write up, unless it already is.
-    fn take_on_as(&self, id: &str, assistant: bool) -> Option<Arc<Cancel>> {
+    fn take_on(&self, target: MeetingJob) -> Option<Arc<Cancel>> {
         let mut working = self.working.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Entry::Vacant(slot) = working.entry(id.to_owned()) else { return None };
-        Some(slot.insert(WriteUp { assistant, ..WriteUp::default() }).cancel.clone())
+        let Entry::Vacant(slot) = working.entry(target.folder.clone()) else { return None };
+        Some(slot.insert(WriteUp { target, cancel: Arc::default(), running: false }).cancel.clone())
     }
 
-    fn in_background(&self, id: &str, job: Job) -> bool {
-        self.in_background_as(id, job, false)
-    }
-
-    fn in_background_as(&self, id: &str, job: Job, assistant: bool) -> bool {
-        let Some(cancel) = self.take_on_as(id, assistant) else { return false };
+    fn in_background(&self, target: MeetingJob, job: Job) -> bool {
+        let id = target.folder.clone();
+        let Some(cancel) = self.take_on(target) else { return false };
         let (root, tx, waker, working) =
             (self.library.root().to_path_buf(), self.updates_tx.clone(), self.waker.clone(), self.working.clone());
-        let id = id.to_string();
         std::thread::spawn(move || run(&root, &id, job, &tx, &waker, &working, &cancel));
         true
     }
@@ -1030,9 +1028,9 @@ impl Engine {
     }
 
     /// Writes a replacement, keeping the current write-up until the new one is ready.
-    pub fn write_up_again(&self, id: &str) -> bool {
-        self.in_background(id, |meeting, on_step, cancel| {
-            pipeline::write_up_again(&Config::load()?, meeting, on_step, cancel)
+    pub fn write_up_again(&self, target: MeetingJob) -> bool {
+        self.in_background(target, |meeting, claim, on_step, cancel| {
+            pipeline::write_up_again_claimed(&Config::load()?, meeting, claim, on_step, cancel)
         })
     }
 
@@ -1091,7 +1089,7 @@ impl Engine {
     /// [`Engine::write_up`] with a job of the test's choosing, such as one with its own settings.
     #[cfg(test)]
     pub fn write_up_with(&self, id: &str, job: Job) -> bool {
-        self.in_background(id, job)
+        self.in_background(MeetingJob::new(id, self.find(id).unwrap().uid(), JobOrigin::Person), job)
     }
 }
 
@@ -1203,10 +1201,15 @@ fn load_from(root: &std::path::Path, m: &mut Meeting) {
 
 /// Something done to a meeting on disk, reporting its steps as it goes. It reads the settings
 /// itself, afresh each time, so a key just added in Settings is used.
-pub type Job = fn(&mut store::Meeting, &mut dyn FnMut(Step), &Cancel) -> Result<()>;
+pub type Job = fn(&mut store::Meeting, &store::Claim, &mut dyn FnMut(Step), &Cancel) -> Result<()>;
 
-fn write_up_job(meeting: &mut store::Meeting, on_step: &mut dyn FnMut(Step), cancel: &Cancel) -> Result<()> {
-    pipeline::write_up_with(&Config::load()?, meeting, on_step, cancel)
+fn write_up_job(
+    meeting: &mut store::Meeting,
+    claim: &store::Claim,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<()> {
+    pipeline::write_up_claimed_saving_failure(&Config::load()?, meeting, claim, on_step, cancel)
 }
 
 /// Does `job` to a meeting the caller has taken on, here and now, and says how it went.
@@ -1219,23 +1222,17 @@ fn run(
     working: &Mutex<HashMap<String, WriteUp>>,
     cancel: &Arc<Cancel>,
 ) {
-    let assistant = {
+    let target = {
         let mut working = working.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = working.get_mut(id).filter(|work| Arc::ptr_eq(&work.cancel, cancel)) else { return };
         work.running = true;
-        work.assistant
+        work.target.clone()
     };
-    if let Err(e) = runola_core::jobs::remember_job_origin(&root.join(id), assistant) {
-        log::warn!("couldn't remember who started the write-up: {e:#}");
-    }
     let mut now = id.to_string();
-    let outcome = (|| -> Result<()> {
-        let mut meeting = match assistant {
-            true => store::Meeting::load_for_assistants(root.join(id))?,
-            false => store::Meeting::load(root.join(id))?,
-        };
+    let outcome = target.with_claim(root, |meeting, claim| {
         let done = job(
-            &mut meeting,
+            meeting,
+            claim,
             &mut |step| {
                 let _ = tx.send(Update::Step(id.to_string(), step));
                 waker();
@@ -1247,7 +1244,7 @@ fn run(
             let _ = tx.send(Update::Renamed(id.to_string(), now.clone(), meeting.meta.title.clone()));
         }
         done
-    })();
+    });
     working.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(id);
     let update = match outcome {
         Err(e) if e.is::<Cancelled>() => Update::WriteUpStopped(now),
@@ -1509,7 +1506,7 @@ mod tests {
     static DONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn note_it(meeting: &mut store::Meeting, _: &mut dyn FnMut(Step), _: &Cancel) -> Result<()> {
+    fn note_it(meeting: &mut store::Meeting, _: &store::Claim, _: &mut dyn FnMut(Step), _: &Cancel) -> Result<()> {
         let _wait = GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         DONE.lock().unwrap().push(meeting.meta.title.clone());
         Ok(())
@@ -1560,7 +1557,7 @@ mod tests {
         assert_eq!(rows[1].stage, Stage::Done);
         let queued = resuming(&rows);
         assert_eq!(queued.len(), 3, "{queued:?}");
-        assert!(!engine.in_background(&first.id(), note_it), "a meeting waiting its turn isn't started twice");
+        assert!(!engine.write_up_with(&first.id(), note_it), "a meeting waiting its turn isn't started twice");
         assert!(engine.working.lock().unwrap().values().all(|work| !work.running));
         engine.resume_with(note_it);
         assert_eq!(finished(&engine, 3), queued);
@@ -1576,7 +1573,7 @@ mod tests {
         let meeting = library.create("Planning", at("2026-11-10T09:01:00[UTC]")).unwrap();
         let id = meeting.id();
         let engine = Engine::on(library, Arc::new(|| {}));
-        assert!(engine.in_background(&id, |_, _, cancel| cancel.sleep(std::time::Duration::from_secs(5))));
+        assert!(engine.write_up_with(&id, |_, _, _, cancel| cancel.sleep(std::time::Duration::from_secs(5))));
         assert!(engine.stop_write_up(&id));
         let until = Instant::now() + std::time::Duration::from_secs(2);
         loop {
@@ -1590,7 +1587,7 @@ mod tests {
             assert!(Instant::now() < until, "the stopped job never reported back");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(engine.in_background(&id, |_, _, cancel| cancel.check()));
+        assert!(engine.write_up_with(&id, |_, _, _, cancel| cancel.check()));
         assert_eq!(finished(&engine, 1), [id]);
     }
 
@@ -1611,7 +1608,7 @@ mod tests {
         let mut engine = Engine::on(library.clone(), Arc::new(|| {}));
         let gate = GATE.lock().unwrap();
         let rows = engine.initial_meetings(&HashSet::new()).unwrap();
-        engine.resume_with(|_, _, _| {
+        engine.resume_with(|_, _, _, _| {
             let _gate = GATE.lock().unwrap();
             Ok(())
         });
@@ -1624,8 +1621,113 @@ mod tests {
         assert!(stopped.meta.write_up_stopped && !pipeline::should_resume(&stopped));
         drop(gate);
         assert_eq!(finished(&engine, 1), [first]);
-        assert!(engine.in_background(&queued, |_, _, _| Ok(())));
+        assert!(engine.write_up_with(&queued, |_, _, _, _| Ok(())));
         assert_eq!(finished(&engine, 1), [queued]);
+    }
+
+    #[test]
+    fn a_queued_write_up_refuses_a_replacement_in_the_same_folder() {
+        let (_tmp, library) = library();
+        let mut original = library.create("Original", at("2026-11-10T09:10:00[UTC]")).unwrap();
+        original.modify(|meta| meta.status = Status::Transcribed).unwrap();
+        let mut engine = Engine::on(library.clone(), Arc::new(|| {}));
+        engine.initial_meetings(&HashSet::new()).unwrap();
+        let other = library.create("Replacement", at("2026-11-10T09:11:00[UTC]")).unwrap();
+        std::fs::rename(original.dir(), library.root().join(".original")).unwrap();
+        std::fs::rename(other.dir(), original.dir()).unwrap();
+        engine.resume_with(|_, _, _, _| Ok(()));
+        let outcome = engine.updates_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(&outcome, Update::Finished(id, Err(why)) if *id == original.id()
+                && why.contains("the meeting changed; nothing was written up")),
+            "the worker did not report that the meeting changed"
+        );
+    }
+
+    #[test]
+    fn a_busy_retry_cannot_change_whose_write_up_resumes() {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let mut config = Config::default();
+        config.notes.provider = Some(runola_core::config::NotesProvider::Endpoint);
+        config.notes.base_url = format!("http://{}/v1", server.server_addr());
+        config.notes.api_key = "test".into();
+        let responder = {
+            let server = server.clone();
+            std::thread::spawn(move || {
+                for mut request in server.incoming_requests() {
+                    std::io::copy(&mut request.as_reader(), &mut std::io::sink()).unwrap();
+                    let response = tiny_http::Response::from_string("busy")
+                        .with_status_code(503)
+                        .with_header(tiny_http::Header::from_bytes("Retry-After", "0").unwrap());
+                    request.respond(response).unwrap();
+                }
+            })
+        };
+        for assistant in [true, false] {
+            let (tmp, library) = library();
+            let mut meeting = library.create("Claimed", at("2026-11-10T09:12:00[UTC]")).unwrap();
+            meeting
+                .set_transcript(&Transcript {
+                    engine: "test".into(),
+                    segments: vec![Segment { speaker: "s1".into(), start_ms: 0, end_ms: 900, text: "Hi.".into() }],
+                })
+                .unwrap();
+            let outside = tmp.path().join("outside.md");
+            std::fs::write(&outside, "linked notes").unwrap();
+            std::os::unix::fs::symlink(&outside, meeting.dir().join("notes.md")).unwrap();
+            let (first, second) = if assistant {
+                (JobOrigin::Assistant, JobOrigin::Person)
+            } else {
+                (JobOrigin::Person, JobOrigin::Assistant)
+            };
+            let (entered, claimed) = std::sync::mpsc::sync_channel(0);
+            let (release, proceed) = std::sync::mpsc::channel();
+            let running = {
+                let target = MeetingJob::new(meeting.id(), meeting.uid(), first);
+                let root = library.root().to_owned();
+                let config = config.clone();
+                std::thread::spawn(move || {
+                    target.with_claim(&root, |meeting, claim| {
+                        let mut first = true;
+                        pipeline::write_up_claimed_saving_failure(
+                            &config,
+                            meeting,
+                            claim,
+                            &mut |_| {
+                                if std::mem::take(&mut first) {
+                                    entered.send(()).unwrap();
+                                    proceed.recv().unwrap();
+                                }
+                            },
+                            &Cancel::never(),
+                        )
+                    })
+                })
+            };
+            claimed.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let engine = Engine::on(library.clone(), Arc::new(|| {}));
+            assert!(engine.in_background(
+                MeetingJob::new(meeting.id(), meeting.uid(), second),
+                |meeting, claim, step, cancel| {
+                    pipeline::write_up_claimed_saving_failure(&Config::default(), meeting, claim, step, cancel)
+                },
+            ));
+            let outcome = engine.updates_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(matches!(outcome, Update::Elsewhere(_)));
+            release.send(()).unwrap();
+            assert!(running.join().unwrap().is_err());
+            meeting.reload().unwrap();
+            assert!(pipeline::should_resume(&meeting), "{:?}", meeting.meta.failed);
+            drop(engine);
+            let mut reopened = Engine::on(library, Arc::new(|| {}));
+            reopened.initial_meetings(&HashSet::new()).unwrap();
+            reopened.resume_with(note_resume_meeting);
+            let outcome = reopened.updates_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(matches!(outcome, Update::Finished(_, Ok(()))));
+            assert_eq!(resumed_notes(&meeting.id()).as_deref(), Some(if assistant { "" } else { "linked notes" }));
+        }
+        server.unblock();
+        responder.join().unwrap();
     }
 
     /// What each resumed meeting's notes read as, by the meeting's folder: tests run side by
@@ -1636,7 +1738,12 @@ mod tests {
         RESUME_NOTES.lock().unwrap().iter().rev().find(|(of, _)| of == id).map(|(_, notes)| notes.clone())
     }
 
-    fn note_resume_meeting(meeting: &mut store::Meeting, _: &mut dyn FnMut(Step), _: &Cancel) -> Result<()> {
+    fn note_resume_meeting(
+        meeting: &mut store::Meeting,
+        _: &store::Claim,
+        _: &mut dyn FnMut(Step),
+        _: &Cancel,
+    ) -> Result<()> {
         let notes = meeting.notes()?;
         RESUME_NOTES.lock().unwrap().push((meeting.id(), notes));
         Ok(())
@@ -1651,7 +1758,7 @@ mod tests {
         let outside = tmp.path().join("outside.txt");
         std::fs::write(&outside, "external notes").unwrap();
         std::os::unix::fs::symlink(&outside, meeting.dir().join("notes.md")).unwrap();
-        runola_core::jobs::remember_job_origin(meeting.dir(), true).unwrap();
+        std::fs::write(meeting.dir().join(".write-up-job.json"), r#"{"assistant":true}"#).unwrap();
 
         let (id, uid) = (meeting.id(), meeting.uid());
         let mut engine = Engine::on(library, Arc::new(|| {}));
@@ -1784,8 +1891,8 @@ mod tests {
         assert!(engine.import(media.join("tone.m4a")).is_err(), "one at a time");
         assert!(matches!(imported(&engine), Update::Imported(Err(why)) if why.contains("damaged")));
         engine.import(media.join("tone.m4a")).unwrap();
-        let Update::Imported(Ok(id)) = imported(&engine) else { panic!("the next import goes ahead") };
-        assert!(engine.reload(&id).is_ok());
+        let Update::Imported(Ok(target)) = imported(&engine) else { panic!("the next import goes ahead") };
+        assert_eq!(engine.reload(&target.folder).unwrap().uid, target.uid);
 
         // However the thread ends, even in a way nobody planned for, the window hears.
         *engine.importing.lock().unwrap() = Some(Cancel::default());
@@ -1805,12 +1912,12 @@ mod tests {
         let m = library.create("Twice", at("2026-11-10T09:00:00.31[UTC]")).unwrap();
         let engine = Engine::on(library, Arc::new(|| {}));
         let gate = GATE.lock().unwrap();
-        assert!(engine.in_background(&m.id(), note_it));
-        assert!(!engine.in_background(&m.id(), note_it), "already under way");
+        assert!(engine.write_up_with(&m.id(), note_it));
+        assert!(!engine.write_up_with(&m.id(), note_it), "already under way");
         drop(gate);
         assert_eq!(finished(&engine, 1), [m.id()]);
         assert!(engine.updates().is_empty(), "and nothing more is reported");
-        assert!(engine.in_background(&m.id(), note_it), "once done, it can be written up again");
+        assert!(engine.write_up_with(&m.id(), note_it), "once done, it can be written up again");
         assert_eq!(finished(&engine, 1), [m.id()]);
     }
 
@@ -1885,7 +1992,14 @@ mod tests {
         let working = old_meeting(&library, "Working", "2026-01-06T09:00:00[UTC]");
         let free = old_meeting(&library, "Free", "2026-01-07T09:00:00[UTC]");
         let shared = Mutex::new(Some(playing.id()));
-        let busy = Mutex::new(HashMap::from([(working.id(), WriteUp::default())]));
+        let busy = Mutex::new(HashMap::from([(
+            working.id(),
+            WriteUp {
+                target: MeetingJob::new(working.id(), working.uid(), JobOrigin::Person),
+                cancel: Arc::default(),
+                running: true,
+            },
+        )]));
         let swept = sweep_in(&library, KeepAudio::Days30, None, &shared, None, &busy).unwrap();
         assert_eq!(swept.removed, vec![free.id()]);
         for kept in [&playing, &working] {

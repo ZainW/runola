@@ -1,7 +1,7 @@
 //! Life outside the window: a control socket (so a hotkey can start and stop recording), a tray
 //! icon, and desktop notifications.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rune::AppHandle;
@@ -119,7 +119,7 @@ pub fn run(command: Command) {
         Command::Toggle | Command::Start | Command::Stop => handle.update(move |s: &mut App, _| {
             let recording = s.recording_or_starting();
             match command {
-                Command::Start | Command::Toggle if !recording => s.start(),
+                Command::Start | Command::Toggle if !recording => s.request_recording(None, None, |_| true),
                 Command::Stop | Command::Toggle if recording => s.stop(),
                 _ => {}
             }
@@ -177,13 +177,13 @@ fn answer(request: Request) -> Reply {
         Request::Status => ask(handle, |s| Reply { status: Some(s.service_status()), ..Reply::ok() }),
         Request::Toggle { origin } => ask_with_reply(handle, move |s, reply| {
             if s.recording_or_starting() {
-                let _ = reply.send(s.service_stop(origin));
+                reply.send(s.service_stop(origin));
             } else {
-                s.request_recording(None, origin, reply);
+                s.request_recording(None, origin, |answer| reply.send(answer));
             }
         }),
         Request::Start { title, origin } => {
-            ask_with_reply(handle, move |s, reply| s.request_recording(title, origin, reply))
+            ask_with_reply(handle, move |s, reply| s.request_recording(title, origin, |answer| reply.send(answer)))
         }
         Request::Stop { origin } => ask(handle, move |s| s.service_stop(origin)),
         Request::WriteUp { meeting, uid, again } => {
@@ -214,21 +214,48 @@ fn assistant_origin(origin: Option<Origin>) -> Origin {
     }
 }
 
-/// Runs `f` on the app's thread if it is still before `deadline`, and waits for what it says.
-/// A request that waited past its deadline in the queue is never run: the caller already heard
-/// nothing came back, so carrying it out later would be acting after being given up on.
-fn ask_with_reply(
-    handle: &AppHandle<App>,
-    f: impl FnOnce(&mut App, std::sync::mpsc::SyncSender<Reply>) + Send + 'static,
-) -> Reply {
-    let deadline = Instant::now() + ANSWER_WITHIN;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+/// Acceptance and timeout use the same lock. Once the reply is accepted, the waiter must
+/// return that reply even if it only wakes after the deadline.
+struct ReplyBy {
+    deadline: Instant,
+    reply: Mutex<Option<Reply>>,
+    ready: Condvar,
+}
+
+impl ReplyBy {
+    fn new(deadline: Instant) -> Self {
+        Self { deadline, reply: Default::default(), ready: Default::default() }
+    }
+
+    fn send(&self, answer: Reply) -> bool {
+        let mut reply = self.reply.lock().unwrap_or_else(|e| e.into_inner());
+        if Instant::now() >= self.deadline {
+            return false;
+        }
+        *reply = Some(answer);
+        self.ready.notify_one();
+        true
+    }
+
+    fn wait(&self) -> Reply {
+        let reply = self.reply.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut reply, _) = self
+            .ready
+            .wait_timeout_while(reply, self.deadline.saturating_duration_since(Instant::now()), |r| r.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        reply.take().unwrap_or_else(|| Reply::error(control::NO_ANSWER))
+    }
+}
+
+fn ask_with_reply(handle: &AppHandle<App>, f: impl FnOnce(&mut App, &ReplyBy) + Send + 'static) -> Reply {
+    let answer = Arc::new(ReplyBy::new(Instant::now() + ANSWER_WITHIN));
+    let waiting = answer.clone();
     handle.update(move |s: &mut App, _| {
-        if Instant::now() < deadline {
-            f(s, tx);
+        if Instant::now() < waiting.deadline {
+            f(s, &waiting);
         }
     });
-    rx.recv_timeout(ANSWER_WITHIN).unwrap_or_else(|_| Reply::error(control::NO_ANSWER))
+    answer.wait()
 }
 
 fn ask(handle: &AppHandle<App>, f: impl FnOnce(&mut App) -> Reply + Send + 'static) -> Reply {
@@ -717,9 +744,9 @@ mod notifications {
             let action = action.to_owned();
             handle.update(move |app: &mut App, _| match action.split_once(':') {
                 Some(("start", offer))
-                    if app.live.is_none() && offer.parse().is_ok_and(|number| app.matches_offer(number)) =>
+                    if !app.recording_or_starting() && offer.parse().is_ok_and(|number| app.matches_offer(number)) =>
                 {
-                    app.start();
+                    app.request_recording(None, None, |_| true);
                 }
                 Some(("stop", uid))
                     if app.live.as_ref().and_then(|live| app.meeting(&live.id)).is_some_and(|m| m.uid == uid) =>
@@ -1247,6 +1274,19 @@ pub mod menu_bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_waiting_past_its_deadline_never_connects() {
+        let folder = tempfile::tempdir().unwrap();
+        let library = runola_core::store::Library::open(folder.path()).unwrap();
+        let engine = crate::engine::Engine::on_library(library, Arc::new(|| {}));
+        let mut app = App { engine: Some(engine), ..App::default() };
+        let answer = ReplyBy::new(Instant::now());
+        assert_eq!(answer.wait().error.as_deref(), Some(control::NO_ANSWER));
+        app.request_recording(None, None, |reply| answer.send(reply));
+        assert!(!app.recording_or_starting());
+        assert!(app.engine.unwrap().meetings().unwrap().is_empty());
+    }
 
     #[test]
     fn commands_round_trip_through_their_names_and_flags() {

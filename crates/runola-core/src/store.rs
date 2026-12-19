@@ -945,12 +945,17 @@ impl Meeting {
     /// Claims the meeting for recording or writing up, which only one Runola may do at once.
     /// Fails straight away if another has it.
     pub fn claim(&self) -> Result<Claim> {
-        let key = self.lock_name("work");
+        let library = self.dir.parent().unwrap_or(&self.dir);
+        Self::claim_uid(library, &self.uid(), &self.meta.title)
+    }
+
+    pub(crate) fn claim_uid(library: &Path, uid: &str, title: &str) -> Result<Claim> {
+        let key = Self::lock_name_for(library, uid, "work");
         let mut held_here = claims();
         if held_here.contains(&key) {
-            return Err(Busy(format!("\"{}\" is already being recorded or written up", self.meta.title)).into());
+            return Err(Busy(format!("\"{title}\" is already being recorded or written up")).into());
         }
-        let held = match self.lock_path("work") {
+        let held = match locks_dir().map(|dir| dir.join(&key)) {
             Some(path) => {
                 // Asking whether someone has it ([`Self::claimed_elsewhere`]) holds the lock
                 // for an instant, so a claim tries a few times before giving up.
@@ -965,7 +970,6 @@ impl Meeting {
                 match held {
                     Some(held) => Some(held),
                     None => {
-                        let title = &self.meta.title;
                         return Err(
                             Busy(format!("\"{title}\" is being recorded or written up by another Runola")).into()
                         );
@@ -990,8 +994,12 @@ impl Meeting {
     /// through renames.
     fn lock_name(&self, what: &str) -> String {
         let library = self.dir.parent().unwrap_or(&self.dir);
+        Self::lock_name_for(library, &self.uid(), what)
+    }
+
+    fn lock_name_for(library: &Path, uid: &str, what: &str) -> String {
         let library = fs::canonicalize(library).unwrap_or_else(|_| library.to_path_buf());
-        format!("{:016x}-{}.{what}", fnv1a(library.as_os_str().as_encoded_bytes()), self.uid())
+        format!("{:016x}-{uid}.{what}", fnv1a(library.as_os_str().as_encoded_bytes()))
     }
 
     /// The file another process locks to claim the meeting, for tests that play that process.
@@ -1565,6 +1573,10 @@ pub struct Claim {
 }
 
 impl Claim {
+    pub(crate) fn is_for(&self, meeting: &Meeting) -> bool {
+        self.key == meeting.lock_name("work")
+    }
+
     /// Whether this claim is held against other Runola processes, not only inside this one.
     /// Without a usable runtime lock folder it is only process-local.
     pub fn is_cross_process(&self) -> bool {

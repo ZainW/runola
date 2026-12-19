@@ -29,14 +29,16 @@ const JOB_RECORD: &str = ".write-up-job.json";
 #[derive(Serialize, Deserialize)]
 struct JobRecord {
     assistant: bool,
+    #[serde(default)]
+    uid: Option<String>,
 }
 
 /// Remembers whether the write-up starting in `dir` is an assistant's job. A person's retry
 /// clears any assistant marker, which is the person's job from then on.
-pub fn remember_job_origin(dir: &Path, assistant: bool) -> Result<()> {
-    let path = dir.join(JOB_RECORD);
+pub(crate) fn remember_job_origin(meeting: &crate::store::Meeting, assistant: bool) -> Result<()> {
+    let path = meeting.dir().join(JOB_RECORD);
     if assistant {
-        let bytes = serde_json::to_vec(&JobRecord { assistant })?;
+        let bytes = serde_json::to_vec(&JobRecord { assistant, uid: Some(meeting.uid()) })?;
         crate::fsx::write_atomic(&path, &bytes, true)?;
     } else {
         match fs::remove_file(&path) {
@@ -50,7 +52,7 @@ pub fn remember_job_origin(dir: &Path, assistant: bool) -> Result<()> {
 
 /// Whether the meeting folder has an assistant's unfinished write-up recorded. A missing or
 /// unreadable record (or one that isn't a regular file) reads as a person's.
-pub fn job_is_assistant(dir: &Path) -> bool {
+pub(crate) fn job_is_assistant(dir: &Path, uid: &str) -> bool {
     let path = dir.join(JOB_RECORD);
     #[cfg(not(unix))]
     match fs::symlink_metadata(&path) {
@@ -73,7 +75,8 @@ pub fn job_is_assistant(dir: &Path) -> bool {
     if file.take(4096).read_to_string(&mut text).is_err() {
         return false;
     }
-    serde_json::from_str::<JobRecord>(&text).is_ok_and(|record| record.assistant)
+    serde_json::from_str::<JobRecord>(&text)
+        .is_ok_and(|record| record.assistant && record.uid.as_deref().is_none_or(|saved| saved == uid))
 }
 
 /// What kind of work a slot is for.

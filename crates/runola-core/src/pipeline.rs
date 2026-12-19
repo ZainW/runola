@@ -83,6 +83,63 @@ pub fn write_up(config: &Config, meeting: &mut Meeting, on_step: &mut dyn FnMut(
     write_up_with(config, meeting, on_step, &Cancel::never())
 }
 
+pub const MEETING_CHANGED: &str = "the meeting changed; nothing was written up";
+
+/// The folder is where to look; the uid is what the job is allowed to change.
+#[derive(Clone)]
+pub struct MeetingJob {
+    pub folder: String,
+    pub uid: String,
+    pub origin: JobOrigin,
+}
+
+#[derive(Clone, Copy)]
+pub enum JobOrigin {
+    Person,
+    Assistant,
+    Resume,
+}
+
+impl MeetingJob {
+    pub fn new(folder: impl Into<String>, uid: impl Into<String>, origin: JobOrigin) -> Self {
+        Self { folder: folder.into(), uid: uid.into(), origin }
+    }
+
+    pub fn with_claim<T>(
+        &self,
+        library: &std::path::Path,
+        work: impl FnOnce(&mut Meeting, &Claim) -> Result<T>,
+    ) -> Result<T> {
+        use std::path::Path;
+        let folder = Path::new(&self.folder);
+        anyhow::ensure!(
+            folder.file_name() == Some(folder.as_os_str())
+                && self.uid.starts_with('m')
+                && self.uid.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+            MEETING_CHANGED,
+        );
+        let claim = Meeting::claim_uid(library, &self.uid, &self.folder)?;
+        let dir = library.join(folder);
+        let assistant = match self.origin {
+            JobOrigin::Person => false,
+            JobOrigin::Assistant => true,
+            JobOrigin::Resume => jobs::job_is_assistant(&dir, &self.uid),
+        };
+        let mut meeting = if assistant { Meeting::load_for_assistants(dir) } else { Meeting::load(dir) }
+            .map_err(|_| anyhow::anyhow!(MEETING_CHANGED))?;
+        anyhow::ensure!(meeting.uid() == self.uid, MEETING_CHANGED);
+        work(&mut meeting, &claim)
+    }
+}
+
+fn reload_for_write_up(meeting: &mut Meeting) -> Result<Claim> {
+    let uid = meeting.uid();
+    let claim = meeting.claim()?;
+    meeting.reload().map_err(|_| anyhow::anyhow!(MEETING_CHANGED))?;
+    anyhow::ensure!(meeting.uid() == uid, MEETING_CHANGED);
+    Ok(claim)
+}
+
 /// [`write_up`], stopping cleanly where it can once `cancel` is set.
 pub fn write_up_with(
     config: &Config,
@@ -90,17 +147,31 @@ pub fn write_up_with(
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<()> {
-    let claim = meeting.claim()?;
-    jobs::remember_job_origin(meeting.dir(), meeting.reads_for_assistants())?;
+    let claim = reload_for_write_up(meeting)?;
     write_up_claimed_saving_failure(config, meeting, &claim, on_step, cancel)
 }
 
-/// Clears the "who started this job" marker once a write-up succeeds. A failure or a crash
-/// leaves it, so the next launch's resume knows an assistant's job is still an assistant's.
-fn job_finished(meeting: &Meeting) {
-    if let Err(e) = jobs::remember_job_origin(meeting.dir(), false) {
+pub fn write_up_claimed_saving_failure(
+    config: &Config,
+    meeting: &mut Meeting,
+    claim: &Claim,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<()> {
+    with_job_origin(meeting, claim, |meeting| write_up_saving_failure(config, meeting, claim, on_step, cancel))
+}
+
+/// A failure or crash leaves the origin for the next launch. Only the holder can replace it.
+fn with_job_origin(meeting: &mut Meeting, claim: &Claim, work: impl FnOnce(&mut Meeting) -> Result<()>) -> Result<()> {
+    anyhow::ensure!(claim.is_for(meeting), MEETING_CHANGED);
+    jobs::remember_job_origin(meeting, meeting.reads_for_assistants())?;
+    let outcome = work(meeting);
+    if outcome.is_ok()
+        && let Err(e) = jobs::remember_job_origin(meeting, false)
+    {
         log::warn!("couldn't clear who started the write-up: {e:#}");
     }
+    outcome
 }
 
 /// Writes a replacement off to the side, keeping the previous write-up until it is ready.
@@ -110,39 +181,41 @@ pub fn write_up_again(
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<()> {
-    let claim = meeting.claim()?;
-    jobs::remember_job_origin(meeting.dir(), meeting.reads_for_assistants())?;
-    let outcome = (|| -> Result<()> {
-        meeting.reload()?;
-        cancel.check()?;
-        let before = meeting.enhanced_revision()?;
-        let (stage, mut staged) = meeting.stage_rewrite(&claim)?;
-        recover_if_recording(meeting)?;
-        let transcript = transcribe_into(config, meeting, &staged, on_step, cancel)?;
-        cancel.check()?;
-        staged.set_transcript(&transcript)?;
-        let writer = write_notes_to(config, &mut staged, on_step, cancel)?;
-        cancel.check()?;
-        meeting.publish_rewrite(&staged, before, &claim)?;
-        drop(stage);
-        name_from_notes(meeting, &claim, &writer, cancel);
-        Ok(())
-    })();
-    if outcome.is_ok() {
-        job_finished(meeting);
-    }
-    outcome
+    let claim = reload_for_write_up(meeting)?;
+    write_up_again_claimed(config, meeting, &claim, on_step, cancel)
 }
 
-fn write_up_claimed_saving_failure(
+pub fn write_up_again_claimed(
     config: &Config,
     meeting: &mut Meeting,
     claim: &Claim,
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<()> {
-    // Read again now that it is ours: whoever had it may have moved it on.
-    meeting.reload()?;
+    with_job_origin(meeting, claim, |meeting| {
+        cancel.check()?;
+        let before = meeting.enhanced_revision()?;
+        let (stage, mut staged) = meeting.stage_rewrite(claim)?;
+        recover_if_recording(meeting)?;
+        let transcript = transcribe_into(config, meeting, &staged, on_step, cancel)?;
+        cancel.check()?;
+        staged.set_transcript(&transcript)?;
+        let writer = write_notes_to(config, &mut staged, on_step, cancel)?;
+        cancel.check()?;
+        meeting.publish_rewrite(&staged, before, claim)?;
+        drop(stage);
+        name_from_notes(meeting, claim, &writer, cancel);
+        Ok(())
+    })
+}
+
+fn write_up_saving_failure(
+    config: &Config,
+    meeting: &mut Meeting,
+    claim: &Claim,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<()> {
     if meeting.meta.failed.is_some() || meeting.meta.write_up_stopped {
         meeting.modify(|meta| {
             meta.failed = None;
@@ -159,8 +232,6 @@ fn write_up_claimed_saving_failure(
                 log::warn!("couldn't save why \"{}\" wasn't written up: {saving:#}", meeting.meta.title);
             }
         }
-    } else {
-        job_finished(meeting);
     }
     outcome
 }
@@ -248,17 +319,21 @@ pub fn write_notes_with(
     on_step: &mut dyn FnMut(Step),
     cancel: &Cancel,
 ) -> Result<()> {
-    let claim = meeting.claim()?;
-    jobs::remember_job_origin(meeting.dir(), meeting.reads_for_assistants())?;
-    let outcome = (|| -> Result<()> {
-        meeting.reload()?;
-        meeting.reconcile(&claim)?;
-        notes(config, meeting, &claim, on_step, cancel)
-    })();
-    if outcome.is_ok() {
-        job_finished(meeting);
-    }
-    outcome
+    let claim = reload_for_write_up(meeting)?;
+    write_notes_claimed(config, meeting, &claim, on_step, cancel)
+}
+
+pub fn write_notes_claimed(
+    config: &Config,
+    meeting: &mut Meeting,
+    claim: &Claim,
+    on_step: &mut dyn FnMut(Step),
+    cancel: &Cancel,
+) -> Result<()> {
+    with_job_origin(meeting, claim, |meeting| {
+        meeting.reconcile(claim)?;
+        notes(config, meeting, claim, on_step, cancel)
+    })
 }
 
 /// Transcribes a meeting and saves the transcript, replacing any it had.

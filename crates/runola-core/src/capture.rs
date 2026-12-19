@@ -9,7 +9,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,8 @@ enum Note {
 
 #[derive(Default)]
 struct Shared {
+    /// When present, audio is discarded until a connected capture is attached.
+    begin: Option<OnceLock<Instant>>,
     /// Emptied buffers coming back from the encoder, per track.
     spare: [Mutex<Vec<Vec<f32>>>; 2],
     /// Samples dropped because the queue was full, per track, since the encoder last looked.
@@ -120,10 +122,15 @@ pub(crate) struct Inbox {
     shared: Arc<Shared>,
 }
 
-pub(crate) fn handoff(capacity: usize) -> (Events, Inbox) {
+#[cfg(test)]
+fn handoff(capacity: usize) -> (Events, Inbox) {
+    handoff_with_pause(capacity, false)
+}
+
+fn handoff_with_pause(capacity: usize, paused: bool) -> (Events, Inbox) {
     let (audio_tx, audio) = mpsc::sync_channel(capacity);
     let (notes_tx, notes) = mpsc::channel();
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared { begin: paused.then(OnceLock::new), ..Shared::default() });
     (Events { audio: audio_tx, notes: notes_tx, shared: shared.clone() }, Inbox { audio, notes, shared })
 }
 
@@ -140,6 +147,10 @@ impl Events {
     /// Hands samples on. When the encoder is too far behind they are dropped and counted, and
     /// the hole they leave becomes silence when the next audio arrives.
     pub(crate) fn audio(&self, track: Track, at: Instant, samples: Vec<f32>) {
+        if self.shared.begin.as_ref().is_some_and(|begin| begin.get().is_none_or(|start| at < *start)) {
+            recycle(&self.shared, track, samples);
+            return;
+        }
         if track == Track::Mic {
             self.shared.mic_callbacks.fetch_add(1, Ordering::Relaxed);
         }
@@ -349,6 +360,7 @@ pub struct Capture {
     writer: JoinHandle<Result<Recording>>,
     status: Arc<Status>,
     started: Instant,
+    shared: Arc<Shared>,
     /// Keeps the computer from sleeping while this lives.
     _awake: Option<awake::Awake>,
 }
@@ -363,6 +375,15 @@ impl Capture {
 
     /// The same, also offering the audio to `listener` as it is saved.
     pub fn start_heard_by(dir: &Path, microphone: Option<&str>, listener: Option<Listener>) -> Result<Self> {
+        Self::connect(dir, microphone, listener, false)
+    }
+
+    /// Connects the devices without saving any samples until the window accepts the capture.
+    pub fn connect_paused(dir: &Path, microphone: Option<&str>, listener: Option<Listener>) -> Result<Self> {
+        Self::connect(dir, microphone, listener, true)
+    }
+
+    fn connect(dir: &Path, microphone: Option<&str>, listener: Option<Listener>, paused: bool) -> Result<Self> {
         ensure_room(dir, free_space)?;
         let open = |name: &str| -> Result<TrackWriter<BufWriter<File>>> {
             let path = dir.join(name);
@@ -370,7 +391,8 @@ impl Capture {
             TrackWriter::new(BufWriter::new(file))
         };
         let (mic, system) = (open(MIC_TRACK)?, open(SYSTEM_TRACK)?);
-        let (events, inbox) = handoff(AUDIO_QUEUE);
+        let (events, inbox) = handoff_with_pause(AUDIO_QUEUE, paused);
+        let shared = inbox.shared.clone();
         let started = Instant::now();
         let backend = platform::start(events, microphone)?;
         let status = Arc::new(Status { listener, ..Status::default() });
@@ -383,12 +405,21 @@ impl Capture {
                 .spawn(move || write_tracks(inbox, mic, system, started, &status, &room))
                 .context("starting the encoder thread")?
         };
-        Ok(Self { backend, writer, status, started, _awake: awake::Awake::hold("Recording a meeting") })
+        Ok(Self { backend, writer, status, started, shared, _awake: awake::Awake::hold("Recording a meeting") })
+    }
+
+    pub fn begin(&self) {
+        if let Some(begin) = &self.shared.begin {
+            let _ = begin.set(Instant::now());
+        }
     }
 
     /// How long it has been recording. Stops counting if the audio could no longer be saved.
     pub fn elapsed(&self) -> Duration {
-        self.status.failed_at().unwrap_or_else(|| self.started.elapsed())
+        self.status.failed_at().unwrap_or_else(|| {
+            let started = self.shared.begin.as_ref().map_or(Some(&self.started), OnceLock::get);
+            started.map_or(Duration::ZERO, Instant::elapsed)
+        })
     }
 
     /// The audio can no longer be saved, the disk being full for one, so the recording has
@@ -553,6 +584,7 @@ fn write_tracks<W: Sink>(
     status: &Status,
     room: &dyn Fn() -> Option<u64>,
 ) -> Result<Recording> {
+    let began = || inbox.shared.begin.as_ref().map_or(Some(&started), OnceLock::get);
     let mut failed = None;
     let mut synced = Instant::now();
     let mut heard = [None; 2];
@@ -576,6 +608,7 @@ fn write_tracks<W: Sink>(
                 Note::Fixed(problem) => status.unsay(&problem),
             }
         }
+        let Some(started) = began().copied() else { continue };
         for track in [Track::Mic, Track::System] {
             let dropped = inbox.shared.dropped[slot(track)].swap(0, Ordering::Relaxed);
             if dropped > 0 {
@@ -664,7 +697,7 @@ fn write_tracks<W: Sink>(
             *status.failed_at.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(*at);
         }
     }
-    let duration = status.failed_at().unwrap_or_else(|| started.elapsed());
+    let duration = status.failed_at().unwrap_or_else(|| began().map_or(Duration::ZERO, Instant::elapsed));
     // A device clock can run a little ahead of ours; the longest track wins. After a failure
     // the tracks only need to match each other.
     let longest = mic.ogg.samples().max(system.ogg.samples());
@@ -1031,6 +1064,22 @@ mod tests {
         let (events, inbox) = handoff(0);
         events.audio(Track::Mic, Instant::now(), vec![0.0; 48]);
         assert_eq!(inbox.shared.mic_callbacks.load(Ordering::Relaxed), 1, "zeros count even if the queue is full");
+    }
+
+    #[test]
+    fn a_pending_capture_does_not_save_samples_before_it_attaches() {
+        let (events, inbox) = handoff_with_pause(2, true);
+        let before = Instant::now();
+        events.audio(Track::Mic, before, vec![0.5]);
+        assert!(inbox.audio.try_recv().is_err());
+        let attached = before + Duration::from_millis(1);
+        inbox.shared.begin.as_ref().unwrap().set(attached).unwrap();
+        events.audio(Track::System, before, vec![0.5]);
+        events.audio(Track::Mic, attached, vec![0.25]);
+        let chunk = inbox.audio.try_recv().unwrap();
+        assert_eq!(chunk.track, Track::Mic);
+        assert_eq!(chunk.samples, [0.25]);
+        assert!(inbox.audio.try_recv().is_err());
     }
 
     /// Records real devices for three seconds while something plays. `scripts/real-test.sh`

@@ -997,7 +997,8 @@ pub struct App {
     /// The page a meeting was opened from, and the row to come back to.
     pub came_from: Option<(View, String)>,
     pub live: Option<Live>,
-    pub starting: Option<runola_core::jobs::Cancel>,
+    pub starting: Option<crate::engine::RecordingStart>,
+    pub start_failed: Option<runola_core::control::Problem>,
     pub playback: Option<Playback>,
     /// The recording being imported, or the one that just failed to, until dismissed. Its card
     /// shows while no meeting is open.
@@ -1156,6 +1157,7 @@ impl Default for App {
             came_from: None,
             live: None,
             starting: None,
+            start_failed: None,
             playback: None,
             import: None,
             dropping: false,
@@ -1736,37 +1738,59 @@ impl App {
         self.started(meeting, source);
     }
 
-    pub fn start_from_hotkey(&mut self, request: Option<crate::service::StartRequest>) {
-        let (Some(engine), Some(cancel)) = (&self.engine, self.starting.clone()) else { return };
-        let connect = engine.connect(cancel.clone());
+    pub fn start_from_hotkey(&mut self, title: Option<String>, origin: Option<runola_core::control::Origin>) {
+        let (Some(engine), Some(start)) = (&self.engine, self.starting.clone()) else { return };
+        let connect = engine.connect(start, title);
         self.close_player();
         let source = self.take_offer();
         if let Some(now) = crate::desktop::in_background(connect, move |s, result| {
-            s.starting = None;
-            match result {
-                Ok(started) => {
-                    let Some(engine) = &mut s.engine else { return };
-                    let meeting = engine.attach(started, !cancel.is_cancelled());
-                    s.close_player();
-                    // A control request may have refreshed the sidebar while we connected.
-                    s.meetings.retain(|m| m.uid != meeting.uid);
-                    s.started(meeting, source);
-                    if cancel.is_cancelled() {
-                        s.stop();
-                    }
-                }
-                Err(e) if !cancel.is_cancelled() => s.say(format!("Couldn’t start recording: {e:#}")),
-                Err(_) => {}
-            }
-            if let Some(request) = request {
-                request.answer(s);
-            }
+            s.complete_start(result, source, origin);
         }) {
             now(self);
         }
     }
 
+    pub(crate) fn complete_start(
+        &mut self,
+        result: anyhow::Result<crate::engine::Started>,
+        source: Option<String>,
+        origin: Option<runola_core::control::Origin>,
+    ) {
+        let Some(start) = self.starting.take() else { return };
+        let uid = start.uid();
+        // A library refresh might have listed the folder while the audio was connecting.
+        let before = self.meetings.len();
+        self.meetings.retain(|m| m.uid != uid);
+        if self.meetings.len() != before {
+            self.invalidate_search();
+        }
+        if start.cancel.is_cancelled() {
+            return;
+        }
+        match result {
+            Ok(started) => {
+                let Some(engine) = &mut self.engine else { return };
+                let meeting = engine.attach(started);
+                self.started(meeting, source);
+                if let Some(by) = origin.filter(|o| o.assistant).map(|o| o.by) {
+                    self.live.as_mut().unwrap().started_by = Some(by.clone());
+                    crate::desktop::notify_stop(
+                        &format!("{by} started recording"),
+                        "Runola is recording your microphone and the computer’s audio.",
+                        &uid,
+                    );
+                }
+            }
+            Err(e) => {
+                let message = format!("Couldn’t start recording: {e:#}");
+                self.start_failed = Some(runola_core::control::Problem { meeting: uid, message: message.clone() });
+                self.say(message);
+            }
+        }
+    }
+
     fn started(&mut self, meeting: Meeting, source: Option<String>) {
+        self.start_failed = None;
         let id = meeting.id.clone();
         self.pad_owner = Some(unsaved::Owner::from(&meeting));
         self.meetings.insert(0, meeting);
@@ -1794,8 +1818,8 @@ impl App {
 
     /// Stops recording and begins writing up.
     pub fn stop(&mut self) {
-        if let Some(cancel) = &self.starting {
-            cancel.cancel();
+        if let Some(start) = &self.starting {
+            start.cancel.cancel();
             return;
         }
         self.save_pad();
@@ -1859,21 +1883,25 @@ impl App {
     /// Starts (or retries) writing up a meeting that has audio but no notes. Asking again while
     /// it is under way does nothing.
     pub fn write_up(&mut self, id: &str) {
-        self.write_up_with(id, false, false);
+        if let Some(target) = self.meeting_job(id) {
+            self.write_up_with(target, false);
+        }
     }
 
     /// [`App::write_up`], transcribing on this computer this once. Settings stay as they are.
     pub fn write_up_here(&mut self, id: &str) {
-        self.write_up_with(id, true, false);
+        if let Some(target) = self.meeting_job(id) {
+            self.write_up_with(target, true);
+        }
     }
 
-    /// Writes a meeting up because an assistant asked, so the worker opens only files inside
-    /// the meeting and never follows a link out of it.
-    pub fn write_up_from_assistant(&mut self, id: &str) {
-        self.write_up_with(id, false, true);
+    fn meeting_job(&self, id: &str) -> Option<runola_core::pipeline::MeetingJob> {
+        use runola_core::pipeline::{JobOrigin, MeetingJob};
+        self.meeting(id).map(|m| MeetingJob::new(&m.id, &m.uid, JobOrigin::Person))
     }
 
-    fn write_up_with(&mut self, id: &str, here: bool, assistant: bool) {
+    pub(crate) fn write_up_with(&mut self, target: runola_core::pipeline::MeetingJob, here: bool) {
+        let id = target.folder.as_str();
         // The write-up reads the notes from disk, so what is only in memory is saved first.
         if self.has_unsaved_notes(id) {
             return self.say("Couldn’t write it up: your notes aren’t saved yet. Try again on the page first.");
@@ -1885,13 +1913,10 @@ impl App {
         Self::show_write_up(m, here);
         match &self.engine {
             Some(engine) if here => {
-                engine.write_up_here(id);
-            }
-            Some(engine) if assistant => {
-                engine.write_up_as_assistant(id, false, false);
+                engine.write_up_here(target);
             }
             Some(engine) => {
-                engine.write_up(id);
+                engine.write_up(target);
             }
             None => self.stage_ends = Some(self.now + 1.6),
         }
@@ -2078,14 +2103,18 @@ impl App {
             }
             Update::ImportStopped => self.import = None,
             Update::WriteUpStopped(id) => self.write_up_stopped(&id),
-            Update::Imported(Ok(id)) => {
+            Update::Imported(Ok(target)) => {
                 let watching = self.import_in_sight();
                 self.import = None;
                 self.refresh();
-                if watching {
-                    self.select(&id);
+                if !self.meeting(&target.folder).is_some_and(|m| m.uid == target.uid) {
+                    self.say(runola_core::pipeline::MEETING_CHANGED);
+                    return;
                 }
-                self.write_up(&id);
+                if watching {
+                    self.select(&target.folder);
+                }
+                self.write_up_with(target, false);
             }
             Update::Imported(Err(why)) => {
                 let in_sight = self.import_in_sight();
@@ -2202,32 +2231,26 @@ impl App {
 
     /// Writes a finished meeting up from scratch: a new transcript, then new notes.
     pub fn write_up_again(&mut self, id: &str) {
-        self.write_up_again_with(id, false);
+        if let Some(target) = self.meeting_job(id) {
+            self.write_up_again_with(target);
+        }
     }
 
-    /// Writes a finished meeting up again because an assistant asked, reading no linked files.
-    pub fn write_up_again_from_assistant(&mut self, id: &str) {
-        self.write_up_again_with(id, true);
-    }
-
-    fn write_up_again_with(&mut self, id: &str, assistant: bool) {
-        let Some(m) = self.meeting(id).filter(|m| !m.working()) else { return };
+    pub(crate) fn write_up_again_with(&mut self, target: runola_core::pipeline::MeetingJob) {
+        let id = target.folder.clone();
+        let Some(m) = self.meeting(&id).filter(|m| !m.working()) else { return };
         let replacing = m.stage == Stage::Done;
-        if !self.ready_to_replace_notes(id) {
+        if !self.ready_to_replace_notes(&id) {
             return;
         }
         if let Some(engine) = &self.engine {
-            let started = match assistant {
-                true => engine.write_up_as_assistant(id, true, false),
-                false => engine.write_up_again(id),
-            };
-            if !started {
+            if !engine.write_up_again(target) {
                 return;
             }
         } else {
             self.stage_ends = Some(self.now + 1.6);
         }
-        if let Some(m) = self.meeting_mut(id) {
+        if let Some(m) = self.meeting_mut(&id) {
             m.stage = Stage::Transcribing;
             m.replacing_write_up = replacing;
             m.write_up_stopped = false;
@@ -2549,15 +2572,13 @@ impl App {
     /// Writes the open meeting's notes again from the transcript as it is now named, keeping
     /// the transcript itself.
     pub fn rewrite_notes(&mut self, id: &str) {
-        self.rewrite_notes_with(id, false);
+        if let Some(target) = self.meeting_job(id) {
+            self.rewrite_notes_with(target);
+        }
     }
 
-    /// Rewrites an assistant-requested meeting's notes, reading only files inside its folder.
-    pub fn rewrite_notes_from_assistant(&mut self, id: &str) {
-        self.rewrite_notes_with(id, true);
-    }
-
-    fn rewrite_notes_with(&mut self, id: &str, assistant: bool) {
+    pub(crate) fn rewrite_notes_with(&mut self, target: runola_core::pipeline::MeetingJob) {
+        let id = target.folder.as_str();
         if !self.ready_to_replace_notes(id) {
             return;
         }
@@ -2571,10 +2592,7 @@ impl App {
         m.rewriting = true;
         self.renaming = None;
         match &self.engine {
-            Some(engine) if assistant => {
-                engine.write_up_as_assistant(id, false, true);
-            }
-            Some(engine) => engine.rewrite_notes(id),
+            Some(engine) => engine.rewrite_notes(target),
             None => self.stage_ends = Some(self.now + 1.6),
         }
     }
@@ -4054,12 +4072,12 @@ mod tests {
         // Gone back to a page while it runs, finishing doesn't take you away from it.
         app.show_view(View::ActionItems);
         assert!(!app.import_in_sight());
-        app.apply(Update::Imported(Ok("dana".into())));
+        app.apply(Update::Imported(Ok(app.meeting_job("dana").unwrap())));
         assert_eq!((app.view.clone(), app.selected.as_deref()), (View::ActionItems, None));
 
         // Watching its card, the new meeting opens.
         assert!(app.import("Standup.m4a".into()));
-        app.apply(Update::Imported(Ok("crit".into())));
+        app.apply(Update::Imported(Ok(app.meeting_job("crit").unwrap())));
         assert_eq!(app.selected.as_deref(), Some("crit"));
     }
 
@@ -4206,12 +4224,12 @@ mod tests {
         let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
         let id = app.meetings[0].id.clone();
         app.meeting_mut(&id).unwrap().stage = Stage::Transcribing;
-        app.engine.as_ref().unwrap().write_up_with(&id, |meeting, on_step, _| {
+        app.engine.as_ref().unwrap().write_up_with(&id, |meeting, claim, on_step, cancel| {
             let mut config = runola_core::config::Config::default();
             config.stt.engine = runola_core::config::SttEngine::Soniox;
             config.stt.soniox.api_key = "refused".into();
             config.stt.soniox.base_url = SONIOX.get().unwrap().clone();
-            runola_core::pipeline::write_up(&config, meeting, on_step)
+            runola_core::pipeline::write_up_claimed_saving_failure(&config, meeting, claim, on_step, cancel)
         });
         let started = Instant::now();
         while app.meeting(&id).unwrap().working() && started.elapsed() < Duration::from_secs(20) {
@@ -4799,12 +4817,13 @@ mod tests {
         let engine = Engine::open(Arc::new(|| {})).unwrap();
         let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
         let started = app.service_start(Some("Pricing call".into()), Some(Origin::assistant("Claude Code")));
-        assert!(started.ok, "{started:?}");
-        let id = started.meeting.unwrap();
-        assert!(id.ends_with("Pricing call"), "named as asked: {id}");
+        assert!(started.ok && started.pending, "{started:?}");
         let status = app.service_status();
         let recording = status.recording.unwrap();
-        assert_eq!((recording.meeting.as_str(), recording.started_by.as_deref()), (id.as_str(), Some("Claude Code")));
+        assert_eq!(recording.uid, started.meeting);
+        assert_eq!(recording.started_by.as_deref(), Some("Claude Code"));
+        let id = recording.meeting;
+        assert!(id.ends_with("Pricing call"), "named as asked: {id}");
         assert!(!app.service_start(None, None).ok, "one recording at a time");
         app.pad = TextEdit::new("ship friday");
         app.save_pad();

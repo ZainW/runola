@@ -151,6 +151,12 @@ pub struct Reply {
     /// For a write-up: whether one began. There may have been nothing left to do.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub started: bool,
+    /// A recording start was accepted, but audio is not attached yet. `meeting` is its uid.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+    /// A stop cancelled a pending start before it recorded anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled_start: bool,
 }
 
 impl Reply {
@@ -180,6 +186,12 @@ pub struct Status {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<Recording>,
+    /// The uid reserved for an accepted start that's connecting to audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting: Option<String>,
+    /// The last start that failed, by uid, until a new start is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_failed: Option<Problem>,
     /// Meetings being written up now.
     #[serde(default)]
     pub working: Vec<Job>,
@@ -205,6 +217,9 @@ pub struct Problem {
 pub struct Recording {
     /// The meeting's folder name.
     pub meeting: String,
+    /// The same uid that was returned while this recording was starting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub title: String,
     pub seconds: u64,
     /// Input levels as meter positions, 0 to 1: your microphone, and everyone else.
