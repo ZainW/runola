@@ -658,7 +658,7 @@ crosses both for most of its font instances. Runola's Home, 600 meetings, privat
 release: at `f7c0022` the first frame shaped 52 runs in 1.26 ms; at `1ad86917` 42 runs in
 2.99 ms (N=12 each, `text.shape_ns`). `perf record -F 25000 -e cpu-clock:u`, main thread:
 1.47 ms a launch under `ascii_table::audit`, `rune_font::audit`, `ot::layout::coverage_index`
-and `class_def` on Home, about 4.7 ms on a page with eight font instances. The first
+and `class_def` on Home, about 4.7 ms on a restored meeting page, which uses more faces. The first
 complete buffer went from 15.0 to 22.2 ms across the upgrade, 1.9 of it in this frame. Please
 don't count a window's first frame toward the warm-up, or build the table after the frame is
 presented or off the UI thread; the frame can shape through `rune-font` directly, as a cold
