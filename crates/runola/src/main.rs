@@ -1566,6 +1566,10 @@ fn command_result(result: Result<control::Reply, CallError>) -> std::process::Ex
     }
 }
 
+/// Whether the window is asked for as the event loop starts rather than declared open at
+/// launch: where the CPU paints the first frame, so that no GPU is started ahead of it.
+const OPENS_AFTER_START: bool = cfg!(target_os = "linux");
+
 fn main() -> std::process::ExitCode {
     // Before an update can replace it.
     runola_core::update::remember_exe();
@@ -1678,7 +1682,13 @@ fn main() -> std::process::ExitCode {
                     window_state::save(s);
                 }
             });
-        if service {
+        // Rune starts making a GPU as the event loop starts, for any app that opens a window at
+        // launch, and on Linux that work holds the main thread up for 6 to 7 ms on its way to
+        // the first frame, which the CPU paints and needs no GPU for. An app that starts
+        // without a window gets no such head start: its window, opened below before the loop
+        // runs, is painted and shown first, and Rune makes the GPU for it once that frame is
+        // up. A Mac opens on the GPU and is left as it was.
+        if service || OPENS_AFTER_START {
             app = app.windowless();
         }
         if command.is_some() || service {
@@ -1701,6 +1711,9 @@ fn main() -> std::process::ExitCode {
         let handle = app.handle();
         let worker = std::thread::spawn(move || open_library(std::sync::Arc::new(move || handle.wake())));
         app = app.init(move || App { window_memory, opening: Some(worker), ..App::default() });
+    }
+    if OPENS_AFTER_START && !headless && !service {
+        app.handle().open();
     }
     app.run();
     std::process::ExitCode::SUCCESS
