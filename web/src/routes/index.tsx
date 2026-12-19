@@ -6,14 +6,16 @@ import { TranscriptShot, WindowShot, windowPreloads } from '../components/Shot'
 import { ButtonLink, Code, TextLink } from '../components/ui'
 import { getRelease, type Release } from '../release'
 import { SITE_URL } from '../site'
+import { softwareApplication } from '../structured-data'
 import { color, font, media } from '../tokens.stylex'
 
 export const Route = createFileRoute('/')({
   loader: () => getRelease(),
   staleTime: 60_000,
-  head: () => ({
+  head: ({ loaderData }) => ({
     meta: [{ property: 'og:url', content: `${SITE_URL}/` }],
     links: [{ rel: 'canonical', href: `${SITE_URL}/` }, ...windowPreloads('after')],
+    scripts: [softwareApplication(loaderData)],
   }),
   component: Home,
 })

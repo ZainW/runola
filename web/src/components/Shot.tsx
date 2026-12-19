@@ -60,6 +60,7 @@ export function windowPreloads(name: WindowName) {
     media: `(prefers-color-scheme: ${theme})`,
     imageSrcSet: windowSrcSet(name, theme),
     imageSizes: WINDOW_SIZES,
+    fetchPriority: 'high' as const,
   }))
 }
 

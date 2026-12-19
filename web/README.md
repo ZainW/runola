@@ -12,10 +12,12 @@ pnpm run deploy   # build, then wrangler deploy (needs `wrangler login`)
 
 ## What changes without a deploy
 
-The site asks GitHub for the latest release's `latest.json`, the manifest the Release workflow
-publishes. While there is none (or the repository is private) the download page says Runola
-isn't out yet. Once a release is published it shows the version, the install command, the
-archives and their checksums. The answer is kept for five minutes.
+The site reads the latest release's `latest.json` from the `runola-releases` R2 bucket, the
+manifest `scripts/mirror-release.sh` copies there after the Release workflow publishes it.
+While there is none the download page says Runola isn't out yet. Once a release is published it
+shows the version, the install command, the archives and their checksums. A failed read, a
+malformed manifest or a read slower than 1.5 s counts as no release, and the parsed manifest
+is kept in the Worker's Cache API for five minutes.
 
 `VITE_SAMPLE_RELEASE=1 pnpm dev` shows the site as it looks with a release.
 
@@ -48,5 +50,11 @@ transcript card cropped from `playing` rendered at 1240x640. All are AVIF (`avif
 
 ## Fonts
 
-Inter, Geist Mono and Charter, the faces the app bundles, as `woff2`. Charter is subset to
-Latin with `pyftsubset`. The licences are beside them in `public/fonts`.
+Inter, Geist Mono and Charter, the faces the app bundles, as `woff2`. Charter is a Latin
+subset. Inter and Geist Mono are now subset with `pyftsubset --layout-features='*'` to Latin
+(`U+0020-007E`, `U+00A0-00FF`) plus the non-Latin-1 marks the site uses: Δ, curly quotes,
+dashes, `•`, `…`, arrows (`←`–`↓`), `≥`, `€` and `™` (Inter also keeps `✓`). They keep their
+`wght` axis (400–700) and every OpenType feature their originals had (`calt`, `case`, `locl`,
+`tnum`, `kern` for Inter; `locl` for Geist Mono). Inter went from 90.8 kB to 27.9 kB and Geist
+Mono from 33.2 kB to 14.2 kB. `⌘` (U+2318) is in none of the original faces, so it still comes
+from the system fallback. The licences are beside them in `public/fonts`.
