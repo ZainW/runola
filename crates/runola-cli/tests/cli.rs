@@ -1,0 +1,396 @@
+//! The command line driven as a person does, in a sandbox of its own, so its output and exit
+//! codes are what a terminal sees.
+
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use runola_core::store::Library;
+use tempfile::TempDir;
+
+/// A runtime lock folder all tests in this process share, before any meeting lock is taken.
+fn shared_runtime() -> &'static Path {
+    static RUNTIME: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            // SAFETY: set once before any test takes a meeting lock, and only this test binary
+            // reads it in the parent process.
+            unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
+            dir
+        })
+        .path()
+}
+
+struct Sandbox {
+    tmp: TempDir,
+    home: PathBuf,
+    config: PathBuf,
+    state: PathBuf,
+    data: PathBuf,
+    cache: PathBuf,
+    run: PathBuf,
+    library: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Sandbox {
+        let _ = shared_runtime();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = |name: &str| tmp.path().join(name);
+        let sandbox = Sandbox {
+            home: dir("home"),
+            config: dir("config"),
+            state: dir("state"),
+            data: dir("data"),
+            cache: dir("cache"),
+            run: dir("run"),
+            library: dir("library"),
+            tmp,
+        };
+        for path in [&sandbox.home, &sandbox.config, &sandbox.state, &sandbox.data, &sandbox.cache, &sandbox.run] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::create_dir_all(&sandbox.library).unwrap();
+        sandbox
+    }
+
+    fn sandbox_env(&self, command: &mut Command) {
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.config)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("XDG_RUNTIME_DIR", &self.run)
+            .env("RUNOLA_LIBRARY", &self.library)
+            .env("RUNOLA_KEYRING", "off");
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_runola-cli"));
+        command.args(args);
+        self.sandbox_env(&mut command);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn library(&self) -> Library {
+        Library::open(&self.library).unwrap()
+    }
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn assert_success(out: &Output) {
+    assert!(out.status.success(), "exit {:?}\nstdout: {}\nstderr: {}", out.status.code(), stdout(out), stderr(out));
+}
+
+fn create_meeting(library: &Library, title: &str, at: &str) -> runola_core::store::Meeting {
+    let _ = shared_runtime();
+    let mut meeting = library.create(title, at.parse().unwrap()).unwrap();
+    meeting.set_notes("- my notes").unwrap();
+    meeting
+        .set_transcript(&runola_core::stt::Transcript {
+            engine: "test".into(),
+            segments: vec![runola_core::stt::Segment {
+                speaker: "s1".into(),
+                start_ms: 0,
+                end_ms: 900,
+                text: "Hello.".into(),
+            }],
+        })
+        .unwrap();
+    meeting.rename_speaker("s1", "Priya").unwrap();
+    meeting.set_enhanced("## Notes\n\n## Action items\n- Priya: do the thing\n", "model").unwrap();
+    meeting
+}
+
+fn enable_assistants(sandbox: &Sandbox, access: &str) {
+    assert_success(&sandbox.run(&["assistants", "on"]));
+    assert_success(&sandbox.run(&["assistants", "access", access]));
+}
+
+fn mcp_session(sandbox: &Sandbox, calls: &[(u64, &str, serde_json::Value)]) -> (Vec<serde_json::Value>, String) {
+    let mut input = String::new();
+    input.push_str(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n",
+    );
+    input.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    for (id, tool, args) in calls {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": tool, "arguments": args},
+        });
+        input.push_str(&request.to_string());
+        input.push('\n');
+    }
+    let mut child =
+        sandbox.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let replies =
+        String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    (replies, stderr)
+}
+
+fn dir_exists(path: &Path) -> bool {
+    path.exists()
+}
+
+fn shell_word(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// Runs the command line on a pseudo-terminal, so it asks its questions as it would for a
+/// person, and calls `on_prompt` once the question is waiting for an answer.
+fn interactive(sandbox: &Sandbox, args: &[&str], answer: &str, on_prompt: impl FnOnce()) -> (ExitStatus, String) {
+    let command = format!(
+        "{} {}",
+        shell_word(env!("CARGO_BIN_EXE_runola-cli")),
+        args.iter().map(|a| shell_word(a)).collect::<Vec<_>>().join(" ")
+    );
+    let mut child_command = Command::new("script");
+    child_command.args(["-qec", &command, "/dev/null"]);
+    sandbox.sandbox_env(&mut child_command);
+    let mut child = child_command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = [0u8; 256];
+        loop {
+            match stdout.read(&mut bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(String::from_utf8_lossy(&bytes[..n]).into_owned()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut seen = String::new();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !(seen.contains("to the trash?") && seen.contains("[y/N]")) {
+        let left = until.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(chunk) => seen.push_str(&chunk),
+            Err(_) => {
+                let _ = child.kill();
+                panic!("the question never came: {seen:?}");
+            }
+        }
+    }
+    on_prompt();
+    writeln!(stdin, "{answer}").unwrap();
+    let _ = stdin.flush();
+    drop(stdin);
+    let status = child.wait().unwrap();
+    let mut err = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut err);
+    }
+    let _ = reader.join();
+    for chunk in rx.try_iter() {
+        seen.push_str(&chunk);
+    }
+    seen.push_str(&err);
+    (status, seen)
+}
+
+#[test]
+fn doctor_human_output_matches_master_byte_for_byte() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["doctor"]);
+    assert_success(&out);
+    assert!(out.stderr.is_empty(), "stderr: {}", stderr(&out));
+    let expected = if cfg!(feature = "local") {
+        include_str!("fixtures/doctor-human-local.txt")
+    } else {
+        include_str!("fixtures/doctor-human-nolocal.txt")
+    };
+    let expected = expected.replace("{{SANDBOX}}", &sandbox.tmp.path().display().to_string());
+    assert_eq!(stdout(&out), expected, "doctor's human output changed from master's");
+
+    let json_out = sandbox.run(&["doctor", "--json"]);
+    assert_success(&json_out);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&stdout(&json_out)).unwrap();
+    assert!(!rows.is_empty());
+    for row in &rows {
+        assert!(row["check"].is_string(), "{row}");
+        assert!(row["ok"].is_boolean(), "{row}");
+        assert!(row["detail"].is_string(), "{row}");
+        assert!(row.get("fix").is_some(), "{row}");
+    }
+}
+
+#[test]
+fn mcp_errors_never_show_paths_and_list_action_items_reports_unreadable() {
+    let kinds: Vec<(&str, Vec<u8>)> = vec![
+        ("notes.md", vec![0xff, 0xfe]),
+        ("enhanced.md", vec![0xff, 0xfe]),
+        ("transcript.json", b"{ not json".to_vec()),
+        ("action-items.json", b"{ not json".to_vec()),
+        ("meeting.json", b"{".to_vec()),
+    ];
+    for (file, bytes) in kinds {
+        let sandbox = Sandbox::new();
+        let library = sandbox.library();
+        let meeting = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+        enable_assistants(&sandbox, "read,edit,write_up");
+        std::fs::write(meeting.dir().join(file), bytes).unwrap();
+        let id = meeting.id();
+        let calls = vec![
+            (2, "runola_status", serde_json::json!({})),
+            (3, "list_meetings", serde_json::json!({})),
+            (4, "list_action_items", serde_json::json!({"status": "all"})),
+            (5, "search_meetings", serde_json::json!({"query": "Pricing"})),
+            (6, "read_meeting", serde_json::json!({"meeting": id})),
+            (7, "read_transcript", serde_json::json!({"meeting": id})),
+            (8, "rename_speaker", serde_json::json!({"meeting": id, "speaker": "s1", "name": "Priya"})),
+            (9, "retitle_meeting", serde_json::json!({"meeting": id, "title": "Pricing call"})),
+            (10, "write_up_meeting", serde_json::json!({"meeting": id})),
+            (11, "rewrite_notes", serde_json::json!({"meeting": id})),
+            (12, "start_recording", serde_json::json!({})),
+            (13, "stop_recording", serde_json::json!({})),
+        ];
+        let (replies, err) = mcp_session(&sandbox, &calls);
+        let library_path = sandbox.library.display().to_string();
+        let home_path = sandbox.home.display().to_string();
+        assert!(!err.contains(&library_path) && !err.contains(&home_path), "{file}: stderr leaked a path: {err}");
+        let all = serde_json::to_string(&replies).unwrap();
+        assert!(!all.contains(&library_path) && !all.contains(&home_path), "{file}: a response leaked a path: {all}");
+        assert!(replies.iter().any(|r| r["id"] == 11), "{file}: the last call was answered");
+
+        // A file that makes the meeting unreadable is named in the list, not silently left out.
+        let listed = replies.iter().find(|r| r["id"] == 4).unwrap();
+        let out = &listed["result"]["structuredContent"];
+        if matches!(file, "enhanced.md" | "action-items.json") {
+            assert_eq!(out["unreadable"]["count"], 1, "{file}: {listed}");
+            assert_eq!(out["unreadable"]["meetings"][0], "Pricing call", "{file}: {listed}");
+        }
+    }
+}
+
+#[test]
+fn keep_refuses_when_the_recording_is_already_gone() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let mut gone = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
+    std::fs::write(gone.mic_track(), b"audio").unwrap();
+    gone.modify(|meta| {
+        meta.audio_removed = Some(runola_core::store::AudioRemoved { at: jiff::Timestamp::now(), after_days: 30 });
+    })
+    .unwrap();
+    let out = sandbox.run(&["keep", &gone.id()]);
+    assert!(!out.status.success(), "nothing to keep: {out:?}");
+    let said = stderr(&out);
+    assert!(said.contains("recording") && said.contains("already gone"), "{said}");
+    assert!(!library.find(&gone.id()).unwrap().meta.keep_audio);
+
+    let kept = create_meeting(&library, "Design crit", "2026-11-11T09:00:00[UTC]");
+    assert_success(&sandbox.run(&["keep", &kept.id()]));
+    let shown = sandbox.run(&["show", &kept.id(), "--json"]);
+    assert_success(&shown);
+    let value: serde_json::Value = serde_json::from_str(&stdout(&shown)).unwrap();
+    assert_eq!(value["keep_audio"], true);
+}
+
+#[test]
+fn trash_on_a_busy_meeting_exits_with_the_busy_code() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
+    let claimed = library.find(&meeting.id()).unwrap();
+    let _claim = claimed.claim().unwrap();
+    let mut command = sandbox.command(&["trash", &meeting.id(), "--yes"]);
+    command.env("XDG_RUNTIME_DIR", shared_runtime());
+    let out = command.output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "busy is exit 5\nstdout: {}\nstderr: {}", stdout(&out), stderr(&out));
+    assert!(meeting.dir().join("meeting.json").is_file(), "the meeting is still there");
+}
+
+#[test]
+fn declining_trash_with_json_says_nothing_was_moved_and_exits_zero() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
+    let (status, said) = interactive(&sandbox, &["trash", &meeting.id(), "--json"], "n", || {});
+    assert!(status.success(), "declining exits 0 as other confirm-first commands do: {said}");
+    let start = said.find('{').expect("a JSON answer");
+    let value: serde_json::Value =
+        serde_json::Deserializer::from_str(&said[start..]).into_iter().next().unwrap().unwrap();
+    assert_eq!(value["moved"], false, "{said}");
+    assert_eq!(value["message"], "Nothing was moved.", "{said}");
+    assert!(meeting.dir().join("meeting.json").is_file(), "nothing was moved");
+}
+
+#[test]
+fn trash_refuses_without_a_real_cross_process_lock() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let meeting = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
+    let unusable = sandbox.tmp.path().join("not a runtime folder");
+    std::fs::write(&unusable, "not a folder").unwrap();
+    let mut command = sandbox.command(&["trash", &meeting.id(), "--yes"]);
+    command.env("XDG_RUNTIME_DIR", &unusable);
+    let out = command.output().unwrap();
+    assert!(!out.status.success(), "no real lock, no move: {out:?}");
+    let said = stderr(&out);
+    assert!(said.contains("lock") && said.contains("wasn't moved"), "{said}");
+    assert!(meeting.dir().join("meeting.json").is_file(), "the meeting is still there");
+}
+
+#[test]
+fn trash_refuses_when_the_folder_changed_while_deciding() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let first = create_meeting(&library, "Pricing call", "2026-11-10T09:00:00[UTC]");
+    let second = create_meeting(&library, "Design crit", "2026-11-11T09:00:00[UTC]");
+    let first_dir = first.dir().to_path_buf();
+    let second_dir = second.dir().to_path_buf();
+    let held = sandbox.tmp.path().join("held");
+    let swap_first = first_dir.clone();
+    let swap_second = second_dir.clone();
+    let swap_held = held.clone();
+    let (status, said) = interactive(&sandbox, &["trash", &first.id()], "y", move || {
+        // Someone moves the meeting just shown away and puts another one in its folder.
+        std::fs::rename(&swap_first, &swap_held).unwrap();
+        std::fs::rename(&swap_second, &swap_first).unwrap();
+    });
+    assert!(!status.success(), "refused: {said}");
+    assert!(said.contains("the meeting changed while you were deciding; nothing was moved"), "{said}");
+    assert!(held.is_dir(), "the meeting first shown is still there");
+    assert!(first_dir.join("meeting.json").is_file(), "the meeting swapped in wasn't moved either");
+}
+
+#[test]
+fn trash_refuses_a_symlinked_meeting_folder() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.library();
+    let outside = Library::open(sandbox.tmp.path().join("outside")).unwrap();
+    let target = create_meeting(&outside, "Outside", "2026-11-10T09:00:00[UTC]");
+    let link = library.root().join("alias");
+    std::os::unix::fs::symlink(target.dir(), &link).unwrap();
+
+    let out = sandbox.run(&["trash", "alias", "--yes"]);
+    assert!(!out.status.success(), "a symlink isn't moved: {out:?}");
+    let said = stderr(&out);
+    assert!(said.contains("link") && said.contains("wasn't moved"), "{said}");
+    assert!(dir_exists(target.dir()), "the folder it pointed at is still there");
+    assert!(std::fs::symlink_metadata(&link).is_ok(), "and the link is still there");
+}

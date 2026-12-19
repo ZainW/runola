@@ -1075,6 +1075,108 @@ pub fn hide(query: &str, keep: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn keep(query: &str, keep: bool) -> Result<()> {
+    let (_, library) = open_library()?;
+    let mut meeting = find(&library, query)?;
+    let claim = meeting.claim().with_context(|| {
+        format!(
+            "\"{}\" is being recorded or written up, so its recording can't be kept differently yet",
+            meeting.meta.title
+        )
+    })?;
+    meeting.reload()?;
+    if keep && meeting.meta.audio_removed.is_some() {
+        bail!("the recording of \"{}\" is already gone, so it can't be kept", meeting.meta.title);
+    }
+    meeting.set_keep_audio(keep, &claim)?;
+    drop(claim);
+    service::changed(&meeting.id());
+    println!(
+        "{} {}",
+        meeting.meta.title,
+        if keep { "keeps its recording" } else { "lets its recording follow the recording setting again" }
+    );
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct TrashJson {
+    moved: bool,
+    id: String,
+    folder: String,
+    title: String,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_trash: Option<String>,
+}
+
+pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
+    let (_, library) = open_library()?;
+    let mut meeting = find(&library, query)?;
+    let (id, folder, title) = (meeting.uid(), meeting.id(), meeting.meta.title.clone());
+    if std::fs::symlink_metadata(meeting.dir()).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!("\"{title}\" is a link, not a folder in the library, so it wasn't moved");
+    }
+    if meeting.claimed_elsewhere() {
+        return Err(runola_core::store::Busy(format!(
+            "\"{title}\" is being recorded or written up, so it can't be moved to the trash"
+        ))
+        .into());
+    }
+    if !yes {
+        if !term::interactive() {
+            bail!("nothing was moved: add --yes to move \"{title}\" to the trash without being asked");
+        }
+        let question = format!("Move \"{title}\" to the trash? You can still put it back from the Trash.");
+        if !term::confirm(&question, false)? {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "moved": false,
+                        "message": "Nothing was moved.",
+                    }))?
+                );
+            } else {
+                println!("Nothing was moved.");
+            }
+            return Ok(());
+        }
+    }
+    let claim = meeting
+        .claim()
+        .with_context(|| format!("\"{title}\" is being recorded or written up, so it can't be moved to the trash"))?;
+    if !claim.is_cross_process() {
+        bail!(
+            "Runola can't lock \"{title}\" against other Runolas (its runtime lock folder isn't usable), so it wasn't moved to the trash"
+        );
+    }
+    if meeting.reload().is_err() || meeting.id() != folder || meeting.uid() != id {
+        bail!("the meeting changed while you were deciding; nothing was moved");
+    }
+    if std::fs::symlink_metadata(meeting.dir()).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!("\"{title}\" is a link, not a folder in the library, so it wasn't moved");
+    }
+    let dir = std::fs::canonicalize(meeting.dir()).context("finding the meeting's folder")?;
+    let moved = runola_core::trash::to_trash(&dir).context("moving the meeting to the trash");
+    drop(claim);
+    let in_trash = moved?;
+    if json {
+        let out = TrashJson {
+            moved: true,
+            id,
+            folder,
+            title,
+            path: dir.display().to_string(),
+            in_trash: in_trash.map(|path| path.display().to_string()),
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("Moved \"{title}\" to the trash.");
+    }
+    Ok(())
+}
+
 pub fn open(query: &str) -> Result<()> {
     let (_, library) = open_library()?;
     let meeting = find(&library, query)?;

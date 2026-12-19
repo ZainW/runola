@@ -20,6 +20,7 @@ use runola_core::playback::Player;
 use runola_core::retention::{self, KeepAudio};
 use runola_core::store::{self, DEFAULT_TITLE, Library, Status};
 use runola_core::stt::{Transcript, YOU};
+use runola_core::trash::to_trash;
 
 use crate::app::{Meeting, ModelFetch, Rough, Stage, Turn, Voice};
 use crate::doc;
@@ -939,6 +940,9 @@ impl Engine {
         // Held while it moves, so nothing here or elsewhere starts writing to the folder as it
         // goes; refused if this Runola is recording it or writing it up.
         let claim = self.find(id)?.claim().context("it is being recorded or written up")?;
+        if !claim.is_cross_process() {
+            anyhow::bail!("it can't be locked against other Runolas: the runtime lock folder isn't usable");
+        }
         if self.player.as_ref().is_some_and(|(playing, _)| playing == id) {
             self.player = None;
         }
@@ -995,26 +999,6 @@ pub struct Trashed {
     /// Where it is now, where the trash says.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     in_trash: Option<std::path::PathBuf>,
-}
-
-/// Moves `dir` to the trash, returning where it went when the trash says.
-#[cfg(target_os = "macos")]
-fn to_trash(dir: &Path) -> Result<Option<std::path::PathBuf>> {
-    use objc2_foundation::{NSFileManager, NSString, NSURL};
-    let path = dir.to_str().context("the folder's name isn't UTF-8")?;
-    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
-    let mut put = None;
-    NSFileManager::defaultManager()
-        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut put))
-        .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
-    Ok(put.and_then(|url| url.path()).map(|path| std::path::PathBuf::from(path.to_string())))
-}
-
-/// Moves `dir` to the trash, which keeps where it came from.
-#[cfg(not(target_os = "macos"))]
-fn to_trash(dir: &Path) -> Result<Option<std::path::PathBuf>> {
-    trash::delete(dir)?;
-    Ok(None)
 }
 
 /// The folder moved back from where the Trash put it. macOS guards the Trash: without Full

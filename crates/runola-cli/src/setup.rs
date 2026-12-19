@@ -295,12 +295,69 @@ enum Check {
     Bad(String, String),
 }
 
-fn report(check: &Check) {
-    match check {
-        Check::Good(what) => println!("  ok    {what}"),
-        Check::Note(what) => println!("  note  {what}"),
-        Check::Bad(what, fix) => println!("  fix   {what}\n        {fix}"),
+/// One check as `runola doctor --json` gives it.
+#[derive(serde::Serialize)]
+struct DoctorCheck {
+    check: &'static str,
+    ok: bool,
+    detail: String,
+    fix: Option<String>,
+}
+
+/// A doctor run's checks, printed as they come or kept for `--json`. Buffering the human lines
+/// too keeps the output the same whatever makes the checks.
+struct DoctorReport {
+    json: bool,
+    rows: Vec<DoctorCheck>,
+    lines: Vec<String>,
+}
+
+impl DoctorReport {
+    fn new(json: bool) -> Self {
+        Self { json, rows: Vec::new(), lines: Vec::new() }
     }
+
+    fn section(&mut self, title: &str) {
+        if !self.json {
+            self.lines.push(title.to_string());
+        }
+    }
+
+    fn check(&mut self, name: &'static str, check: &Check) {
+        if self.json {
+            let (ok, detail, fix) = match check {
+                Check::Good(what) => (true, what.clone(), None),
+                Check::Note(what) => (true, what.clone(), None),
+                Check::Bad(what, fix) => (false, what.clone(), Some(fix.clone())),
+            };
+            self.rows.push(DoctorCheck { check: name, ok, detail, fix });
+        } else {
+            self.lines.push(check_line(check));
+        }
+    }
+
+    fn finish(&self) -> Result<()> {
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&self.rows)?);
+        } else {
+            for line in &self.lines {
+                println!("{line}");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_line(check: &Check) -> String {
+    match check {
+        Check::Good(what) => format!("  ok    {what}"),
+        Check::Note(what) => format!("  note  {what}"),
+        Check::Bad(what, fix) => format!("  fix   {what}\n        {fix}"),
+    }
+}
+
+fn report(check: &Check) {
+    println!("{}", check_line(check));
 }
 
 fn get(url: &str, key: &str) -> Result<(u16, String)> {
@@ -521,62 +578,76 @@ fn check_plan(config: &Config, found: &Found) -> Check {
     Check::Good(format!("Notes: your {} plan, through {} ({}), {shown}", plan.name(), plan.app(), tilde(&app.program)))
 }
 
-pub fn doctor() -> Result<()> {
-    println!("Settings");
+pub fn doctor(json: bool) -> Result<()> {
+    let mut out = DoctorReport::new(json);
+    out.section("Settings");
     let config = match Config::load() {
         Ok(config) => {
-            report(&Check::Good(format!("{} reads", tilde(&Config::path()?))));
+            out.check("settings", &Check::Good(format!("{} reads", tilde(&Config::path()?))));
             config
         }
         Err(e) => {
-            report(&Check::Bad(format!("{e:#}"), format!("fix or remove {}", tilde(&Config::path()?))));
-            return Ok(());
+            out.check("settings", &Check::Bad(format!("{e:#}"), format!("fix or remove {}", tilde(&Config::path()?))));
+            return out.finish();
         }
     };
     if let Err(why) = keys::available(keys::system()) {
-        report(&Check::Note(format!(
-            "no system keyring ({}), so API keys are kept in the settings file, which only you can read",
-            why.0
-        )));
+        out.check(
+            "keyring",
+            &Check::Note(format!(
+                "no system keyring ({}), so API keys are kept in the settings file, which only you can read",
+                why.0
+            )),
+        );
     }
     let library = config.library_dir()?;
     let writable = runola_core::store::Library::open(&library)
         .and_then(|_| tempfile::NamedTempFile::new_in(&library).map_err(Into::into))
         .is_ok();
-    report(&match writable {
-        true => Check::Good(format!("meetings go in {}", tilde(&library))),
-        false => Check::Bad(
-            format!("can't write to {}", tilde(&library)),
-            "choose another folder with `runola setup`".into(),
-        ),
-    });
+    out.check(
+        "library",
+        &match writable {
+            true => Check::Good(format!("meetings go in {}", tilde(&library))),
+            false => Check::Bad(
+                format!("can't write to {}", tilde(&library)),
+                "choose another folder with `runola setup`".into(),
+            ),
+        },
+    );
 
-    println!("Recording");
+    out.section("Recording");
     match runola_core::capture::microphones() {
         Ok(found) => {
             let chosen = config.capture.microphone.as_deref();
             match chosen {
-                None if found.is_empty() => report(&Check::Bad(
-                    "no microphone is connected".into(),
-                    "plug one in; `runola microphones` lists them".into(),
-                )),
-                None => report(&Check::Good("the system's default microphone".into())),
+                None if found.is_empty() => out.check(
+                    "microphone",
+                    &Check::Bad(
+                        "no microphone is connected".into(),
+                        "plug one in; `runola microphones` lists them".into(),
+                    ),
+                ),
+                None => out.check("microphone", &Check::Good("the system's default microphone".into())),
                 Some(id) => match found.iter().find(|m| m.id == id) {
-                    Some(m) => report(&Check::Good(format!("microphone: {}", m.name))),
-                    None => {
-                        report(&Check::Note("the chosen microphone isn't connected, so the default is used".into()))
-                    }
+                    Some(m) => out.check("microphone", &Check::Good(format!("microphone: {}", m.name))),
+                    None => out.check(
+                        "microphone",
+                        &Check::Note("the chosen microphone isn't connected, so the default is used".into()),
+                    ),
                 },
             }
         }
-        Err(e) => report(&Check::Bad(
-            format!("can't list microphones: {e:#}"),
-            "is the audio server (PipeWire) running?".into(),
-        )),
+        Err(e) => out.check(
+            "microphone",
+            &Check::Bad(format!("can't list microphones: {e:#}"), "is the audio server (PipeWire) running?".into()),
+        ),
     }
-    report(&Check::Note("system audio is checked by `runola setup`, which records a moment of it".into()));
+    out.check(
+        "system_audio",
+        &Check::Note("system audio is checked by `runola setup`, which records a moment of it".into()),
+    );
 
-    println!("Transcription");
+    out.section("Transcription");
     match config.stt_engine() {
         SttEngine::Local => {
             let model = config.stt.local.model;
@@ -585,58 +656,71 @@ pub fn doctor() -> Result<()> {
                 Some(language) => format!("{} ({})", model.name(), runola_core::config::language_name(language)),
                 None => model.name().to_owned(),
             };
-            report(&match present {
-                Some(true) => Check::Good(format!("on this machine with {with}; the models are downloaded")),
-                Some(false) => Check::Note(format!(
-                    "on this machine with {with}; the first meeting downloads about {} of models",
-                    model.download_size()
-                )),
-                None => Check::Bad(
-                    "this build has no on-device engine".into(),
-                    "choose Soniox: `runola setup --engine soniox`".into(),
-                ),
-            });
+            out.check(
+                "transcription",
+                &match present {
+                    Some(true) => Check::Good(format!("on this machine with {with}; the models are downloaded")),
+                    Some(false) => Check::Note(format!(
+                        "on this machine with {with}; the first meeting downloads about {} of models",
+                        model.download_size()
+                    )),
+                    None => Check::Bad(
+                        "this build has no on-device engine".into(),
+                        "choose Soniox: `runola setup --engine soniox`".into(),
+                    ),
+                },
+            );
         }
-        SttEngine::Soniox => report(&check_key(Key::Soniox, &config)),
+        SttEngine::Soniox => out.check("transcription", &check_key(Key::Soniox, &config)),
     }
 
-    println!("Notes");
+    out.section("Notes");
     for check in check_notes(&config, &notes::discover()) {
-        report(&check);
+        out.check("notes", &check);
     }
 
-    println!("Runola");
+    out.section("Runola");
     match crate::service::status() {
-        Some(status) => report(&Check::Good(format!("running (version {})", status.version))),
-        None => {
-            report(&Check::Note("not running; it starts when you open it, record, or an assistant needs it".into()))
-        }
+        Some(status) => out.check("service", &Check::Good(format!("running (version {})", status.version))),
+        None => out.check(
+            "service",
+            &Check::Note("not running; it starts when you open it, record, or an assistant needs it".into()),
+        ),
     }
-    report(&match system::autostart_enabled() {
-        true => Check::Good("starts at login".into()),
-        false => Check::Note("doesn't start at login: `runola autostart on`".into()),
-    });
+    out.check(
+        "autostart",
+        &match system::autostart_enabled() {
+            true => Check::Good("starts at login".into()),
+            false => Check::Note("doesn't start at login: `runola autostart on`".into()),
+        },
+    );
     let on_path = std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join("runola").is_file()));
-    report(&match on_path {
-        true => Check::Good("`runola` is on the PATH".into()),
-        false => Check::Note("`runola` isn't on your PATH: `runola cli install`".into()),
-    });
+    out.check(
+        "path",
+        &match on_path {
+            true => Check::Good("`runola` is on the PATH".into()),
+            false => Check::Note("`runola` isn't on your PATH: `runola cli install`".into()),
+        },
+    );
 
-    println!("Assistants");
+    out.section("Assistants");
     let connected: Vec<&str> = clients::connected().into_iter().map(|c| c.name()).collect();
-    report(&match (config.assistants.enabled, connected.is_empty()) {
-        (false, _) => {
-            Check::Note("off: `runola assistants connect` to let Claude Code and others read your meetings".into())
-        }
-        (true, true) => Check::Note("on, but none is connected: `runola assistants connect`".into()),
-        (true, false) => Check::Good(format!(
-            "{} may {}",
-            connected.join(", "),
-            config.assistants.access.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
-        )),
-    });
-    Ok(())
+    out.check(
+        "assistants",
+        &match (config.assistants.enabled, connected.is_empty()) {
+            (false, _) => {
+                Check::Note("off: `runola assistants connect` to let Claude Code and others read your meetings".into())
+            }
+            (true, true) => Check::Note("on, but none is connected: `runola assistants connect`".into()),
+            (true, false) => Check::Good(format!(
+                "{} may {}",
+                connected.join(", "),
+                config.assistants.access.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
+            )),
+        },
+    );
+    out.finish()
 }
 
 /// Whether the on-device engine's models are on disk, or `None` without that engine.
@@ -746,7 +830,7 @@ pub fn setup(args: SetupArgs) -> Result<()> {
         })?;
         save_recording_choices(recording.0, recording.1)?;
         println!("Saved {}.", tilde(&Config::path()?));
-        return doctor();
+        return doctor(false);
     }
 
     println!("Runola keeps each meeting as a plain folder: your notes, the transcript, the finished");

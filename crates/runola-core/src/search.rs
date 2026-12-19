@@ -186,7 +186,7 @@ pub fn find_in(meeting: &Meeting, query: &str, limit: usize) -> Result<Vec<Hit>>
     if !files.might_contain(&needle) {
         return Ok(hits);
     }
-    let (notes, enhanced, transcript) = files.into_parts()?;
+    let (notes, enhanced, transcript) = files.into_parts(meeting)?;
     for (place, text) in [(Place::MyNotes, notes), (Place::Notes, enhanced)] {
         for line in text.lines() {
             if hits.len() >= limit {
@@ -222,17 +222,23 @@ const SEARCHED: [&str; 3] = ["notes.md", "enhanced.md", "transcript.json"];
 
 impl Files {
     fn read(meeting: &Meeting) -> Result<Files> {
-        let read = |name: &str| -> Result<Option<Vec<u8>>> {
-            let path = meeting.dir().join(name);
+        let read = |name: &str, kind: &str| -> Result<Option<Vec<u8>>> {
+            let Some(path) = meeting.content_file(name) else { return Ok(None) };
             match std::fs::read(&path) {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+                Err(e) => Err(e)
+                    .with_context(|| format!("reading {}", path.display()))
+                    .map_err(|e| meeting.file_error(kind, e)),
             }
         };
         Ok(Files {
             meeting_dir: meeting.dir().to_path_buf(),
-            bytes: [read(SEARCHED[0])?, read(SEARCHED[1])?, read(SEARCHED[2])?],
+            bytes: [
+                read(SEARCHED[0], "notes")?,
+                read(SEARCHED[1], "finished notes")?,
+                read(SEARCHED[2], "transcript")?,
+            ],
         })
     }
 
@@ -244,19 +250,22 @@ impl Files {
     }
 
     /// The notes and finished notes as text, and the transcript parsed, from the bytes read.
-    fn into_parts(self) -> Result<(String, String, Option<crate::stt::Transcript>)> {
+    fn into_parts(self, meeting: &Meeting) -> Result<(String, String, Option<crate::stt::Transcript>)> {
         let dir = self.meeting_dir;
         let [notes, enhanced, transcript] = self.bytes;
-        let text = |bytes: Option<Vec<u8>>, name: &str| -> Result<String> {
+        let text = |bytes: Option<Vec<u8>>, name: &str, kind: &str| -> Result<String> {
             String::from_utf8(bytes.unwrap_or_default())
                 .with_context(|| format!("reading {}", dir.join(name).display()))
+                .map_err(|e| meeting.file_error(kind, e))
         };
         let transcript = transcript
             .map(|bytes| {
-                serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", dir.join(SEARCHED[2]).display()))
+                serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parsing {}", dir.join(SEARCHED[2]).display()))
+                    .map_err(|e| meeting.file_error("transcript", e))
             })
             .transpose()?;
-        Ok((text(notes, SEARCHED[0])?, text(enhanced, SEARCHED[1])?, transcript))
+        Ok((text(notes, SEARCHED[0], "notes")?, text(enhanced, SEARCHED[1], "finished notes")?, transcript))
     }
 }
 
@@ -265,10 +274,13 @@ impl Files {
 /// properly. Most searches find nothing in most meetings, and parsing every transcript to learn
 /// that was nearly all of their time.
 pub fn might_contain(meeting: &Meeting, needle: &str) -> bool {
-    SEARCHED.iter().enumerate().any(|(i, file)| match std::fs::read(meeting.dir().join(file)) {
-        Ok(bytes) => bytes_might_contain(&bytes, needle, i == 2),
-        // Not there is nothing to find; unreadable is for the real search to report.
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    SEARCHED.iter().enumerate().any(|(i, file)| {
+        let Some(path) = meeting.content_file(file) else { return false };
+        match std::fs::read(path) {
+            Ok(bytes) => bytes_might_contain(&bytes, needle, i == 2),
+            // Not there is nothing to find; unreadable is for the real search to report.
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
     })
 }
 
