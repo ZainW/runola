@@ -178,7 +178,7 @@ impl Command {
     }
 
     /// More words it answers to than its title has.
-    fn also(self) -> &'static str {
+    fn also(self, s: &App) -> &'static str {
         match self {
             Command::NewMeeting => "record start call",
             Command::Import => "open file audio video zoom meet memo",
@@ -197,7 +197,9 @@ impl Command {
             Command::SaveMarkdown => "export file download md",
             Command::ShowInFolder => "reveal files finder open location",
             Command::CopyTranscript => "clipboard",
-            Command::Keep => "private hide hidden assistants claude cursor mcp",
+            // Each direction has words of its own, so typing one never finds the other.
+            Command::Keep if s.open().is_some_and(|m| m.kept) => "show allow reveal unhide visible",
+            Command::Keep => "private hide hidden keep",
             Command::GoActionItems => "tasks todo open page",
             Command::GoPeople => "contacts attendees speakers page",
             Command::Speed => "faster slower rate audio 1x 2x",
@@ -248,6 +250,13 @@ impl Command {
         }
     }
 
+    /// Whether it removes or rewrites what a meeting holds, or who can see it. The palette
+    /// lists these after everything else, and never does one on Enter alone: it takes an arrow
+    /// key or the pointer to pick it, as with Ask.
+    pub fn destructive(self) -> bool {
+        matches!(self, Command::Trash | Command::WriteUpAgain | Command::NotesFor | Command::Keep)
+    }
+
     /// Whether it can be done now; the palette leaves out what can't.
     fn available(self, s: &App) -> bool {
         let open = s.open();
@@ -282,8 +291,12 @@ impl Command {
     /// Whether every word typed starts a word of its title, or of the words it also answers to.
     fn matches(self, s: &App, words: &[String]) -> bool {
         let title = self.title(s).to_lowercase();
-        let own: Vec<&str> = title.split(|c: char| !c.is_alphanumeric()).chain(self.also().split(' ')).collect();
-        words.iter().all(|w| own.iter().any(|o| o.starts_with(w.as_str())))
+        let own: Vec<&str> = title.split(|c: char| !c.is_alphanumeric()).chain(self.also(s).split(' ')).collect();
+        // Punctuation after a word, as in the title "Notes for…", is not part of it.
+        words
+            .iter()
+            .map(|w| w.trim_end_matches(|c: char| !c.is_alphanumeric()))
+            .all(|w| own.iter().any(|o| o.starts_with(w)))
     }
 
     /// Does it. `dark` is how the window looks now, which switching appearance turns over.
@@ -400,11 +413,15 @@ pub fn items(s: &App) -> Vec<Item> {
     let commands = Command::ALL.into_iter().filter(|c| c.available(s));
     if typed.is_empty() {
         let recent = s.meetings.iter().take(RECENT).map(|m| Item::Recent(m.id.clone()));
-        return recent.chain(commands.map(Item::Command)).collect();
+        let (careful, plain): (Vec<Command>, Vec<Command>) = commands.partition(|c| c.destructive());
+        return recent.chain(plain.into_iter().chain(careful).map(Item::Command)).collect();
     }
     let words: Vec<String> = typed.split_whitespace().map(str::to_owned).collect();
     let found = (0..palette.found.len()).map(Item::Found);
-    let commands = commands.filter(|c| c.matches(s, &words)).map(Item::Command);
+    // What changes or removes data comes last, below every other command.
+    let (careful, plain): (Vec<Command>, Vec<Command>) =
+        commands.filter(|c| c.matches(s, &words)).partition(|c| c.destructive());
+    let commands = plain.into_iter().chain(careful).map(Item::Command);
     if palette.question().is_some() {
         std::iter::once(Item::Ask).chain(found).chain(commands).collect()
     } else {
@@ -455,11 +472,13 @@ pub fn row_key(at: usize) -> String {
 }
 
 /// The row Enter does once `palette` has searched: none when the first row is asking about
-/// words that aren't a question, so Enter never sends your meetings anywhere by surprise.
+/// words that aren't a question, or a command that changes data, so Enter never sends your
+/// meetings anywhere or rewrites them by surprise.
 fn first_row(s: &App) -> Option<usize> {
     let palette = s.palette.as_ref()?;
     match items(s).first() {
         Some(Item::Ask) if palette.question().is_none() => None,
+        Some(Item::Command(command)) if command.destructive() => None,
         Some(_) => Some(0),
         None => None,
     }
@@ -1115,6 +1134,67 @@ mod tests {
         app.meeting_mut("roadmap").unwrap().stage = crate::app::Stage::Writing;
         assert!(!offers(&mut app, "delete", Command::Trash));
         assert!(!offers(&mut app, "template", Command::NotesFor));
+    }
+
+    #[test]
+    fn enter_never_takes_a_command_that_changes_data_however_much_of_its_words_is_typed() {
+        for kept in [false, true] {
+            let mut app = app();
+            app.select("roadmap");
+            let m = app.meeting_mut("roadmap").unwrap();
+            m.dir = Some(std::env::temp_dir());
+            m.kept = kept;
+            let mut tried = 0;
+            let commands: Vec<Command> =
+                Command::ALL.into_iter().filter(|c| c.destructive() && c.available(&app)).collect();
+            for command in commands {
+                let title = command.title(&app).to_lowercase();
+                let mut typed_words: Vec<String> = Vec::new();
+                for word in title.split(|c: char| !c.is_alphanumeric()).chain(command.also(&app).split(' ')) {
+                    typed_words.extend((1..=word.len()).filter_map(|n| word.get(..n)).map(str::to_string));
+                }
+                typed_words.extend((1..=title.len()).filter_map(|n| title.get(..n)).map(str::to_string));
+                for words in typed_words {
+                    typed(&mut app, &words);
+                    tried += 1;
+                    let first = first_row(&app).map(|at| items(&app)[at].clone());
+                    assert!(
+                        !matches!(first, Some(Item::Command(c)) if c.destructive()),
+                        "{words:?} would run {first:?} on Enter"
+                    );
+                    // It is still there to pick with the arrow keys, below the other commands.
+                    if words == title {
+                        let rows = items(&app);
+                        assert!(rows.contains(&Item::Command(command)), "{words:?}");
+                    }
+                }
+            }
+            assert!(tried > 50, "{tried}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_changes_data_is_listed_below_the_commands_that_do_not() {
+        let mut app = app();
+        app.select("roadmap");
+        typed(&mut app, "re");
+        let rows = items(&app);
+        let at = |c: Command| rows.iter().position(|r| *r == Item::Command(c));
+        assert!(at(Command::Rename).unwrap() < at(Command::WriteUpAgain).unwrap(), "{rows:?}");
+        assert_eq!(rows.last(), Some(&Item::Ask));
+    }
+
+    #[test]
+    fn hiding_and_showing_a_meeting_are_found_by_different_words() {
+        let mut app = app();
+        app.select("roadmap");
+        assert!(offers(&mut app, "private", Command::Keep));
+        assert!(!offers(&mut app, "unhide", Command::Keep));
+        app.meeting_mut("roadmap").unwrap().kept = true;
+        assert!(!offers(&mut app, "private", Command::Keep), "searching private never reveals");
+        for words in ["show", "allow", "let", "unhide"] {
+            assert!(offers(&mut app, words, Command::Keep), "{words}");
+        }
     }
 
     #[test]
