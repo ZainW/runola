@@ -955,6 +955,7 @@ impl Import {
 
 pub struct App {
     pub engine: Option<Engine>,
+    pub opening: Option<std::thread::JoinHandle<crate::Opening>>,
     pub startup: Option<crate::Startup>,
     /// Why there is no engine although this is not a headless run: the settings or the library
     /// couldn't be opened. Recording is then refused, never pretended.
@@ -1128,6 +1129,7 @@ impl Default for App {
     fn default() -> Self {
         App {
             engine: None,
+            opening: None,
             startup: None,
             unavailable: None,
             transcribes_here: false,

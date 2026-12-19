@@ -54,16 +54,26 @@ struct Startup {
     record: bool,
 }
 
-fn setup(s: &mut App, waker: Waker) {
-    if HEADLESS.load(Ordering::Relaxed) {
-        return;
-    }
+struct Opening {
+    automatic_updates: bool,
+    library: anyhow::Result<(Vec<app::Meeting>, Engine, Config)>,
+}
+
+fn open_library(waker: Waker) -> Opening {
     let config = Config::for_launch();
-    s.updater.start(waker.clone(), config.as_ref().map_or(true, |config| config.updates.automatic));
-    match config.and_then(|config| {
-        let mut engine = Engine::from_config(waker.clone(), &config)?;
+    let automatic_updates = config.as_ref().map_or(true, |config| config.updates.automatic);
+    let library = config.and_then(|config| {
+        let mut engine = Engine::from_config(waker, &config)?;
         Ok((engine.initial_meetings()?, engine, config))
-    }) {
+    });
+    Opening { automatic_updates, library }
+}
+
+fn setup(s: &mut App, waker: Waker) {
+    let Some(worker) = s.opening.take() else { return };
+    let opening = worker.join().expect("opening the library panicked");
+    s.updater.start(waker.clone(), opening.automatic_updates);
+    match opening.library {
         Ok((meetings, engine, config)) => {
             s.keep_audio = config.capture.keep_audio;
             s.experimental = config.experimental.clone();
@@ -1612,7 +1622,6 @@ fn main() -> std::process::ExitCode {
         ..AppSpec::new("Runola", size, App::default, ui::view)
     };
     let mut app = ui::menu::install(rune::App::new(spec))
-        .init(move || App { window_memory, ..App::default() })
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((13.0, 13.0)), drag_regions: true })
         .standard_menus()
         .on_quit_request(
@@ -1672,6 +1681,11 @@ fn main() -> std::process::ExitCode {
             }
             eprintln!("warning: the command line, hotkeys and assistants can't reach Runola: {e:#}");
         }
+        // Only the instance that owns the library can reserve unfinished work. Read the
+        // first window's rows while Rune starts, before any control requests can land.
+        let handle = app.handle();
+        let worker = std::thread::spawn(move || open_library(std::sync::Arc::new(move || handle.wake())));
+        app = app.init(move || App { window_memory, opening: Some(worker), ..App::default() });
     }
     app.run();
     std::process::ExitCode::SUCCESS
