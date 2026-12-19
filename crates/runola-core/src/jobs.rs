@@ -52,8 +52,20 @@ const LOOK_EVERY: Duration = Duration::from_millis(100);
 
 /// Asks a job to stop. Clones share one flag. A job checks it where stopping is clean: while
 /// waiting for a slot, between requests, while waiting on a service.
-#[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<Cancellation>);
+
+#[derive(Default)]
+struct Cancellation {
+    stopped: AtomicBool,
+    interrupt: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cancel").field("stopped", &self.is_cancelled()).finish()
+    }
+}
 
 impl Cancel {
     /// One nobody can set: the job runs to the end.
@@ -62,11 +74,14 @@ impl Cancel {
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.stopped.store(true, Ordering::SeqCst);
+        if let Some(interrupt) = self.0.interrupt.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            interrupt();
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.stopped.load(Ordering::SeqCst)
     }
 
     /// Fails with [`Cancelled`] once cancelled.
@@ -75,6 +90,15 @@ impl Cancel {
             bail!(Cancelled);
         }
         Ok(())
+    }
+
+    /// Interrupts the active stage's blocking work until the returned guard goes away.
+    pub(crate) fn on_cancel(&self, interrupt: impl FnOnce() + Send + 'static) -> Result<Interrupt<'_>> {
+        let mut active = self.0.interrupt.lock().unwrap_or_else(|e| e.into_inner());
+        self.check()?;
+        assert!(active.is_none(), "only the current stage installs an interrupt");
+        *active = Some(Box::new(interrupt));
+        Ok(Interrupt(self))
     }
 
     /// Sleeps for `wait`, or less if cancelled meanwhile; fails then.
@@ -88,6 +112,14 @@ impl Cancel {
             }
             std::thread::sleep(left.min(Duration::from_millis(50)));
         }
+    }
+}
+
+pub(crate) struct Interrupt<'a>(&'a Cancel);
+
+impl Drop for Interrupt<'_> {
+    fn drop(&mut self) {
+        self.0.0.interrupt.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 

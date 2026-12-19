@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use ureq::Agent;
 
 use super::Failure;
+use crate::jobs::Cancel;
 
 const MAX_REGISTRATION_BYTES: u64 = 64 * 1024;
 const MAX_REGISTRATIONS: usize = 16;
@@ -296,12 +297,19 @@ impl Service {
 
     /// One prompt in, the text out. `model` is `(provider, id)`, or `None` for OpenCode's own
     /// default.
-    pub(crate) fn generate(&self, prompt: &str, model: Option<(&str, &str)>) -> Result<String, Failure> {
+    pub(crate) fn generate(
+        &self,
+        prompt: &str,
+        model: Option<(&str, &str)>,
+        cancel: &Cancel,
+    ) -> Result<String, Failure> {
         let mut body = json!({"prompt": prompt});
         if let Some((provider, id)) = model {
             body["model"] = json!({"providerID": provider, "id": id});
         }
         let agent = agent(GENERATE_TIMEOUT);
+        let abort = agent.clone();
+        let _interrupt = cancel.on_cancel(move || abort.shutdown()).map_err(Failure::Fatal)?;
         let mut last = None;
         for route in GENERATE_ROUTES {
             let mut request = agent.post(format!("{}{route}", self.base));

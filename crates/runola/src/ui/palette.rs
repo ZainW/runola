@@ -38,7 +38,7 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
     let panel = col()
         .key("palette")
         .role("dialog")
-        .label("Search and ask")
+        .label(if palette.choice.is_some() { "Choose" } else { "Search and ask" })
         .w(WIDTH)
         .max_h(520.0)
         .shrink()
@@ -76,6 +76,7 @@ pub fn layers(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> Vec<El> {
 fn field(s: &App, p: &Pal, k: &Kit, palette: &Palette) -> El {
     let dark = p.dark;
     let placeholder = match s.open() {
+        _ if palette.choice.is_some() => palette.choice.as_ref().map_or("", |c| c.title.as_str()),
         Some(_) => "Find, run a command, or ask about this meeting",
         None => "Find, run a command, or ask about your meetings",
     };
@@ -132,6 +133,7 @@ fn heading(item: &Item) -> &'static str {
         Item::Recent(_) => "Recent",
         Item::Found { .. } => "Meetings",
         Item::Command(_) => "Commands",
+        Item::Option(_) => "Choose",
     }
 }
 
@@ -185,6 +187,10 @@ fn results(s: &App, p: &Pal, palette: &Palette) -> El {
             Item::Command(command) => {
                 line(p, command.icon(), plain(p, &command.title(s)), None, command.keys().map(keys))
             }
+            Item::Option(i) => match palette.choice.as_ref().and_then(|c| c.options.get(*i)) {
+                Some(o) => line(p, &I::NOTES, plain(p, &o.label), o.checked.then(|| "Current".to_string()), None),
+                None => continue,
+            },
         };
         let picked = item.clone();
         let ask_for = (picked == Item::Ask).then(|| typed.to_lowercase());

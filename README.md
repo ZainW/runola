@@ -87,7 +87,9 @@ Last, `scripts/site-release.sh` deploys the website from the new tag, then has C
 (`claude -p`) read what changed since the previous release and check the site's copy and this
 README against it. If anything is out of date it opens a pull request with the fixes; once that
 is merged, `scripts/site-release.sh --deploy-master` puts it live. Without `claude` installed,
-or with `SITE_COPY=0`, it only deploys.
+or with `SITE_COPY=0`, it only deploys. After a deploy, `scripts/site-smoke.sh` checks that
+every page in the sitemap, the installer, the social card, `robots.txt`, `/assistants.md` and
+every release-note image answer 200 with the right content type.
 
 The Mac app is signed with a Developer ID, notarized and stapled by the private action
 [`ZainW/macos-sign`](https://github.com/ZainW/macos-sign), with the same certificate as Mdow. It
@@ -187,12 +189,19 @@ The first launch walks through choosing where meetings are kept, the transcripti
 who writes the notes; change them in Settings (Ctrl+,), or use the environment variables below.
 A meeting that fails to write up keeps its recording and can be retried. ⌘K (Ctrl+K on Linux)
 finds meetings, runs commands and asks the notes model about them.
+⇧⌘M (Ctrl+Shift+M) while recording marks the moment in your notes, `[13:32] `, to come back to:
+the notes are written with what was said around it in mind. ⌘F (Ctrl+F) finds words in the
+transcript of the meeting you are reading, or filters the list when none is open; ⇧⌘F always
+filters the list. `?` lists every shortcut.
 
 Recordings are kept forever unless Settings → Recording (or `runola setup --keep-audio 30d`)
 says 90, 30 or 7 days. After that the running Runola deletes a meeting's audio and keeps its
 transcript, notes and details; it checks when it starts and every few hours. Audio is never
 deleted from a meeting not yet written up, one whose write-up failed, one being recorded or
-worked on, or one kept from assistants; an imported one counts from when it was imported.
+worked on, one kept from assistants, or one whose recording is kept with `runola keep <meeting>`
+(`runola keep <meeting> --off` lets it follow the setting again); an imported one counts from
+when it was imported. Older versions of Runola don't know about a per-meeting keep and can drop
+it when they rewrite the meeting.
 Settings asks before a shorter time deletes anything, and shows how much room the meetings
 folder takes. The same page turns off the offer to record when a call starts
 (`runola setup --offer-to-record off`).
@@ -273,6 +282,7 @@ runola search pricing          # titles, notes and what was said
 runola todo                    # open action items from every meeting (--all, --done, --mine)
 runola ask "what did we agree on pricing?"  # the notes model answers, citing meetings
 runola export last -o notes.md # notes as Markdown (--format txt|json, --transcript)
+runola export last --clean      # a recap to paste in an email: plain text, no times, no bold
 runola speaker last s1 Priya   # name a voice
 runola doctor                  # check everything, and say how to fix what won't work
 ```

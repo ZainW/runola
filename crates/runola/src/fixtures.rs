@@ -71,6 +71,11 @@ fn transcript() -> Vec<Turn> {
 const TODAY: i8 = 10;
 const NOW: (i8, i8) = (15, 0);
 
+/// The made-up meetings' today, for whatever says the date.
+pub fn today() -> jiff::civil::Date {
+    jiff::civil::date(2026, 11, TODAY)
+}
+
 /// When a made-up meeting started, `days_ago` before [`TODAY`], as the card writes it.
 fn date(days_ago: i8, hour: i8, minute: i8) -> String {
     jiff::civil::date(2026, 11, TODAY - days_ago).at(hour, minute, 0, 0).strftime(crate::app::DATE_FORMAT).to_string()
@@ -114,6 +119,9 @@ fn brief(id: &str, title: &str, day: &'static str, when: &str, minutes: u32, sta
         written_by: None,
         unread: false,
         problem: None,
+        write_up_stopped: false,
+        replacing_write_up: false,
+        stopping_write_up: false,
         transcribed: stage == Stage::Done,
         here_once: false,
         downloading: None,
@@ -143,6 +151,67 @@ fn said(turns: &[Turn]) -> Vec<runola_core::stt::Segment> {
             text: t.text.clone(),
         })
         .collect()
+}
+
+/// The made-up call's levels `seconds` in, as meter positions: your microphone, then everyone
+/// else. Speech comes in turns, theirs longer than yours, with the gaps between words that a
+/// real level has.
+pub fn levels(seconds: f64) -> (f32, f32) {
+    // Who has the floor, and for how many seconds: (you, they, seconds). It comes round again
+    // inside a minute, and neither side is ever silent for long.
+    const TURNS: [(bool, bool, f64); 14] = [
+        (false, true, 7.0),
+        (true, false, 3.0),
+        (false, true, 11.0),
+        (false, false, 1.5),
+        (true, false, 5.5),
+        (false, true, 4.0),
+        (true, true, 1.5),
+        (true, false, 2.0),
+        (false, true, 9.0),
+        (false, false, 2.0),
+        (true, false, 6.5),
+        (false, true, 5.0),
+        (true, false, 1.5),
+        (false, true, 3.0),
+    ];
+    let round: f64 = TURNS.iter().map(|turn| turn.2).sum();
+    let mut into = seconds.rem_euclid(round);
+    let (mut you, mut they) = (false, false);
+    for (a, b, length) in TURNS {
+        if into < length {
+            (you, they) = (a, b);
+            break;
+        }
+        into -= length;
+    }
+    // One syllable in five is a breath; the rest vary in loudness.
+    let voice = |speaking: bool, floor: f32, salt: u64| {
+        let chance = scatter((seconds / 0.16) as u64 ^ salt);
+        if speaking && chance > 0.2 { 0.34 + 0.5 * chance } else { floor }
+    };
+    (voice(you, 0.04, 0x9E37), voice(they, 0.02, 0x51ED))
+}
+
+/// A number from 0 to 1 that looks random and is the same every time for the same `n`.
+fn scatter(n: u64) -> f32 {
+    let mut z = n.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// The last minute of the made-up call as it stands `seconds` in. `through` says what came
+/// through of the levels at each moment, counted in seconds before now.
+pub fn heard(seconds: f64, through: impl Fn(f64, (f32, f32)) -> (f32, f32)) -> crate::heard::Heard {
+    let mut heard = crate::heard::Heard::default();
+    let mut t = (seconds - 90.0).max(0.0);
+    while t < seconds {
+        let (mic, system) = through(seconds - t, levels(t));
+        heard.feed(t, mic, system);
+        t += 0.1;
+    }
+    heard
 }
 
 /// A meeting that has just started.

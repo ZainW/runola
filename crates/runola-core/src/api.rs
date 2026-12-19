@@ -26,6 +26,8 @@ pub struct Summary {
     pub has_notes: bool,
     /// Speakers were renamed after the notes were written, so the notes use the old names.
     pub notes_out_of_date: bool,
+    /// The recording is kept whatever the recording retention setting says.
+    pub keep_audio: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcribed_with: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,6 +45,7 @@ pub fn summary(m: &Meeting) -> Summary {
         has_transcript: m.has_transcript(),
         has_notes: m.has_enhanced(),
         notes_out_of_date: m.notes_predate_names(),
+        keep_audio: m.meta.keep_audio,
         transcribed_with: m.meta.transcribed_with.clone(),
         notes_written_with: m.meta.enhanced_with.clone(),
     }

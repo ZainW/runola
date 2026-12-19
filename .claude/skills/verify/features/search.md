@@ -9,7 +9,11 @@ In a terminal, `runola search` prints the hits, and assistants get the same hits
 - `palette-open`: the search palette opens from the header's Search button and from Ctrl+K.
 - `palette-results`: typing lists the matching meetings, note lines and transcript lines, and an Ask row.
 - `palette-pick`: Enter (or a tap) opens the top hit, and the palette closes.
-- `sidebar-filter`: the sidebar's "Search meetings" field filters the meeting list.
+- `sidebar-filter`: the sidebar's "Search meetings" field filters the meeting list. Ctrl+Shift+F
+  puts the caret there from anywhere; Ctrl+F does too when no meeting with a transcript is open.
+- `transcript-find`: with a meeting that has a transcript open, Ctrl+F opens the transcript if it
+  is closed and puts the caret in "Find in transcript", selecting what is there. Escape clears
+  the words and gives the keyboard back to the page.
 - `cli-search`: `runola search WORDS` prints hits grouped by meeting.
 - `mcp-search`: the `search_meetings` tool returns the same hits as JSON.
 
@@ -17,7 +21,8 @@ In a terminal, `runola search` prints the hits, and assistants get the same hits
 
 - Click **Search** (Ctrl+K) at the top right of the window.
 - Press Ctrl+K (Cmd+K on a Mac) anywhere in the window.
-- Type into **Search meetings** at the top of the sidebar.
+- Type into **Search meetings** at the top of the sidebar (Ctrl+Shift+F).
+- Press Ctrl+F in a meeting to find words in its transcript.
 - Run `runola search <words>` in a terminal.
 - Ask an assistant connected to Runola, which calls `search_meetings`.
 
@@ -47,6 +52,13 @@ Preconditions:
   to `s-filter.json` and run `rv scene home s-filter --script … --at 2.5`. The sidebar's rows
   (`jq -r '.elements[]|select(.role=="listitem")|.key' target/verify/evidence/s-filter.tree`)
   narrow from eight in `s-before` to `roadmap dana crit kickoff`.
+- **Find in the open meeting.** Write
+  `[{"t":0.3,"type":"key","name":"l","cmd":true},{"t":0.8,"type":"key","name":"f","cmd":true},{"t":1.2,"type":"type","text":"discount"}]`
+  to `s-find.json`, then run `rv scene after s-find --script … --at 2`. Ctrl+L put the
+  transcript away and Ctrl+F brought it back with the caret in its find box:
+  `rv keys s-find` lists the textbox `input` inside `transcript-find`, and the typed word is in it
+  (`jq -r '.elements[]|select(.focused)|.path+" "+(.text//"")' target/verify/evidence/s-find.tree`).
+  With `"shift":true` on the Ctrl+F step the caret goes to the sidebar's filter instead.
 - **CLI.** Run `rv cli search saml`. The exit code is 0, and it prints `Pricing call · Mon 16 Nov
   15:00` with two `notes` lines and one `said` line,
   `[00:06] Priya: …Hamburg needs SAML before launch.`

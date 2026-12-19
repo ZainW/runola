@@ -56,6 +56,7 @@ You turn a person's rough meeting notes and the meeting transcript into the note
 Rules:
 - The person's own notes are the backbone. Keep every point they wrote, in their order and their wording where it is clear, and build on it. What they chose to write down is what mattered to them.
 - Fill in from the transcript: the detail behind each point, decisions, numbers, names, dates, and anything important they missed.
+- A time in square brackets at the start of one of the person's lines, like `[13:32] `, is when they wrote that line, on the transcript's clock. Look at the transcript around that time for what the line is about, and write that. Never copy a bare time marker into the notes as a point.
 - Use only what the notes and the transcript say. If something is unclear or cut off, leave it out instead of guessing.
 - Attribute by name only when the transcript names the speaker. \"Speaker 2\" is not a name; write around it. \"Me\" is the person whose notes these are.
 - Write plain Markdown: a few `##` sections with short bullet points under each. No title heading, no preamble, no closing remarks.
@@ -569,11 +570,13 @@ impl Writer {
                 Backend::OpenCode { service, model } => service.generate(
                     &format!("{system}\n\n---\n\n{user}"),
                     model.as_ref().map(|(provider, id)| (provider.as_str(), id.as_str())),
+                    &self.cancel,
                 ),
                 Backend::Plan { plan, program, model } => {
                     plans::generate(*plan, program, model.as_deref(), system, user, &self.cancel)
                 }
             };
+            self.cancel.check().map_err(Failure::Fatal)?;
             match result {
                 Ok(text) => {
                     let text = strip_fence(text.trim());
@@ -613,6 +616,8 @@ impl Writer {
         output: Output,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<String, Failure> {
+        let abort = agent.clone();
+        let _interrupt = self.cancel.on_cancel(move || abort.shutdown()).map_err(Failure::Fatal)?;
         let request = json!({
             "model": model,
             "stream": true,
@@ -704,8 +709,7 @@ impl Writer {
     ) -> Result<(String, Option<String>), Failure> {
         // A few lines in hand at most: a reader that gets ahead waits for this side.
         let (tx, rx) = mpsc::sync_channel(16);
-        // The reader blocks on the network; one left behind ends at its read timeout, or as soon
-        // as it next has a line and finds nobody listening.
+        // Cancelling closes the connection underneath this reader, even if it is waiting for data.
         std::thread::spawn(move || {
             let mut body = BufReader::new(body);
             loop {

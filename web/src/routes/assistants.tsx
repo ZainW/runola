@@ -20,6 +20,7 @@ import {
 } from '../assistants'
 import { Code, Command, CopyButton, TextLink } from '../components/ui'
 import { SITE_URL } from '../site'
+import { softwareApplication } from '../structured-data'
 import { color, font, media, radius, shadow } from '../tokens.stylex'
 
 const TITLE = 'Runola in your assistant'
@@ -40,11 +41,14 @@ export const Route = createFileRoute('/assistants')({
       { property: 'og:title', content: TITLE },
       { property: 'og:description', content: ABOUT },
       { property: 'og:url', content: `${SITE_URL}/assistants` },
+      { name: 'twitter:title', content: TITLE },
+      { name: 'twitter:description', content: ABOUT },
     ],
     links: [
       { rel: 'canonical', href: `${SITE_URL}/assistants` },
       { rel: 'alternate', type: 'text/markdown', href: `${SITE_URL}/assistants.md` },
     ],
+    scripts: [softwareApplication()],
   }),
   component: Assistants,
 })

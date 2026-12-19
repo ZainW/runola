@@ -5,14 +5,15 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
+use rune::{Color, El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
 use rune_kit::ScrollBar as _;
 use rune_kit::{Kit, Spinner, TextInput};
 
 use crate::app::{
     App, Cited, Meeting, Panel, Reveal, Rough, RoughKind, RoughLine, RoughState, Stage, Voice, speed_label,
 };
-use crate::ui::components::{Chrome, ChromeButton, clock, level_bar, message, rule, voice_disc};
+use crate::heard::Which;
+use crate::ui::components::{Chrome, ChromeButton, clock, level_history, message, rule, voice_disc};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{CARD_RADIUS, MEDIUM, Pal, SEMIBOLD, mono, shade, ui};
@@ -554,21 +555,83 @@ fn player(s: &App, p: &Pal, m: &Meeting) -> El {
         .child(speed)
 }
 
+/// The widest a level history gets: the minute that is kept, and the level now.
+const STRIP_MAX: f32 = (crate::heard::KEPT + 1) as f32 * 3.0 - 1.0;
+/// The widest strip that fits the meeting's card at its narrowest, for when the transcript
+/// card is hidden and the strips move there.
+pub const STRIP_ON_PAGE: f32 = 276.0;
+
+/// Proof that both sides are being heard: the last minute of each as a strip `strip_width`
+/// wide, and under a side that has gone quiet while the other talks, for how long. The line's
+/// place is kept while it isn't there, so nothing under the strips moves when it comes or goes.
+pub fn heard_strips(s: &App, p: &Pal, strip_width: f32) -> El {
+    let live = s.live.as_ref();
+    let seconds = live.map_or(0.0, |l| l.base + (s.now - l.since).max(0.0));
+    let quiet = live.and_then(|l| l.heard.gone_quiet(seconds));
+    let meter = |label: &str, key: &str, which: Which, color: Color| {
+        // The minute so far, then the level as it is now.
+        let (side, level) = match (live, which) {
+            (Some(l), Which::Mic) => (Some(&l.heard.mic), l.mic),
+            (Some(l), Which::System) => (Some(&l.heard.system), l.system),
+            (None, _) => (None, 0.0),
+        };
+        let mut samples: Vec<f32> = side.into_iter().flat_map(|side| side.samples()).collect();
+        samples.push(level);
+        let silent = quiet.filter(|(side, _)| *side == which).map(|(_, silent)| silent);
+        let strip = level_history(p, key, &samples, strip_width, color)
+            .role("meter")
+            .label(label.to_string())
+            .range_value(f64::from(level.clamp(0.0, 1.0)), 0.0, 1.0)
+            .a11y_value(match silent {
+                Some(silent) => format!("Nothing heard for {}", since(silent)),
+                None if level > crate::heard::SILENT => "Sound coming through".to_string(),
+                None => "Quiet".to_string(),
+            });
+        let mut under = el().h(QUIET_LINE);
+        if let Some(silent) = silent {
+            under = under.child(
+                text(format!("Nothing heard for {}", since(silent)))
+                    .key(format!("{key}-quiet"))
+                    .font(ui(12.0, 400.0).features("'tnum' 1"))
+                    .color(p.amber)
+                    .single_line(),
+            );
+        }
+        row()
+            .gap(8.0)
+            .items_start()
+            .child(
+                el().w(48.0)
+                    .h(24.0)
+                    .center_y()
+                    .child(text(label.to_string()).font(ui(12.0, MEDIUM)).color(p.secondary)),
+            )
+            .child(col().child(strip).child(under))
+    };
+    // The room kept under the second strip is half the gap to whatever comes next.
+    col().mb(-QUIET_LINE / 2.0).child(meter("Me", "mic", Which::Mic, p.voice(None))).child(meter(
+        "Others",
+        "system",
+        Which::System,
+        p.secondary,
+    ))
+}
+
+/// The room kept under each strip for the line that says it has gone quiet.
+const QUIET_LINE: f32 = 16.0;
+
+/// How long a side has been silent, as the card counts it: "0:42", "1:05".
+fn since(seconds: u32) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 /// The call is still on: the clock, and proof that both sides are being heard. With the rough
 /// transcript on, what is being said, below them.
 fn listening(s: &App, p: &Pal, k: &Kit) -> El {
     let live = s.live.as_ref();
     let rough = live.and_then(|l| l.rough.as_ref());
-    let (mic, system) = live.map_or((0.0, 0.0), |l| (l.mic, l.system));
-    let bars_width = s.transcript_width - 2.0 * 24.0 - 56.0;
-    let meter = |label: &str, key: &str, level: f32| {
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(text(label.to_string()).font(ui(12.0, MEDIUM)).color(p.secondary).w(48.0))
-            .child(level_bar(p, key, level, bars_width))
-    };
+    // No wider than the minute that is kept, so the strip never has a stretch it can't fill.
+    let strip_width = (s.transcript_width - 2.0 * 24.0 - 56.0).min(STRIP_MAX);
     let mut c = col()
         .key("listening")
         .w_full()
@@ -591,7 +654,7 @@ fn listening(s: &App, p: &Pal, k: &Kit) -> El {
                         .single_line(),
                 ),
         )
-        .child(col().gap(10.0).child(meter("Me", "mic", mic)).child(meter("Others", "system", system)));
+        .child(heard_strips(s, p, strip_width));
     if rough.is_none() {
         c = c.child(
             text("The transcript appears here when the call ends. Until then, nothing leaves this machine.")
@@ -808,10 +871,13 @@ fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
         .text_style(ui(13.0, 400.0))
         .placeholder("Find in transcript")
         .on_edit(|s: &mut App| &mut s.find)
-        .on_key(|s: &mut App, ev: &rune::KeyEvent, _: &mut Tx| match ev.key {
-            // Empty, Escape goes on to put away a transcript floating over the card.
-            rune::Key::Escape if !s.find.text.is_empty() => {
+        .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
+            // Escape clears the words and gives the keyboard back to the page. Empty, it goes
+            // on to put away a transcript floating over the card.
+            rune::Key::Escape if !s.find.text.is_empty() || s.floating() != Some(Panel::Transcript) => {
+                tx.instant();
                 s.find.clear();
+                tx.blur();
                 true
             }
             _ => false,
@@ -820,7 +886,7 @@ fn find_box(s: &App, p: &Pal, k: &Kit) -> El {
     let input = if s.floating() == Some(Panel::Transcript) { input.autofocus() } else { input }.build(k);
     el().w_full().padding(12.0).child(
         row()
-            .key("find")
+            .key("transcript-find")
             .w_full()
             .h(38.0)
             .pl(12.0)

@@ -90,11 +90,12 @@ impl Rng {
     }
 }
 
-fn make_library(root: &Path, meetings: usize, lines: usize) -> Library {
+fn make_library(root: &Path, meetings: usize, lines: usize, long_last: bool) -> Library {
     let library = Library::open(root).unwrap();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let start: jiff::Timestamp = "2025-01-06T09:00:00Z".parse().unwrap();
     for i in 0..meetings {
+        let lines = if long_last && i + 1 == meetings { 1200 } else { lines };
         let at = start.checked_add(jiff::SignedDuration::from_hours(i as i64 * 15)).unwrap();
         let title =
             format!("{} {}", ["Weekly sync", "Pricing call", "1:1", "Design crit", "Standup", "Retro"][i % 6], i);
@@ -165,6 +166,9 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", r.join("config"))
             .env("XDG_STATE_HOME", r.join("state"))
             .env("XDG_DATA_HOME", r.join("data"))
+            .env("XDG_CACHE_HOME", r.join("cache"))
+            .env("TMPDIR", r)
+            .env("RUNOLA_KEYRING", "off")
             .env("XDG_RUNTIME_DIR", r.join("run"))
             .env("RUNOLA_LIBRARY", r.join("library"));
     }
@@ -206,6 +210,7 @@ impl Session {
             self.out.read_line(&mut reply).unwrap();
             let reply: Value = serde_json::from_str(&reply).unwrap();
             if reply["id"] == self.id {
+                assert!(reply.get("result").is_some(), "{method}: {reply}");
                 return (started.elapsed(), reply);
             }
         }
@@ -226,6 +231,27 @@ impl Session {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // Fork from a small process: Linux charges the parent's resident pages at fork to the
+    // child's peak too. In particular Python's JSON buffers can dwarf `runola --version`.
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|arg| arg == "--measure") {
+        assert!(Path::new(".runola-perf").is_file());
+        let start = Instant::now();
+        let status = Command::new(&args[2]).args(&args[3..]).status().unwrap();
+        let elapsed = start.elapsed();
+        assert!(status.success(), "{status}");
+        let mut usage = std::mem::MaybeUninit::uninit();
+        // SAFETY: a successful getrusage initializes the supplied rusage.
+        let usage = unsafe {
+            assert_eq!(libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()), 0);
+            usage.assume_init()
+        };
+        let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        let cpu = seconds(usage.ru_utime) + seconds(usage.ru_stime);
+        let stats = json!({"peak MiB":usage.ru_maxrss as f64 / 1024., "CPU s":cpu, "wall s":elapsed.as_secs_f64()});
+        std::fs::write("usage.json", stats.to_string()).unwrap();
+        return;
+    }
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let meetings: usize = flag("--meetings").map_or(600, |n| n.parse().unwrap());
     let lines: usize = flag("--lines").map_or(600, |n| n.parse().unwrap());
@@ -235,7 +261,7 @@ fn main() {
 
     // `--make <dir>` only writes the library there, for benchmarking the window against it.
     if let Some(dir) = flag("--make") {
-        make_library(Path::new(&dir), meetings, lines);
+        make_library(Path::new(&dir), meetings, lines, args.iter().any(|a| a == "--long-last"));
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -261,7 +287,7 @@ fn main() {
     }
 
     let made = Instant::now();
-    let library = make_library(&root.join("library"), meetings, lines);
+    let library = make_library(&root.join("library"), meetings, lines, false);
     let bytes: u64 = walk(&root.join("library"));
     println!(
         "library: {meetings} meetings, {lines} lines each, {:.1} MB, made in {:.1}s\n",
@@ -330,6 +356,7 @@ fn main() {
         "open action items, from the overview",
         time(9, || overview.items(runola_core::overview::Show::Open, false).len()),
     );
+    report.add("core", "open and mine counts, from the overview", time(9, || overview.open_count()));
     report.add("process", "runola todo", run(&bin.join("runola"), &sandbox, &["todo"]));
 
     // MARK: The command line

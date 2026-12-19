@@ -108,6 +108,9 @@ pub struct Meeting {
     pub unread: bool,
     /// Why writing it up last failed.
     pub problem: Option<String>,
+    pub write_up_stopped: bool,
+    pub replacing_write_up: bool,
+    pub stopping_write_up: bool,
     /// It has a transcript on disk, so a failed write-up failed at the notes.
     pub transcribed: bool,
     /// This write-up transcribes on this computer, whatever Settings choose.
@@ -377,10 +380,13 @@ pub struct Live {
     /// Input levels, 0 to 1: your microphone, and everyone else.
     pub mic: f32,
     pub system: f32,
+    /// What each side has sounded like for the last minute.
+    pub heard: crate::heard::Heard,
     /// The app whose call this is, when detection found one.
     pub source: Option<String>,
     /// Things going wrong while it records, such as a microphone that isn't there.
     pub problems: Vec<String>,
+    pub alerts: crate::recording_alerts::RecordingAlerts,
     /// The call this recording was started for has ended: offer to stop.
     pub call_ended: bool,
     /// An assistant that started it, which the window says.
@@ -940,6 +946,8 @@ pub struct App {
     pub banner: Option<(String, String, String)>,
     pub meetings: Vec<Meeting>,
     pub selected: Option<String>,
+    pub window_focused: bool,
+    pub window_memory: crate::window_state::WindowMemory,
     /// What the card shows when no meeting is open.
     pub view: View,
     /// Every meeting's action items and people, as last read on the indexer's thread.
@@ -1051,6 +1059,8 @@ pub struct App {
     pub onboarding: Option<Onboarding>,
     /// What's new in this release, while it shows.
     pub whats_new: bool,
+    /// The keyboard shortcuts sheet, while it shows.
+    pub shortcuts: bool,
     /// The ⌘K palette, while it is open.
     pub palette: Option<crate::palette::Palette>,
     /// The line to scroll to once the transcript is on screen, after a search jumped to it
@@ -1068,6 +1078,8 @@ pub struct App {
     pub experimental: runola_core::config::Experimental,
     /// When, on the frame clock, to next delete recordings older than Settings keeps them.
     pub sweep_at: f64,
+    /// Today's date as Home shows it, kept right past midnight.
+    pub day: crate::ui::home::Day,
     /// The tray icon, where the desktop has a tray. It remembers what it last showed.
     #[cfg(target_os = "linux")]
     pub tray: Option<crate::desktop::Tray>,
@@ -1083,6 +1095,8 @@ impl Default for App {
             banner: None,
             meetings: Vec::new(),
             selected: None,
+            window_focused: false,
+            window_memory: Default::default(),
             view: View::Meetings,
             overview: Default::default(),
             people: Vec::new(),
@@ -1105,7 +1119,7 @@ impl Default for App {
             stage_ends: None,
             tab: NotesTab::default(),
             sidebar_visible: true,
-            sidebar_width: 300.0,
+            sidebar_width: runola_core::paths::DEFAULT_SIDEBAR_WIDTH,
             transcript_visible: true,
             transcript_width: 380.0,
             window_width: Default::default(),
@@ -1148,6 +1162,7 @@ impl Default for App {
             settings: None,
             onboarding: None,
             whats_new: false,
+            shortcuts: false,
             palette: None,
             scroll_to_line: None,
             dark: None,
@@ -1156,6 +1171,7 @@ impl Default for App {
             updater: Default::default(),
             experimental: Default::default(),
             sweep_at: 0.0,
+            day: Default::default(),
             #[cfg(target_os = "linux")]
             tray: None,
         }
@@ -1619,8 +1635,10 @@ impl App {
             since: self.now,
             mic: 0.0,
             system: 0.0,
+            heard: Default::default(),
             source,
             problems: Vec::new(),
+            alerts: Default::default(),
             call_ended: false,
             started_by: None,
             rough: self.engine.as_ref().and_then(|engine| engine.rough(None)),
@@ -1695,6 +1713,7 @@ impl App {
             return;
         }
         m.problem = None;
+        m.write_up_stopped = false;
         // With a transcript already, only the notes are written.
         m.stage = if m.heard_by.is_some() { Stage::Writing } else { Stage::Transcribing };
         m.here_once = here;
@@ -1708,6 +1727,47 @@ impl App {
             }
             None => self.stage_ends = Some(self.now + 1.6),
         }
+    }
+
+    /// Stops writing up the open meeting at the next safe boundary.
+    pub fn stop_write_up(&mut self) {
+        let Some(id) = self.open().filter(|m| m.working() && !m.rewriting).map(|m| m.id.clone()) else {
+            return;
+        };
+        match &self.engine {
+            Some(engine) => {
+                if engine.stop_write_up(&id)
+                    && let Some(m) = self.meeting_mut(&id)
+                {
+                    m.stopping_write_up = true;
+                }
+            }
+            None => {
+                self.stage_ends = None;
+                self.write_up_stopped(&id);
+            }
+        }
+    }
+
+    fn write_up_stopped(&mut self, id: &str) {
+        let fresh = self.engine.as_ref().and_then(|engine| engine.reload(id).ok());
+        if let Some(m) = self.meeting_mut(id) {
+            let replacing = m.replacing_write_up;
+            let unread = m.unread;
+            let problem = m.problem.take();
+            if let Some(fresh) = fresh {
+                let (day, when) = (m.day, m.when.clone());
+                *m = Meeting { day, when, ..fresh };
+            }
+            m.stage = if replacing { Stage::Done } else { Stage::Unfinished };
+            m.problem = if replacing { problem } else { None };
+            m.unread = unread;
+            m.write_up_stopped = true;
+            m.replacing_write_up = false;
+            m.stopping_write_up = false;
+            (m.step, m.downloading, m.time_left) = (None, None, TimeLeft::default());
+        }
+        self.invalidate_search();
     }
 
     /// Imports a recording made elsewhere as a new meeting, showing how it goes on its card;
@@ -1817,6 +1877,7 @@ impl App {
                 }
             }
             Update::ImportStopped => self.import = None,
+            Update::WriteUpStopped(id) => self.write_up_stopped(&id),
             Update::Imported(Ok(id)) => {
                 let watching = self.import_in_sight();
                 self.import = None;
@@ -1879,17 +1940,24 @@ impl App {
                 let fresh = engine.reload(&id);
                 let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) else { return };
                 let rewrote = m.rewriting;
+                let replaced = m.replacing_write_up;
                 let failed = outcome.is_err();
+                let unread_before = m.unread;
                 match fresh {
                     Ok(fresh) => {
                         // The sidebar keeps saying "now" until the next launch regroups the list.
                         let (day, when) = (m.day, m.when.clone());
-                        let unread = !open && fresh.stage == Stage::Done && !(rewrote && failed);
+                        let unread = if replaced && failed {
+                            unread_before
+                        } else {
+                            !open && fresh.stage == Stage::Done && !(rewrote && failed)
+                        };
                         *m = Meeting { day, when, unread, ..fresh };
                     }
                     Err(e) => m.problem = Some(format!("{e:#}")),
                 }
                 m.rewriting = false;
+                m.replacing_write_up = false;
                 let title = m.title.clone();
                 if let (Err(problem), true) = (&outcome, rewrote) {
                     // The notes it was replacing are still there, and still out of date.
@@ -1905,6 +1973,13 @@ impl App {
                     return;
                 }
                 if let Err(problem) = outcome {
+                    if replaced {
+                        m.stage = Stage::Done;
+                        m.problem = Some(format!("Couldn’t write it up again: {problem}"));
+                        self.invalidate_search();
+                        self.say("Couldn’t write it up again. The previous write-up is still here.");
+                        return;
+                    }
                     m.stage = Stage::Unfinished;
                     m.problem = Some(problem.clone());
                     crate::desktop::notify(
@@ -1928,23 +2003,23 @@ impl App {
 
     /// Writes a finished meeting up from scratch: a new transcript, then new notes.
     pub fn write_up_again(&mut self, id: &str) {
+        let Some(m) = self.meeting(id).filter(|m| !m.working()) else { return };
+        let replacing = m.stage == Stage::Done;
         self.stop_editing(id);
-        if let Some(Err(e)) = self.engine.as_ref().map(|engine| engine.forget_write_up(id)) {
-            return self.say(format!("Couldn’t start over: {e:#}"));
+        if let Some(engine) = &self.engine {
+            if !engine.write_up_again(id) {
+                return;
+            }
+        } else {
+            self.stage_ends = Some(self.now + 1.6);
         }
         if let Some(m) = self.meeting_mut(id) {
-            m.transcript.clear();
-            m.others.clear();
-            m.said.clear();
-            m.guesses.clear();
-            m.names_changed = false;
-            m.has_you = false;
-            m.doc = Doc::default();
-            m.markdown.clear();
-            (m.heard_by, m.written_by) = (None, None);
+            m.stage = Stage::Transcribing;
+            m.replacing_write_up = replacing;
+            m.write_up_stopped = false;
+            (m.step, m.time_left) = (None, TimeLeft::default());
         }
         self.invalidate_search();
-        self.write_up(id);
     }
 
     /// Keeps a meeting from assistants, or lets them see it again.
@@ -2051,6 +2126,7 @@ impl App {
                 }
                 Stage::Writing => {
                     m.stage = Stage::Done;
+                    m.replacing_write_up = false;
                     m.names_changed = false;
                     crate::fixtures::write_up(m);
                 }
@@ -2186,6 +2262,7 @@ impl App {
         }
         // The notes and transcript on screen stay until the new notes arrive, and stay if they don't.
         m.problem = None;
+        m.write_up_stopped = false;
         m.rewriting = true;
         self.renaming = None;
         match &self.engine {
@@ -2415,13 +2492,27 @@ mod tests {
         app.write_up_again("roadmap");
         let m = app.open().unwrap();
         assert_eq!(m.stage, Stage::Transcribing);
-        assert!(m.transcript.is_empty() && m.doc.is_empty() && m.heard_by.is_none(), "the old write-up is gone");
+        assert_eq!(app.transcript_text().as_deref(), Some(text.as_str()));
         assert_eq!(m.notes.lines().count(), 5, "your own notes are not");
 
         // Not while it is being worked on.
         app.trash("roadmap");
         assert!(app.meeting("roadmap").is_some());
         assert!(app.toast.as_ref().unwrap().0.starts_with("Wait"));
+
+        let m = app.meeting_mut("roadmap").unwrap();
+        m.unread = true;
+        let markdown = m.markdown.clone();
+        app.stop_write_up();
+        let restored = app.open().unwrap();
+        assert_eq!(restored.stage, Stage::Done);
+        assert!(restored.unread);
+        assert_eq!(restored.markdown, markdown);
+        assert_eq!(app.transcript_text().as_deref(), Some(text.as_str()));
+        let status = app.service_status();
+        assert_eq!(status.stopped, ["roadmap"]);
+        assert!(!status.working.iter().any(|job| job.meeting == "roadmap"));
+        assert!(!status.problems.iter().any(|problem| problem.meeting == "roadmap"));
 
         let before = app.meetings.len();
         app.select("dana");
@@ -2595,7 +2686,7 @@ mod tests {
         let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
         let id = app.meetings[0].id.clone();
         app.meeting_mut(&id).unwrap().stage = Stage::Transcribing;
-        app.engine.as_ref().unwrap().write_up_with(&id, |meeting, on_step| {
+        app.engine.as_ref().unwrap().write_up_with(&id, |meeting, on_step, _| {
             let mut config = runola_core::config::Config::default();
             config.stt.engine = runola_core::config::SttEngine::Soniox;
             config.stt.soniox.api_key = "refused".into();
@@ -3126,7 +3217,7 @@ mod tests {
 
         // Written up again from scratch, then moved to the trash (a throwaway one).
         reopened.write_up_again(&id);
-        assert!(!dir.join("transcript.json").exists(), "the old transcript was removed");
+        assert!(dir.join("transcript.json").exists(), "the old transcript remains until the replacement is ready");
         let started = Instant::now();
         while reopened.open().unwrap().working() && started.elapsed() < Duration::from_secs(30) {
             for update in reopened.engine.as_ref().unwrap().updates() {
@@ -3321,4 +3412,7 @@ mod tests {
             );
         }
     }
+
+    #[cfg(target_os = "linux")]
+    mod perf;
 }

@@ -9,7 +9,7 @@ use rune_kit::{Kit, Spinner, TextInput};
 
 use crate::app::{App, Meeting, Panel, Stage, View};
 use crate::ui::actions;
-use crate::ui::components::{Chrome, ChromeButton, clock, keys, length, level_bar, message};
+use crate::ui::components::{Chrome, ChromeButton, clock, keys, length, level_bar, message, unread_ring};
 use crate::ui::icons as I;
 use crate::ui::theme::LineHeight as _;
 use crate::ui::theme::{MEDIUM, Pal, SEMIBOLD, mono, shortcut, ui};
@@ -399,6 +399,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         Stage::Recording => ("Recording", p.red),
         Stage::Transcribing => ("Transcribing…", p.secondary),
         Stage::Writing => ("Writing notes…", p.secondary),
+        Stage::Unfinished if m.write_up_stopped => ("Write-up stopped", p.secondary),
         Stage::Unfinished if m.interrupted => ("Recording interrupted", p.amber),
         Stage::Unfinished => ("Not written up", p.amber),
         Stage::Done => ("", p.secondary),
@@ -411,7 +412,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
             .child(text(detail).font(ui(11.5, 400.0)).color(tint).single_line().truncate().shrink().min_w(0.0));
     }
     meta = meta.child(el().grow(1.0).min_w(4.0));
-    if m.stage == Stage::Unfinished {
+    if m.stage == Stage::Unfinished && !m.write_up_stopped {
         let why = if m.interrupted {
             "The recording stopped early. What was captured is kept."
         } else {
@@ -445,7 +446,7 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
             ),
         )
     } else if m.unread {
-        dot.border(1.5, p.accent)
+        unread_ring(p).mt(5.5)
     } else {
         dot
     };

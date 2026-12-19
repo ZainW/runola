@@ -46,11 +46,13 @@ block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSUUID", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSFileManager", "NSError", "NSString", "NSURL", "NSUUID", "NSValue"] }
 
 # Elsewhere libopus comes from the system, and the on-device engine runs on the processor.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 opusic-sys = { version = "0.7", default-features = false }
+# Moves a meeting's folder to the trash on Linux and the BSDs.
+trash = "5"
 transcribe-cpp = { version = "=0.6.0", default-features = false, optional = true }
 
 # Everywhere but Linux, audio goes through cpal (Core Audio on macOS). On Linux it is PipeWire;

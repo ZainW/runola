@@ -1,5 +1,6 @@
 //! The commands about meetings: recording, listing, searching, reading, writing up, naming.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -192,6 +193,7 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
     eprintln!("Recording \"{folder}\". Press Ctrl-C to stop.");
     let limit = seconds.map(|s| s.saturating_mul(1000));
     let mut missed = 0;
+    let mut warnings = HashSet::new();
     loop {
         std::thread::sleep(Duration::from_millis(200));
         // Only one meeting records at a time, so this is ours, even if it was renamed meanwhile.
@@ -213,6 +215,7 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
             break;
         };
         folder = recording.meeting.clone();
+        recording_warnings(&mut warnings, &recording.problems);
         eprint!(
             "\r{}  mic {}  system {} ",
             api::clock(recording.seconds * 1000),
@@ -226,6 +229,12 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
             break;
         }
     }
+    // In particular, a disk failure can end the recording between two status requests.
+    if let Ok((_, library)) = open_library()
+        && let Ok(meeting) = folder_in(&library, &folder)
+    {
+        recording_warnings(&mut warnings, &meeting.meta.problems);
+    }
     if no_wait {
         println!("{folder}");
         eprintln!("Runola is writing it up. `runola show {}` when it's done.", shell_quote(&folder));
@@ -236,6 +245,15 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
     wait_for(&folder, interrupts)?;
     let (_, library) = open_library()?;
     show(&folder_in(&library, &folder)?.id(), Part::All, false)
+}
+
+fn recording_warnings(seen: &mut HashSet<String>, problems: &[String]) {
+    for problem in problems {
+        let key = problem.split_once(':').map_or(problem.as_str(), |(key, _)| key);
+        if seen.insert(key.to_owned()) {
+            eprintln!("\nwarning: {problem}");
+        }
+    }
 }
 
 /// A meter position, 0 to 1, as a bar.
@@ -253,13 +271,25 @@ fn folder_in(library: &Library, folder: &str) -> Result<Meeting> {
 /// Waits while the service writes a meeting up, showing what it is doing. Ctrl-C (one more
 /// than `interrupts`) stops waiting and leaves the work running.
 fn wait_for(folder: &str, interrupts: usize) -> Result<()> {
+    wait_for_status(folder, interrupts, service::status)
+}
+
+fn wait_for_status(
+    folder: &str,
+    interrupts: usize,
+    mut read: impl FnMut() -> Option<runola_core::control::Status>,
+) -> Result<()> {
     let mut said = String::new();
     loop {
         if INTERRUPTS.load(Ordering::Relaxed) > interrupts {
             eprintln!("\nStill writing it up in Runola. `runola show {}` when it's done.", shell_quote(folder));
             std::process::exit(0);
         }
-        let status = service::status().context("Runola stopped while writing the meeting up")?;
+        let status = read().context("Runola stopped while writing the meeting up")?;
+        if status.stopped.iter().any(|id| id == folder) {
+            eprintln!();
+            return Err(Coded::new(exit::FAILED, "The write-up was stopped in the Runola window.").into());
+        }
         if let Some(problem) = status.problems.iter().find(|p| p.meeting == folder) {
             eprintln!();
             bail!("{} wasn't written up: {}", folder, problem.message);
@@ -303,11 +333,13 @@ fn record_here(title: &str, seconds: Option<u64>) -> Result<()> {
     eprintln!("Recording into {}", tilde(meeting.dir()));
     eprintln!("Press Ctrl-C to stop.");
     let limit = seconds.map(Duration::from_secs);
+    let mut warnings = HashSet::new();
     while INTERRUPTS.load(Ordering::Relaxed) == 0
         && !capture.failed()
         && limit.is_none_or(|limit| capture.elapsed() < limit)
     {
         let (elapsed, levels) = (capture.elapsed().as_secs(), capture.levels());
+        recording_warnings(&mut warnings, &capture.problems());
         eprint!(
             "\r{:02}:{:02}  mic {}  system {} ",
             elapsed / 60,
@@ -327,9 +359,7 @@ fn record_here(title: &str, seconds: Option<u64>) -> Result<()> {
         meta.status = Status::Recorded;
     })?;
     drop(claim);
-    for problem in &recording.problems {
-        eprintln!("warning: {problem}");
-    }
+    recording_warnings(&mut warnings, &recording.problems);
     if !recording.mic.has_audio() && !recording.system.has_audio() {
         eprintln!("warning: both tracks are silent");
     }
@@ -699,10 +729,22 @@ struct ExportJson {
 }
 
 /// A meeting's notes, and its transcript if asked, in `format`: printed, or written to `output`.
-pub fn export(query: &str, format: Format, transcript: bool, output: Option<&std::path::Path>) -> Result<()> {
+pub fn export(
+    query: &str,
+    format: Format,
+    transcript: bool,
+    clean: bool,
+    output: Option<&std::path::Path>,
+) -> Result<()> {
+    if clean && format == Format::Json {
+        bail!("--clean writes plain text, so it can't be combined with --format json");
+    }
+    if clean && transcript {
+        bail!("--clean leaves the transcript out, so it can't be combined with --transcript");
+    }
     let (_, library) = open_library()?;
     let meeting = find(&library, query)?;
-    let out = exported(&meeting, format, transcript)?;
+    let out = if clean { recap(&meeting)? } else { exported(&meeting, format, transcript)? };
     match output {
         Some(path) => {
             std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
@@ -715,6 +757,17 @@ pub fn export(query: &str, format: Format, transcript: bool, output: Option<&std
         },
     }
     Ok(())
+}
+
+/// The finished notes as a recap to paste: see [`runola_core::export::Export::recap`].
+fn recap(meeting: &Meeting) -> Result<String> {
+    let export = runola_core::export::Export::of(meeting, false)?;
+    let items = meeting.action_items()?;
+    let done = runola_core::action_items::done(&items, &meeting.action_marks()?);
+    let length = Some(meeting.meta.duration_ms).filter(|ms| *ms > 0);
+    export
+        .recap(length, &meeting.named(), Some(&done))
+        .with_context(|| format!("“{}” has no finished notes yet. `runola write-up` writes them.", meeting.meta.title))
 }
 
 fn exported(meeting: &Meeting, format: Format, transcript: bool) -> Result<String> {
@@ -795,9 +848,8 @@ pub fn import(file: &std::path::Path, title: Option<String>, template: Option<&s
 }
 
 /// Writes a meeting up here, stopping on Ctrl-C. Ctrl-C is counted rather than left to end
-/// the program once [`listen_for_ctrl_c`] is listening, so the write-up is told to stop; if it
-/// can't at once (a part being transcribed on this machine runs to its end), Runola goes,
-/// leaving what was done for `runola write-up` to carry on from.
+/// the program once [`listen_for_ctrl_c`] is listening. The first interrupt gives the write-up
+/// time to stop safely, including finding out what Soniox accepted and deleting it.
 fn write_up_until_ctrl_c(config: &Config, meeting: &mut Meeting) -> Result<()> {
     use runola_core::jobs::{Cancel, Cancelled};
     let cancel = Cancel::default();
@@ -814,8 +866,7 @@ fn write_up_until_ctrl_c(config: &Config, meeting: &mut Meeting) -> Result<()> {
             std::thread::sleep(Duration::from_millis(100));
         }
         stop.cancel();
-        let asked = Instant::now();
-        while asked.elapsed() < Duration::from_secs(2) {
+        while INTERRUPTS.load(Ordering::Relaxed) <= pressed + 1 {
             if done.load(Ordering::Relaxed) {
                 return;
             }
@@ -1024,6 +1075,108 @@ pub fn hide(query: &str, keep: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn keep(query: &str, keep: bool) -> Result<()> {
+    let (_, library) = open_library()?;
+    let mut meeting = find(&library, query)?;
+    let claim = meeting.claim().with_context(|| {
+        format!(
+            "\"{}\" is being recorded or written up, so its recording can't be kept differently yet",
+            meeting.meta.title
+        )
+    })?;
+    meeting.reload()?;
+    if keep && meeting.meta.audio_removed.is_some() {
+        bail!("the recording of \"{}\" is already gone, so it can't be kept", meeting.meta.title);
+    }
+    meeting.set_keep_audio(keep, &claim)?;
+    drop(claim);
+    service::changed(&meeting.id());
+    println!(
+        "{} {}",
+        meeting.meta.title,
+        if keep { "keeps its recording" } else { "lets its recording follow the recording setting again" }
+    );
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct TrashJson {
+    moved: bool,
+    id: String,
+    folder: String,
+    title: String,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_trash: Option<String>,
+}
+
+pub fn trash(query: &str, yes: bool, json: bool) -> Result<()> {
+    let (_, library) = open_library()?;
+    let mut meeting = find(&library, query)?;
+    let (id, folder, title) = (meeting.uid(), meeting.id(), meeting.meta.title.clone());
+    if std::fs::symlink_metadata(meeting.dir()).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!("\"{title}\" is a link, not a folder in the library, so it wasn't moved");
+    }
+    if meeting.claimed_elsewhere() {
+        return Err(runola_core::store::Busy(format!(
+            "\"{title}\" is being recorded or written up, so it can't be moved to the trash"
+        ))
+        .into());
+    }
+    if !yes {
+        if !term::interactive() {
+            bail!("nothing was moved: add --yes to move \"{title}\" to the trash without being asked");
+        }
+        let question = format!("Move \"{title}\" to the trash? You can still put it back from the Trash.");
+        if !term::confirm(&question, false)? {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "moved": false,
+                        "message": "Nothing was moved.",
+                    }))?
+                );
+            } else {
+                println!("Nothing was moved.");
+            }
+            return Ok(());
+        }
+    }
+    let claim = meeting
+        .claim()
+        .with_context(|| format!("\"{title}\" is being recorded or written up, so it can't be moved to the trash"))?;
+    if !claim.is_cross_process() {
+        bail!(
+            "Runola can't lock \"{title}\" against other Runolas (its runtime lock folder isn't usable), so it wasn't moved to the trash"
+        );
+    }
+    if meeting.reload().is_err() || meeting.id() != folder || meeting.uid() != id {
+        bail!("the meeting changed while you were deciding; nothing was moved");
+    }
+    if std::fs::symlink_metadata(meeting.dir()).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!("\"{title}\" is a link, not a folder in the library, so it wasn't moved");
+    }
+    let dir = std::fs::canonicalize(meeting.dir()).context("finding the meeting's folder")?;
+    let moved = runola_core::trash::to_trash(&dir).context("moving the meeting to the trash");
+    drop(claim);
+    let in_trash = moved?;
+    if json {
+        let out = TrashJson {
+            moved: true,
+            id,
+            folder,
+            title,
+            path: dir.display().to_string(),
+            in_trash: in_trash.map(|path| path.display().to_string()),
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("Moved \"{title}\" to the trash.");
+    }
+    Ok(())
+}
+
 pub fn open(query: &str) -> Result<()> {
     let (_, library) = open_library()?;
     let meeting = find(&library, query)?;
@@ -1093,6 +1246,16 @@ pub fn watch() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_up_stopped_in_the_window_returns_a_nonzero_exit_code() {
+        let outcome = wait_for_status("meeting", usize::MAX, || {
+            Some(runola_core::control::Status { stopped: vec!["meeting".into()], ..Default::default() })
+        });
+        let error = outcome.unwrap_err().downcast::<Coded>().unwrap();
+        assert_eq!(error.code, exit::FAILED);
+        assert!(error.message.contains("stopped in the Runola window"));
+    }
 
     #[test]
     fn a_meeting_exports_in_each_format() {

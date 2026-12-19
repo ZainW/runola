@@ -34,6 +34,9 @@ const ENHANCED: &str = "enhanced.md";
 const TRANSCRIPT: &str = "transcript.json";
 /// New finished notes that would have replaced ones changed by hand meanwhile.
 const ENHANCED_NEW: &str = "enhanced.new.md";
+const REWRITE: &str = ".write-up-staging";
+const ROLLBACK: &str = ".write-up-rollback.json";
+const WRITE_UP_FILES: [&str; 4] = [TRANSCRIPT, ENHANCED, ENHANCED_NEW, NOTES_PARTS];
 /// Notes on the parts of a transcript too long to send whole, kept until the finished notes
 /// are saved, so a retry doesn't pay for them again.
 pub(crate) const NOTES_PARTS: &str = ".notes-parts.json";
@@ -96,6 +99,9 @@ pub struct Meta {
     /// Left out of everything assistants can see, search included.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_from_assistants: bool,
+    /// Keeps the recording whatever the recording retention setting says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_audio: bool,
     /// What went wrong while recording without ending it, such as a track that couldn't be
     /// read back after a crash.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -103,6 +109,9 @@ pub struct Meta {
     /// Why the last write-up failed, until one gets through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Failure>,
+    /// The user stopped the write-up. Wait until they ask to start it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub write_up_stopped: bool,
     /// The kind of meeting the notes are written for, when it isn't the one Settings chooses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -131,8 +140,10 @@ impl Meta {
             enhanced_names: None,
             notes_edited: false,
             keep_from_assistants: false,
+            keep_audio: false,
             problems: Vec::new(),
             failed: None,
+            write_up_stopped: false,
             template: None,
             imported: None,
             audio_removed: None,
@@ -189,7 +200,7 @@ impl Library {
         let title = clean_title(title);
         let dir = free_dir(&self.root, &folder_name(&started_at, &title), None)?;
         fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let meeting = Meeting { dir, meta: Meta::new(title, started_at) };
+        let meeting = Meeting { dir, meta: Meta::new(title, started_at), follow_links: true };
         meeting.save()?;
         Ok(meeting)
     }
@@ -232,7 +243,7 @@ impl Library {
                 Ok(()) => {
                     staged.dir = None;
                     let _ = crate::fsx::sync_dir(&self.root);
-                    return Ok(Meeting { dir, meta });
+                    return Ok(Meeting { dir, meta, follow_links: true });
                 }
                 Err(e) if dir.exists() => last = Some(e),
                 Err(e) => return Err(e).with_context(|| format!("moving the new meeting to {}", dir.display())),
@@ -252,21 +263,37 @@ impl Library {
     /// meeting whose `meeting.json` can't be read: one damaged folder must not hide the rest.
     /// A link in the library to a folder elsewhere counts: someone put it there on purpose.
     pub fn meetings(&self) -> Result<Vec<Meeting>> {
+        self.meetings_with(true)
+    }
+
+    /// The meetings assistants may see in the library: folders that really sit inside it, with
+    /// no link in the library standing for another folder. The library's own root may be a link.
+    pub fn assistant_meetings(&self) -> Result<Vec<Meeting>> {
+        self.meetings_with(false)
+    }
+
+    fn meetings_with(&self, follow_folder_links: bool) -> Result<Vec<Meeting>> {
         let mut dirs = Vec::new();
         for entry in fs::read_dir(&self.root).with_context(|| format!("reading {}", self.root.display()))? {
             dirs.push(entry?.path());
         }
+        let root_canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
         // Every command and every assistant call starts here, so the files are read on all
         // cores at once.
         let load = |part: &[PathBuf]| -> Vec<Meeting> {
             part.iter()
                 // A meeting still being put together (see [`Library::stage`]) isn't one yet.
                 .filter(|dir| !dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(STAGING)))
+                .filter(|dir| follow_folder_links || real_entry(&root_canon, dir))
                 .filter(|dir| dir.join(META).is_file())
-                .filter_map(|dir| match Meeting::load(dir) {
+                .filter_map(|dir| match Meeting::load_with(dir, follow_folder_links) {
                     Ok(meeting) => Some(meeting),
                     Err(e) => {
-                        log::warn!("skipping {}: {e:#}", dir.display());
+                        if follow_folder_links {
+                            log::warn!("skipping {}: {e:#}", dir.display());
+                        } else {
+                            log::warn!("{e:#}");
+                        }
                         None
                     }
                 })
@@ -295,21 +322,59 @@ impl Library {
         if query.is_empty() {
             bail!("which meeting? Give its name, part of it, or `last`");
         }
-        if matches!(query.to_lowercase().as_str(), "last" | "latest") {
+        if is_reserved(query) {
             return self
                 .meetings()?
                 .into_iter()
                 .next()
                 .with_context(|| format!("no meetings in {} yet", self.root.display()));
         }
-        if is_plain_name(query) {
-            let exact = self.root.join(query);
-            if exact.is_dir() && exact.join(META).is_file() {
-                return Meeting::load(exact);
-            }
+        if let Some(meeting) = self.load_exact(query)? {
+            return Ok(meeting);
         }
         resolve_in(&self.meetings()?, query)
     }
+
+    /// Loads the meeting whose folder is exactly `query`, without reading the other folders.
+    /// Nothing outside the library is ever reached: the name must be one plain folder name.
+    pub fn load_exact(&self, query: &str) -> Result<Option<Meeting>> {
+        self.load_exact_with(query, true)
+    }
+
+    /// Like [`Library::load_exact`], for assistants: a linked folder, or one whose real folder
+    /// isn't directly inside the library's real folder, doesn't exist.
+    pub fn load_exact_for_assistants(&self, query: &str) -> Result<Option<Meeting>> {
+        self.load_exact_with(query, false)
+    }
+
+    fn load_exact_with(&self, query: &str, follow_folder_links: bool) -> Result<Option<Meeting>> {
+        let query = query.trim();
+        if !is_plain_name(query) || is_reserved(query) || query.starts_with(STAGING) {
+            return Ok(None);
+        }
+        let exact = self.root.join(query);
+        if follow_folder_links {
+            if exact.is_dir() && exact.join(META).is_file() {
+                return Meeting::load_with(exact, true).map(Some);
+            }
+            return Ok(None);
+        }
+        let root_canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        if real_entry(&root_canon, &exact) && exact.join(META).is_file() {
+            return Meeting::load_with(exact, false).map(Some);
+        }
+        Ok(None)
+    }
+}
+
+/// Whether `dir` is a real folder directly inside `root_canon`, not a link or something reached
+/// through one.
+fn real_entry(root_canon: &Path, dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else { return false };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    fs::canonicalize(dir).is_ok_and(|real| real.parent() == Some(root_canon))
 }
 
 /// Picks the meeting `query` means from `meetings` (newest first): `last`, a uid, a folder
@@ -320,7 +385,7 @@ pub fn resolve_in(meetings: &[Meeting], query: &str) -> Result<Meeting> {
     if query.is_empty() {
         bail!("which meeting? Give its id, its name, part of it, or `last`");
     }
-    if matches!(query.to_lowercase().as_str(), "last" | "latest") {
+    if is_reserved(query) {
         return meetings.first().cloned().context("no meetings have been recorded yet");
     }
     if let Some(found) = meetings.iter().find(|m| m.id() == query) {
@@ -383,6 +448,11 @@ fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(from, to)
 }
 
+/// A reference the resolver knows: `last`, or another word for the newest meeting.
+fn is_reserved(query: &str) -> bool {
+    matches!(query.trim().to_lowercase().as_str(), "last" | "latest")
+}
+
 /// A file name of its own, not a path: no separators, no `.` or `..`.
 fn is_plain_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
@@ -403,24 +473,75 @@ thread_local! {
 pub struct Meeting {
     dir: PathBuf,
     pub meta: Meta,
+    /// Whether a linked content file counts as the meeting's own. Assistants read with this off,
+    /// so a symlink to another meeting's notes or transcript is simply not there.
+    follow_links: bool,
 }
 
 impl Meeting {
     pub fn load(dir: impl Into<PathBuf>) -> Result<Self> {
+        Self::load_with(dir, true)
+    }
+
+    fn load_with(dir: impl Into<PathBuf>, follow_links: bool) -> Result<Self> {
         let dir = dir.into();
         let path = dir.join(META);
-        let json = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let meta = serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?;
-        Ok(Self { dir, meta })
+        let missing = || {
+            let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            anyhow::anyhow!("Meeting \"{id}\": its details can't be read")
+        };
+        let json = if follow_links {
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?
+        } else {
+            fs::read_to_string(&path).map_err(|_| missing())?
+        };
+        let meta = if follow_links {
+            serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?
+        } else {
+            serde_json::from_str(&json).map_err(|_| missing())?
+        };
+        let mut meeting = Self { dir, meta, follow_links };
+        // A rewrite never changes these files until the replacement is ready. A crash in
+        // that final swap leaves a rollback record for the next reader that can claim it.
+        if meeting.dir.join(ROLLBACK).is_file()
+            && let Ok(_claim) = meeting.claim()
+        {
+            let _notes = meeting.hold("notes")?;
+            meeting.rollback_rewrite()?;
+        }
+        Ok(meeting)
+    }
+
+    /// Why a content file couldn't be read: for assistants, the meeting and the kind of file,
+    /// never a path.
+    pub(crate) fn file_error(&self, kind: &str, why: anyhow::Error) -> anyhow::Error {
+        if self.follow_links {
+            why
+        } else {
+            anyhow::anyhow!("Meeting \"{}\" (id {}): its {kind} can't be read", self.meta.title, self.uid())
+        }
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    /// The path to a content file in this meeting's folder, when the meeting has it. A symlink
+    /// is not one when this meeting was loaded for assistants.
+    pub fn content_file(&self, name: &str) -> Option<PathBuf> {
+        let path = self.dir.join(name);
+        let there = if self.follow_links {
+            path.is_file()
+        } else {
+            fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+        };
+        there.then_some(path)
+    }
+
     /// Reads `meeting.json` again.
     pub fn reload(&mut self) -> Result<()> {
-        *self = Meeting::load(&self.dir)?;
+        let mut fresh = Meeting::load_with(&self.dir, self.follow_links)?;
+        std::mem::swap(self, &mut fresh);
         Ok(())
     }
 
@@ -628,7 +749,10 @@ impl Meeting {
     }
 
     pub fn notes(&self) -> Result<String> {
-        read_optional(&self.dir.join(NOTES))
+        match self.content_file(NOTES) {
+            Some(path) => read_optional(&path).map_err(|e| self.file_error("notes", e)),
+            None => Ok(String::new()),
+        }
     }
 
     pub fn set_notes(&self, markdown: &str) -> Result<()> {
@@ -636,11 +760,8 @@ impl Meeting {
     }
 
     pub fn enhanced(&self) -> Result<Option<String>> {
-        let path = self.dir.join(ENHANCED);
-        if !path.is_file() {
-            return Ok(None);
-        }
-        Ok(Some(read_optional(&path)?))
+        let Some(path) = self.content_file(ENHANCED) else { return Ok(None) };
+        Ok(Some(read_optional(&path).map_err(|e| self.file_error("finished notes", e))?))
     }
 
     /// Saves finished notes. They were written with the speaker names this was loaded with,
@@ -682,10 +803,11 @@ impl Meeting {
 
     /// Which version of the finished notes is on disk: a hash of the file, `None` for none.
     pub fn enhanced_revision(&self) -> Result<Option<u64>> {
-        match fs::read(self.dir.join(ENHANCED)) {
+        let Some(path) = self.content_file(ENHANCED) else { return Ok(None) };
+        match fs::read(&path) {
             Ok(bytes) => Ok(Some(fnv1a(&bytes))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading {}", self.dir.join(ENHANCED).display())),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
 
@@ -747,20 +869,23 @@ impl Meeting {
     }
 
     pub fn has_transcript(&self) -> bool {
-        self.dir.join(TRANSCRIPT).is_file()
+        self.content_file(TRANSCRIPT).is_some()
     }
 
     pub fn has_enhanced(&self) -> bool {
-        self.dir.join(ENHANCED).is_file()
+        self.content_file(ENHANCED).is_some()
     }
 
     pub fn transcript(&self) -> Result<Option<Transcript>> {
-        let path = self.dir.join(TRANSCRIPT);
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let json = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        Ok(Some(serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?))
+        let Some(path) = self.content_file(TRANSCRIPT) else { return Ok(None) };
+        let json = fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))
+            .map_err(|e| self.file_error("transcript", e))?;
+        Ok(Some(
+            serde_json::from_str(&json)
+                .with_context(|| format!("parsing {}", path.display()))
+                .map_err(|e| self.file_error("transcript", e))?,
+        ))
     }
 
     pub fn set_transcript(&mut self, transcript: &Transcript) -> Result<()> {
@@ -840,39 +965,117 @@ impl Meeting {
         self.modify(|meta| meta.keep_from_assistants = keep)
     }
 
+    /// Keeps the recording whatever the recording retention setting says, or lets it follow the
+    /// setting again. The caller holds the [`Claim`], so a sweep can't be part-way through
+    /// deleting the audio when this changes.
+    pub fn set_keep_audio(&mut self, keep: bool, _claim: &Claim) -> Result<()> {
+        self.modify(|meta| meta.keep_audio = keep)
+    }
+
     /// The notes template for this meeting; `None` follows Settings.
     pub fn set_template(&mut self, template: Option<&str>) -> Result<()> {
         self.modify(|meta| meta.template = template.map(str::to_owned))
     }
 
-    /// Throws away the transcript and the finished notes, leaving the recording and your own
-    /// notes, so the meeting can be written up afresh (with another engine, say). Speaker
-    /// names go too: a new transcript numbers its voices anew.
-    pub fn forget_write_up(&mut self) -> Result<()> {
-        // As it is on disk now, not as this was loaded: the audio may have gone since.
-        let on_disk = Meeting::load(&self.dir).ok().and_then(|m| m.meta.audio_removed);
-        if let Some(removed) = on_disk.or(self.meta.audio_removed) {
+    /// Gives a rewrite its own files, leaving the current write-up readable.
+    pub(crate) fn stage_rewrite(&self, _claim: &Claim) -> Result<(Staged, Meeting)> {
+        if let Some(removed) = self.meta.audio_removed {
             bail!(
                 "the recording of \"{}\" was removed after {} days, so it can't be written up again from the start; its notes can still be written again",
                 self.meta.title,
                 removed.after_days
             );
         }
-        for name in [TRANSCRIPT, ENHANCED, ENHANCED_NEW, NOTES_PARTS] {
-            remove_if_there(&self.dir.join(name))?;
+        let dir = self.dir.join(REWRITE);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        self.forget_partials()?;
-        self.modify(|meta| {
-            meta.speakers.clear();
-            (meta.transcribed_with, meta.enhanced_with) = (None, None);
-            meta.enhanced_names = None;
-            meta.failed = None;
-            meta.notes_edited = false;
-            if meta.status != Status::Recording {
-                meta.status = Status::Recorded;
-            }
-        })
+        fs::create_dir(&dir)?;
+        let stage = Staged { dir: Some(dir.clone()) };
+        let mut meta = Meta::new(self.meta.title.clone(), self.meta.started_at.clone());
+        meta.template = self.meta.template.clone();
+        meta.status = Status::Recorded;
+        let staged = Meeting { dir, meta, follow_links: self.follow_links };
+        staged.save()?;
+        staged.set_notes(&self.notes()?)?;
+        Ok((stage, staged))
     }
+
+    /// Replaces the old files only after the new transcript and notes are both ready.
+    pub(crate) fn publish_rewrite(&mut self, staged: &Meeting, before: Option<u64>, _claim: &Claim) -> Result<()> {
+        let _notes = self.hold("notes")?;
+        if self.enhanced_revision()? != before {
+            return Err(Edited("The notes were edited while the meeting was being written up again.".into()).into());
+        }
+        self.save_rollback()?;
+        let outcome = (|| {
+            for name in [TRANSCRIPT, ENHANCED] {
+                write_atomic(&self.dir.join(name), &fs::read_to_string(staged.dir.join(name))?)?;
+            }
+            for name in [ENHANCED_NEW, NOTES_PARTS] {
+                remove_if_there(&self.dir.join(name))?;
+            }
+            self.modify(|meta| copy_write_up(meta, &staged.meta))?;
+            remove_if_there(&self.dir.join(ROLLBACK))?;
+            crate::fsx::sync_dir(&self.dir)
+        })();
+        if outcome.is_err() {
+            self.rollback_rewrite()?;
+        } else if let Err(e) = self.forget_partials() {
+            log::warn!("couldn't remove old transcript fragments: {e:#}");
+        }
+        outcome
+    }
+
+    fn save_rollback(&self) -> Result<()> {
+        let files = WRITE_UP_FILES
+            .map(|name| match fs::read(self.dir.join(name)) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            })
+            .into_iter()
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let meta = serde_json::from_slice(&fs::read(self.dir.join(META))?)?;
+        let backup = WriteUpBackup { meta, files };
+        crate::fsx::write_atomic(&self.dir.join(ROLLBACK), &serde_json::to_vec(&backup)?, true)
+    }
+
+    fn rollback_rewrite(&mut self) -> Result<()> {
+        let path = self.dir.join(ROLLBACK);
+        if !path.is_file() {
+            return Ok(());
+        }
+        let backup: WriteUpBackup = serde_json::from_slice(&fs::read(&path)?)?;
+        for (name, bytes) in WRITE_UP_FILES.into_iter().zip(backup.files) {
+            match bytes {
+                Some(bytes) => crate::fsx::write_atomic(&self.dir.join(name), &bytes, false)?,
+                None => remove_if_there(&self.dir.join(name))?,
+            }
+        }
+        self.modify(|meta| copy_write_up(meta, &backup.meta))?;
+        remove_if_there(&path)?;
+        crate::fsx::sync_dir(&self.dir)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WriteUpBackup {
+    meta: Meta,
+    files: Vec<Option<Vec<u8>>>,
+}
+
+fn copy_write_up(to: &mut Meta, from: &Meta) {
+    to.status = from.status;
+    to.speakers.clone_from(&from.speakers);
+    to.transcribed_with.clone_from(&from.transcribed_with);
+    to.enhanced_with.clone_from(&from.enhanced_with);
+    to.enhanced_names.clone_from(&from.enhanced_names);
+    to.failed.clone_from(&from.failed);
+    to.notes_edited = from.notes_edited;
+    to.write_up_stopped = from.write_up_stopped;
 }
 
 /// One track's transcript as its engine gave it, before the tracks are merged.
@@ -989,6 +1192,14 @@ impl std::error::Error for Edited {}
 pub struct Claim {
     held: Option<Held>,
     key: String,
+}
+
+impl Claim {
+    /// Whether this claim is held against other Runola processes, not only inside this one.
+    /// Without a usable runtime lock folder it is only process-local.
+    pub fn is_cross_process(&self) -> bool {
+        self.held.is_some()
+    }
 }
 
 impl Drop for Claim {
@@ -1162,7 +1373,7 @@ mod tests {
     }
 
     #[test]
-    fn forgetting_a_write_up_keeps_the_recording_and_your_notes() {
+    fn reopening_after_an_interrupted_swap_restores_the_previous_write_up() {
         let (_tmp, library) = library();
         let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
         meeting.set_notes("- mine").unwrap();
@@ -1172,15 +1383,21 @@ mod tests {
         meeting.rename_speaker("s1", "Priya").unwrap();
         meeting.set_enhanced("## Notes", "model").unwrap();
 
-        meeting.forget_write_up().unwrap();
+        fs::write(meeting.dir().join(ENHANCED_NEW), b"an alternative").unwrap();
+        meeting.save_rollback().unwrap();
+        fs::write(meeting.dir().join(ENHANCED), b"half a replacement").unwrap();
+        fs::remove_file(meeting.dir().join(TRANSCRIPT)).unwrap();
+        fs::remove_file(meeting.dir().join(ENHANCED_NEW)).unwrap();
+        meeting.modify(|meta| meta.speakers.clear()).unwrap();
         let reloaded = library.find("Call").unwrap();
-        assert_eq!(reloaded.meta.status, Status::Recorded);
-        assert!(reloaded.transcript().unwrap().is_none() && reloaded.enhanced().unwrap().is_none());
-        assert!(reloaded.meta.speakers.is_empty() && reloaded.meta.transcribed_with.is_none());
+        assert_eq!(reloaded.meta.status, Status::Enhanced);
+        assert_eq!(reloaded.transcript().unwrap().unwrap().segments[0].text, "Hello");
+        assert_eq!(reloaded.enhanced().unwrap().as_deref(), Some("## Notes"));
+        assert_eq!(reloaded.speaker_name("s1"), "Priya");
+        assert_eq!(fs::read(reloaded.dir().join(ENHANCED_NEW)).unwrap(), b"an alternative");
         assert_eq!(reloaded.notes().unwrap(), "- mine");
         assert!(reloaded.mic_track().is_file(), "the recording is untouched");
-        // Doing it twice is harmless.
-        meeting.forget_write_up().unwrap();
+        assert!(!reloaded.dir().join(ROLLBACK).exists());
     }
 
     #[test]
@@ -1317,6 +1534,22 @@ mod tests {
     }
 
     #[test]
+    fn keeping_a_recording_is_saved_only_when_set() {
+        let (_tmp, library) = library();
+        let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        assert!(!meeting.meta.keep_audio);
+        assert!(!fs::read_to_string(meeting.dir().join(META)).unwrap().contains("keep_audio"));
+        let claim = meeting.claim().unwrap();
+        meeting.set_keep_audio(true, &claim).unwrap();
+        drop(claim);
+        assert!(library.find("Call").unwrap().meta.keep_audio);
+        let claim = meeting.claim().unwrap();
+        meeting.set_keep_audio(false, &claim).unwrap();
+        drop(claim);
+        assert!(!fs::read_to_string(meeting.dir().join(META)).unwrap().contains("keep_audio"));
+    }
+
+    #[test]
     fn a_track_kept_part_way_is_found_again_and_goes_with_the_transcript() {
         let (_tmp, library) = library();
         let mut meeting = library.create("Call", at("2026-11-10T09:00:00[UTC]")).unwrap();
@@ -1338,9 +1571,10 @@ mod tests {
         meeting.save_part(Track::Mic, 2, "k", &heard).unwrap();
         assert_eq!(meeting.load_part(Track::Mic, 2, "k").unwrap(), heard);
         assert!(meeting.load_part(Track::Mic, 2, "other").is_none(), "cut or made another way");
-        meeting.forget_write_up().unwrap();
-        assert!(meeting.load(Track::Mic, "soniox:v", false, "a").is_none(), "starting over starts from nothing");
-        assert!(meeting.load_part(Track::Mic, 2, "k").is_none());
+        let claim = meeting.claim().unwrap();
+        let (_stage, staged) = meeting.stage_rewrite(&claim).unwrap();
+        assert!(staged.load(Track::Mic, "soniox:v", false, "a").is_none(), "starting over starts from nothing");
+        assert!(staged.load_part(Track::Mic, 2, "k").is_none());
     }
 
     #[test]
@@ -1356,8 +1590,6 @@ mod tests {
         meeting.set_enhanced("## Plan\n- new", "model").unwrap();
         assert!(!library.find("Call").unwrap().meta.notes_edited, "written again, they are the model's");
         meeting.edit_enhanced("x", true).unwrap();
-        meeting.forget_write_up().unwrap();
-        assert!(!library.find("Call").unwrap().meta.notes_edited);
     }
 
     #[test]

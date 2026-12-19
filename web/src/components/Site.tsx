@@ -72,6 +72,9 @@ const styles = stylex.create({
   navCurrent: { color: color.text },
   // Below this width the header has no room for it; the footer links it at every width.
   navRoomier: { display: { default: 'none', '@media (min-width: 860px)': 'inline-flex' } },
+  // One more word than the row holds at 700px, where it would run 42px past the edge, and at
+  // 860px it would leave What’s new 2px to spare. The menu has it at every width below this.
+  navRoomiest: { display: { default: 'none', '@media (min-width: 910px)': 'inline-flex' } },
   headerAction: {
     display: 'flex',
     alignItems: 'center',
@@ -223,13 +226,15 @@ function Wordmark() {
 }
 
 // The home page's chapters. The wide header has room for a word each; the menu says what each one is.
-const SECTIONS = [
+// `late` is the one the header only has room for from 910px.
+const SECTIONS: readonly { hash: string; short: string; long: string; late?: boolean }[] = [
   { hash: 'during', short: 'During', long: 'During the call' },
   { hash: 'after', short: 'After', long: 'When the call ends' },
   { hash: 'transcript', short: 'Transcript', long: 'The transcript' },
+  { hash: 'ask', short: 'Ask', long: 'Asking your meetings', late: true },
   { hash: 'audio', short: 'Privacy', long: 'Where the audio goes' },
   { hash: 'files', short: 'Files', long: 'Every meeting is a folder' },
-] as const
+]
 
 const PAGES = [
   { to: '/assistants', label: 'Assistants' },
@@ -299,7 +304,12 @@ export function SiteHeader() {
         <Wordmark />
         <nav aria-label="Sections" {...stylex.props(styles.nav)}>
           {SECTIONS.map((section) => (
-            <Link key={section.hash} to="/" hash={section.hash} {...stylex.props(styles.navLink)}>
+            <Link
+              key={section.hash}
+              to="/"
+              hash={section.hash}
+              {...stylex.props(styles.navLink, section.late && styles.navRoomiest)}
+            >
               {section.short}
             </Link>
           ))}

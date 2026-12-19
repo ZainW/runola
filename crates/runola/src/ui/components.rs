@@ -310,6 +310,12 @@ pub fn checkbox(p: &Pal, key: impl Into<String>, label: &str, done: bool) -> El 
         .child(tick)
 }
 
+/// The mark for notes that haven't been read: a 7 pt clay ring. The recording's mark is a
+/// solid dot, so shape tells the two apart where the colours sit close.
+pub fn unread_ring(p: &Pal) -> El {
+    el().size(7.0, 7.0).radius(3.5).border(1.5, p.accent)
+}
+
 /// A hairline rule.
 pub fn rule(p: &Pal) -> El {
     el().w_full().h(1.0).fill(p.line)
@@ -323,6 +329,36 @@ pub fn level_bar(p: &Pal, key: &str, level: f32, width: f32) -> El {
         .radius(2.0)
         .fill(p.line)
         .child(el().key(key.to_string()).w((width * f).max(0.0)).h(4.0).radius(2.0).fill(p.secondary))
+}
+
+/// How tall a level history is, and how wide each of its bars and the gap between them.
+const HISTORY_HEIGHT: f32 = 24.0;
+const HISTORY_BAR: f32 = 2.0;
+const HISTORY_GAP: f32 = 1.0;
+/// A silent moment, and one not recorded yet, is a dot this tall.
+const HISTORY_DOT: f32 = 1.5;
+
+/// How many bars of a level history fit across `width`.
+pub fn history_bars(width: f32) -> usize {
+    ((width + HISTORY_GAP) / (HISTORY_BAR + HISTORY_GAP)).floor().max(0.0) as usize
+}
+
+/// Input levels over time, 0 to 1 and oldest first, as a strip of bars with the newest at the
+/// right: silence is a row of dots and speech rises out of it. Where `samples` runs out on the
+/// left, the time before the recording began is drawn as faint dots. It is data, so nothing
+/// eases or slides.
+pub fn level_history(p: &Pal, key: &str, samples: &[f32], width: f32, color: Color) -> El {
+    let bars = history_bars(width);
+    let shown = &samples[samples.len().saturating_sub(bars)..];
+    let mut strip = row().key(key.to_string()).w(width).h(HISTORY_HEIGHT).gap(HISTORY_GAP).center_y().justify_end();
+    for _ in shown.len()..bars {
+        strip = strip.child(el().w(HISTORY_BAR).h(HISTORY_DOT).radius(1.0).fill(p.line));
+    }
+    for level in shown {
+        let height = (level.clamp(0.0, 1.0) * HISTORY_HEIGHT).max(HISTORY_DOT);
+        strip = strip.child(el().w(HISTORY_BAR).h(height).radius(1.0).fill(color));
+    }
+    strip
 }
 
 /// "47 min", "1 h 4 min".
@@ -357,6 +393,13 @@ mod tests {
         assert_eq!(super::off_mac("⌘,"), "Ctrl+,");
         assert_eq!(super::off_mac("⌘↩ to stop"), "Ctrl+Enter to stop");
         assert_eq!(super::off_mac("⇥"), "Tab");
+    }
+
+    #[test]
+    fn a_level_history_fits_whole_bars_with_a_gap_between() {
+        assert_eq!(super::history_bars(276.0), 92);
+        assert_eq!(super::history_bars(8.0), 3);
+        assert_eq!(super::history_bars(1.0), 0);
     }
 
     #[test]
