@@ -525,6 +525,95 @@ uses wall pacing at 10 Hz. Neither measures recording devices. An interleaved re
 of the merged filter gave a worst frame of 11.63 (10.10–16.17) ms, well below the
 2,511 ms outlier. The full result dump and screenshots check behavior separately.
 
+### Launch: first pixels and the first complete frame
+
+Two numbers, kept apart. **First pixels**: anything of the real window is on screen.
+**First complete frame**: everything the GPU's frame shows is. The 453 ms above is neither
+in a window: it is the headless harness, which has no window and waits for a GPU.
+
+On Linux, Rune at `1ad86917` paints a window's first frame on the CPU and puts it on screen
+before any GPU exists (`rune-cpu-boot`, on by default as `CpuFirst::Auto`, and Runola builds
+with the `cpu-boot` feature). It is not a splash or a skeleton: it is the app's own view,
+laid out and painted from the same draw list and the same glyph masks the GPU would use, at
+the restored window size. A thread makes the GPU afterwards and takes the window over.
+
+| 600 meetings, N=5, load 3.6–4.7 | spawn to pixels, ms | of which GPU setup, ms | first frame CPU, ms |
+|---|---:|---:|---:|
+| Headless, waits for the GPU (`fonts start 600`) | 453.6 (436.3–464.5) | 433.5 (417.4–443.1) | 12.8 (12.4–13.0) |
+| Headless, the CPU's frame (`CPU painter start 600`, `RUNE_CPU_FIRST=only`) | 19.7 (18.6–20.2) | 0.2 | 12.1 (11.5–12.4) |
+
+Both end in a blocking one-pixel readback, not a monitor. Painting on the CPU took no more
+of the main thread than encoding for the GPU did, so the early frame doesn't push the GPU's
+frame back. `gpu.adapter` arrives at 434.2 (419.4–443.6) ms of the 453.6: the device, every
+pipeline, the buffers and the frame fit in the last 20 ms, so creating fewer pipelines, or
+later, has at most that to give, and only where something waits for the GPU.
+
+**In a window.** The shipped binary (release, default features) in a private Xvfb, each run
+in its own sandbox with 600 meetings and the state a second launch has. The time is from
+spawn to the first change of the window's own pixels in the X server's framebuffer, polled
+every 0.5 ms. N=7, builds alternated, load 5.1–12.3 (other builds were running). One run
+of 56 gave no reading and is left out.
+
+| What the session bus offers | before `6799934` | after |
+|---|---:|---:|
+| No session bus | 52.9 (46.6–69.9) | 56.6 (52.4–73.2) |
+| A settings portal that answers at once | 49.9 (47.6–55.0) | 49.5 (42.8–64.5) |
+| A bus with no settings portal on it | 119.5 (118.6–128.3) | 50.0 (47.1–55.2), N=6 |
+| A portal that takes 300 ms over its first answer | 331.2 (326.9–332.9) | 330.1 (326.6–344.3) |
+
+That frame is the complete window: in six launch states (Home light and dark, a restored
+760×460 window, the sidebar hidden, first launch with the walkthrough over Home in both
+themes) the framebuffer changed once, to the finished frame, in the palette's own chrome and
+paper (`#f3f1eb`/`#fdfcf9`, `#131313`/`#1b1b1b`). Nothing was drawn before it and nothing
+replaced it; the only later change was the pointer. So in a window first pixels and the
+first complete frame are the same moment, about 50 ms after spawn here.
+
+`6799934` gives Rune the desktop's light or dark as the last run saw it
+(`rune::last_appearance`, kept in `appearance.json` beside `window.json`). Without it the
+first window waits for the settings portal's first answer, up to 100 ms. It changes the one
+row where that wait was being paid; the others overlap. On this machine the portal answers
+`color-scheme` in 2–4 ms, so this machine is the second row: no gain here.
+
+The last row is not Rune. A stack taken 150 ms into that launch has the UI thread in
+`setup` → `Engine::open` → `runola_core::detect::platform::watch`, waiting for the call
+detection thread to connect to PipeWire, before the first frame. With no PipeWire in the
+sandbox its library went to the portal and waited out the stand-in's delay. How long that
+wait is with a real PipeWire wasn't measured here.
+
+**Does the CPU's frame match the GPU's?** All 114 scenes in light and dark at 1240×820 and
+light at 760×560, each rendered headless at 2× by both: 342 pairs. No frame needed the GPU
+(no `NeedsGpu` diagnostic with `RUNE_GPU_LOG=1`). No pair is identical, and no channel of
+any pixel differs by more than 2 of 255. What a launch shows:
+
+| 2480×1640 = 4,067,200 pixels | pixels that differ | by 2 levels | largest difference |
+|---|---:|---:|---:|
+| Home, light | 22,617 | 0 | 1 |
+| Home, dark | 2,817 | 0 | 1 |
+| A finished meeting, light | 19,952 | 0 | 1 |
+| A finished meeting, dark | 7,555 | 0 | 1 |
+| Walkthrough over Home, light | 130,581 | 96 | 2 |
+| Walkthrough over Home, dark | 9,416 | 0 | 1 |
+| What's new, light | 139,828 | 27 | 2 |
+
+Across all 342 the median is 10,074 pixels; the most is the import drop layer, a translucent
+wash over the whole window, at 3,764,910, still within 2 levels. One level of 255 at the
+hand-over is below what an eye separates. It is not zero.
+
+**Not measured.** The hand-over on a real GPU and compositor: Xvfb has no DRI3, so the GPU
+never presented there and the window stayed on the CPU's frame. Wayland. A monitor's
+scanout. A Mac, where Rune opens on the GPU as before.
+
+**Left as it is, with the reason.**
+- Fewer or later pipelines, and dropping `layer-effects`: at most the 20 ms after
+  `gpu.adapter`, and a window doesn't wait for it.
+- Starting the GPU beside `setup` (`rune::warm_gpu`): Rune already makes it on a thread
+  after the first frame. Starting it earlier loads every Vulkan driver while the first frame
+  is being laid out, to bring forward a hand-over nobody sees.
+- A cache folder for Rune: its Vulkan pipeline cache is on by default on Mesa and keeps its
+  own file; on against off was 457.4 (450.0–496.2) against 462.1 (443.5–478.0) ms.
+- A splash, a skeleton or a fade: the real frame is there at 50 ms. Anything drawn before it
+  would be on screen for less than one refresh, and then be replaced.
+
 ### Rune issue draft (not filed)
 
 **Linux: headless GPU startup spends most of first-frame time reaching adapter selection.**
@@ -543,6 +632,24 @@ on Xvfb. The committed probe reads the timestamps after two seconds instead. In 
 fresh pairs on the smaller build, the first CPU mark was 35 (33–37) ms Auto, 26
 (25–28) ms CPU only. Window creation started earlier too. These probes have different
 event loops; don't attribute the difference to the feature selection.
+
+**Linux: the first window waits the full 100 ms when no settings portal is on the bus.**
+`rune-host/src/platform/portal_appearance.rs`: `first_answer` waits for the worker's first
+answer until `FIRST_ANSWER` (100 ms). With a session bus on which nothing owns
+`org.freedesktop.portal.Desktop`, the worker doesn't answer inside that time, and the first
+frame of the shipped app came at 119.5 (118.6–128.3) ms from spawn against 50.0 (47.1–55.2)
+with `rune::last_appearance` seeded (N=7, private `dbus-daemon`, Xvfb, table above). A bus
+with a portal that answers at once: 49.9 (47.6–55.0), no wait. Please send the first answer
+as soon as the bus reports the name has no owner, and run the GSettings, GTK and KDE
+fallbacks after it. An app that seeds nothing pays this at every launch on a desktop
+without a portal, and every app pays it at its first.
+
+**CPU and GPU frames differ by one level in thousands of pixels.** The changelog says the
+GPU's first frame differs from the CPU's last in 0 of 1,024,000 pixels. Headless at 2×,
+`RUNE_CPU_FIRST=only` against the default, 342 scene renders of Runola: none identical, a
+median of 10,074 of 4,067,200 pixels differing, never by more than 2 of 255; a translucent
+fill over the whole window differs nearly everywhere (3,764,910). Not visible; reported so
+the claim stays true, and because rounding under a translucent layer looks like the cause.
 
 ### Optimized probes
 
