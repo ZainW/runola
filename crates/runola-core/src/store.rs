@@ -575,14 +575,21 @@ fn is_plain_name(name: &str) -> bool {
     matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(part)), None) if part == name)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-notes-io"))]
 thread_local! {
     /// Makes this thread's next [`Meeting::modify`] fail, as a crash between saving a file and
     /// recording it in `meeting.json` would.
     pub(crate) static FAIL_NEXT_MODIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Makes this thread's next audio file deletion fail, as a file the system won't let go
     /// of would.
+    #[cfg(test)]
     pub(crate) static FAIL_NEXT_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "test-notes-io")]
+#[doc(hidden)]
+pub fn fail_next_modify() {
+    FAIL_NEXT_MODIFY.with(|fail| fail.set(true));
 }
 
 #[derive(Debug, Clone)]
@@ -628,6 +635,30 @@ pub enum NotesWritten {
     Saved,
     AlreadySaved,
     Superseded,
+}
+
+/// The new text is visible, but flushing the rename or recording the edit flag failed.
+pub struct NotesPublished {
+    pub text: String,
+    cause: anyhow::Error,
+}
+
+impl std::fmt::Debug for NotesPublished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotesPublished").field("cause", &self.cause).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Display for NotesPublished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the notes file was replaced, but the save couldn't finish")
+    }
+}
+
+impl std::error::Error for NotesPublished {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
 }
 
 #[derive(Debug)]
@@ -890,7 +921,7 @@ impl Meeting {
     /// Changes `meeting.json` as it is on disk now, not as it was when this was loaded, so two
     /// changes made at once (a rename here, notes being written there) both land.
     pub fn modify(&mut self, change: impl FnOnce(&mut Meta)) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-notes-io"))]
         if FAIL_NEXT_MODIFY.with(|fail| fail.replace(false)) {
             bail!("a crash, as far as meeting.json is concerned");
         }
@@ -1006,7 +1037,9 @@ impl Meeting {
         self.write_notes(&self.uid(), NotesFile::Pad, || Some(NotesChange::Replace(markdown))).map(|_| ())
     }
 
-    /// Checks the uid and chooses the current draft after taking the notes lock.
+    /// Checks the uid and chooses the current draft after taking the notes lock. A
+    /// [`NotesPublished`] error means the text is already in place and needs a retry for
+    /// durability or metadata. Other errors leave the text untouched.
     pub fn write_notes<'a>(
         &self,
         uid: &str,
@@ -1015,34 +1048,36 @@ impl Meeting {
     ) -> Result<NotesWritten> {
         let _notes = self.hold("notes")?.context("the meeting’s notes lock is unavailable")?;
         let Some(change) = current() else { return Ok(NotesWritten::Superseded) };
-        let verify = || -> Result<()> {
+        let verify = || -> Result<Meta> {
             let details = open_inside(&self.dir, META, self.follow_links)?.ok_or(NotesMeetingGone)?;
             let meta: Meta = serde_json::from_reader(details)?;
             if uid_for(&meta.started_at) != uid {
                 return Err(NotesMeetingGone.into());
             }
-            Ok(())
+            Ok(meta)
         };
         verify()?;
         let name = match file {
             NotesFile::Pad => NOTES,
             NotesFile::Finished { .. } => ENHANCED,
         };
-        let appended;
+        let (disk, appended);
         let mut before = None;
-        let text = match change {
-            NotesChange::Replace(text) => text,
+        let (text, already_saved) = match change {
+            NotesChange::Replace(text) => (text, false),
             NotesChange::Append { text, date } => {
-                let disk = self.read_inside_string(name, "notes")?.unwrap_or_default();
+                disk = self.read_inside_string(name, "notes")?.unwrap_or_default();
+                before = Some(disk.as_str());
                 if ends_with_lines(&disk, text) {
-                    return Ok(NotesWritten::AlreadySaved);
+                    (disk.as_str(), true)
+                } else {
+                    appended = format!("{disk}\n\nRecovered notes from {date}\n\n{text}");
+                    (appended.as_str(), false)
                 }
-                appended = format!("{disk}\n\nRecovered notes from {date}\n\n{text}");
-                before = Some(disk);
-                &appended
             }
         };
-        let result = crate::fsx::write_atomic_checked(&self.dir.join(name), text.as_bytes(), false, || {
+        let path = self.dir.join(name);
+        let check_current = || -> Result<()> {
             verify()?;
             if let Some(before) = &before {
                 anyhow::ensure!(
@@ -1054,16 +1089,28 @@ impl Meeting {
                 return Err(NotesSuperseded.into());
             }
             Ok(())
-        });
+        };
+        let result = if already_saved {
+            check_current()
+        } else {
+            crate::fsx::replace_checked(&path, text.as_bytes(), false, check_current)
+        };
         if result.as_ref().is_err_and(|e| e.is::<NotesSuperseded>()) {
             return Ok(NotesWritten::Superseded);
         }
         result?;
-        if let NotesFile::Finished { edited } = file {
-            verify()?;
-            self.clone().modify(|meta| meta.notes_edited = edited)?;
-        }
-        Ok(NotesWritten::Saved)
+        // A matching append can be the result of a rename whose follow-up failed.
+        let finish = || -> Result<()> {
+            crate::fsx::sync_replacement(&path)?;
+            if let NotesFile::Finished { edited } = file
+                && verify()?.notes_edited != edited
+            {
+                self.clone().modify(|meta| meta.notes_edited = edited)?;
+            }
+            Ok(())
+        };
+        finish().map_err(|cause| NotesPublished { text: text.to_string(), cause })?;
+        Ok(if already_saved { NotesWritten::AlreadySaved } else { NotesWritten::Saved })
     }
 
     pub fn enhanced(&self) -> Result<Option<String>> {

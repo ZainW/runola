@@ -25,38 +25,37 @@ pub fn home(s: &App, p: &Pal, k: &Kit) -> El {
         .child(text(today(s)).key("home-date").font(serif(30.0, SEMIBOLD)).color(p.text).pb(18.0))
         .child(start(s, p))
         .child(detection(s, p).pt(14.0));
-    let waiting: Vec<&Meeting> = s.meetings.iter().filter(|m| waits(m)).collect();
-    // Notes you typed that the disk wouldn't take, whose meeting isn't in the library now.
-    let kept: Vec<(&String, &crate::unsaved::Unsaved)> =
-        s.unsaved.iter().filter(|(uid, _)| !s.meetings.iter().any(|m| &m.uid == *uid)).collect();
-    if !waiting.is_empty() || !kept.is_empty() || s.unreadable_recovery > 0 {
+    let recovered = |m: &Meeting| s.unsaved_of(m).filter(|u| u.recovered_on.is_some());
+    let waiting: Vec<&Meeting> = s.meetings.iter().filter(|m| waits(m) && recovered(m).is_none()).collect();
+    let mut rows: Vec<El> =
+        s.meetings.iter().filter(|m| recovered(m).is_some()).map(|m| unsaved_row(p, &m.uid, &m.title)).collect();
+    // A draft still needs a row if its meeting is gone.
+    let mut orphaned: Vec<_> = s.unsaved.iter().filter(|(uid, _)| !s.meetings.iter().any(|m| &m.uid == *uid)).collect();
+    orphaned.sort_unstable_by_key(|(uid, _)| *uid);
+    rows.extend(orphaned.into_iter().map(|(uid, u)| unsaved_row(p, uid, &u.title)));
+    if s.unreadable_recovery > 0 {
+        rows.push(
+            col()
+                .key("unreadable-recovery")
+                .gap(4.0)
+                .padding(14.0)
+                .child(text("Notes that couldn’t be read back").font(ui(13.0, SEMIBOLD)).color(p.text).wrap())
+                .child(
+                    text("Runola left the recovery files where they were.")
+                        .font(ui(12.5, 400.0))
+                        .color(p.secondary)
+                        .wrap(),
+                ),
+        );
+    }
+    rows.extend(waiting.iter().take(LISTED).map(|m| waiting_row(p, k, m)));
+    if !rows.is_empty() {
         let mut list = list_card(p, "waiting-list");
-        if s.unreadable_recovery > 0 {
-            list = list.child(
-                col()
-                    .key("unreadable-recovery")
-                    .gap(4.0)
-                    .padding(14.0)
-                    .child(text("Notes that couldn’t be read back").font(ui(13.0, SEMIBOLD)).color(p.text).wrap())
-                    .child(
-                        text("Runola left the recovery files where they were.")
-                            .font(ui(12.5, 400.0))
-                            .color(p.secondary)
-                            .wrap(),
-                    ),
-            );
-        }
-        for (uid, u) in &kept {
-            list = list.child(unsaved_row(p, uid, u));
-            if !waiting.is_empty() {
-                list = list.child(rule(p));
-            }
-        }
-        for (i, m) in waiting.iter().take(LISTED).enumerate() {
+        for (i, row) in rows.into_iter().enumerate() {
             if i > 0 {
                 list = list.child(rule(p));
             }
-            list = list.child(waiting_row(p, k, m));
+            list = list.child(row);
         }
         c = c.child(section_label(p, "Waiting for notes")).child(list);
         if waiting.len() > LISTED {
@@ -429,10 +428,9 @@ fn detection(s: &App, p: &Pal) -> El {
         .child(text(line).font(ui(12.0, 400.0)).color(p.secondary).wrap().max_w(460.0).shrink().min_w(0.0))
 }
 
-/// A meeting without notes: what happened, and the button that tries again.
-/// Notes you typed that couldn't be saved, whose meeting is gone from the library: opens them.
-fn unsaved_row(p: &Pal, uid: &str, u: &crate::unsaved::Unsaved) -> El {
-    let title = if u.title.is_empty() { "a meeting" } else { u.title.as_str() };
+/// Opens the meeting's recovery banner, or the draft on its own if the meeting is gone.
+fn unsaved_row(p: &Pal, uid: &str, title: &str) -> El {
+    let title = if title.is_empty() { "a meeting" } else { title };
     let words = col()
         .gap(3.0)
         .grow(1.0)
@@ -458,10 +456,17 @@ fn unsaved_row(p: &Pal, uid: &str, u: &crate::unsaved::Unsaved) -> El {
         .child(words)
         .on_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
-            s.show_view(View::Unsaved(uid.clone()));
+            if let Some(m) = s.meetings.iter().find(|m| m.uid == uid) {
+                let id = m.id.clone();
+                s.select(&id);
+                tx.scroll_into_view_in(format!("page-{id}"), "unsaved-notes");
+            } else {
+                s.show_view(View::Unsaved(uid.clone()));
+            }
         })
 }
 
+/// A meeting without notes: what happened, and the button that tries again.
 fn waiting_row(p: &Pal, k: &Kit, m: &Meeting) -> El {
     let lead = if m.working() { Spinner::new().size(13.0).build(k) } else { icon(&I::WARNING, 13.0).color(p.amber) };
     let why = match (m.stage, m.problem.as_deref()) {

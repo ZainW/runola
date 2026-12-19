@@ -374,16 +374,17 @@ enum Line {
 /// A meeting in the list, built again only when something it shows changes.
 fn library_row(s: &App, p: &Pal, m: &Meeting) -> El {
     let live = s.is_recording(&m.id);
+    let unsaved = s.unsaved_of(m).is_some();
     let version = (
         (&m.title, &m.when, m.minutes, m.stage as u8, m.interrupted, m.unread, m.has_you),
         (s.sidebar_people(m), s.selected.as_deref() == Some(m.id.as_str())),
         (live, live.then(|| s.elapsed()), s.hits.get(&m.id).and_then(Option::as_ref).map(|f| (&f.text, f.hit))),
-        p.dark,
+        (p.dark, unsaved),
     );
-    memo(m.id.clone(), version, || meeting_row(s, p, m))
+    memo(m.id.clone(), version, || meeting_row(s, p, m, unsaved))
 }
 
-fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
+fn meeting_row(s: &App, p: &Pal, m: &Meeting, unsaved: bool) -> El {
     let selected = s.selected.as_deref() == Some(m.id.as_str());
     let live = s.is_recording(&m.id);
     let title_row = row()
@@ -405,14 +406,18 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
     let length_text = if live { clock(s.elapsed()) } else { length(m.minutes) };
     let mut meta =
         row().gap(6.0).center_y().child(text(length_text).font(mono(11.0, 400.0)).color(p.secondary).single_line());
-    let (note, tint) = match m.stage {
-        Stage::Recording => ("Recording", p.red),
-        Stage::Transcribing => ("Transcribing…", p.secondary),
-        Stage::Writing => ("Writing notes…", p.secondary),
-        Stage::Unfinished if m.write_up_stopped => ("Write-up stopped", p.secondary),
-        Stage::Unfinished if m.interrupted => ("Recording interrupted", p.amber),
-        Stage::Unfinished => ("Not written up", p.amber),
-        Stage::Done => ("", p.secondary),
+    let (note, tint) = if unsaved {
+        ("Notes not saved", p.amber)
+    } else {
+        match m.stage {
+            Stage::Recording => ("Recording", p.red),
+            Stage::Transcribing => ("Transcribing…", p.secondary),
+            Stage::Writing => ("Writing notes…", p.secondary),
+            Stage::Unfinished if m.write_up_stopped => ("Write-up stopped", p.secondary),
+            Stage::Unfinished if m.interrupted => ("Recording interrupted", p.amber),
+            Stage::Unfinished => ("Not written up", p.amber),
+            Stage::Done => ("", p.secondary),
+        }
     };
     let people = s.sidebar_people(m);
     let detail = if note.is_empty() { people } else { note.to_string() };
@@ -422,8 +427,10 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
             .child(text(detail).font(ui(11.5, 400.0)).color(tint).single_line().truncate().shrink().min_w(0.0));
     }
     meta = meta.child(el().grow(1.0).min_w(4.0));
-    if m.stage == Stage::Unfinished && !m.write_up_stopped {
-        let why = if m.interrupted {
+    if unsaved || (m.stage == Stage::Unfinished && !m.write_up_stopped) {
+        let why = if unsaved {
+            "Open the meeting to see the notes that couldn’t be saved."
+        } else if m.interrupted {
             "The recording stopped early. What was captured is kept."
         } else {
             "The recording is safe, but it has no notes yet."
@@ -468,8 +475,13 @@ fn meeting_row(s: &App, p: &Pal, m: &Meeting) -> El {
         card.hover(p.hover)
     };
     let (id, menu_id) = (m.id.clone(), m.id.clone());
-    // The ring is only seen, so the row says it too.
-    let label = if m.unread && !live { format!("{}, unread notes", m.title) } else { m.title.clone() };
+    let mut label = m.title.clone();
+    if m.unread && !live {
+        label.push_str(", unread notes");
+    }
+    if unsaved {
+        label.push_str(", notes not saved");
+    }
     el().key(m.id.clone())
         .role("listitem")
         .label(label)

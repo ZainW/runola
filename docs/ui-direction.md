@@ -98,6 +98,8 @@ Decided 18 December 2026.
   (your open action items, at most four, only with the experimental Action items switch on).
 - **Ticking an item on Home takes it off the list**, with the same Undo toast as the Action
   items page. Home lists what is open, so a ticked row has no place to stay.
+- **Recovered notes appear under Waiting for notes**, including on finished meetings. The
+  sidebar shows an amber triangle and “Notes not saved” for any meeting with a draft waiting.
 - **An empty library says what will be here** and offers Import recording… beside Start. The
   key hints are left out there: ⌘O is on the button and there is nothing to search.
 - **Two key hints at the foot**, as text: ⌘K to search or ask, ⌘O to import.

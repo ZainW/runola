@@ -44,5 +44,6 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 rune-dbus = { git = "https://github.com/anomalyco/rune", rev = "1ad86917d43fc2a11374c03b6a57a5375ebcc883" }
 
 [dev-dependencies]
+runola-core = { path = "../runola-core", default-features = false, features = ["test-notes-io"] }
 tempfile = "3"
 tiny_http = "0.12"

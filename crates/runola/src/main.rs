@@ -610,9 +610,20 @@ fn scene_notes_unsaved_gone(s: &mut App) {
     }
 }
 
-/// Notes whose meeting is no longer in the library, waiting on Home.
+/// Notes waiting on Home, with and without their original meeting.
 fn scene_home_unsaved(s: &mut App) {
     scene_home(s);
+    let roadmap = s.meeting("roadmap").expect("the roadmap meeting is in the library");
+    let mut recovered =
+        unsaved::Unsaved::new(&roadmap.id, "Q1 roadmap review", "Ask finance about pricing.", "", false);
+    recovered.file = runola_core::store::NotesFile::Finished { edited: true };
+    recovered.recovered_on = Some("2026-11-10".into());
+    s.unsaved.insert(roadmap.uid.clone(), recovered);
+    let dana = s.meeting("dana").expect("Dana’s meeting is in the library");
+    s.unsaved.insert(
+        dana.uid.clone(),
+        unsaved::Unsaved::new(&dana.id, &dana.title, "Check in Thursday.", "No space left on device", false),
+    );
     s.unreadable_recovery = 1;
     s.unsaved.insert(
         "gone-1".into(),
