@@ -71,8 +71,8 @@ impl Entry {
         self.done = action_items::done(&self.items, &self.marks);
     }
 
-    fn read(dir: &Path, stamp: Stamp) -> Result<Entry> {
-        let meeting = Meeting::load(dir)?;
+    /// Reads one meeting already loaded from disk: its items and ticks.
+    pub fn of(meeting: &Meeting) -> Result<Entry> {
         let items = meeting.action_items()?;
         // A damaged file of ticks costs the ticks, not the meeting; ticking one sets it aside.
         let marks = meeting.action_marks().unwrap_or_else(|e| {
@@ -85,11 +85,18 @@ impl Entry {
             started_at: meeting.meta.started_at.clone(),
             duration_ms: meeting.meta.duration_ms,
             done: action_items::done(&items, &marks),
-            speakers: meeting.meta.speakers,
+            speakers: meeting.meta.speakers.clone(),
             items,
             marks,
-            stamp,
+            stamp: [None; 3],
         })
+    }
+
+    fn read(dir: &Path, stamp: Stamp) -> Result<Entry> {
+        let meeting = Meeting::load(dir)?;
+        let mut entry = Entry::of(&meeting)?;
+        entry.stamp = stamp;
+        Ok(entry)
     }
 }
 
@@ -171,6 +178,19 @@ impl Overview {
         entries.sort_by_key(|e| std::cmp::Reverse(e.started_at.timestamp()));
         let account = before.map(|b| b.account.clone()).unwrap_or_else(account_names);
         Ok(Overview::new(entries, account))
+    }
+
+    /// The overview of just `meetings`, newest first, without reading any others. Whoever
+    /// chose them chose what is counted and whose names are yours.
+    pub fn from_meetings(meetings: &[Meeting]) -> Overview {
+        let mut entries: Vec<Entry> = meetings
+            .iter()
+            .filter_map(|meeting| {
+                Entry::of(meeting).inspect_err(|e| log::warn!("skipping {}: {e:#}", meeting.dir().display())).ok()
+            })
+            .collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.started_at.timestamp()));
+        Overview::new(entries, account_names())
     }
 
     /// An overview of meetings already read. `account` holds your account's names (lowercase

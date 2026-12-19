@@ -112,7 +112,10 @@ fn turned_off_it_offers_only_its_status_and_says_how_to_turn_it_on() {
 fn reading_is_all_that_read_access_offers() {
     let world = World::new(true, &[Access::Read]);
     let names = tool_names(&world, None);
-    assert_eq!(names, ["runola_status", "list_meetings", "search_meetings", "read_meeting", "read_transcript"]);
+    assert_eq!(
+        names,
+        ["runola_status", "list_meetings", "list_action_items", "search_meetings", "read_meeting", "read_transcript"]
+    );
     let refused = world.call(None, "rename_speaker", json!({"meeting": "last", "speaker": "s1", "name": "Priya"}));
     assert!(failed(&refused) && text_of(&refused).contains("\"edit\" level"), "{refused}");
 }
@@ -154,6 +157,84 @@ fn a_kept_meeting_is_invisible_everywhere() {
     assert!(!text_of(&read).contains("HR"));
     // And "last" is the newest meeting the assistant may see, not the kept one.
     assert!(text_of(&world.call(None, "read_meeting", json!({"meeting": "last"}))).contains("\"Weekly sync\""));
+}
+
+/// A world whose meetings have action items, one ticked, and one only in a kept meeting.
+fn action_items_world() -> World {
+    let world = World::new(true, &[Access::Read]);
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let library = Library::open(root).unwrap();
+    let mut sync = library.find("2026-11-10 09.00 Weekly sync").unwrap();
+    sync.set_enhanced(
+        "## Pricing\n- **ship friday**, $12\n\n## Action items\n- Me: send the invoice\n- Priya: confirm the margin [01:04]\n- Me: book the room\n",
+        "glm-5.3",
+    )
+    .unwrap();
+    sync.mark_action_item(1, Some("Priya"), "confirm the margin", true).unwrap();
+    let mut private = library.find("2026-11-11 09.00 Weekly sync HR").unwrap();
+    private
+        .set_enhanced("## Notes\n\n## Action items\n- Me: raise salaries\n- Priya: keep it quiet\n", "glm-5.3")
+        .unwrap();
+    let mut standup = library.find("2026-11-09 09.00 Standup").unwrap();
+    standup.set_enhanced("## Notes\n\n## Action items\n- Priya: prep demo\n", "glm-5.3").unwrap();
+    world
+}
+
+fn action_items(reply: &Value) -> Vec<Value> {
+    assert!(!failed(reply), "{reply}");
+    reply["result"]["structuredContent"]["items"].as_array().cloned().unwrap_or_default()
+}
+
+#[test]
+fn list_action_items_returns_ticks_times_and_meetings() {
+    let world = action_items_world();
+    let open = action_items(&world.call(None, "list_action_items", json!({})));
+    let texts: Vec<&str> = open.iter().map(|i| i["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["send the invoice", "book the room", "prep demo"], "{open:?}");
+    assert_eq!(open[0]["owner"], "Me");
+    assert_eq!(open[0]["done"], false);
+    assert_eq!(open[0]["meeting"]["title"], "Weekly sync");
+    assert!(open[0]["meeting"]["id"].as_str().unwrap().starts_with('m'));
+    assert!(open[0]["meeting"]["started_at"].as_str().unwrap().starts_with("2026-11-10"));
+    assert!(open[0].get("times").is_none(), "no times cited: {open:?}");
+    assert!(open.iter().all(|i| i["meeting"]["title"] != "Weekly sync HR"), "{open:?}");
+
+    let done = action_items(&world.call(None, "list_action_items", json!({"status": "done"})));
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(
+        (done[0]["text"].as_str(), done[0]["owner"].as_str(), done[0]["done"].as_bool()),
+        (Some("confirm the margin"), Some("Priya"), Some(true))
+    );
+    assert_eq!(done[0]["times"], json!(["01:04"]), "the times it cites: {done:?}");
+
+    let all = action_items(&world.call(None, "list_action_items", json!({"status": "all"})));
+    assert_eq!(all.len(), 4, "open first, then done: {all:?}");
+    let whole = serde_json::to_string(&all).unwrap();
+    assert!(
+        !whole.contains("raise salaries") && !whole.contains("keep it quiet") && !whole.contains("Weekly sync HR"),
+        "{whole}"
+    );
+    let log = policy::recent_at(&world.log(), 10).unwrap();
+    assert!(log.iter().any(|e| e.tool == "list_action_items" && e.ok), "{log:?}");
+}
+
+#[test]
+fn list_action_items_mine_keeps_only_yours_and_never_a_kept_meeting() {
+    let world = action_items_world();
+    let mine = action_items(&world.call(None, "list_action_items", json!({"mine": true})));
+    let texts: Vec<&str> = mine.iter().map(|i| i["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["send the invoice", "book the room"], "{mine:?}");
+    let all_mine = action_items(&world.call(None, "list_action_items", json!({"mine": true, "status": "all"})));
+    assert!(!all_mine.iter().any(|i| i["text"] == "raise salaries"), "{all_mine:?}");
+}
+
+#[test]
+fn list_action_items_is_offered_with_read_access() {
+    let world = action_items_world();
+    let names = tool_names(&world, None);
+    assert!(names.iter().any(|n| n == "list_action_items"), "{names:?}");
+    let refused = world.call(Some(&[Access::Edit]), "list_action_items", json!({}));
+    assert!(failed(&refused) && text_of(&refused).contains("\"read\" level"), "{refused}");
 }
 
 #[test]
