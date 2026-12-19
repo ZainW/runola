@@ -315,7 +315,7 @@ impl Library {
         if query.is_empty() {
             bail!("which meeting? Give its name, part of it, or `last`");
         }
-        if matches!(query.to_lowercase().as_str(), "last" | "latest") {
+        if is_reserved(query) {
             return self
                 .meetings()?
                 .into_iter()
@@ -342,7 +342,7 @@ impl Library {
 
     fn load_exact_with(&self, query: &str, follow_folder_links: bool) -> Result<Option<Meeting>> {
         let query = query.trim();
-        if !is_plain_name(query) {
+        if !is_plain_name(query) || is_reserved(query) || query.starts_with(STAGING) {
             return Ok(None);
         }
         let exact = self.root.join(query);
@@ -378,7 +378,7 @@ pub fn resolve_in(meetings: &[Meeting], query: &str) -> Result<Meeting> {
     if query.is_empty() {
         bail!("which meeting? Give its id, its name, part of it, or `last`");
     }
-    if matches!(query.to_lowercase().as_str(), "last" | "latest") {
+    if is_reserved(query) {
         return meetings.first().cloned().context("no meetings have been recorded yet");
     }
     if let Some(found) = meetings.iter().find(|m| m.id() == query) {
@@ -439,6 +439,11 @@ fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
     }
     fs::rename(from, to)
+}
+
+/// A reference the resolver knows: `last`, or another word for the newest meeting.
+fn is_reserved(query: &str) -> bool {
+    matches!(query.trim().to_lowercase().as_str(), "last" | "latest")
 }
 
 /// A file name of its own, not a path: no separators, no `.` or `..`.

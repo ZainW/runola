@@ -238,6 +238,37 @@ fn list_action_items_is_offered_with_read_access() {
 }
 
 #[test]
+fn reserved_names_and_staging_folders_never_take_the_exact_fast_path() {
+    let world = World::new(true, &[Access::Read]);
+    let root = world.config.lock().unwrap().library.clone().unwrap();
+    let library = Library::open(&root).unwrap();
+    let mut sync = library.find("2026-11-10 09.00 Weekly sync").unwrap();
+    sync.set_enhanced("## Notes\n\n## Action items\n- Me: NEWEST_ITEM\n", "model").unwrap();
+    let mut standup = library.find("2026-11-09 09.00 Standup").unwrap();
+    standup.set_enhanced("## Notes\n\n## Action items\n- Priya: OLD_LAST_ITEM\n", "model").unwrap();
+    std::fs::rename(standup.dir(), root.join("last")).unwrap();
+    let mut staged = library.create("Staged", "2026-11-12T09:00:00[UTC]".parse().unwrap()).unwrap();
+    staged.set_enhanced("## Notes\n\n## Action items\n- Priya: STAGING_ITEM\n", "model").unwrap();
+    std::fs::rename(staged.dir(), root.join(".importing-staged")).unwrap();
+
+    for query in ["last", "LAST", "latest"] {
+        let read = world.call(None, "read_meeting", json!({"meeting": query}));
+        let said = text_of(&read);
+        assert!(
+            said.contains("\"Weekly sync\"") && !said.contains("Standup") && !said.contains("Staged"),
+            "{query}: {said}"
+        );
+        let items = action_items(&world.call(None, "list_action_items", json!({"meeting": query})));
+        let texts: Vec<&str> = items.iter().map(|i| i["text"].as_str().unwrap()).collect();
+        assert_eq!(texts, ["NEWEST_ITEM"], "{query}: {items:?}");
+    }
+    let staged = world.call(None, "read_meeting", json!({"meeting": ".importing-staged"}));
+    assert!(failed(&staged) && text_of(&staged).contains("no meeting matches"), "{staged}");
+    let listed = world.call(None, "list_meetings", json!({}));
+    assert!(!listed.to_string().contains("Staged"), "{listed}");
+}
+
+#[test]
 fn symlinked_content_files_are_absent_to_assistants() {
     let world = World::new(true, &[Access::Read]);
     let root = world.config.lock().unwrap().library.clone().unwrap();
