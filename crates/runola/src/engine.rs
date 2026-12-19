@@ -225,6 +225,12 @@ pub struct Stopped {
     pub discarded: bool,
 }
 
+#[derive(Default)]
+struct WriteUp {
+    cancel: Arc<Cancel>,
+    running: bool,
+}
+
 pub struct Engine {
     library: Library,
     /// The recording in progress, and the meeting it belongs to.
@@ -251,7 +257,7 @@ pub struct Engine {
     updates_rx: Receiver<Update>,
     /// The meetings this process is writing up, or will once those before them are done. A
     /// second start of one of them is let go: it would only find the meeting claimed.
-    working: Arc<Mutex<HashMap<String, Cancel>>>,
+    working: Arc<Mutex<HashMap<String, WriteUp>>>,
     /// Stops the import under way, while there is one.
     importing: Arc<Mutex<Option<Cancel>>>,
     waker: Waker,
@@ -623,9 +629,32 @@ impl Engine {
 
     /// Asks the write-up to stop. The window waits for the worker to release the files.
     pub fn stop_write_up(&self, id: &str) -> bool {
-        let working = self.working.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(cancel) = working.get(id) else { return false };
-        cancel.cancel();
+        let mut working = self.working.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = working.get(id) else { return false };
+        if work.running {
+            let cancel = work.cancel.clone();
+            drop(working);
+            cancel.cancel();
+            return true;
+        }
+        // The resume worker hasn't started it. Remove its place in line before taking the
+        // meeting's claim, and save the stop before the window can quit.
+        working.remove(id);
+        drop(working);
+        let outcome = (|| -> Result<()> {
+            let mut meeting = self.find(id)?;
+            let _claim = meeting.claim()?;
+            meeting.modify(|meta| {
+                meta.failed = None;
+                meta.write_up_stopped = true;
+            })
+        })();
+        let _ = self.updates_tx.send(match outcome {
+            Ok(()) => Update::WriteUpStopped(id.to_owned()),
+            Err(e) if e.is::<store::Busy>() => Update::Elsewhere(id.to_owned()),
+            Err(e) => Update::Finished(id.to_owned(), Err(format!("{e:#}"))),
+        });
+        (self.waker)();
         true
     }
 
@@ -669,38 +698,35 @@ impl Engine {
         let mut ids: Vec<String> = meetings.iter().filter(|m| pipeline::should_resume(m)).map(|m| m.id()).collect();
         // Oldest first: the order they were recorded in.
         ids.reverse();
-        ids.retain(|id| self.take_on(id));
-        if ids.is_empty() {
-            return ids;
+        let queued: Vec<_> = ids.into_iter().filter_map(|id| Some((self.take_on(&id)?, id))).collect();
+        if queued.is_empty() {
+            return Vec::new();
         }
+        let ids = queued.iter().map(|(_, id)| id.clone()).collect();
         let (root, tx, waker, working) =
             (self.library.root().to_path_buf(), self.updates_tx.clone(), self.waker.clone(), self.working.clone());
-        let queued = ids.clone();
         // One at a time: on this machine each write-up wants every core and gigabytes of memory.
         std::thread::spawn(move || {
-            for id in queued {
-                run(&root, &id, job, &tx, &waker, &working);
+            for (cancel, id) in queued {
+                run(&root, &id, job, &tx, &waker, &working, &cancel);
             }
         });
         ids
     }
 
     /// Marks a meeting as this process's to write up, unless it already is.
-    fn take_on(&self, id: &str) -> bool {
+    fn take_on(&self, id: &str) -> Option<Arc<Cancel>> {
         let mut working = self.working.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Entry::Vacant(slot) = working.entry(id.to_owned()) else { return false };
-        slot.insert(Cancel::default());
-        true
+        let Entry::Vacant(slot) = working.entry(id.to_owned()) else { return None };
+        Some(slot.insert(WriteUp::default()).cancel.clone())
     }
 
     fn in_background(&self, id: &str, job: Job) -> bool {
-        if !self.take_on(id) {
-            return false;
-        }
+        let Some(cancel) = self.take_on(id) else { return false };
         let (root, tx, waker, working) =
             (self.library.root().to_path_buf(), self.updates_tx.clone(), self.waker.clone(), self.working.clone());
         let id = id.to_string();
-        std::thread::spawn(move || run(&root, &id, job, &tx, &waker, &working));
+        std::thread::spawn(move || run(&root, &id, job, &tx, &waker, &working, &cancel));
         true
     }
 
@@ -1074,9 +1100,14 @@ fn run(
     job: Job,
     tx: &Sender<Update>,
     waker: &Waker,
-    working: &Mutex<HashMap<String, Cancel>>,
+    working: &Mutex<HashMap<String, WriteUp>>,
+    cancel: &Arc<Cancel>,
 ) {
-    let cancel = working.lock().unwrap_or_else(|e| e.into_inner())[id].clone();
+    {
+        let mut working = working.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = working.get_mut(id).filter(|work| Arc::ptr_eq(&work.cancel, cancel)) else { return };
+        work.running = true;
+    }
     let mut now = id.to_string();
     let outcome = (|| -> Result<()> {
         let mut meeting = store::Meeting::load(root.join(id))?;
@@ -1086,7 +1117,7 @@ fn run(
                 let _ = tx.send(Update::Step(id.to_string(), step));
                 waker();
             },
-            &cancel,
+            cancel,
         );
         if meeting.id() != id {
             now = meeting.id();
@@ -1230,7 +1261,7 @@ fn sweep_in(
     only: Option<&[String]>,
     playing: &Mutex<Option<String>>,
     recording: Option<&str>,
-    working: &Mutex<HashMap<String, Cancel>>,
+    working: &Mutex<HashMap<String, WriteUp>>,
 ) -> Result<retention::Swept> {
     let hold = |id: &str| {
         let held = playing.lock().unwrap_or_else(|e| e.into_inner());
@@ -1429,6 +1460,41 @@ mod tests {
         assert_eq!(finished(&engine, 1), [id]);
     }
 
+    #[test]
+    fn stopping_a_queued_write_up_persists_it_before_the_job_ahead_finishes() {
+        let (_tmp, library) = library();
+        let make = |name, date| {
+            let mut m = library.create(name, at(date)).unwrap();
+            m.modify(|meta| {
+                meta.status = Status::Recorded;
+                meta.mic.peak = 0.5;
+            })
+            .unwrap();
+            m.id()
+        };
+        let first = make("First", "2026-11-10T09:01:00[UTC]");
+        let queued = make("Queued", "2026-11-10T09:02:00[UTC]");
+        let engine = Engine::on(library.clone(), Arc::new(|| {}));
+        let gate = GATE.lock().unwrap();
+        assert_eq!(
+            engine.resume_with(|_, _, _| {
+                let _gate = GATE.lock().unwrap();
+                Ok(())
+            }),
+            [first.clone(), queued.clone()]
+        );
+        assert!(engine.stop_write_up(&queued));
+        assert!(
+            engine.updates().into_iter().any(|update| matches!(update, Update::WriteUpStopped(id) if id == queued))
+        );
+        let stopped = library.find(&queued).unwrap();
+        assert!(stopped.meta.write_up_stopped && !pipeline::should_resume(&stopped));
+        drop(gate);
+        assert_eq!(finished(&engine, 1), [first]);
+        assert!(engine.in_background(&queued, |_, _, _| Ok(())));
+        assert_eq!(finished(&engine, 1), [queued]);
+    }
+
     /// The news from an import, waited for.
     fn imported(engine: &Engine) -> Update {
         let started = Instant::now();
@@ -1556,7 +1622,7 @@ mod tests {
         let working = old_meeting(&library, "Working", "2026-01-06T09:00:00[UTC]");
         let free = old_meeting(&library, "Free", "2026-01-07T09:00:00[UTC]");
         let shared = Mutex::new(Some(playing.id()));
-        let busy = Mutex::new(HashMap::from([(working.id(), Cancel::default())]));
+        let busy = Mutex::new(HashMap::from([(working.id(), WriteUp::default())]));
         let swept = sweep_in(&library, KeepAudio::Days30, None, &shared, None, &busy).unwrap();
         assert_eq!(swept.removed, vec![free.id()]);
         for kept in [&playing, &working] {
