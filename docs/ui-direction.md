@@ -84,3 +84,24 @@ Rejected:
   row was touched.
 - **Screenshot, a 4:5 crop** (as before): it cut the window mid-sentence. **An inset** of the
   whole window was too small to read.
+
+## Menus
+
+Decided 18 December 2026.
+
+- **Native on the Mac, in the window on Linux.** Every menu is asked for the same way
+  (`Tx::popup_menu`). The Mac shows its own `NSMenu`, which is what a Mac app's menu should
+  be. Linux has no menu Rune can ask the system for, and until now each request was answered
+  "dismissed" at once: More, every picker in Settings and the walkthrough's model choice did
+  nothing in a real window. There the menu is drawn in the window (`ui/menu.rs`, rune-kit's
+  `Menu` in Runola's look: `elevated`, radius 12, the floating shadow, one `selected`
+  highlight for pointer and keys). [design/forms.md](design/forms.md) has the details.
+
+Rejected:
+
+- **In-window menus on the Mac too** (`in_window_popup_menus`): one look everywhere, but a
+  drawn menu can't leave the window and isn't the menu the rest of the Mac uses, beside a
+  real menu bar that is.
+- **A red "Move to Trash"** on Linux only: the same menu would read differently on the two
+  platforms.
+
