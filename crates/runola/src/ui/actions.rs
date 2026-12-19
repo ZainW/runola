@@ -1084,6 +1084,8 @@ mod tests {
             started_by: None,
             rough: None,
             rough_away: None,
+            heard: Default::default(),
+            alerts: Default::default(),
         }
     }
 
