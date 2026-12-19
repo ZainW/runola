@@ -77,7 +77,7 @@ enum Command {
     /// Set Runola up in a terminal: where meetings go, the microphone, transcription, notes.
     Setup(setup::SetupArgs),
     /// Check that recording, transcription and notes will work, and say how to fix what won't.
-    Doctor,
+    Doctor(Json),
 
     /// Record a meeting until Ctrl-C, then write it up.
     Record {
@@ -314,7 +314,7 @@ fn dispatch(command: Command) -> Result<()> {
     match command {
         Command::Status(json) => meetings::status(json.json),
         Command::Setup(args) => setup::setup(args),
-        Command::Doctor => setup::doctor(),
+        Command::Doctor(json) => setup::doctor(json.json),
         Command::Record { title, seconds, no_wait } => meetings::record(title, seconds, no_wait),
         Command::Toggle => meetings::toggle(),
         Command::Start { title } => meetings::start(title),
