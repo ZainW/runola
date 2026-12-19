@@ -142,7 +142,7 @@ impl Startup {
         s.meetings_changed = true;
         s.sweep_at = Some(s.now);
         if self.record {
-            s.start_from_hotkey(None);
+            s.start_from_hotkey(None, None);
         }
         #[cfg(target_os = "linux")]
         desktop::start_tray(s);
@@ -548,6 +548,11 @@ fn scene_person_renaming(s: &mut App) {
 fn scene_home(s: &mut App) {
     scene_home_no_action_items(s);
     s.experimental.action_items = true;
+}
+
+fn scene_starting_recording(s: &mut App) {
+    scene_home(s);
+    s.starting = Some(Default::default());
 }
 
 /// The same day with the experimental Action items switch off, as it is for most people.
@@ -1391,6 +1396,7 @@ type Scene = (&'static str, fn(&mut App));
 
 const SCENES: &[Scene] = &[
     ("home", scene_home),
+    ("starting-recording", scene_starting_recording),
     ("home-no-action-items", scene_home_no_action_items),
     ("home-empty", scene_home_empty),
     ("during", scene_during),
@@ -1563,6 +1569,10 @@ fn command_result(result: Result<control::Reply, CallError>) -> std::process::Ex
             // A refused command (e.g. starting twice) doesn't fail a hotkey script.
             if let Some(why) = reply.error {
                 eprintln!("runola: {why}");
+            } else if reply.pending {
+                println!("Recording is starting…");
+            } else if reply.cancelled_start {
+                println!("Recording start cancelled.");
             }
             std::process::ExitCode::SUCCESS
         }

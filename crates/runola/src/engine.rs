@@ -235,13 +235,37 @@ pub struct Started {
     hearing: Option<runola_core::capture::Hearing>,
 }
 
-/// The window may close before it takes the capture. Dropping a Capture alone doesn't stop it.
-struct Connecting(Option<Capture>);
+#[derive(Clone)]
+pub struct RecordingStart {
+    pub cancel: Cancel,
+    at: ZonedDateTime,
+}
+
+impl Default for RecordingStart {
+    fn default() -> Self {
+        Self { cancel: Cancel::default(), at: ZonedDateTime::now() }
+    }
+}
+
+impl RecordingStart {
+    pub fn uid(&self) -> String {
+        store::uid_for(&self.at)
+    }
+}
+
+/// A connection that is cancelled or never attaches keeps neither audio nor a meeting.
+struct Connecting {
+    capture: Option<Capture>,
+    dir: PathBuf,
+}
 
 impl Drop for Connecting {
     fn drop(&mut self) {
-        if let Some(capture) = self.0.take() {
+        if let Some(capture) = self.capture.take() {
             let _ = capture.stop();
+            if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+                log::warn!("couldn't discard an unstarted recording: {e:#}");
+            }
         }
     }
 }
@@ -419,13 +443,13 @@ impl Engine {
     }
 
     /// The hotkey can start Runola itself. Connect on a worker in that case.
-    pub fn connect(&self, cancel: Cancel) -> impl FnOnce() -> Result<Started> + use<> {
+    pub fn connect(&self, start: RecordingStart, title: Option<String>) -> impl FnOnce() -> Result<Started> + use<> {
         let library = self.library.clone();
-        move || Self::start_in(&library, &cancel)
+        move || Self::start_in(&library, &start, title.as_deref().unwrap_or(DEFAULT_TITLE))
     }
 
-    fn start_in(library: &Library, cancel: &Cancel) -> Result<Started> {
-        cancel.check()?;
+    fn start_in(library: &Library, start: &RecordingStart, title: &str) -> Result<Started> {
+        start.cancel.check()?;
         // Only a live transcript with Soniox selected depends on whether a key exists.
         let config = Config::peek().ok().and_then(|file| {
             if file.stt.local.live && file.stt.engine == runola_core::config::SttEngine::Soniox {
@@ -434,9 +458,8 @@ impl Engine {
                 Some(file)
             }
         });
-        cancel.check()?;
-        let now = ZonedDateTime::now();
-        let on_disk = library.create(DEFAULT_TITLE, now.clone())?;
+        start.cancel.check()?;
+        let on_disk = library.create(title, start.at.clone())?;
         // Nothing was recorded, so the folder made a moment ago would only be clutter.
         let discard = |e: anyhow::Error| {
             let _ = std::fs::remove_dir_all(on_disk.dir());
@@ -448,28 +471,30 @@ impl Engine {
         // The rough transcript never holds the recording up: it hears only what the recording
         // offers it, and gets its models and starts on a thread of its own.
         let (listener, hearing) = config.filter(Config::live_transcript).and_then(|_| live::listener()).unzip();
-        let capture = Capture::start_heard_by(on_disk.dir(), microphone.as_deref(), listener).map_err(discard)?;
-        let mut m = summary(&on_disk, &now);
+        start.cancel.check().map_err(discard)?;
+        let capture = Capture::connect_paused(on_disk.dir(), microphone.as_deref(), listener).map_err(discard)?;
+        let capture = Connecting { capture: Some(capture), dir: on_disk.dir().to_owned() };
+        start.cancel.check()?;
+        let mut m = summary(&on_disk, &start.at);
         m.stage = Stage::Recording;
         m.interrupted = false;
         m.when = "now".into();
         m.loaded = true;
-        Ok(Started { meeting: m, capture: Connecting(Some(capture)), claim, hearing })
+        Ok(Started { meeting: m, capture, claim, hearing })
     }
 
     pub fn start(&mut self) -> Result<Meeting> {
-        let started = Self::start_in(&self.library, &Cancel::never())?;
-        Ok(self.attach(started, true))
+        let started = Self::start_in(&self.library, &RecordingStart::default(), DEFAULT_TITLE)?;
+        Ok(self.attach(started))
     }
 
-    pub fn attach(&mut self, mut started: Started, transcribe: bool) -> Meeting {
+    pub fn attach(&mut self, mut started: Started) -> Meeting {
         self.claim = Some(started.claim);
-        let capture = started.capture.0.take().expect("a capture is handed over only once");
+        let capture = started.capture.capture.take().expect("a capture is handed over only once");
+        capture.begin();
         self.capture = Some((started.meeting.id.clone(), capture));
         // Only once the recording has started, so a recording that couldn't start downloads nothing.
-        if transcribe {
-            self.live = started.hearing.and_then(live::start);
-        }
+        self.live = started.hearing.and_then(live::start);
         started.meeting
     }
 

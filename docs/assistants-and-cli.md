@@ -178,7 +178,9 @@ on blocking threads. Clients show the tools as `mcp__runola__…`.
 | `read_transcript` | read | `[12:04] Priya: …` lines, about 20,000 characters a page, by time range or speaker, with a cursor. |
 | `rename_speaker`, `retitle_meeting` | edit | The changed meeting, and whether the notes now predate the names. |
 | `write_up_meeting`, `rewrite_notes` | write_up | Runs in the service, reports progress through MCP progress notifications, and can be cancelled. |
-| `recording_status`, `start_recording`, `stop_recording` | record | Through the service only. |
+| `start_recording` | record | Asks the service to start. Once accepted, returns `starting: true` and the meeting's stable ID. |
+| `recording_status` | record | Reports whether Runola is starting, recording, or failed to start. A failed start includes the reason. |
+| `stop_recording` | record | Cancels a pending start or stops the active recording and leaves Runola to write it up. |
 
 Tools are annotated (`readOnlyHint`, `destructiveHint: false` everywhere, and `openWorldHint`
 when a write-up will upload). They return structured content with an output schema.
@@ -205,6 +207,15 @@ that attach context with `@`. They come after the tools, since fewer clients use
 - An empty library: an empty list, with a note that nothing has been recorded yet.
 
 ## The command line
+
+`runola start` and `runola --start` print “Recording is starting…” and exit successfully when the
+running service accepts the request. Use `runola status` to see whether the microphone connected
+or why the start failed. `runola stop` cancels a pending start.
+
+`runola record` waits for the audio connection, then shows recording levels until you stop.
+Ctrl-C cancels a pending start. `--seconds` counts from when recording begins. After a recording
+stops, `runola record` waits for the write-up and shows the meeting. With `--no-wait`, it prints
+the meeting's folder and leaves the write-up to Runola.
 
 ```
 runola                       open the window (as today)

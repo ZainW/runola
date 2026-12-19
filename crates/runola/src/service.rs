@@ -2,26 +2,11 @@
 //! hotkey or an assistant. Everything here runs on the app's thread, by way of
 //! `desktop::answer`, so it changes the same state the window shows.
 
-use std::sync::mpsc::SyncSender;
-
 use runola_core::control::{Job, Origin, Problem, Recording, Reply, Status};
 use runola_core::pipeline::{JobOrigin, MEETING_CHANGED, MeetingJob};
 
 use crate::app::{App, Meeting, Stage};
 use crate::desktop;
-
-/// The caller waits for the actual meeting name while the window stays responsive.
-pub struct StartRequest {
-    title: Option<String>,
-    origin: Option<Origin>,
-    reply: SyncSender<Reply>,
-}
-
-impl StartRequest {
-    pub fn answer(self, app: &mut App) {
-        let _ = self.reply.send(app.recording_reply(self.title, self.origin));
-    }
-}
 
 /// Refused when the folder no longer holds the meeting the caller resolved.
 const CHANGED_TRASH: &str = "the meeting changed while you were deciding; nothing was moved";
@@ -32,6 +17,7 @@ impl App {
         let measured = self.engine.as_ref().and_then(|engine| engine.recording());
         let recording = self.live.as_ref().map(|live| Recording {
             meeting: live.id.clone(),
+            uid: self.meeting(&live.id).map(|m| m.uid.clone()),
             title: self.meeting(&live.id).map(|m| m.title.clone()).unwrap_or_default(),
             // Measured now, not as of the last frame: a hidden window draws none.
             seconds: measured.as_ref().map_or(self.elapsed() as f64, |r| r.seconds) as u64,
@@ -43,6 +29,8 @@ impl App {
         Status {
             version: env!("CARGO_PKG_VERSION").to_string(),
             recording,
+            starting: self.starting.as_ref().filter(|start| !start.cancel.is_cancelled()).map(|start| start.uid()),
+            start_failed: self.start_failed.clone(),
             working: self
                 .meetings
                 .iter()
@@ -69,58 +57,51 @@ impl App {
         }
     }
 
-    pub fn request_recording(&mut self, title: Option<String>, origin: Option<Origin>, reply: SyncSender<Reply>) {
+    pub fn request_recording(
+        &mut self,
+        title: Option<String>,
+        origin: Option<Origin>,
+        reply: impl FnOnce(Reply) -> bool,
+    ) {
+        if self.accept_recording(reply) {
+            self.start_from_hotkey(title, origin);
+        }
+    }
+
+    fn accept_recording(&mut self, reply: impl FnOnce(Reply) -> bool) -> bool {
         if self.starting.is_some() {
-            let _ = reply.send(Reply::error("Runola is already starting a recording"));
+            reply(Reply::error("Runola is already starting a recording"));
         } else if let Some(live) = &self.live {
             let title = self.meeting(&live.id).map(|m| m.title.clone()).unwrap_or_default();
-            let _ = reply.send(Reply::error(format!("Runola is already recording \"{title}\"")));
+            reply(Reply::error(format!("Runola is already recording \"{title}\"")));
         } else if self.engine.is_none() {
-            let _ = reply.send(Reply::error(self.unavailable.as_deref().unwrap_or("Runola is still starting")));
+            reply(Reply::error(self.unavailable.as_deref().unwrap_or("Runola is still starting")));
         } else {
-            self.toast = None;
-            self.starting = Some(Default::default());
-            self.start_from_hotkey(Some(StartRequest { title, origin, reply }));
+            let start = crate::engine::RecordingStart::default();
+            if reply(Reply { pending: true, ..Reply::meeting(start.uid()) }) {
+                self.toast = None;
+                self.start_failed = None;
+                self.starting = Some(start);
+                return true;
+            }
         }
+        false
     }
 
     #[cfg(test)]
     pub fn service_start(&mut self, title: Option<String>, origin: Option<Origin>) -> Reply {
-        let (send, reply) = std::sync::mpsc::sync_channel(1);
-        self.request_recording(title, origin, send);
-        reply.try_recv().unwrap()
-    }
-
-    fn recording_reply(&mut self, title: Option<String>, origin: Option<Origin>) -> Reply {
-        let Some(live) = self.live.as_mut() else {
-            let why = self.toast.as_ref().map(|(why, _)| why.clone());
-            return Reply::error(why.unwrap_or_else(|| "Runola couldn't start recording".into()));
-        };
-        live.started_by = origin.as_ref().filter(|o| o.assistant).map(|o| o.by.clone());
-        let mut id = live.id.clone();
-        if let Some(title) = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
-            match self.retitle(&id, &title) {
-                Ok(renamed) => id = renamed,
-                Err(e) => self.say(format!("Couldn’t name the meeting: {e:#}")),
-            }
-        }
-        if let Some(by) = origin.filter(|o| o.assistant).map(|o| o.by)
-            && let Some(meeting) = self.meeting(&id)
-        {
-            // You should never be recorded without knowing, least of all by an assistant.
-            desktop::notify_stop(
-                &format!("{by} started recording"),
-                "Runola is recording your microphone and the computer’s audio.",
-                &meeting.uid,
-            );
-        }
-        Reply::meeting(id)
+        let mut answer = None;
+        self.request_recording(title, origin, |reply| {
+            answer = Some(reply);
+            true
+        });
+        answer.unwrap()
     }
 
     pub fn service_stop(&mut self, origin: Option<Origin>) -> Reply {
-        if self.starting.is_some() {
-            self.stop();
-            return Reply::ok();
+        if let Some(start) = &self.starting {
+            start.cancel.cancel();
+            return Reply { cancelled_start: true, ..Reply::meeting(start.uid()) };
         }
         let Some(id) = self.live.as_ref().map(|live| live.id.clone()) else {
             return Reply::error("nothing is being recorded");
@@ -442,29 +423,86 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn a_control_client_can_see_and_stop_a_pending_start() {
+        use runola_core::control::{self, Request};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("c");
+        let library = runola_core::store::Library::open(folder.path().join("library")).unwrap();
+        let engine = crate::engine::Engine::on_library(library, Arc::new(|| {}));
+        let (send, requests) = mpsc::channel::<(Request, mpsc::SyncSender<Reply>)>();
+        let (fail, failure) = mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            let mut app = App { engine: Some(engine), ..App::default() };
+            for (request, answer) in requests {
+                match request {
+                    Request::Start { .. } => {
+                        // Hold the audio connection after acceptance until the test releases it.
+                        assert!(app.accept_recording(|reply| answer.send(reply).is_ok()));
+                    }
+                    Request::Status => {
+                        if failure.try_recv().is_ok() {
+                            app.complete_start(Err(anyhow::anyhow!("no audio device")), None, None);
+                        }
+                        answer.send(Reply { status: Some(app.service_status()), ..Reply::ok() }).unwrap();
+                    }
+                    Request::Stop { origin } => {
+                        answer.send(app.service_stop(origin)).unwrap();
+                        app.start_from_hotkey(None, None);
+                        assert!(!app.recording_or_starting());
+                        assert!(app.engine.as_ref().unwrap().meetings().unwrap().is_empty());
+                    }
+                    Request::Quit => {
+                        answer.send(Reply::ok()).unwrap();
+                        break;
+                    }
+                    _ => panic!("unexpected request"),
+                }
+            }
+        });
+        let _server = control::serve_at(&socket, move |request| {
+            let (reply, result) = mpsc::sync_channel(1);
+            send.send((request, reply)).unwrap();
+            result.recv().unwrap()
+        })
+        .unwrap();
+        let call = |request| control::call_at(&socket, &request, Duration::from_secs(2)).unwrap();
+        let start = || call(Request::Start { title: None, origin: Some(Origin::assistant("Test assistant")) });
+        let accepted = start();
+        assert!(accepted.ok && accepted.pending && accepted.meeting.is_some(), "{accepted:?}");
+        let status = call(Request::Status).status.unwrap();
+        assert_eq!(status.starting, accepted.meeting);
+        assert!(status.recording.is_none());
+        let stopped = call(Request::Stop { origin: Some(Origin::assistant("Test assistant")) });
+        assert!(stopped.ok && stopped.cancelled_start);
+        assert_eq!(stopped.meeting, accepted.meeting);
+        let status = call(Request::Status).status.unwrap();
+        assert!(status.starting.is_none() && status.recording.is_none() && status.start_failed.is_none());
+
+        let accepted = start();
+        assert!(accepted.ok && accepted.pending);
+        fail.send(()).unwrap();
+        let status = call(Request::Status).status.unwrap();
+        let problem = status.start_failed.unwrap();
+        assert_eq!(Some(problem.meeting), accepted.meeting);
+        assert!(problem.message.contains("no audio device"));
+        assert!(status.starting.is_none() && status.recording.is_none());
+        assert!(call(Request::Quit).ok);
+        ui.join().unwrap();
+    }
+
+    #[test]
     fn a_stop_while_the_hotkey_is_connecting_cancels_that_recording() {
-        let cancel = runola_core::jobs::Cancel::default();
-        let mut s = App { starting: Some(cancel.clone()), ..App::default() };
+        let start = crate::engine::RecordingStart::default();
+        let mut s = App { starting: Some(start.clone()), ..App::default() };
         assert!(s.outlives_its_window());
         assert!(s.service_status().recording.is_none(), "the microphone isn't ready yet");
         assert!(!s.service_start(None, None).ok);
         assert!(s.service_stop(None).ok);
-        assert!(cancel.is_cancelled());
+        assert!(start.cancel.is_cancelled());
         assert!(s.live.is_none());
-    }
-
-    #[test]
-    fn a_cancelled_connection_answers_the_caller_without_creating_a_meeting() {
-        let tmp = tempfile::tempdir().unwrap();
-        let library = runola_core::store::Library::open(tmp.path()).unwrap();
-        let engine = crate::engine::Engine::on_library(library, Arc::new(|| {}));
-        let mut s = App { engine: Some(engine), starting: Some(Default::default()), ..App::default() };
-        let (send, answer) = std::sync::mpsc::sync_channel(1);
-        assert!(s.service_stop(None).ok);
-        s.start_from_hotkey(Some(StartRequest { title: None, origin: None, reply: send }));
-        assert!(!answer.try_recv().unwrap().ok);
-        assert!(!s.recording_or_starting());
-        assert!(s.engine.unwrap().meetings().unwrap().is_empty());
     }
 
     #[test]

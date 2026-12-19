@@ -997,7 +997,8 @@ pub struct App {
     /// The page a meeting was opened from, and the row to come back to.
     pub came_from: Option<(View, String)>,
     pub live: Option<Live>,
-    pub starting: Option<runola_core::jobs::Cancel>,
+    pub starting: Option<crate::engine::RecordingStart>,
+    pub start_failed: Option<runola_core::control::Problem>,
     pub playback: Option<Playback>,
     /// The recording being imported, or the one that just failed to, until dismissed. Its card
     /// shows while no meeting is open.
@@ -1156,6 +1157,7 @@ impl Default for App {
             came_from: None,
             live: None,
             starting: None,
+            start_failed: None,
             playback: None,
             import: None,
             dropping: false,
@@ -1732,37 +1734,59 @@ impl App {
         self.started(meeting, source);
     }
 
-    pub fn start_from_hotkey(&mut self, request: Option<crate::service::StartRequest>) {
-        let (Some(engine), Some(cancel)) = (&self.engine, self.starting.clone()) else { return };
-        let connect = engine.connect(cancel.clone());
+    pub fn start_from_hotkey(&mut self, title: Option<String>, origin: Option<runola_core::control::Origin>) {
+        let (Some(engine), Some(start)) = (&self.engine, self.starting.clone()) else { return };
+        let connect = engine.connect(start, title);
         self.close_player();
         let source = self.take_offer();
         if let Some(now) = crate::desktop::in_background(connect, move |s, result| {
-            s.starting = None;
-            match result {
-                Ok(started) => {
-                    let Some(engine) = &mut s.engine else { return };
-                    let meeting = engine.attach(started, !cancel.is_cancelled());
-                    s.close_player();
-                    // A control request may have refreshed the sidebar while we connected.
-                    s.meetings.retain(|m| m.uid != meeting.uid);
-                    s.started(meeting, source);
-                    if cancel.is_cancelled() {
-                        s.stop();
-                    }
-                }
-                Err(e) if !cancel.is_cancelled() => s.say(format!("Couldn’t start recording: {e:#}")),
-                Err(_) => {}
-            }
-            if let Some(request) = request {
-                request.answer(s);
-            }
+            s.complete_start(result, source, origin);
         }) {
             now(self);
         }
     }
 
+    pub(crate) fn complete_start(
+        &mut self,
+        result: anyhow::Result<crate::engine::Started>,
+        source: Option<String>,
+        origin: Option<runola_core::control::Origin>,
+    ) {
+        let Some(start) = self.starting.take() else { return };
+        let uid = start.uid();
+        // A library refresh might have listed the folder while the audio was connecting.
+        let before = self.meetings.len();
+        self.meetings.retain(|m| m.uid != uid);
+        if self.meetings.len() != before {
+            self.invalidate_search();
+        }
+        if start.cancel.is_cancelled() {
+            return;
+        }
+        match result {
+            Ok(started) => {
+                let Some(engine) = &mut self.engine else { return };
+                let meeting = engine.attach(started);
+                self.started(meeting, source);
+                if let Some(by) = origin.filter(|o| o.assistant).map(|o| o.by) {
+                    self.live.as_mut().unwrap().started_by = Some(by.clone());
+                    crate::desktop::notify_stop(
+                        &format!("{by} started recording"),
+                        "Runola is recording your microphone and the computer’s audio.",
+                        &uid,
+                    );
+                }
+            }
+            Err(e) => {
+                let message = format!("Couldn’t start recording: {e:#}");
+                self.start_failed = Some(runola_core::control::Problem { meeting: uid, message: message.clone() });
+                self.say(message);
+            }
+        }
+    }
+
     fn started(&mut self, meeting: Meeting, source: Option<String>) {
+        self.start_failed = None;
         let id = meeting.id.clone();
         self.pad_owner = Some(unsaved::Owner::from(&meeting));
         self.meetings.insert(0, meeting);
@@ -1790,8 +1814,8 @@ impl App {
 
     /// Stops recording and begins writing up.
     pub fn stop(&mut self) {
-        if let Some(cancel) = &self.starting {
-            cancel.cancel();
+        if let Some(start) = &self.starting {
+            start.cancel.cancel();
             return;
         }
         self.save_pad();
@@ -4732,12 +4756,13 @@ mod tests {
         let engine = Engine::open(Arc::new(|| {})).unwrap();
         let mut app = App { meetings: engine.meetings().unwrap(), engine: Some(engine), ..App::default() };
         let started = app.service_start(Some("Pricing call".into()), Some(Origin::assistant("Claude Code")));
-        assert!(started.ok, "{started:?}");
-        let id = started.meeting.unwrap();
-        assert!(id.ends_with("Pricing call"), "named as asked: {id}");
+        assert!(started.ok && started.pending, "{started:?}");
         let status = app.service_status();
         let recording = status.recording.unwrap();
-        assert_eq!((recording.meeting.as_str(), recording.started_by.as_deref()), (id.as_str(), Some("Claude Code")));
+        assert_eq!(recording.uid, started.meeting);
+        assert_eq!(recording.started_by.as_deref(), Some("Claude Code"));
+        let id = recording.meeting;
+        assert!(id.ends_with("Pricing call"), "named as asked: {id}");
         assert!(!app.service_start(None, None).ok, "one recording at a time");
         app.pad = TextEdit::new("ship friday");
         app.save_pad();

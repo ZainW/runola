@@ -126,6 +126,8 @@ pub fn status(json: bool) -> Result<()> {
         None => "not running".to_string(),
         Some(status) => match &status.recording {
             Some(r) => format!("recording \"{}\" for {}", r.title, api::clock(r.seconds * 1000)),
+            None if status.starting.is_some() => "starting recording…".to_string(),
+            None if let Some(failure) = &status.start_failed => failure.message.clone(),
             None if !status.working.is_empty() => format!("writing up {}", status.working.len()),
             None => "running".to_string(),
         },
@@ -156,6 +158,14 @@ pub fn status(json: bool) -> Result<()> {
 pub fn toggle() -> Result<()> {
     service::ensure()?;
     let reply = service::call(&Request::Toggle { origin: you() })?;
+    if reply.pending {
+        println!("Recording is starting…");
+        return Ok(());
+    }
+    if reply.cancelled_start {
+        println!("Recording start cancelled.");
+        return Ok(());
+    }
     let recording = service::status().is_some_and(|s| s.recording.is_some());
     let what = reply.meeting.unwrap_or_default();
     println!("{} {what}", if recording { "Recording" } else { "Stopped; writing up" });
@@ -165,7 +175,11 @@ pub fn toggle() -> Result<()> {
 pub fn start(title: Option<String>) -> Result<()> {
     service::ensure()?;
     let reply = service::call(&Request::Start { title, origin: you() })?;
-    println!("Recording {}", reply.meeting.unwrap_or_default());
+    if reply.pending {
+        println!("Recording is starting…");
+    } else {
+        println!("Recording {}", reply.meeting.unwrap_or_default());
+    }
     Ok(())
 }
 
@@ -176,7 +190,11 @@ pub fn stop() -> Result<()> {
         }
         _ => e,
     })?;
-    println!("Stopped {}; Runola is writing it up.", reply.meeting.unwrap_or_default());
+    if reply.cancelled_start {
+        println!("Recording start cancelled.");
+    } else {
+        println!("Stopped {}; Runola is writing it up.", reply.meeting.unwrap_or_default());
+    }
     Ok(())
 }
 
@@ -190,13 +208,18 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
     }
     let reply = service::call(&Request::Start { title, origin: you() })?;
     let mut folder = reply.meeting.context("Runola didn't say which meeting it is recording")?;
-    eprintln!("Recording \"{folder}\". Press Ctrl-C to stop.");
+    let uid = reply.pending.then(|| folder.clone());
+    let mut pending = reply.pending;
+    if pending {
+        eprintln!("Recording is starting… Press Ctrl-C to cancel.");
+    } else {
+        eprintln!("Recording \"{folder}\". Press Ctrl-C to stop.");
+    }
     let limit = seconds.map(|s| s.saturating_mul(1000));
     let mut missed = 0;
     let mut warnings = HashSet::new();
     loop {
         std::thread::sleep(Duration::from_millis(200));
-        // Only one meeting records at a time, so this is ours, even if it was renamed meanwhile.
         // Runola not answering once is not the recording ending.
         let status = match service::status() {
             Some(status) => {
@@ -209,12 +232,31 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
             }
             None => bail!("Runola stopped answering while recording"),
         };
-        let Some(recording) = status.recording else {
-            eprintln!();
-            eprintln!("The recording was stopped in Runola.");
+        if pending {
+            if let Some(failure) = status.start_failed.filter(|failure| Some(&failure.meeting) == uid.as_ref()) {
+                bail!("{}", failure.message);
+            }
+            if status.starting.as_ref() == uid.as_ref() {
+                if INTERRUPTS.load(Ordering::Relaxed) > 0
+                    && service::call(&Request::Stop { origin: you() })?.cancelled_start
+                {
+                    eprintln!("Recording start cancelled.");
+                    return Ok(());
+                }
+                continue;
+            }
+        }
+        let Some(recording) = status.recording.filter(|r| uid.as_ref().is_none_or(|uid| r.uid.as_ref() == Some(uid)))
+        else {
+            if !pending {
+                eprintln!("\nThe recording was stopped in Runola.");
+            }
             break;
         };
         folder = recording.meeting.clone();
+        if std::mem::take(&mut pending) {
+            eprintln!("Recording \"{folder}\". Press Ctrl-C to stop.");
+        }
         recording_warnings(&mut warnings, &recording.problems);
         eprint!(
             "\r{}  mic {}  system {} ",
@@ -227,6 +269,18 @@ pub fn record(title: Option<String>, seconds: Option<u64>, no_wait: bool) -> Res
             eprintln!();
             service::call(&Request::Stop { origin: you() })?;
             break;
+        }
+    }
+    if pending {
+        let (_, library) = open_library()?;
+        if let Ok(meeting) = library.find_by_uid(&folder, &folder)
+            && meeting.meta.status != runola_core::store::Status::Recording
+        {
+            folder = meeting.id();
+        } else {
+            // A cancelled connection can still be cleaning up its provisional folder.
+            eprintln!("No recording was kept.");
+            return Ok(());
         }
     }
     // In particular, a disk failure can end the recording between two status requests.

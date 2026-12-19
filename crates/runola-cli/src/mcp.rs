@@ -886,14 +886,22 @@ impl Server {
                 }
                 crate::service::ensure()?;
                 // Said without the title: the meeting may be one kept from assistants.
-                if crate::service::status().is_some_and(|s| s.recording.is_some()) {
-                    bail!("Runola is already recording; stop_recording stops it");
+                if crate::service::status().is_some_and(|s| s.recording.is_some() || s.starting.is_some()) {
+                    bail!("Runola is already recording or starting; stop_recording stops it");
                 }
                 let title = optional_str(args, "title")?.map(String::from);
                 let reply =
                     crate::service::call(&Request::Start { title, origin: Some(Origin::assistant(self.client())) })?;
                 let folder = reply.meeting.unwrap_or_default();
                 touched.push(folder.clone());
+                if reply.pending {
+                    return Ok(structured(json!({
+                        "recording": false,
+                        "starting": true,
+                        "meeting": folder,
+                        "note": "Recording is starting. Check recording_status for the result, or cancel with stop_recording.",
+                    })));
+                }
                 Ok(structured(json!({
                     "recording": true,
                     "meeting": folder,
@@ -905,6 +913,11 @@ impl Server {
                     bail!("Runola isn't running, so nothing is being recorded");
                 }
                 let reply = crate::service::call(&Request::Stop { origin: Some(Origin::assistant(self.client())) })?;
+                if reply.cancelled_start {
+                    return Ok(structured(json!({
+                        "recording": false, "starting": false, "note": "Recording start cancelled."
+                    })));
+                }
                 let folder = reply.meeting.unwrap_or_default();
                 touched.push(folder.clone());
                 let mut out = json!({"recording": false, "note": "Runola is writing it up now."});
@@ -1093,9 +1106,17 @@ fn recording(server: &Server, config: &Config, policy: &Policy) -> Value {
                 "recording": true,
                 "running": true,
                 "meeting": r.meeting,
+                "uid": r.uid,
                 "title": r.title,
                 "seconds": r.seconds,
                 "started_by": r.started_by,
+            }),
+            None if let Some(uid) = status.starting => {
+                json!({"recording": false, "running": true, "starting": true, "meeting": uid})
+            }
+            None if let Some(failure) = status.start_failed => json!({
+                "recording": false, "running": true, "failed_to_start": true,
+                "meeting": failure.meeting, "reason": failure.message,
             }),
             None => json!({"recording": false, "running": true}),
         },
@@ -1497,21 +1518,21 @@ fn tools(config: &Config, policy: &Policy) -> Vec<Value> {
         all.push(json!({
             "name": "recording_status",
             "title": "Recording status",
-            "description": "Whether Runola is recording, which meeting, for how long, and who started it.",
+            "description": "Whether Runola is starting a recording, is recording, or failed to start and why.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": read_only,
         }));
         all.push(json!({
             "name": "start_recording",
             "title": "Start recording",
-            "description": "Starts recording a meeting: the user's microphone and the computer's audio. Runola shows that it is recording and that an assistant started it. Only start one when the user asks.",
+            "description": "Asks Runola to start recording the microphone and computer audio. Returns when accepted. Check recording_status to see if recording began. Only start one when the user asks.",
             "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}}},
             "annotations": record,
         }));
         all.push(json!({
             "name": "stop_recording",
             "title": "Stop recording",
-            "description": "Stops the recording in progress. Runola then writes it up.",
+            "description": "Cancels a pending start or stops a recording in progress. Runola writes up recordings after they stop.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": record,
         }));
