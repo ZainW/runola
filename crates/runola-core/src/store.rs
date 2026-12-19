@@ -598,6 +598,13 @@ pub enum NotesChange<'a> {
     Append { text: &'a str, date: &'a str },
 }
 
+/// Whether `disk` already ends with `text` as whole lines, so adding it again would only
+/// repeat it. "book" does not end with the note "ok".
+fn ends_with_lines(disk: &str, text: &str) -> bool {
+    let (disk, text) = (disk.trim_end(), text.trim());
+    text.is_empty() || disk == text || disk.strip_suffix(text).is_some_and(|before| before.ends_with('\n'))
+}
+
 #[derive(Debug)]
 pub struct NotesMeetingGone;
 
@@ -1020,7 +1027,7 @@ impl Meeting {
             NotesChange::Replace(text) => text,
             NotesChange::Append { text, date } => {
                 let disk = self.read_inside_string(name, "notes")?.unwrap_or_default();
-                if disk.ends_with(text) {
+                if ends_with_lines(&disk, text) {
                     return Ok(NotesWritten::AlreadySaved);
                 }
                 appended = format!("{disk}\n\nRecovered notes from {date}\n\n{text}");
@@ -1063,7 +1070,20 @@ impl Meeting {
         self.set_enhanced_held(markdown, model)
     }
 
+    /// That this folder still holds the meeting this was loaded as. A folder can be given to
+    /// another meeting while a write-up runs, and notes written for one must not land in the
+    /// other. Asked under the notes lock, just before publishing.
+    fn still_here(&self) -> Result<()> {
+        let details = open_inside(&self.dir, META, self.follow_links)?.ok_or(NotesMeetingGone)?;
+        let meta: Meta = serde_json::from_reader(details)?;
+        if uid_for(&meta.started_at) != self.uid() {
+            return Err(NotesMeetingGone.into());
+        }
+        Ok(())
+    }
+
     fn set_enhanced_held(&mut self, markdown: &str, model: &str) -> Result<()> {
+        self.still_here()?;
         write_atomic(&self.dir.join(ENHANCED), markdown)?;
         let written_with = self.meta.speakers.clone();
         self.modify(|meta| {
@@ -1084,6 +1104,7 @@ impl Meeting {
         if self.enhanced_revision()? == since {
             return self.set_enhanced_held(markdown, model);
         }
+        self.still_here()?;
         let aside = self.dir.join(ENHANCED_NEW);
         write_atomic(&aside, markdown)?;
         Err(Edited(format!(
@@ -1290,6 +1311,7 @@ impl Meeting {
     /// Replaces the old files only after the new transcript and notes are both ready.
     pub(crate) fn publish_rewrite(&mut self, staged: &Meeting, before: Option<u64>, _claim: &Claim) -> Result<()> {
         let _notes = self.hold("notes")?;
+        self.still_here()?;
         if self.enhanced_revision()? != before {
             return Err(Edited("The notes were edited while the meeting was being written up again.".into()).into());
         }
@@ -1572,6 +1594,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path().join("Runola")).unwrap();
         (dir, library)
+    }
+
+    #[test]
+    fn notes_written_for_one_meeting_never_land_in_another_that_took_its_folder() {
+        let (tmp, library) = library();
+        let mut private = library.create("Private", at("2026-11-10T09:00:00[UTC]")).unwrap();
+        let since = private.enhanced_revision().unwrap();
+        // While the notes are being written, the folder is given to a different meeting.
+        let other = library.create("Visible", at("2026-11-11T10:00:00[UTC]")).unwrap();
+        let aside = tmp.path().join("aside");
+        fs::rename(private.dir(), &aside).unwrap();
+        fs::rename(other.dir(), private.dir()).unwrap();
+
+        let refused = private.set_enhanced_unless_changed("private summary", "model", since).unwrap_err();
+        assert!(refused.is::<NotesMeetingGone>(), "{refused:#}");
+        assert!(private.set_enhanced("private summary", "model").unwrap_err().is::<NotesMeetingGone>());
+        let now_there = Meeting::load(private.dir()).unwrap();
+        assert_eq!(now_there.meta.title, "Visible");
+        assert_eq!(now_there.enhanced().unwrap(), None, "the other meeting got the notes");
+        assert!(!private.dir().join(ENHANCED_NEW).exists());
+    }
+
+    #[test]
+    fn recovered_notes_count_as_saved_only_when_they_end_the_file_as_whole_lines() {
+        assert!(!ends_with_lines("book", "ok"), "a word's tail is not the note");
+        assert!(!ends_with_lines("- ship friday\n- booked", "ked"));
+        assert!(ends_with_lines("- ship friday\n- ok", "- ok"));
+        assert!(ends_with_lines("- ship friday\n\nok\n", "ok\n"));
+        assert!(ends_with_lines("ok", " ok "));
+        assert!(ends_with_lines("anything", "  "), "nothing to add");
     }
 
     #[test]

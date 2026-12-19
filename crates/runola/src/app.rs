@@ -2777,7 +2777,10 @@ impl App {
         let Some(u) = self.unsaved.get(uid).filter(|u| u.gone) else { return };
         let made = match &self.engine {
             Some(engine) if engine.can_save_notes_as_new(uid, &u.id) => {
-                engine.save_as_new_meeting(&u.title, &u.text, u.hidden.unwrap_or(true))
+                // Always kept from assistants: the flag saved with the buffer can be older than the
+                // meeting's last word on it (hidden after the save failed, or from a terminal),
+                // and showing a meeting again is one menu item, while unsending notes is not.
+                engine.save_as_new_meeting(&u.title, &u.text, true)
             }
             Some(_) => return self.say("The original meeting may still be here. Refresh the library and try again."),
             None => Err(anyhow::anyhow!("this is a preview")),
@@ -2794,7 +2797,7 @@ impl App {
                 self.drop_unsaved(uid);
                 self.refresh();
                 self.select(&id);
-                self.say("Saved as a new meeting");
+                self.say("Saved as a new meeting, kept from assistants");
             }
             Err(e) => self.say(format!("Couldn’t save it as a new meeting: {e:#}")),
         }
@@ -3088,11 +3091,12 @@ mod tests {
     }
 
     #[test]
-    fn save_as_new_inherits_the_privacy_saved_in_recovery() {
+    fn save_as_new_is_kept_from_assistants_whatever_the_recovery_file_says() {
         for hidden in [false, true] {
             let (dir, mut app, first, _) = library_with_two_meetings();
             let uid = app.meeting(&first).unwrap().uid.clone();
             let mut buffer = Unsaved::new(&first, "First", "important", "gone", true);
+            // What the meeting was when the save failed. It may have been hidden since.
             buffer.hidden = Some(hidden);
             app.unsaved.insert(uid.clone(), buffer);
             app.state_dir = Some(dir.path().into());
@@ -3102,7 +3106,7 @@ mod tests {
             app.refresh();
             app.restore_unsaved_notes();
             app.save_unsaved_as_new(&uid);
-            assert_eq!(app.open().unwrap().kept, hidden);
+            assert!(app.open().unwrap().kept, "saved as visible from a flag that said {hidden}");
             assert_eq!(app.open().unwrap().markdown, "important");
         }
     }
