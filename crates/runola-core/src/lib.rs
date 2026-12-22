@@ -29,3 +29,5 @@ pub mod stt;
 pub mod time_left;
 pub mod trash;
 pub mod update;
+
+// This comment exercises the warm CI cache after a source-only change.
