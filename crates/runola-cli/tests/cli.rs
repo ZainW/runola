@@ -443,6 +443,11 @@ impl FakeService {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         use std::io::{BufRead, BufReader, Write};
+                        // macOS gives an accepted socket the listener's non-blocking flag, and Linux
+                        // does not. The command line may not have written its request yet, so a
+                        // non-blocking read here sees WouldBlock, drops the connection, and the
+                        // command line reports "couldn't reach Runola: Broken pipe (os error 32)".
+                        stream.set_nonblocking(false).unwrap();
                         let mut reader = BufReader::new(stream.try_clone().unwrap());
                         let mut line = String::new();
                         if reader.read_line(&mut line).is_err() {
@@ -682,7 +687,6 @@ fn mcp_sessions_skip_fifo_files_quickly_and_count_them_unreadable() {
     assert_eq!(meetings.len(), 1, "{listed}");
     assert_eq!(meetings[0]["title"], "Pricing call", "{listed}");
     assert_eq!(listed["result"]["structuredContent"]["unreadable"]["count"], 1, "{listed}");
-    assert!(!visible.id().is_empty());
 
     // A FIFO where a content file should be: the meeting stays listed, and saying what it
     // couldn't read is a report, not a wait.

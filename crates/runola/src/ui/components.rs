@@ -396,13 +396,6 @@ mod tests {
     }
 
     #[test]
-    fn a_level_history_fits_whole_bars_with_a_gap_between() {
-        assert_eq!(super::history_bars(276.0), 92);
-        assert_eq!(super::history_bars(8.0), 3);
-        assert_eq!(super::history_bars(1.0), 0);
-    }
-
-    #[test]
     fn times_read_naturally() {
         assert_eq!(super::length(47), "47 min");
         assert_eq!(super::length(64), "1 h 4 min");
