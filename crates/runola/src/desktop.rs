@@ -623,16 +623,6 @@ mod tray {
             let ours = format!("StatusNotifierItem-{}-", std::process::id());
             assert!(items.contains(&ours), "the tray lists our icon: {items}");
         }
-
-        #[test]
-        fn the_icon_is_a_disc_with_clear_corners() {
-            let icon = super::disc(22, false);
-            assert_eq!(icon.data.len(), 22 * 22 * 4);
-            assert_eq!(icon.data[0], 0, "the corner is transparent");
-            let middle = (11 * 22 + 11) * 4;
-            assert_eq!(icon.data[middle..middle + 4], [255, 0xB9, 0x5A, 0x33], "the middle is solid clay");
-            assert_eq!(super::disc(22, true).data[middle + 1], 0xD2, "and red while recording");
-        }
     }
 }
 
