@@ -675,7 +675,7 @@ fn mcp_sessions_skip_fifo_files_quickly_and_count_them_unreadable() {
     // unreadable rather than breaking the list.
     let sandbox = Sandbox::new();
     let library = sandbox.library();
-    let visible = create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
+    create_meeting(&library, "Pricing call", "2026-11-16T15:00:00[UTC]");
     let mystery = library.root().join("2026-11-17 10.00 Mystery FIFO");
     std::fs::create_dir(&mystery).unwrap();
     fifo(&mystery.join("meeting.json"));
